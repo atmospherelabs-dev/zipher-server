@@ -1,0 +1,544 @@
+//! Sends: propose → PCZT → prove → sign → store → broadcast.
+//!
+//! Every send goes through a PCZT, even with a local seed, so an offline,
+//! HSM or FROST signer can later replace [`sign_pczt`] without touching
+//! proposal, storage or broadcast. Sends are serialized by the caller, so no
+//! input locking is needed.
+//!
+//! Inputs come from Orchard and Ironwood notes, or (when the caller opts in
+//! with a revealing privacy policy) from the wallet's transparent UTXOs.
+//! A fully transparent send returns its change to a transparent change
+//! address, as zcashd does. Sapling recipients get Sapling outputs, proved with
+//! the Sapling parameters (`zipherd fetch-params`); Sapling notes are not spent.
+
+use std::convert::Infallible;
+
+use secrecy::{ExposeSecret, SecretVec};
+use zcash_client_backend::data_api::CoinbaseFilter;
+use zcash_client_backend::data_api::wallet::input_selection::{
+    GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
+};
+use zcash_client_backend::data_api::wallet::{
+    ConfirmationsPolicy, create_pczt_from_proposal, extract_and_store_transaction_from_pczt, propose_send_max_transfer,
+    propose_shielding, propose_transfer,
+};
+use zcash_client_backend::data_api::{Account, MaxSpendMode, WalletRead};
+use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
+use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
+use zcash_client_backend::proto::service::RawTransaction;
+use zcash_client_backend::wallet::OvkPolicy;
+use zcash_keys::address::Address;
+use zcash_keys::keys::UnifiedSpendingKey;
+use zcash_primitives::transaction::TxId;
+use zcash_primitives::transaction::builder::{BundlePadding, cached_orchard_proving_key};
+use zcash_protocol::ShieldedPool;
+use zcash_protocol::consensus::Network;
+use zcash_protocol::memo::MemoBytes;
+use zcash_protocol::value::Zatoshis;
+use zcash_transparent::address::TransparentAddress;
+use zip321::{Payment, TransactionRequest};
+
+use crate::rpc::code;
+use crate::{node, wallet};
+
+/// An error with the Bitcoin Core code it maps to. `stored` tells callers
+/// whether a transaction already exists in the wallet (never retry blindly then).
+#[derive(Debug, Clone)]
+pub struct SendError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl SendError {
+    pub(crate) fn new(code: i64, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Recipient {
+    pub address: String,
+    pub amount: Zatoshis,
+    pub memo: Option<Vec<u8>>,
+}
+
+/// Validate recipients against `network` and turn them into a ZIP-321 request.
+pub fn build_request(network: Network, recipients: &[Recipient]) -> Result<TransactionRequest, SendError> {
+    if recipients.is_empty() {
+        return Err(SendError::new(code::INVALID_PARAMETER, "No recipients"));
+    }
+    let mut payments = Vec::with_capacity(recipients.len());
+    for r in recipients {
+        let addr = Address::decode(&network, &r.address)
+            .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("Invalid Zcash address: {}", r.address)))?;
+        if matches!(addr, Address::Tex(_)) {
+            return Err(SendError::new(code::INVALID_ADDRESS, "TEX addresses are not supported yet"));
+        }
+        let memo = r
+            .memo
+            .as_deref()
+            .map(MemoBytes::from_bytes)
+            .transpose()
+            .map_err(|_| SendError::new(code::INVALID_PARAMETER, "Memo is longer than 512 bytes"))?;
+        let payment = Payment::new(addr.to_zcash_address(&network), Some(r.amount), memo, None, None, vec![])
+            .map_err(|e| SendError::new(code::INVALID_PARAMETER, format!("Invalid payment to {}: {e:?}", r.address)))?;
+        payments.push(payment);
+    }
+    TransactionRequest::new(payments)
+        .map_err(|e| SendError::new(code::INVALID_PARAMETER, format!("Invalid request: {e}")))
+}
+
+/// Warm the Orchard proving key (built once per process; seconds of work).
+pub fn warm_proving_key() -> Result<(), String> {
+    let pk = cached_orchard_proving_key(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+        .map_err(|e| format!("Orchard circuit unavailable: {e:?}"))?;
+    pk.prepare_proving();
+    Ok(())
+}
+
+/// Where a payment is funded from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// Orchard and Ironwood notes (the default).
+    Shielded,
+    /// Non-coinbase transparent UTXOs: of any wallet address (`None`, zcashd's
+    /// `ANY_TADDR`) or only of the given addresses.
+    Transparent(Option<Vec<TransparentAddress>>),
+}
+
+/// What to build. One is built per send, so variant size does not matter.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+pub enum Job {
+    /// Pay a ZIP-321 request from `source`.
+    Pay { request: TransactionRequest, policy: ConfirmationsPolicy, source: Source },
+    /// Send every spendable note of `pools` to one address, less the fee.
+    SendMax { to: Address, pools: Vec<ShieldedPool>, memo: Option<MemoBytes>, policy: ConfirmationsPolicy },
+    /// Pay `amount` to a TEX address (ZIP 320, its P2PKH hash) through a
+    /// one-time transparent hop: two transactions (node store only).
+    PayTex { tex: [u8; 20], amount: Zatoshis, policy: ConfirmationsPolicy },
+    /// Move transparent funds into the wallet's own shielded pool.
+    /// `from = None` means every transparent address of the account.
+    Shield { from: Option<Vec<TransparentAddress>>, filter: CoinbaseFilter, threshold: Zatoshis },
+}
+
+pub(crate) fn classify(text: String) -> SendError {
+    let lower = text.to_lowercase();
+    if lower.contains("insufficient") {
+        SendError::new(code::INSUFFICIENT_FUNDS, format!("Insufficient funds: {text}"))
+    } else if lower.contains("sync") || lower.contains("scan") {
+        SendError::new(code::IN_WARMUP, format!("Wallet is not synced enough to send: {text}"))
+    } else {
+        SendError::new(code::WALLET_ERROR, format!("Could not build the transaction: {text}"))
+    }
+}
+
+pub(crate) fn wallet_err(e: impl std::fmt::Display) -> SendError {
+    SendError::new(code::WALLET_ERROR, e.to_string())
+}
+
+/// Build, prove and sign a transaction for `job`, without storing it. Blocking.
+pub fn build_signed(
+    db: &mut wallet::Db,
+    network: Network,
+    seed: &SecretVec<u8>,
+    sapling_params: &std::path::Path,
+    job: Job,
+) -> Result<Signed, SendError> {
+    let account_id = wallet::default_account(db).map_err(wallet_err)?;
+    let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), zip32::AccountId::ZERO)
+        .map_err(|e| SendError::new(code::WALLET_ERROR, format!("key derivation failed: {e:?}")))?;
+    // The unlocked seed must be the one this wallet was created from.
+    let account = db.get_account(account_id).map_err(wallet_err)?.ok_or_else(|| wallet_err("account missing"))?;
+    let ufvk = account.ufvk().ok_or_else(|| wallet_err("account has no spending authority"))?;
+    if ufvk.encode(&network) != usk.to_unified_full_viewing_key().encode(&network) {
+        return Err(wallet_err("the unlocked seed does not match this wallet"));
+    }
+
+    let change = SingleOutputChangeStrategy::new(
+        StandardFeeRule::Zip317,
+        None,
+        ShieldedPool::Ironwood,
+        DustOutputPolicy::default(),
+    );
+    let pczt = match job {
+        Job::Pay { request, policy, source } => {
+            let (spend_policy, change) = match source {
+                Source::Shielded => {
+                    (SpendPolicy::shielded_pools([ShieldedPool::Orchard, ShieldedPool::Ironwood]), change)
+                }
+                // Only the named transparent UTXOs fund the payment. The change
+                // policy only applies when every flow is transparent; otherwise
+                // change is still shielded.
+                Source::Transparent(from) => {
+                    let t = match from.map(nonempty::NonEmpty::from_vec) {
+                        None => TransparentSpendPolicy::any_account_addr(),
+                        Some(Some(addrs)) => TransparentSpendPolicy::from_addresses(addrs),
+                        Some(None) => return Err(SendError::new(code::INVALID_PARAMETER, "No source addresses")),
+                    };
+                    (
+                        SpendPolicy::shielded_pools([]).with_transparent(t),
+                        change.with_transparent_change_policy(TransparentChangePolicy::TransparentChangeAllowed),
+                    )
+                }
+            };
+            let proposal = propose_transfer::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                account_id,
+                &GreedyInputSelector::new(),
+                &change,
+                request,
+                policy,
+                &spend_policy,
+                None,
+                None,
+            )
+            .map_err(|e| classify(e.to_string()))?;
+            to_pczt(db, network, account_id, &proposal)?
+        }
+        Job::SendMax { to, pools, memo, policy } => {
+            let proposal = propose_send_max_transfer::<_, _, _, Infallible>(
+                db,
+                &network,
+                account_id,
+                &pools,
+                &StandardFeeRule::Zip317,
+                to.to_zcash_address(&network),
+                memo,
+                MaxSpendMode::MaxSpendable,
+                policy,
+                &LockedInputPolicy::Exclude,
+                None,
+            )
+            .map_err(|e| classify(e.to_string()))?;
+            to_pczt(db, network, account_id, &proposal)?
+        }
+        Job::PayTex { .. } => {
+            return Err(SendError::new(
+                code::INVALID_ADDRESS,
+                "TEX addresses need the node store (wallet_store = \"node\")",
+            ));
+        }
+        Job::Shield { from, filter, threshold } => {
+            let from = match from {
+                Some(addrs) => addrs,
+                None => wallet::transparent_receivers(db, account_id).map_err(wallet_err)?.into_keys().collect(),
+            };
+            if from.is_empty() {
+                return Err(SendError::new(
+                    code::WALLET_ERROR,
+                    "The wallet has no transparent addresses to shield from",
+                ));
+            }
+            let proposal = propose_shielding::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                &GreedyInputSelector::new(),
+                &change,
+                threshold,
+                &from,
+                account_id,
+                wallet::default_policy(),
+                filter,
+                None,
+            )
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("but only 0 zatoshis were available") {
+                    SendError::new(
+                        code::INSUFFICIENT_FUNDS,
+                        "No transparent funds are deep enough to shield yet (ZIP 315: 3 confirmations for the \
+                         wallet's own change, 10 for received funds)",
+                    )
+                } else {
+                    classify(text)
+                }
+            })?;
+            to_pczt(db, network, account_id, &proposal)?
+        }
+    };
+
+    let keys = transparent_signing_keys(db, account_id, &usk, &pczt)?;
+    finish(pczt, &usk, &keys, sapling_params)
+}
+
+/// Prove, sign and extract a PCZT into a [`Signed`] transaction.
+pub(crate) fn finish(
+    pczt: pczt::Pczt,
+    usk: &UnifiedSpendingKey,
+    keys: &[(usize, secp256k1::SecretKey)],
+    sapling_params: &std::path::Path,
+) -> Result<Signed, SendError> {
+    // Before the prover runs: a transaction nodes would not relay is refused here.
+    let est = crate::tx_size::check(&pczt)?;
+    let (pczt, sapling) = prove_pczt(pczt, sapling_params)?;
+    let pczt = sign_pczt(pczt, usk, keys)?;
+
+    // Extract the final transaction from a finalized copy now, so its txid and
+    // bytes can be recorded before the wallet commits it.
+    let vk = orchard_vk()?;
+    let finalized = pczt::roles::spend_finalizer::SpendFinalizer::new(pczt.clone())
+        .finalize_spends()
+        .map_err(|e| wallet_err(format!("finalizing spends failed: {e:?}")))?;
+    let sapling_vk = sapling.as_ref().map(|p| p.verifying_keys());
+    let mut extractor = pczt::roles::tx_extractor::TransactionExtractor::new(finalized).with_orchard(&vk);
+    if let Some((spend, output)) = &sapling_vk {
+        extractor = extractor.with_sapling(spend, output);
+    }
+    let tx = extractor.extract().map_err(|e| wallet_err(format!("extracting the transaction failed: {e:?}")))?;
+    let mut raw = Vec::new();
+    tx.write(&mut raw).map_err(|e| wallet_err(format!("serializing the transaction: {e}")))?;
+    crate::tx_size::audit(est, raw.len());
+    Ok(Signed { pczt, txid: tx.txid(), raw, expiry_height: u32::from(tx.expiry_height()), sapling, parent: None })
+}
+
+/// A fully signed transaction, not yet in the wallet.
+#[derive(Clone)]
+pub struct Signed {
+    pub pczt: pczt::Pczt,
+    pub txid: TxId,
+    pub raw: Vec<u8>,
+    pub expiry_height: u32,
+    /// Present when the transaction has Sapling parts (their proofs are
+    /// verified again when the wallet stores it).
+    pub sapling: SaplingProver,
+    /// A transaction this one spends from, built with it and sent first (the
+    /// hop of a TEX payment).
+    pub parent: Option<Box<Signed>>,
+}
+
+pub(crate) fn orchard_vk() -> Result<orchard::circuit::VerifyingKey, SendError> {
+    Ok(cached_orchard_proving_key(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+        .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Orchard circuit unavailable: {e:?}")))?
+        .verifying_key())
+}
+
+/// Commit a signed transaction to the wallet (marks its inputs spent). The
+/// caller must have recorded `signed.txid`/`raw` first.
+pub fn commit(db: &mut wallet::Db, network: Network, signed: Signed) -> Result<(), SendError> {
+    commit_to::<_, zcash_client_sqlite::ReceivedNoteId>(db, network, signed)
+}
+
+/// [`commit`] for any wallet store.
+pub(crate) fn commit_to<DbT, N>(db: &mut DbT, network: Network, signed: Signed) -> Result<(), SendError>
+where
+    DbT: zcash_client_backend::data_api::WalletWrite + zcash_client_backend::data_api::WalletCommitmentTrees,
+    <DbT as WalletRead>::AccountId: serde::de::DeserializeOwned,
+    <DbT as WalletRead>::Error: std::fmt::Display,
+    <DbT as zcash_client_backend::data_api::WalletCommitmentTrees>::Error: std::fmt::Display,
+    N: std::fmt::Display,
+{
+    let vk = orchard_vk()?;
+    let sapling_vk = signed.sapling.as_ref().map(|p| p.verifying_keys());
+    let txid = extract_and_store_transaction_from_pczt::<_, N>(
+        db,
+        &network,
+        signed.pczt,
+        sapling_vk.as_ref().map(|(s, o)| (s, o)),
+        Some(&vk),
+    )
+    .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Storing the transaction failed: {e}")))?;
+    if txid != signed.txid {
+        // Cannot happen for a deterministic extraction; refuse to continue if it does.
+        return Err(wallet_err(format!("wallet stored {txid} but {} was recorded", signed.txid)));
+    }
+    Ok(())
+}
+
+fn to_pczt<FeeRuleT, N>(
+    db: &mut wallet::Db,
+    network: Network,
+    account_id: zcash_client_sqlite::AccountUuid,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+) -> Result<pczt::Pczt, SendError>
+where
+    FeeRuleT: zcash_primitives::transaction::fees::FeeRule,
+    FeeRuleT::Error: std::fmt::Display,
+    N: std::fmt::Display,
+{
+    if proposal.steps().len() != 1 {
+        return Err(SendError::new(
+            code::WALLET_ERROR,
+            "This payment needs a multi-step transaction, which is not supported yet",
+        ));
+    }
+    create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+        db,
+        &network,
+        account_id,
+        OvkPolicy::Sender,
+        proposal,
+        None,
+        BundlePadding::DEFAULT,
+    )
+    .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
+}
+
+/// For each transparent input of `pczt` (by index), the secret key that spends
+/// it. Inputs are matched by script against the wallet's own receivers, so a
+/// PCZT can never trick the signer into using an unrelated key.
+fn transparent_signing_keys(
+    db: &wallet::Db,
+    account_id: zcash_client_sqlite::AccountUuid,
+    usk: &UnifiedSpendingKey,
+    pczt: &pczt::Pczt,
+) -> Result<Vec<(usize, secp256k1::SecretKey)>, SendError> {
+    let inputs = pczt.transparent().inputs();
+    if inputs.is_empty() {
+        return Ok(vec![]);
+    }
+    let receivers = wallet::transparent_receivers(db, account_id).map_err(wallet_err)?;
+    let by_script: std::collections::HashMap<Vec<u8>, _> =
+        receivers.into_iter().map(|(addr, path)| (wallet::script_bytes(&addr), path)).collect();
+    inputs
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let (scope, index) = by_script
+                .get(input.script_pubkey())
+                .ok_or_else(|| wallet_err(format!("transparent input {i} does not belong to this wallet")))?;
+            let sk = usk
+                .transparent()
+                .derive_secret_key(*scope, *index)
+                .map_err(|e| wallet_err(format!("transparent key derivation failed: {e:?}")))?;
+            Ok((i, sk))
+        })
+        .collect()
+}
+
+/// Prove every bundle that needs it. Returns the Sapling prover when the
+/// transaction has Sapling parts, since extraction verifies those proofs.
+type SaplingProver = Option<std::sync::Arc<zcash_proofs::prover::LocalTxProver>>;
+
+pub(crate) fn prove_pczt(
+    pczt: pczt::Pczt,
+    sapling_params: &std::path::Path,
+) -> Result<(pczt::Pczt, SaplingProver), SendError> {
+    use pczt::roles::prover::Prover;
+    let pk = || {
+        cached_orchard_proving_key(orchard::circuit::OrchardCircuitVersion::PostNu6_3)
+            .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Orchard circuit unavailable: {e:?}")))
+    };
+    let mut prover = Prover::new(pczt);
+    let mut sapling = None;
+    if prover.requires_sapling_proofs() {
+        let params = crate::sapling_params::prover(sapling_params).map_err(|e| {
+            SendError::new(
+                code::WALLET_ERROR,
+                format!("Paying a Sapling address needs the Sapling parameters ({e:#}); run `zipherd fetch-params`"),
+            )
+        })?;
+        prover = prover
+            .create_sapling_proofs(&*params, &*params)
+            .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Sapling proof failed: {e:?}")))?;
+        sapling = Some(params);
+    }
+    if prover.requires_orchard_proof() {
+        prover = prover
+            .create_orchard_proof(pk()?)
+            .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Orchard proof failed: {e:?}")))?;
+    }
+    if prover.requires_ironwood_proof() {
+        prover = prover
+            .create_ironwood_proof(pk()?)
+            .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Ironwood proof failed: {e:?}")))?;
+    }
+    Ok((prover.finish(), sapling))
+}
+
+/// The local signer. A future external signer (offline machine, HSM, FROST
+/// quorum) replaces this function and nothing else.
+pub(crate) fn sign_pczt(
+    pczt: pczt::Pczt,
+    usk: &UnifiedSpendingKey,
+    transparent_keys: &[(usize, secp256k1::SecretKey)],
+) -> Result<pczt::Pczt, SendError> {
+    use pczt::roles::signer::{Error as SignerError, Signer};
+    let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+    let mut signer =
+        Signer::new(pczt).map_err(|e| SendError::new(code::WALLET_ERROR, format!("PCZT signer init failed: {e:?}")))?;
+    for (i, sk) in transparent_keys {
+        signer.sign_transparent(*i, sk).map_err(|e| {
+            SendError::new(code::WALLET_ERROR, format!("transparent signing of input {i} failed: {e:?}"))
+        })?;
+    }
+    // Bundles are padded with dummy spends under random keys: skip those.
+    let mut i = 0;
+    loop {
+        match signer.sign_orchard(i, &ask) {
+            Ok(()) | Err(SignerError::OrchardSign(orchard::pczt::SignerError::WrongSpendAuthorizingKey)) => i += 1,
+            Err(SignerError::InvalidIndex) => break,
+            Err(e) => return Err(SendError::new(code::WALLET_ERROR, format!("Orchard signing failed: {e:?}"))),
+        }
+    }
+    let mut i = 0;
+    loop {
+        match signer.sign_ironwood(i, &ask) {
+            Ok(()) | Err(SignerError::IronwoodSign(orchard::pczt::SignerError::WrongSpendAuthorizingKey)) => i += 1,
+            Err(SignerError::InvalidIndex) => break,
+            Err(e) => return Err(SendError::new(code::WALLET_ERROR, format!("Ironwood signing failed: {e:?}"))),
+        }
+    }
+    Ok(signer.finish())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BroadcastOutcome {
+    Accepted,
+    /// The backend refused the transaction; it will never confirm as is.
+    Rejected(String),
+    /// Could not reach the backend; retry later.
+    Unreachable(String),
+}
+
+pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> BroadcastOutcome {
+    let mut client = match node::connect(lightwalletd, proxy).await {
+        Ok(c) => c,
+        Err(e) => return BroadcastOutcome::Unreachable(format!("{e:#}")),
+    };
+    match client.send_transaction(RawTransaction { data: raw.to_vec(), height: 0 }).await {
+        Err(status) => BroadcastOutcome::Unreachable(status.to_string()),
+        Ok(resp) => {
+            let resp = resp.into_inner();
+            // Only an explicit success counts. Any error text (including
+            // "already known" variants) leaves the send unresolved: it is
+            // rebroadcast and settled by what the chain shows.
+            if resp.error_code == 0 {
+                BroadcastOutcome::Accepted
+            } else {
+                BroadcastOutcome::Rejected(format!("{} ({})", resp.error_message, resp.error_code))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const UA_TEST: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
+
+    fn r(address: &str, zats: u64, memo: Option<Vec<u8>>) -> Recipient {
+        Recipient { address: address.into(), amount: Zatoshis::from_u64(zats).unwrap(), memo }
+    }
+
+    #[test]
+    fn builds_requests_and_checks_network() {
+        assert!(build_request(Network::TestNetwork, &[r(UA_TEST, 1000, Some(b"hi".to_vec()))]).is_ok());
+        let e = build_request(Network::MainNetwork, &[r(UA_TEST, 1000, None)]).err().unwrap();
+        assert_eq!(e.code, code::INVALID_ADDRESS);
+        let e = build_request(Network::TestNetwork, &[r("nonsense", 1000, None)]).err().unwrap();
+        assert_eq!(e.code, code::INVALID_ADDRESS);
+        assert!(build_request(Network::TestNetwork, &[]).is_err());
+    }
+
+    #[test]
+    fn rejects_oversized_memo_and_transparent_memo() {
+        let e = build_request(Network::TestNetwork, &[r(UA_TEST, 1, Some(vec![0; 513]))]).err().unwrap();
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        let taddr = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
+        assert!(build_request(Network::TestNetwork, &[r(taddr, 1000, None)]).is_ok());
+        assert!(build_request(Network::TestNetwork, &[r(taddr, 1000, Some(b"x".to_vec()))]).is_err());
+    }
+}

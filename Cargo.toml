@@ -1,0 +1,82 @@
+[package]
+name = "zipherd"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT OR Apache-2.0"
+description = "Shielded Zcash wallet server for exchanges and mining pools, speaking Bitcoin Core's JSON-RPC, built on Zakura Common."
+publish = false
+
+[dependencies]
+# Zakura wallet stack (one Common family: 5.4)
+zcash_client_backend = { package = "zakura-client-backend", version = "=0.1.0-rc9.8", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.1.0-rc9.8", features = ["orchard", "transparent-inputs", "serde"] }
+zcash_keys = { package = "zakura-keys", version = "5.4.0", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
+zcash_protocol = { package = "zakura-protocol", version = "5.4.0" }
+zcash_address = { package = "zakura-address", version = "5.4.0" }
+zcash_primitives = { package = "zakura-primitives", version = "5.4.0" }
+zip321 = { package = "zakura-zip321", version = "5.4.0" }
+pczt = { package = "zakura-pczt", version = "=0.1.0-rc9.1", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
+orchard = { package = "zakura-orchard", version = "5.4.0", default-features = false, features = ["circuit", "backend-halo2"] }
+zip32 = "0.2"
+zcash_script = { package = "zakura-zcash-script", version = "0.0.1", default-features = false }
+sapling = { package = "zakura-sapling-crypto", version = "5.4.0" }
+zcash_transparent = { package = "zakura-transparent", version = "5.4.0", features = ["transparent-inputs"] }
+nonempty = { version = "0.11", default-features = false }
+secp256k1 = { version = "0.33", default-features = false, features = ["alloc", "recovery"] }
+
+# Runtime
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "process"] }
+axum = "0.8"
+tonic = { version = "0.14", features = ["tls-ring"] }
+async-trait = "0.1"
+futures-util = "0.3"
+rusqlite = { version = "0.37", features = ["bundled"] }
+rand = "0.10"
+secrecy = "0.8"
+zeroize = { version = "1", features = ["derive"] }
+bip0039 = { version = "0.14", features = ["rand"] }
+
+# Secret storage
+chacha20poly1305 = "0.10"
+scrypt = "0.11"
+getrandom = "0.3"
+
+# Config, CLI, logging
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+toml = "0.8"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+hex = "0.4"
+prost = "0.14.6"
+incrementalmerkletree = "0.8"
+rayon = "1"
+shardtree = "0.7"
+sha2 = "0.10"
+ripemd = "0.1"
+blake2b_simd = "1"
+hmac = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "socks"] }
+url = "2"
+subtle = "2.6"
+rpassword = "7"
+zcash_proofs = { version = "5.4.0", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
+tokio-socks = "0.5"
+hyper-util = { version = "0.1", features = ["tokio"] }
+http = "1"
+tower = { version = "0.5", features = ["util"] }
+
+[dev-dependencies]
+proptest = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["test-util"] }
+http-body-util = "0.1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

@@ -1,0 +1,480 @@
+//! Mempool and pending balances in the lean store.
+//!
+//! **Mempool.** `refresh_mempool` asks the node for `getrawmempool`, fetches each
+//! transaction it has not seen yet once, and runs it through the same
+//! decryption and classification as mined history (`Store::apply_tx`):
+//! - a payment to us shows in history with 0 confirmations (as in Bitcoin
+//!   Core) and in the mempool-incoming balance, never as spendable;
+//! - a transaction we did not send that spends one of our notes or UTXOs (a
+//!   second copy of the wallet, a restored seed) marks it pending, so we never
+//!   build a double spend;
+//! - a transaction that leaves the mempool without being mined is forgotten
+//!   (unless we sent it), and what it held pending is released.
+//!
+//! Unrelated transactions are only remembered as seen (in memory, for as long
+//! as they stay in the mempool) so each is fetched once.
+//!
+//! **Balances** follow the SDK wallet summary (ZIP 315: 3 confirmations for our
+//! own change, 10 for received funds; transparent outputs always 10, coinbase
+//! 100): a note spent by our unmined transaction no longer counts, and that
+//! transaction's change counts as pending until mined.
+
+use std::collections::HashSet;
+
+use anyhow::{Result, anyhow};
+use futures_util::StreamExt;
+use serde_json::json;
+use zcash_client_backend::data_api::CoinbaseFilter;
+use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
+use zcash_primitives::transaction::Transaction;
+use zcash_protocol::PoolType;
+use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+
+use crate::lean::{Bytes32, Pool, Store, arr};
+use crate::lean_h::{CHANGE, Mined, P_TRANSPARENT, RECEIVE};
+use crate::node_rpc::NodeClient;
+
+/// An account's balances in zatoshis.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct LeanBalances {
+    /// Shielded notes deep enough to spend.
+    pub spendable: u64,
+    /// Mined shielded notes not deep enough yet, plus the change of our own
+    /// unmined transactions.
+    pub pending: u64,
+    /// Shielded payments to us still in the mempool.
+    pub incoming: u64,
+    pub transparent_spendable: u64,
+    /// Mined UTXOs not deep enough yet (or immature coinbase), plus
+    /// transparent outputs to us from our own unmined transactions.
+    pub transparent_pending: u64,
+    /// Transparent payments to us still in the mempool.
+    pub transparent_incoming: u64,
+}
+
+impl LeanBalances {
+    /// Everything that is ours or about to be, shielded and transparent.
+    pub fn total(&self) -> u64 {
+        self.spendable
+            + self.pending
+            + self.incoming
+            + self.transparent_spendable
+            + self.transparent_pending
+            + self.transparent_incoming
+    }
+}
+
+impl Store {
+    fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
+        self.conn
+            .prepare("SELECT txid FROM sent_txs")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect()
+    }
+
+    /// Balances of `account` for a transaction landing at the next block.
+    pub fn balances(&self, account: u32, policy: ConfirmationsPolicy) -> Result<LeanBalances> {
+        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let target_h = tip + 1;
+        let target = TargetHeight::from(BlockHeight::from_u32(target_h));
+        let mut b = LeanBalances::default();
+        for n in self.notes.iter().filter(|n| n.account == account && n.spent.is_none()) {
+            // Spent by our (or a mempool) transaction that can still be mined.
+            if n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
+                continue;
+            }
+            let wait = policy.confirmations_until_spendable(
+                target,
+                PoolType::Shielded(n.pool.protocol()),
+                Some(if n.scope == 1 { zip32::Scope::Internal } else { zip32::Scope::External }),
+                Some(BlockHeight::from_u32(n.height)),
+                false,
+                None,
+                false,
+            );
+            if wait == 0 && n.mature_at(target_h) { b.spendable += n.value_zat } else { b.pending += n.value_zat }
+        }
+        let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
+        for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
+            if u.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
+                continue;
+            }
+            if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
+                b.transparent_spendable += u.value_zat;
+            } else {
+                b.transparent_pending += u.value_zat;
+            }
+        }
+        // Unmined transactions that have not expired: our own sends' outputs
+        // back to us are pending; others' payments to us are incoming.
+        let mut q = self.conn.prepare_cached(
+            "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
+             FROM tx_outputs o JOIN txs t ON t.txid = o.txid
+             WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)",
+        )?;
+        let rows = q
+            .query_map(rusqlite::params![target_h, account, RECEIVE, CHANGE], |r| {
+                Ok((
+                    r.get::<_, u8>(0)?,
+                    r.get::<_, u8>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, bool>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // A transaction already seen mined (its notes or UTXOs are in the
+        // store) while its unmined copy is still around: the node reports the
+        // block's UTXOs before it evicts the transaction from its mempool.
+        // Counting both would show the payment twice.
+        let mined: HashSet<&[u8]> =
+            self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+        // A transaction spending this account's notes or UTXOs is ours even
+        // when another program built it (a restored copy, a signer elsewhere):
+        // its outputs back to us replace what it spends, so they are pending
+        // like our own sends' change, not someone else's unconfirmed payment.
+        let funded: HashSet<&[u8]> = self
+            .notes
+            .iter()
+            .filter(|n| n.account == account && n.spent.is_none())
+            .filter_map(|n| n.pending.as_ref().map(|p| &p.0[..]))
+            .chain(
+                self.utxos
+                    .iter()
+                    .filter(|u| self.taddrs[u.addr].account == account)
+                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
+            )
+            .collect();
+        for (pool, _kind, value, ours, txid) in rows {
+            if mined.contains(&txid[..]) {
+                continue;
+            }
+            let ours = ours || funded.contains(&txid[..]);
+            let v = u64::try_from(value)?;
+            match (pool == P_TRANSPARENT, ours) {
+                (false, true) => b.pending += v,
+                (false, false) => b.incoming += v,
+                (true, true) => b.transparent_pending += v,
+                (true, false) => b.transparent_incoming += v,
+            }
+        }
+        Ok(b)
+    }
+
+    /// Hold back our notes and UTXOs that `tx` (not ours) spends.
+    fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
+        let txid = *tx.txid().as_ref();
+        let expiry = u32::from(tx.expiry_height());
+        let mut keys: Vec<(Pool, Bytes32)> = vec![];
+        if let Some(b) = tx.sapling_bundle() {
+            keys.extend(b.shielded_spends().iter().map(|s| (Pool::Sapling, s.nullifier().0)));
+        }
+        if let Some(b) = tx.orchard_bundle() {
+            keys.extend(b.actions().iter().map(|a| (Pool::Orchard, a.nullifier().to_bytes())));
+        }
+        if let Some(b) = tx.ironwood_bundle() {
+            keys.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
+        }
+        let mut held = 0;
+        for k in keys {
+            if let Some(&i) = self.by_nf.get(&k)
+                && self.notes[i].spent.is_none()
+            {
+                self.set_note_pending(i, Some((txid, expiry)));
+                held += 1;
+            }
+        }
+        let prevouts: Vec<(Bytes32, u32)> = tx
+            .transparent_bundle()
+            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
+            .unwrap_or_default();
+        held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
+        self.mark_utxos_pending(txid, expiry, &prevouts)?;
+        Ok(held)
+    }
+
+    /// Release what transactions no longer in `mempool` (and not ours) held,
+    /// and forget their history rows. Returns the txids forgotten.
+    fn drop_gone(&mut self, mempool: &HashSet<Bytes32>, mined: &HashSet<Bytes32>) -> Result<Vec<Bytes32>> {
+        let sent = self.sent_txids()?;
+        let keep = |t: &Bytes32| mempool.contains(t) || sent.contains(t) || mined.contains(t);
+        for i in 0..self.notes.len() {
+            if let Some((t, _)) = self.notes[i].pending
+                && !keep(&t)
+            {
+                self.set_note_pending(i, None);
+            }
+        }
+        let freed: Vec<(Bytes32, u32)> = self
+            .utxos
+            .iter()
+            .filter(|u| u.pending.is_some_and(|(t, _)| !keep(&t)))
+            .map(|u| (u.txid, u.index))
+            .collect();
+        self.release_utxos(&freed)?;
+        let unmined: Vec<Bytes32> = self
+            .conn
+            .prepare("SELECT txid FROM txs WHERE height IS NULL")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect::<Result<_>>()?;
+        let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t)).collect();
+        let t = self.conn.unchecked_transaction()?;
+        for id in &gone {
+            t.execute("DELETE FROM tx_outputs WHERE txid = ?1", [&id[..]])?;
+            t.execute("DELETE FROM txs WHERE txid = ?1", [&id[..]])?;
+        }
+        t.commit()?;
+        self.persist()?;
+        Ok(gone)
+    }
+}
+
+/// Send again our recorded transactions that are neither mined, expired nor in
+/// the node's mempool: a crash between recording a send and broadcasting it,
+/// or a node restart that dropped its mempool, must not lose a withdrawal.
+/// Sends are recorded before they are broadcast, so nothing is ever sent that
+/// the store does not know about.
+pub async fn rebroadcast(client: &NodeClient, store: &mut Store) -> Result<usize> {
+    let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
+    let rows: Vec<(Vec<u8>, Vec<u8>)> = store
+        .conn
+        .prepare(
+            "SELECT txid, raw FROM sent_txs WHERE mined_height IS NULL AND (expiry_height = 0 OR expiry_height > ?1)",
+        )?
+        .query_map([tip], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut sent = 0;
+    for (txid, raw) in rows {
+        let id = arr(&txid)?;
+        if store.mempool_seen.contains(&id) {
+            continue;
+        }
+        match client.send_raw(&raw).await? {
+            None => {
+                tracing::info!("rebroadcast {}", crate::history::display_hex(&id));
+                sent += 1;
+            }
+            // Already mined or conflicting: the scan settles it.
+            Some(reason) => tracing::debug!("rebroadcast of {} refused: {reason}", crate::history::display_hex(&id)),
+        }
+    }
+    Ok(sent)
+}
+
+#[derive(Debug, Default)]
+pub struct MempoolStats {
+    pub in_mempool: usize,
+    pub fetched: usize,
+    pub ours: usize,
+    pub held: usize,
+    pub dropped: usize,
+}
+
+/// Bring the store's view of the mempool up to date.
+/// The node's mempool txids.
+pub(crate) async fn mempool_ids(client: &NodeClient) -> Result<HashSet<Bytes32>> {
+    let v = client.call("getrawmempool", json!([])).await?;
+    v.as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .map(|t| {
+            crate::history::internal_bytes(t.as_str().unwrap_or_default())
+                .ok_or_else(|| anyhow!("getrawmempool returned a bad txid"))
+                .and_then(|b| arr(&b))
+        })
+        .collect()
+}
+
+pub async fn refresh_mempool(client: &NodeClient, network: Network, store: &mut Store) -> Result<MempoolStats> {
+    let ids = mempool_ids(client).await?;
+    let sent = store.sent_txids()?;
+    let new: Vec<Bytes32> =
+        ids.iter().filter(|t| !store.mempool_seen.contains(*t) && !sent.contains(*t)).copied().collect();
+    let mut stats = MempoolStats { in_mempool: ids.len(), fetched: new.len(), ..Default::default() };
+    let fetched: Vec<(Bytes32, Result<Option<String>>)> = futures_util::stream::iter(new)
+        .map(|txid| async move {
+            let r = client
+                .call("getrawtransaction", json!([crate::history::display_hex(&txid), 0]))
+                .await
+                .map(|v| v.as_str().map(str::to_string));
+            (txid, r)
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    let target = BlockHeight::from_u32(store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1);
+    for (txid, r) in fetched {
+        // A transaction mined or evicted between the two calls is skipped.
+        let Ok(Some(hex)) = r else { continue };
+        let raw = hex::decode(hex)?;
+        let tx = Transaction::read(&raw[..], BranchId::for_height(&network, target))?;
+        if *tx.txid().as_ref() != txid {
+            continue;
+        }
+        if !store.apply_tx(&network, &tx, &raw, &Mined::default(), &[])?.is_empty() {
+            stats.ours += 1;
+        }
+        stats.held += store.hold_spent_by(&tx)?;
+    }
+    // Gone from the mempool: forget unless mined (the next scan stores those).
+    let candidates: Vec<Bytes32> = store
+        .conn
+        .prepare("SELECT txid FROM txs WHERE height IS NULL")?
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| arr(&r?))
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .chain(store.notes.iter().filter_map(|n| n.pending.map(|p| p.0)))
+        .chain(store.utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
+        .filter(|t| !ids.contains(t) && !sent.contains(t))
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let mut mined = HashSet::new();
+    for t in candidates {
+        let v = client.call("getrawtransaction", json!([crate::history::display_hex(&t), 1])).await;
+        if v.is_ok_and(|v| v["height"].as_u64().is_some_and(|h| h > 0)) {
+            mined.insert(t);
+        }
+    }
+    stats.dropped = store.drop_gone(&ids, &mined)?.len();
+    store.mempool_seen = ids;
+    Ok(stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lean::AccountRow;
+
+    #[test]
+    fn balances_split_by_depth_pending_and_mempool() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        s.add_account(AccountRow {
+            id: 0,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.chain_tip = Some(1_000);
+        let note = |height: u32, value: u64, scope: u8, pending: Option<(Bytes32, u32)>| crate::lean::Note {
+            pool: Pool::Ironwood,
+            txid: [height as u8; 32],
+            index: 0,
+            height,
+            position: height as u64,
+            value_zat: value,
+            nf: [value as u8; 32],
+            cm: [0; 32],
+            is_change: scope == 1,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending,
+        };
+        s.notes = vec![
+            note(980, 100_000, 0, None),                  // 21 confirmations at 1,001: spendable
+            note(995, 20_000, 0, None),                   // 6: pending (received needs 10)
+            note(997, 3_000, 1, None),                    // 4: our change needs 3: spendable
+            note(999, 7_000, 1, None),                    // 2: pending
+            note(900, 50_000, 0, Some(([9; 32], 1_040))), // spent by our unmined send
+            note(901, 60_000, 0, Some(([8; 32], 990))),   // that send expired: spendable again
+        ];
+        // Our unmined send's change, and someone's mempool payment to us.
+        for (txid, kind, pool, value) in
+            [(9u8, CHANGE, 4u8, 44_000i64), (5, RECEIVE, 4, 11_000), (6, RECEIVE, 0, 2_500)]
+        {
+            s.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                    [vec![txid; 32]],
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, ?2, 0, 0, ?3, ?4)",
+                    rusqlite::params![vec![txid; 32], pool, kind, value],
+                )
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                [vec![9u8; 32]],
+            )
+            .unwrap();
+        // A note of the mempool payment already seen mined: not counted twice.
+        let mut mined_copy = note(999, 11_000, 0, None);
+        mined_copy.txid = [5; 32];
+        mined_copy.nf = [77; 32];
+        s.notes.push(mined_copy);
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.incoming, b.pending), (0, 20_000 + 7_000 + 44_000 + 11_000));
+        s.notes.pop();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(
+            b,
+            LeanBalances {
+                spendable: 100_000 + 3_000 + 60_000,
+                pending: 20_000 + 7_000 + 44_000,
+                incoming: 11_000,
+                transparent_spendable: 0,
+                transparent_pending: 0,
+                transparent_incoming: 2_500,
+            }
+        );
+
+        // The mempool payment and an unrelated spend hold vanish when the
+        // transactions leave the mempool unmined; our own send stays.
+        s.notes[1].pending = Some(([5; 32], 1_040));
+        let gone = s.drop_gone(&HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(gone.len(), 2);
+        assert_eq!(s.notes[1].pending, None);
+        assert_eq!(s.notes[4].pending, Some(([9; 32], 1_040)));
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.incoming, b.transparent_incoming, b.pending), (0, 0, 20_000 + 7_000 + 44_000));
+
+        // Regression (the same seed in another wallet, testnet 2026-12-07): a
+        // mempool transaction another program built from our seed spends our
+        // 100,000 note; its change and its payment to our own address come
+        // back to us. They are pending like our own send's change, not
+        // unconfirmed incoming payments left out of the balance.
+        let before = s.balances(0, crate::wallet::default_policy()).unwrap();
+        s.notes[0].pending = Some(([8; 32], 1_040));
+        s.conn
+            .execute(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                [vec![8u8; 32]],
+            )
+            .unwrap();
+        for (idx, kind, value) in [(0, CHANGE, 80_000i64), (1, RECEIVE, 5_000)] {
+            s.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, 4, ?2, 0, ?3, ?4)",
+                    rusqlite::params![vec![8u8; 32], idx, kind, value],
+                )
+                .unwrap();
+        }
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.spendable, before.spendable - 100_000);
+        assert_eq!(b.pending, before.pending + 85_000);
+        assert_eq!(b.incoming, before.incoming);
+        assert_eq!(b.total(), before.total() - 15_000, "only the fee leaves the wallet");
+    }
+}

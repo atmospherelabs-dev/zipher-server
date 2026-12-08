@@ -1,0 +1,545 @@
+//! Configuration: `<datadir>/zipherd.toml`, overridden by command-line flags.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use serde::Deserialize;
+use zcash_protocol::consensus::Network;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Chain {
+    Main,
+    Test,
+}
+
+impl Chain {
+    pub fn network(self) -> Network {
+        match self {
+            Chain::Main => Network::MainNetwork,
+            Chain::Test => Network::TestNetwork,
+        }
+    }
+
+    /// Name used by Bitcoin Core's `getblockchaininfo.chain`.
+    pub fn bitcoind_name(self) -> &'static str {
+        match self {
+            Chain::Main => "main",
+            Chain::Test => "test",
+        }
+    }
+
+    fn default_rpc_port(self) -> u16 {
+        match self {
+            Chain::Main => 8282,
+            Chain::Test => 18282,
+        }
+    }
+}
+
+/// Keys accepted in `zipherd.toml`. Every key is optional.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    pub chain: Option<Chain>,
+    /// Zakura or Zebra JSON-RPC endpoint (the default backend). Default
+    /// `http://127.0.0.1:8232` (mainnet) or `http://127.0.0.1:18232` (testnet).
+    pub node_rpc: Option<String>,
+    /// Path to the node's `.cookie` file for RPC authentication.
+    pub node_rpc_cookie: Option<PathBuf>,
+    pub node_rpc_user: Option<String>,
+    pub node_rpc_password: Option<String>,
+    /// Optional fallback: a lightwalletd-compatible gRPC endpoint instead of
+    /// the node. Set either this or `node_rpc`, not both.
+    pub lightwalletd: Option<String>,
+    pub rpcbind: Option<IpAddr>,
+    pub rpcport: Option<u16>,
+    pub rpcuser: Option<String>,
+    pub rpcpassword: Option<String>,
+    /// Read the RPC password from this file (e.g. a mounted secret) instead
+    /// of `rpcpassword`; `ZIPHERD_RPC_PASSWORD` in the environment also works.
+    pub rpcpassword_file: Option<PathBuf>,
+    /// Extra salted credentials, `user:salt$hash` (Bitcoin Core's `rpcauth`;
+    /// make them with `zipherd rpcauth <user>`).
+    #[serde(default)]
+    pub rpcauth: Vec<String>,
+    /// When set, the only RPC methods anyone may call.
+    pub rpcallowedmethods: Option<Vec<String>>,
+    /// Narrower method lists for named users, e.g. a read-only credential:
+    /// `[rpcauth_methods]` `watch = ["getbalance", "listtransactions"]`.
+    pub rpcauth_methods: Option<std::collections::HashMap<String, Vec<String>>>,
+    /// Allow binding the RPC server to a non-loopback address.
+    #[serde(default)]
+    pub rpcallowremote: bool,
+    pub sync_interval_secs: Option<u64>,
+    /// How many issued-but-unfunded deposit addresses may exist (default 1000).
+    /// Use the same value or larger when restoring from the seed.
+    pub deposit_gap_limit: Option<u32>,
+    /// HTTPS endpoint that receives signed event POSTs.
+    pub webhook_url: Option<String>,
+    /// HMAC-SHA256 key for webhook signatures (32+ characters).
+    pub webhook_secret: Option<String>,
+    /// Include shielded memos in webhook events (default false).
+    #[serde(default)]
+    pub webhook_include_memos: bool,
+    /// Depth at which deposits are reported as confirmed (default 10).
+    pub deposit_confirmations: Option<u32>,
+    /// Bitcoin Core-style command run per event; `%s` is the txid.
+    pub walletnotify: Option<String>,
+    /// Wallet storage next to a node: "node" (default; "lean" is accepted as
+    /// an alias) or "sdk".
+    pub wallet_store: Option<String>,
+    /// Also emit `deposit.pending`/`deposit.dropped` for mempool deposits (default false).
+    #[serde(default)]
+    pub notify_mempool: bool,
+    /// Directory of the Sapling parameters (default: zcashd's `~/.zcash-params`).
+    pub sapling_params_dir: Option<PathBuf>,
+    /// Largest transaction a send may build, in bytes (default 250000, what
+    /// nodes relay; 0 turns the check off). Checked before proving.
+    pub max_tx_bytes: Option<usize>,
+    /// Named wallets keep their accounts in the default wallet's node store
+    /// and share its scan (default true). False gives each new named wallet a
+    /// store and a scan of its own, as before.
+    pub shared_node_store: Option<bool>,
+    /// Port of the unauthenticated `/healthz`, `/readyz` and `/status`
+    /// endpoints (off when unset). They report sync state only.
+    pub health_port: Option<u16>,
+    /// Address for the health endpoints (default 127.0.0.1; a non-loopback
+    /// address needs `rpcallowremote`).
+    pub health_bind: Option<IpAddr>,
+    /// When `/readyz` reports ready: "synced" (default: scanned to the tip and
+    /// every transaction fetched), "scanned" (balances current) or "connected".
+    pub readiness: Option<String>,
+    /// Blocks a wallet may trail the tip and still be ready (default 2).
+    pub max_scan_lag: Option<u32>,
+    /// SOCKS5 proxy (Tor) for every outbound connection to another host,
+    /// like zcashd's `-proxy`: `"127.0.0.1:9050"` or `"socks5h://host:port"`.
+    pub proxy: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub chain: Chain,
+    pub datadir: PathBuf,
+    pub backend: BackendConfig,
+    pub rpc_addr: SocketAddr,
+    pub rpc_credentials: Option<(String, String)>,
+    pub auth: crate::auth::AuthConfig,
+    pub sync_interval_secs: u64,
+    pub deposit_gap_limit: u32,
+    pub notify: crate::notify::NotifyConfig,
+    pub sapling_params_dir: Option<PathBuf>,
+    /// Normalized `host:port` of the SOCKS5 proxy, if any.
+    pub proxy: Option<String>,
+    /// Keep the SDK store next to a node (`wallet_store = "sdk"`); the default
+    /// there is the lean store.
+    pub wallet_store_sdk: bool,
+    pub health: Option<crate::health::HealthConfig>,
+    pub max_tx_bytes: usize,
+    pub shared_node_store: bool,
+}
+
+/// Where chain data comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BackendConfig {
+    /// A Zakura or Zebra node's JSON-RPC.
+    Node { url: String, cookie: Option<PathBuf>, user_password: Option<String> },
+    /// A lightwalletd-compatible gRPC server (fallback).
+    Lightwalletd(String),
+}
+
+impl BackendConfig {
+    pub fn url(&self) -> &str {
+        match self {
+            BackendConfig::Node { url, .. } | BackendConfig::Lightwalletd(url) => url,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(
+        datadir: &Path,
+        chain_override: Option<Chain>,
+        lwd_override: Option<String>,
+        node_override: Option<String>,
+    ) -> Result<Self> {
+        let path = datadir.join("zipherd.toml");
+        let file: FileConfig = if path.exists() {
+            check_private(&path)?;
+            let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+        } else {
+            FileConfig::default()
+        };
+        let mut file = file;
+        if node_override.is_some() {
+            file.node_rpc = node_override;
+            file.lightwalletd = None;
+        } else if lwd_override.is_some() {
+            file.node_rpc = None;
+        }
+        Self::load_from(datadir, file, chain_override, lwd_override)
+    }
+
+    pub(crate) fn load_from(
+        datadir: &Path,
+        file: FileConfig,
+        chain_override: Option<Chain>,
+        lwd_override: Option<String>,
+    ) -> Result<Self> {
+        let chain = chain_override.or(file.chain).unwrap_or(Chain::Main);
+        let lightwalletd = lwd_override.or(file.lightwalletd);
+        let backend = match (file.node_rpc, lightwalletd) {
+            (Some(_), Some(_)) => bail!("set either node_rpc or lightwalletd, not both"),
+            (None, Some(url)) => BackendConfig::Lightwalletd(url),
+            (node, None) => {
+                let user_password = match (file.node_rpc_user, file.node_rpc_password) {
+                    (None, None) => None,
+                    (Some(u), Some(p)) => Some(format!("{u}:{p}")),
+                    _ => bail!("set both node_rpc_user and node_rpc_password, or neither"),
+                };
+                if user_password.is_some() && file.node_rpc_cookie.is_some() {
+                    bail!("set node_rpc_cookie or node_rpc_user/node_rpc_password, not both");
+                }
+                BackendConfig::Node {
+                    url: node.unwrap_or_else(|| {
+                        format!("http://127.0.0.1:{}", if chain == Chain::Main { 8232 } else { 18232 })
+                    }),
+                    cookie: file.node_rpc_cookie,
+                    user_password,
+                }
+            }
+        };
+        let bind = file.rpcbind.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        if !bind.is_loopback() && !file.rpcallowremote {
+            bail!("rpcbind {bind} is not a loopback address; set rpcallowremote = true to allow it");
+        }
+        let env_password = std::env::var("ZIPHERD_RPC_PASSWORD").ok().filter(|p| !p.is_empty());
+        let password = match (file.rpcpassword, &file.rpcpassword_file, env_password) {
+            (p, None, None) => p,
+            (None, Some(path), None) => Some(
+                check_secret_file(path)
+                    .and_then(|()| Ok(std::fs::read_to_string(path)?))
+                    .with_context(|| format!("reading rpcpassword_file {}", path.display()))?
+                    .trim_end_matches(['\r', '\n'])
+                    .to_string(),
+            ),
+            (None, None, Some(p)) => Some(p),
+            _ => bail!("set the RPC password one way: rpcpassword, rpcpassword_file or ZIPHERD_RPC_PASSWORD"),
+        };
+        let auth = crate::auth::AuthConfig {
+            rpcauth: file.rpcauth,
+            allowed_methods: file.rpcallowedmethods.map(|v| v.into_iter().collect()),
+            user_methods: file
+                .rpcauth_methods
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(u, v)| (u, v.into_iter().collect()))
+                .collect(),
+        };
+        auth.validate(&crate::rpc::is_known_method)?;
+        let rpc_credentials = match (file.rpcuser, password) {
+            (None, None) => None,
+            (Some(user), Some(password)) => {
+                // An empty password must never be a working login.
+                if user.is_empty() || password.len() < 16 {
+                    bail!("rpcuser must be set and rpcpassword must be at least 16 characters");
+                }
+                Some((user, password))
+            }
+            _ => bail!("set both rpcuser and rpcpassword, or neither (cookie authentication)"),
+        };
+        let health = match file.health_port {
+            None => None,
+            Some(port) => {
+                let hb = file.health_bind.unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST));
+                if !hb.is_loopback() && !file.rpcallowremote {
+                    bail!("health_bind {hb} is not a loopback address; set rpcallowremote = true to allow it");
+                }
+                Some(crate::health::HealthConfig {
+                    addr: SocketAddr::new(hb, port),
+                    readiness: crate::health::Readiness::parse(file.readiness.as_deref().unwrap_or("synced"))?,
+                    max_scan_lag: file.max_scan_lag.unwrap_or(2),
+                })
+            }
+        };
+        let sapling_params_dir = file.sapling_params_dir.clone();
+        let proxy = file.proxy.as_deref().map(crate::proxy::parse).transpose()?;
+        Ok(Self {
+            max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
+            shared_node_store: file.shared_node_store.unwrap_or(true),
+            auth,
+            health,
+            proxy,
+            wallet_store_sdk: match file.wallet_store.as_deref() {
+                None | Some("node" | "lean") => false,
+                Some("sdk") => true,
+                Some(other) => bail!("wallet_store must be \"node\" or \"sdk\", not {other:?}"),
+            },
+            sapling_params_dir,
+            chain,
+            datadir: datadir.join(chain.bitcoind_name()),
+            backend,
+            rpc_addr: SocketAddr::new(bind, file.rpcport.unwrap_or(chain.default_rpc_port())),
+            rpc_credentials,
+            sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
+            deposit_gap_limit: file
+                .deposit_gap_limit
+                .unwrap_or(crate::wallet::DEFAULT_DEPOSIT_GAP_LIMIT)
+                .clamp(10, 100_000),
+            notify: {
+                let n = crate::notify::NotifyConfig {
+                    webhook_url: file.webhook_url,
+                    webhook_secret: file.webhook_secret,
+                    include_memos: file.webhook_include_memos,
+                    deposit_confirmations: file
+                        .deposit_confirmations
+                        .unwrap_or(crate::notify::DEFAULT_DEPOSIT_CONFIRMATIONS),
+                    walletnotify: file.walletnotify,
+                    wallet: None,
+                    mempool_events: file.notify_mempool,
+                };
+                n.validate()?;
+                n
+            },
+        })
+    }
+
+    /// Whether the backend looks like the operator's own (loopback or private
+    /// network). zipherd trusts its backend for deposits and chain state.
+    pub fn backend_is_local(&self) -> bool {
+        let url = self.backend.url();
+        let host = url.split("://").nth(1).unwrap_or(url).split(['/', ':']).next().unwrap_or_default();
+        if host == "localhost" || host.ends_with(".local") || host.ends_with(".internal") {
+            return true;
+        }
+        match host.parse::<IpAddr>() {
+            Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private(),
+            Ok(IpAddr::V6(v6)) => v6.is_loopback(),
+            Err(_) => false,
+        }
+    }
+
+    /// A wallet without a sealed seed tracks a viewing key only.
+    pub fn is_watch_only(&self) -> bool {
+        !self.seed_path().exists()
+    }
+
+    pub fn wallet_db_path(&self) -> PathBuf {
+        self.datadir.join("wallet.sqlite")
+    }
+
+    pub fn seed_path(&self) -> PathBuf {
+        self.datadir.join("seed.json")
+    }
+
+    /// zipherd's own state (idempotency keys, broadcast tracking).
+    pub fn store_path(&self) -> PathBuf {
+        self.datadir.join("zipherd.sqlite")
+    }
+
+    pub fn cookie_path(&self) -> PathBuf {
+        self.datadir.join(".cookie")
+    }
+}
+
+/// A file holding a secret must be readable by its owner only.
+fn check_secret_file(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 {
+            bail!("{} is readable by other users (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777);
+        }
+    }
+    Ok(())
+}
+
+/// The config must not be writable by other users, nor readable when it holds a secret.
+fn check_private(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        // Anyone who can edit the config can set walletnotify or a webhook.
+        if mode & 0o022 != 0 {
+            bail!("{} is writable by other users (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777);
+        }
+        if mode & 0o077 != 0 {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.contains("rpcpassword") || text.contains("webhook_secret") || text.contains("node_rpc_password") {
+                bail!(
+                    "{} contains secrets but is readable by other users (mode {:o}); run chmod 600 on it",
+                    path.display(),
+                    mode & 0o777
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(toml_text: &str) -> FileConfig {
+        toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn rpc_password_from_a_file_and_rpcauth_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let pw = dir.path().join("pw");
+        std::fs::write(&pw, "a-long-enough-password\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o644)).unwrap();
+            let t = format!("lightwalletd = \"https://x:443\"\nrpcuser = \"u\"\nrpcpassword_file = {:?}", pw);
+            assert!(Config::load_from(Path::new("/d"), file(&t), None, None).is_err(), "readable password file");
+            std::fs::set_permissions(&pw, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let t = format!("lightwalletd = \"https://x:443\"\nrpcuser = \"u\"\nrpcpassword_file = {:?}", pw);
+        let c = Config::load_from(Path::new("/d"), file(&t), None, None).unwrap();
+        assert_eq!(c.rpc_credentials, Some(("u".into(), "a-long-enough-password".into())));
+        let both = format!("{t}\nrpcpassword = \"another-long-password\"");
+        assert!(Config::load_from(Path::new("/d"), file(&both), None, None).is_err(), "one source only");
+        let bad = "lightwalletd = \"https://x:443\"\nrpcauth = [\"nohash\"]";
+        assert!(Config::load_from(Path::new("/d"), file(bad), None, None).is_err());
+        let typo = "lightwalletd = \"https://x:443\"\nrpcallowedmethods = [\"getbalanse\"]";
+        assert!(Config::load_from(Path::new("/d"), file(typo), None, None).is_err(), "unknown method names fail");
+        let ok = "lightwalletd = \"https://x:443\"\nrpcallowedmethods = [\"getbalance\", \"getblockchaininfo\"]";
+        assert_eq!(
+            Config::load_from(Path::new("/d"), file(ok), None, None).unwrap().auth.allowed_methods.unwrap().len(),
+            2
+        );
+    }
+
+    #[test]
+    fn health_endpoints_are_off_by_default_and_loopback_only() {
+        let d = Path::new("/d");
+        let c = Config::load_from(d, file("lightwalletd = \"https://x:443\""), None, None).unwrap();
+        assert!(c.health.is_none());
+        let c = Config::load_from(d, file("lightwalletd = \"https://x:443\"\nhealth_port = 9000"), None, None).unwrap();
+        let h = c.health.unwrap();
+        assert_eq!(h.addr, "127.0.0.1:9000".parse().unwrap());
+        assert_eq!(h.readiness, crate::health::Readiness::Synced);
+        assert_eq!(h.max_scan_lag, 2);
+        let t = "lightwalletd = \"https://x:443\"\nhealth_port = 9000\nhealth_bind = \"0.0.0.0\"";
+        assert!(Config::load_from(d, file(t), None, None).is_err());
+        let t = "lightwalletd = \"https://x:443\"\nhealth_port = 9000\nreadiness = \"soon\"";
+        assert!(Config::load_from(d, file(t), None, None).is_err());
+        let t = "lightwalletd = \"https://x:443\"\nhealth_port = 9000\nreadiness = \"connected\"\nmax_scan_lag = 5";
+        let h = Config::load_from(d, file(t), None, None).unwrap().health.unwrap();
+        assert_eq!((h.readiness, h.max_scan_lag), (crate::health::Readiness::Connected, 5));
+    }
+
+    #[test]
+    fn defaults_to_mainnet_loopback_cookie_auth() {
+        let c = Config::load_from(Path::new("/d"), file("lightwalletd = \"https://x:443\""), None, None).unwrap();
+        assert_eq!(c.chain, Chain::Main);
+        assert_eq!(c.rpc_addr, "127.0.0.1:8282".parse().unwrap());
+        assert!(c.rpc_credentials.is_none());
+        assert_eq!(c.datadir, Path::new("/d/main"));
+    }
+
+    #[test]
+    fn rejects_remote_bind_without_opt_in() {
+        let f = file("lightwalletd = \"https://x:443\"\nrpcbind = \"0.0.0.0\"");
+        assert!(Config::load_from(Path::new("/d"), f, None, None).is_err());
+    }
+
+    #[test]
+    fn rejects_weak_or_partial_credentials() {
+        for t in [
+            "rpcuser = \"u\"\nrpcpassword = \"\"",
+            "rpcuser = \"u\"\nrpcpassword = \"short\"",
+            "rpcuser = \"u\"",
+            "rpcpassword = \"0123456789abcdef\"",
+        ] {
+            let f = file(&format!("lightwalletd = \"https://x:443\"\n{t}"));
+            assert!(Config::load_from(Path::new("/d"), f, None, None).is_err(), "{t}");
+        }
+    }
+
+    #[test]
+    fn backend_locality() {
+        let mk = |u: &str| {
+            Config::load_from(Path::new("/d"), FileConfig::default(), Some(Chain::Test), Some(u.into())).unwrap()
+        };
+        assert!(mk("http://127.0.0.1:9067").backend_is_local());
+        assert!(mk("http://localhost:9067").backend_is_local());
+        assert!(mk("http://10.0.0.5:9067").backend_is_local());
+        assert!(!mk("https://testnet.zec.rocks:443").backend_is_local());
+        assert_eq!(mk("http://localhost:1").deposit_gap_limit, 1_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_world_readable_password_config() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("zipherd.toml");
+        std::fs::write(
+            &p,
+            "lightwalletd = \"http://localhost:1\"\nrpcuser = \"u\"\nrpcpassword = \"0123456789abcdef\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Config::load(dir.path(), None, None, None).is_err());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(Config::load(dir.path(), None, None, None).is_ok());
+        // Writable by others is refused even without secrets in it (walletnotify could be added).
+        std::fs::write(&p, "lightwalletd = \"http://localhost:1\"\n").unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(Config::load(dir.path(), None, None, None).is_err());
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(Config::load(dir.path(), None, None, None).is_ok());
+    }
+
+    #[test]
+    fn node_is_the_default_backend() {
+        let c = Config::load_from(Path::new("/d"), FileConfig::default(), Some(Chain::Test), None).unwrap();
+        assert_eq!(
+            c.backend,
+            BackendConfig::Node { url: "http://127.0.0.1:18232".into(), cookie: None, user_password: None }
+        );
+        let c = Config::load_from(Path::new("/d"), FileConfig::default(), None, None).unwrap();
+        assert_eq!(c.backend.url(), "http://127.0.0.1:8232");
+        assert!(
+            Config::load_from(
+                Path::new("/d"),
+                file("node_rpc = \"http://n:1\"\nlightwalletd = \"https://l:1\""),
+                None,
+                None
+            )
+            .is_err()
+        );
+        assert!(Config::load_from(Path::new("/d"), file("node_rpc_user = \"u\""), None, None).is_err());
+        let c = Config::load_from(
+            Path::new("/d"),
+            file("node_rpc = \"http://10.0.0.2:8232\"\nnode_rpc_cookie = \"/var/lib/zakura/.cookie\""),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(c.backend, BackendConfig::Node { cookie: Some(_), .. }));
+    }
+
+    #[test]
+    fn rejects_unknown_keys() {
+        assert!(toml::from_str::<FileConfig>("rpcpasword = \"x\"").is_err());
+    }
+
+    #[test]
+    fn testnet_override_changes_port_and_dir() {
+        let c =
+            Config::load_from(Path::new("/d"), FileConfig::default(), Some(Chain::Test), Some("https://t:443".into()))
+                .unwrap();
+        assert_eq!(c.rpc_addr.port(), 18282);
+        assert_eq!(c.datadir, Path::new("/d/test"));
+    }
+}

@@ -1,0 +1,213 @@
+//! Where a send's time goes, offline: the fixture's public test seed pays
+//! from account 0 to account 1. Run with
+//! `cargo test --release sendprof -- --ignored --nocapture`.
+
+use std::time::Instant;
+
+use bip0039::{English, Mnemonic};
+use secrecy::SecretVec;
+use zcash_client_backend::data_api::wallet::input_selection::{GreedyInputSelector, SpendPolicy};
+use zcash_client_backend::data_api::wallet::propose_transfer;
+use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
+use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule};
+use zcash_client_backend::zip321::{Payment, TransactionRequest};
+use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+use zcash_protocol::ShieldedPool;
+use zcash_protocol::value::Zatoshis;
+
+use crate::difftest::{NET, fixture, lean_store, ufvks};
+use crate::lean_db::{LeanAccountId, LeanDb};
+
+#[test]
+#[ignore]
+fn send_profile() {
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    store.chain_tip = Some(f.blocks.last().unwrap().height as u32);
+    let seed = Mnemonic::<English>::from_phrase(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+    )
+    .unwrap()
+    .to_seed("");
+    let usk = UnifiedSpendingKey::from_seed(&NET, &seed, zip32::AccountId::ZERO).unwrap();
+    let _ = SecretVec::new(seed.to_vec());
+    let to = keys[1].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0;
+    let t = Instant::now();
+    crate::send::warm_proving_key().unwrap();
+    println!("proving key (once per process): {} ms", t.elapsed().as_millis());
+
+    let mut db = LeanDb::new(&mut store, NET);
+    for round in 0..4 {
+        let mut ms = vec![];
+        let mut lap = Instant::now();
+        let mut mark = |name: &'static str, lap: &mut Instant| {
+            ms.push((name, lap.elapsed().as_secs_f64() * 1e3));
+            *lap = Instant::now();
+        };
+        {
+            use orchard::tree::MerkleHashOrchard;
+            let h = zcash_protocol::consensus::BlockHeight::from_u32(f.blocks.last().unwrap().height as u32);
+            db.with_tree::<sapling::Node, _>(crate::lean::Pool::Sapling, |t| t.root_at_checkpoint_id(&h).unwrap())
+                .unwrap();
+            db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Orchard, |t| t.root_at_checkpoint_id(&h).unwrap())
+                .unwrap();
+            db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Ironwood, |t| t.root_at_checkpoint_id(&h).unwrap())
+                .unwrap();
+        }
+        mark("anchor roots (3 pools)", &mut lap);
+        let request = TransactionRequest::new(vec![Payment::without_memo(
+            to.to_zcash_address(zcash_protocol::consensus::NetworkType::Test),
+            Zatoshis::const_from_u64(10_000 + round),
+        )])
+        .unwrap();
+        let change = SingleOutputChangeStrategy::new(
+            StandardFeeRule::Zip317,
+            None,
+            ShieldedPool::Ironwood,
+            DustOutputPolicy::default(),
+        );
+        let proposal = propose_transfer::<_, _, _, _, std::convert::Infallible>(
+            &mut db,
+            &NET,
+            LeanAccountId(0),
+            &GreedyInputSelector::new(),
+            &change,
+            request,
+            crate::wallet::default_policy(),
+            &SpendPolicy::shielded_pools([ShieldedPool::Orchard, ShieldedPool::Ironwood]),
+            None,
+            None,
+        )
+        .map_err(|e| e.to_string())
+        .unwrap();
+        mark("propose (note selection, fee)", &mut lap);
+        let pczt = crate::lean_db::lean_pczt(&mut db, LeanAccountId(0), &proposal).map_err(|e| e.message).unwrap();
+        mark("pczt (witnesses, build)", &mut lap);
+        let (pczt, _) =
+            crate::send::prove_pczt(pczt, std::path::Path::new("/nonexistent")).map_err(|e| e.message).unwrap();
+        mark("prove", &mut lap);
+        let pczt = crate::send::sign_pczt(pczt, &usk, &[]).map_err(|e| e.message).unwrap();
+        mark("sign", &mut lap);
+        let vk = crate::send::orchard_vk().map_err(|e| e.message).unwrap();
+        let finalized = pczt::roles::spend_finalizer::SpendFinalizer::new(pczt.clone()).finalize_spends().unwrap();
+        let tx = pczt::roles::tx_extractor::TransactionExtractor::new(finalized).with_orchard(&vk).extract().unwrap();
+        mark("extract (verifies the proof)", &mut lap);
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        mark("serialize", &mut lap);
+        let bound = crate::tx_size::Shape::of(&pczt).bytes();
+        assert!(bound >= raw.len() && bound < raw.len() + raw.len() / 10, "bound {bound} vs real {}", raw.len());
+        if round == 3 {
+            let signed = crate::send::Signed {
+                pczt,
+                txid: tx.txid(),
+                raw: raw.clone(),
+                expiry_height: u32::from(tx.expiry_height()),
+                sapling: None,
+                parent: None,
+            };
+            crate::send::commit_to::<_, crate::lean_db::LeanNoteRef>(&mut db, NET, signed)
+                .map_err(|e| e.message)
+                .unwrap();
+            mark("commit (verifies again, stores)", &mut lap);
+        }
+        let total: f64 = ms.iter().map(|m| m.1).sum();
+        println!(
+            "round {round}: {} actions, {} bytes, total {total:.0} ms",
+            proposal.steps().first().shielded_inputs().map_or(0, |i| i.notes().len()),
+            raw.len()
+        );
+        for (name, v) in ms {
+            println!("  {name:32} {v:7.1} ms");
+        }
+    }
+}
+
+/// A payment to a TEX address (ZIP 320) is a shielded payment to a one-time
+/// address of ours, then exactly that output, alone, to the TEX address. Built
+/// offline from the fixture: account 0 pays account 1's first transparent key.
+#[test]
+fn a_tex_payment_is_a_hop_then_a_transparent_only_payment() {
+    use zcash_primitives::transaction::Transaction;
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
+    use zcash_transparent::address::TransparentAddress;
+    use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = f.blocks.last().unwrap().height as u32;
+    store.chain_tip = Some(tip);
+    let seed = Mnemonic::<English>::from_phrase(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+    )
+    .unwrap()
+    .to_seed("");
+    let seed = SecretVec::new(seed.to_vec());
+    let TransparentAddress::PublicKeyHash(hash) = keys[1]
+        .transparent()
+        .unwrap()
+        .derive_external_ivk()
+        .unwrap()
+        .derive_address(NonHardenedChildIndex::ZERO)
+        .unwrap()
+    else {
+        panic!("P2PKH expected")
+    };
+    let tex = zcash_keys::address::Address::Tex(hash).encode(&NET);
+    let before = store.balances(0, crate::wallet::default_policy()).unwrap();
+
+    let mut db = LeanDb::new(&mut store, NET);
+    let job = crate::send::Job::PayTex {
+        tex: hash,
+        amount: Zatoshis::const_from_u64(50_000),
+        policy: crate::wallet::default_policy(),
+    };
+    let mut pay = crate::lean_db::build_signed(&mut db, 0, &seed, std::path::Path::new("/nonexistent"), job).unwrap();
+    let hop = *pay.parent.take().expect("the hop transaction");
+    let branch = BranchId::for_height(&NET, BlockHeight::from_u32(tip + 1));
+    let tx1 = Transaction::read(&hop.raw[..], branch).unwrap();
+    let tx2 = Transaction::read(&pay.raw[..], branch).unwrap();
+
+    // The hop pays amount + the hop's fee to one of our one-time addresses.
+    let hop_out = tx1.transparent_bundle().unwrap().vout.iter().position(|o| u64::from(o.value()) == 60_000).unwrap();
+    let hop_script = tx1.transparent_bundle().unwrap().vout[hop_out].script_pubkey().0.0.clone();
+    let a = db.store.taddr_by_script(&hop_script).expect("the hop address is ours");
+    assert_eq!(a.scope, crate::lean_t::EPHEMERAL);
+    // The payment spends exactly that output, has no shielded part, no change.
+    let b = tx2.transparent_bundle().unwrap();
+    assert_eq!(b.vin.len(), 1);
+    assert_eq!(*b.vin[0].prevout().hash(), *hop.txid.as_ref());
+    assert_eq!(b.vin[0].prevout().n(), hop_out as u32);
+    assert_eq!(b.vout.len(), 1);
+    assert_eq!(u64::from(b.vout[0].value()), 50_000);
+    assert_eq!(b.vout[0].script_pubkey().0.0, crate::wallet::script_bytes(&TransparentAddress::PublicKeyHash(hash)));
+    assert!(tx2.sapling_bundle().is_none() && tx2.orchard_bundle().is_none() && tx2.ironwood_bundle().is_none());
+
+    // Committed in order: history shows the payment to the TEX address with the
+    // hop's fee, and the hop as a fee-only step; the hop output is held.
+    let (hop_txid, pay_txid) = (hop.txid, pay.txid);
+    crate::send::commit_to::<_, crate::lean_db::LeanNoteRef>(&mut db, NET, hop).unwrap();
+    crate::send::commit_to::<_, crate::lean_db::LeanNoteRef>(&mut db, NET, pay).unwrap();
+    let h = store.history(0, crate::history::Filter::All).unwrap();
+    let payment: Vec<_> = h.iter().filter(|e| e.txid == pay_txid.to_string()).collect();
+    assert_eq!(payment.len(), 1, "{payment:?}");
+    assert_eq!(
+        (payment[0].category, payment[0].address.as_deref(), payment[0].amount_zat, payment[0].fee_zat),
+        ("send", Some(tex.as_str()), -50_000, Some(-10_000))
+    );
+    let step: Vec<_> = h.iter().filter(|e| e.txid == hop_txid.to_string()).collect();
+    assert!(step.iter().all(|e| e.amount_zat == 0 && e.category == "send"), "{step:?}");
+    let held: u32 = store
+        .conn
+        .query_row("SELECT COUNT(*) FROM held_outpoints WHERE txid = ?1", [&hop_txid.as_ref()[..]], |r| r.get(0))
+        .unwrap();
+    assert_eq!(held, 1);
+    let after = store.balances(0, crate::wallet::default_policy()).unwrap();
+    let total = |b: &crate::lean_m::LeanBalances| b.spendable + b.pending + b.transparent_spendable;
+    let fee1 = -step[0].fee_zat.unwrap() as u64;
+    assert_eq!(total(&before) - total(&after), 50_000 + 10_000 + fee1, "{before:?} -> {after:?}");
+}

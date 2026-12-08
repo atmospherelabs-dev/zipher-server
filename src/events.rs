@@ -1,0 +1,516 @@
+//! The event log: a durable, ordered record of what an exchange or pool needs
+//! to act on, delivered by webhooks and `walletnotify` and readable with
+//! `zipherd_listevents`.
+//!
+//! Event types:
+//! - `deposit.detected`: a deposit was mined (not yet safe to credit);
+//! - `deposit.confirmed`: it reached the configured depth (default 10, and at
+//!   least 100 for coinbase) — the signal to credit the customer. For mined
+//!   outputs (`"generated": true`) this is also the maturity signal: the
+//!   coinbase can be shielded from then on;
+//! - `deposit.reversed`: a previously reported deposit is no longer in the
+//!   chain (reorg); undo anything done on `detected`/`confirmed`;
+//! - `deposit.pending` / `deposit.dropped` (only with `notify_mempool`): a
+//!   deposit seen in the mempool, never safe to credit, and one that left the
+//!   mempool without being mined. A pending deposit that is mined continues as
+//!   `deposit.detected`;
+//! - `withdrawal.final_paid` / `withdrawal.final_not_paid`: a send settled
+//!   (see `zipherd_sendstatus`).
+//!
+//! Events are written before delivery, numbered in order, and never deleted,
+//! so a receiver that was down catches up from its last id.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+
+use crate::history::Entry;
+
+/// Coinbase outputs cannot be spent for 100 blocks.
+const COINBASE_MATURITY: u32 = 100;
+
+pub struct EventDb {
+    conn: Connection,
+}
+
+/// What the tracker remembers about one deposit output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DepositState {
+    pub key: DepositKey,
+    pub confirmed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct DepositKey {
+    pub txid: String,
+    pub pool: String,
+    pub vout: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DepositChange {
+    Detected(Entry),
+    Confirmed(Entry),
+    Reversed(DepositKey),
+    /// Seen in the mempool (only reported when mempool events are on).
+    Pending(Entry),
+    /// Left the mempool without being mined.
+    Dropped(DepositKey),
+}
+
+/// Compare the deposits the wallet shows now with what was reported before.
+///
+/// Only mined receives are tracked. A tracked deposit that is no longer mined
+/// (or gone) was reorged out and is reported as reversed; its state is then
+/// dropped, so if it is mined again it is detected again.
+#[cfg(test)]
+pub fn diff_deposits(
+    tracked: &HashMap<DepositKey, DepositState>,
+    current: &[Entry],
+    tip: u32,
+    depth: u32,
+) -> Vec<DepositChange> {
+    diff_deposits_with(tracked, &std::collections::HashSet::new(), current, tip, depth, false)
+}
+
+/// As [`diff_deposits`], also reporting mempool deposits when `mempool` is
+/// set: `pending` holds those already reported as pending.
+pub fn diff_deposits_with(
+    tracked: &HashMap<DepositKey, DepositState>,
+    pending: &std::collections::HashSet<DepositKey>,
+    current: &[Entry],
+    tip: u32,
+    depth: u32,
+    mempool: bool,
+) -> Vec<DepositChange> {
+    let mut changes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut still_pending = std::collections::HashSet::new();
+    let mut new_pending = Vec::new();
+    for e in current.iter().filter(|e| matches!(e.category, "receive" | "generate")) {
+        let Some(h) = e.mined_height else {
+            if mempool && !e.expired {
+                let key = DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout };
+                // A tracked deposit back in the mempool (a reorg) is reported
+                // reversed below and pending again in the same pass.
+                if !pending.contains(&key) {
+                    new_pending.push(e);
+                }
+                still_pending.insert(key);
+            }
+            continue;
+        };
+        let key = DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout };
+        seen.insert(key.clone());
+        let confirmations = tip.saturating_sub(h) + 1;
+        let needed = if e.coinbase { depth.max(COINBASE_MATURITY) } else { depth };
+        match tracked.get(&key) {
+            None => {
+                changes.push(DepositChange::Detected(e.clone()));
+                if confirmations >= needed {
+                    changes.push(DepositChange::Confirmed(e.clone()));
+                }
+            }
+            Some(s) if !s.confirmed && confirmations >= needed => changes.push(DepositChange::Confirmed(e.clone())),
+            Some(_) => {}
+        }
+    }
+    let mut gone: Vec<&DepositKey> = tracked.keys().filter(|k| !seen.contains(*k)).collect();
+    gone.sort();
+    changes.extend(gone.into_iter().map(|k| DepositChange::Reversed(k.clone())));
+    // After the reversals, so a reorged deposit reads reversed, then pending.
+    // (A mined copy of the same output wins: it is tracked, not pending.)
+    changes.extend(
+        new_pending
+            .into_iter()
+            .filter(|e| !seen.contains(&DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout }))
+            .map(|e| DepositChange::Pending(e.clone())),
+    );
+    // Pending deposits that are neither still in the mempool nor mined.
+    let mut dropped: Vec<&DepositKey> =
+        pending.iter().filter(|k| !still_pending.contains(*k) && !seen.contains(*k)).collect();
+    dropped.sort();
+    changes.extend(dropped.into_iter().map(|k| DepositChange::Dropped(k.clone())));
+    changes
+}
+
+impl EventDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                txid TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS deposit_tracker (
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                vout INTEGER NOT NULL,
+                confirmed INTEGER NOT NULL,
+                PRIMARY KEY (txid, pool, vout)
+             );
+             CREATE TABLE IF NOT EXISTS pending_deposits (
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                vout INTEGER NOT NULL,
+                PRIMARY KEY (txid, pool, vout)
+             );
+             CREATE TABLE IF NOT EXISTS withdrawal_tracker (
+                txid TEXT PRIMARY KEY,
+                outcome TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS deliveries (
+                target TEXT PRIMARY KEY,
+                last_event_id INTEGER NOT NULL,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT
+             );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    pub fn tracked_deposits(&self) -> Result<HashMap<DepositKey, DepositState>> {
+        let mut stmt = self.conn.prepare("SELECT txid, pool, vout, confirmed FROM deposit_tracker")?;
+        let rows = stmt.query_map([], |r| {
+            let key = DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? };
+            Ok((key.clone(), DepositState { key, confirmed: r.get(3)? }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Deposits reported as pending (in the mempool) and not mined yet.
+    pub fn pending_deposits(&self) -> Result<std::collections::HashSet<DepositKey>> {
+        let mut stmt = self.conn.prepare("SELECT txid, pool, vout FROM pending_deposits")?;
+        let rows = stmt.query_map([], |r| Ok(DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? }))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Apply deposit changes and append their events atomically.
+    pub fn apply_deposits(&mut self, changes: &[(DepositChange, Value)]) -> Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::new();
+        for (change, payload) in changes {
+            let (kind, txid) = match change {
+                DepositChange::Detected(e) => {
+                    tx.execute(
+                        "DELETE FROM pending_deposits WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    tx.execute(
+                        "INSERT OR IGNORE INTO deposit_tracker (txid, pool, vout, confirmed) VALUES (?1, ?2, ?3, 0)",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    ("deposit.detected", e.txid.clone())
+                }
+                DepositChange::Confirmed(e) => {
+                    tx.execute(
+                        "UPDATE deposit_tracker SET confirmed = 1 WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    ("deposit.confirmed", e.txid.clone())
+                }
+                DepositChange::Pending(e) => {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO pending_deposits (txid, pool, vout) VALUES (?1, ?2, ?3)",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    ("deposit.pending", e.txid.clone())
+                }
+                DepositChange::Dropped(k) => {
+                    tx.execute(
+                        "DELETE FROM pending_deposits WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![k.txid, k.pool, k.vout],
+                    )?;
+                    ("deposit.dropped", k.txid.clone())
+                }
+                DepositChange::Reversed(k) => {
+                    tx.execute(
+                        "DELETE FROM deposit_tracker WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![k.txid, k.pool, k.vout],
+                    )?;
+                    ("deposit.reversed", k.txid.clone())
+                }
+            };
+            ids.push(insert_event(&tx, kind, &txid, payload)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Record a withdrawal outcome once; returns the new event id if it is new.
+    pub fn withdrawal_outcome(&mut self, txid: &str, outcome: &'static str, payload: &Value) -> Result<Option<i64>> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row("SELECT outcome FROM withdrawal_tracker WHERE txid = ?1", params![txid], |r| r.get(0))
+            .optional()?;
+        if existing.as_deref() == Some(outcome) {
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO withdrawal_tracker (txid, outcome) VALUES (?1, ?2)
+             ON CONFLICT(txid) DO UPDATE SET outcome = excluded.outcome",
+            params![txid, outcome],
+        )?;
+        let id = insert_event(&tx, outcome, txid, payload)?;
+        tx.commit()?;
+        Ok(Some(id))
+    }
+
+    /// Events after `after_id`, oldest first.
+    pub fn list(&self, after_id: i64, limit: usize) -> Result<Vec<(i64, Value)>> {
+        let mut stmt = self.conn.prepare("SELECT id, payload FROM events WHERE id > ?1 ORDER BY id LIMIT ?2")?;
+        let rows =
+            stmt.query_map(params![after_id, limit as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        rows.map(|r| {
+            let (id, p) = r?;
+            Ok((id, serde_json::from_str(&p)?))
+        })
+        .collect()
+    }
+
+    pub fn last_id(&self) -> Result<i64> {
+        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+    }
+
+    /// Delivery cursor for a target (`webhook`, `walletnotify`). New targets
+    /// start at the current end, so enabling one does not replay history.
+    pub fn cursor(&self, target: &str) -> Result<(i64, u32, i64)> {
+        let row: Option<(i64, u32, i64)> = self
+            .conn
+            .query_row(
+                "SELECT last_event_id, attempts, next_attempt_at FROM deliveries WHERE target = ?1",
+                params![target],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        match row {
+            Some(r) => Ok(r),
+            None => {
+                let last = self.last_id()?;
+                self.conn
+                    .execute("INSERT INTO deliveries (target, last_event_id) VALUES (?1, ?2)", params![target, last])?;
+                Ok((last, 0, 0))
+            }
+        }
+    }
+
+    pub fn delivered(&self, target: &str, event_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE deliveries SET last_event_id = ?2, attempts = 0, next_attempt_at = 0, last_error = NULL
+             WHERE target = ?1",
+            params![target, event_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn delivery_failed(&self, target: &str, error: &str) -> Result<()> {
+        // Exponential backoff: 5 s doubling to 1 h.
+        self.conn.execute(
+            "UPDATE deliveries SET attempts = attempts + 1, last_error = ?2,
+                next_attempt_at = unixepoch() + MIN(3600, 5 * (1 << MIN(attempts, 10)))
+             WHERE target = ?1",
+            params![target, error],
+        )?;
+        Ok(())
+    }
+
+    pub fn delivery_status(&self) -> Result<Vec<Value>> {
+        let mut stmt =
+            self.conn.prepare("SELECT target, last_event_id, attempts, next_attempt_at, last_error FROM deliveries")?;
+        let rows = stmt.query_map([], |r| {
+            Ok(json!({
+                "target": r.get::<_, String>(0)?,
+                "last_delivered_id": r.get::<_, i64>(1)?,
+                "failed_attempts": r.get::<_, u32>(2)?,
+                "next_attempt_at": r.get::<_, i64>(3)?,
+                "last_error": r.get::<_, Option<String>>(4)?,
+            }))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+}
+
+fn insert_event(tx: &rusqlite::Transaction<'_>, kind: &str, txid: &str, payload: &Value) -> Result<i64> {
+    tx.execute(
+        "INSERT INTO events (kind, txid, payload, created_at) VALUES (?1, ?2, '{}', unixepoch())",
+        params![kind, txid],
+    )?;
+    let id = tx.last_insert_rowid();
+    // The stored payload carries its own id and type, so it is self-describing.
+    let mut p = payload.clone();
+    if let Some(o) = p.as_object_mut() {
+        o.insert("id".into(), json!(id));
+        o.insert("type".into(), json!(kind));
+    }
+    tx.execute("UPDATE events SET payload = ?2 WHERE id = ?1", params![id, p.to_string()])?;
+    Ok(id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(txid: &str, mined: Option<u32>, coinbase: bool) -> Entry {
+        Entry {
+            txid: txid.into(),
+            mined_height: mined,
+            block_time: None,
+            expired: false,
+            coinbase,
+            category: if coinbase { "generate" } else { "receive" },
+            address: Some("utest1x".into()),
+            amount_zat: 5,
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        }
+    }
+
+    fn key(txid: &str) -> DepositKey {
+        DepositKey { txid: txid.into(), pool: "orchard".into(), vout: 0 }
+    }
+
+    fn tracked(items: &[(&str, bool)]) -> HashMap<DepositKey, DepositState> {
+        items.iter().map(|(t, c)| (key(t), DepositState { key: key(t), confirmed: *c })).collect()
+    }
+
+    #[test]
+    fn detect_then_confirm_at_depth() {
+        let cur = [entry("a", Some(100), false)];
+        assert_eq!(diff_deposits(&tracked(&[]), &cur, 100, 10), vec![DepositChange::Detected(cur[0].clone())]);
+        assert!(diff_deposits(&tracked(&[("a", false)]), &cur, 108, 10).is_empty());
+        assert_eq!(
+            diff_deposits(&tracked(&[("a", false)]), &cur, 109, 10),
+            vec![DepositChange::Confirmed(cur[0].clone())]
+        );
+        assert!(diff_deposits(&tracked(&[("a", true)]), &cur, 500, 10).is_empty());
+    }
+
+    #[test]
+    fn deep_first_sighting_emits_both() {
+        let cur = [entry("a", Some(100), false)];
+        let c = diff_deposits(&tracked(&[]), &cur, 200, 10);
+        assert_eq!(c, vec![DepositChange::Detected(cur[0].clone()), DepositChange::Confirmed(cur[0].clone())]);
+    }
+
+    #[test]
+    fn unmined_and_sends_are_ignored() {
+        let mut send = entry("s", Some(100), false);
+        send.category = "send";
+        let cur = [entry("m", None, false), send];
+        assert!(diff_deposits(&tracked(&[]), &cur, 200, 10).is_empty());
+    }
+
+    #[test]
+    fn reorged_deposit_is_reversed_whether_unmined_or_gone() {
+        let cur = [entry("a", None, false)];
+        assert_eq!(diff_deposits(&tracked(&[("a", true)]), &cur, 200, 10), vec![DepositChange::Reversed(key("a"))]);
+        assert_eq!(diff_deposits(&tracked(&[("b", false)]), &[], 200, 10), vec![DepositChange::Reversed(key("b"))]);
+    }
+
+    #[test]
+    fn a_deposit_reorged_back_to_the_mempool_is_reversed_then_pending_in_one_pass() {
+        // Found by the property test: the pending event used to wait a pass.
+        let unmined = entry("a", None, false);
+        let none = std::collections::HashSet::new();
+        assert_eq!(
+            diff_deposits_with(&tracked(&[("a", true)]), &none, std::slice::from_ref(&unmined), 200, 10, true),
+            vec![DepositChange::Reversed(key("a")), DepositChange::Pending(unmined)]
+        );
+    }
+
+    #[test]
+    fn mempool_deposits_are_pending_then_detected_or_dropped() {
+        let unmined = entry("p", None, false);
+        let none = std::collections::HashSet::new();
+        // Off: mempool deposits are ignored, as before.
+        assert!(diff_deposits_with(&tracked(&[]), &none, std::slice::from_ref(&unmined), 100, 10, false).is_empty());
+        // On: reported once as pending.
+        assert_eq!(
+            diff_deposits_with(&tracked(&[]), &none, std::slice::from_ref(&unmined), 100, 10, true),
+            vec![DepositChange::Pending(unmined.clone())]
+        );
+        let pending: std::collections::HashSet<_> = [key("p")].into();
+        assert!(diff_deposits_with(&tracked(&[]), &pending, std::slice::from_ref(&unmined), 101, 10, true).is_empty());
+        // Mined: continues as detected, not dropped.
+        let mined = entry("p", Some(102), false);
+        assert_eq!(
+            diff_deposits_with(&tracked(&[]), &pending, std::slice::from_ref(&mined), 102, 10, true),
+            vec![DepositChange::Detected(mined)]
+        );
+        // Gone without being mined: dropped.
+        assert_eq!(
+            diff_deposits_with(&tracked(&[]), &pending, &[], 103, 10, true),
+            vec![DepositChange::Dropped(key("p"))]
+        );
+        // Expired unmined entries are not pending.
+        let expired = Entry { expired: true, ..entry("q", None, false) };
+        assert!(diff_deposits_with(&tracked(&[]), &none, &[expired], 104, 10, true).is_empty());
+    }
+
+    #[test]
+    fn pending_events_are_stored_and_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        let e = entry("p", None, false);
+        db.apply_deposits(&[(DepositChange::Pending(e.clone()), json!({"n": 1}))]).unwrap();
+        assert_eq!(db.pending_deposits().unwrap().len(), 1);
+        let m = entry("p", Some(5), false);
+        db.apply_deposits(&[(DepositChange::Detected(m), json!({"n": 2}))]).unwrap();
+        assert!(db.pending_deposits().unwrap().is_empty());
+        assert_eq!(db.tracked_deposits().unwrap().len(), 1);
+        let kinds: Vec<String> = db.list(0, 10).unwrap().into_iter().map(|(_, p)| p["n"].to_string()).collect();
+        assert_eq!(kinds, vec!["1", "2"]);
+    }
+
+    #[test]
+    fn coinbase_needs_maturity() {
+        let cur = [entry("c", Some(100), true)];
+        assert_eq!(diff_deposits(&tracked(&[("c", false)]), &cur, 150, 10), vec![]);
+        assert_eq!(
+            diff_deposits(&tracked(&[("c", false)]), &cur, 199, 10),
+            vec![DepositChange::Confirmed(cur[0].clone())]
+        );
+    }
+
+    #[test]
+    fn event_log_is_ordered_durable_and_cursored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = EventDb::open(&dir.path().join("e.sqlite")).unwrap();
+        let e = entry("a", Some(1), false);
+        let ids = db
+            .apply_deposits(&[
+                (DepositChange::Detected(e.clone()), json!({"txid": "a"})),
+                (DepositChange::Confirmed(e), json!({"txid": "a"})),
+            ])
+            .unwrap();
+        assert_eq!(ids, vec![1, 2]);
+        assert!(db.tracked_deposits().unwrap()[&key("a")].confirmed);
+        let listed = db.list(0, 10).unwrap();
+        assert_eq!(listed[1].1["type"], json!("deposit.confirmed"));
+        assert_eq!(listed[1].1["id"], json!(2));
+        assert_eq!(db.list(1, 10).unwrap().len(), 1);
+
+        // A new target starts at the end (no replay of history).
+        assert_eq!(db.cursor("webhook").unwrap().0, 2);
+        db.apply_deposits(&[(DepositChange::Reversed(key("a")), json!({"txid": "a"}))]).unwrap();
+        assert!(db.tracked_deposits().unwrap().is_empty());
+        db.delivery_failed("webhook", "down").unwrap();
+        assert_eq!(db.cursor("webhook").unwrap().1, 1);
+        db.delivered("webhook", 3).unwrap();
+        assert_eq!(db.cursor("webhook").unwrap(), (3, 0, 0));
+
+        assert!(db.withdrawal_outcome("w", "withdrawal.final_paid", &json!({})).unwrap().is_some());
+        assert!(db.withdrawal_outcome("w", "withdrawal.final_paid", &json!({})).unwrap().is_none());
+    }
+}

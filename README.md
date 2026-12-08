@@ -1,0 +1,203 @@
+# zipherd
+
+A shielded Zcash wallet server for exchanges, custodians and mining pools.
+It speaks Bitcoin Core's JSON-RPC dialect, so existing `bitcoind` integrations
+work with few changes, and it is built directly on the
+[Zakura](https://github.com/zakura-core/wallet-libraries) wallet libraries
+(Common 5.4), the same foundation as Zakura nodes.
+
+**Status: early (0.1.0). Testnet only, not audited. Sends work from Orchard/Ironwood funds.**
+
+## What works
+
+- `zipherd init`: creates a wallet (24-word phrase, shown once) or restores one
+  (`--restore --birthday <height>`). The phrase is sealed in `seed.json` with
+  scrypt + ChaCha20-Poly1305 under an operator passphrase; the daemon does not
+  need it to sync or hand out addresses.
+- Next to your own Zakura or Zebra node (the default backend, `node_rpc`),
+  zipherd keeps its wallet in the **node store** (`<datadir>/<chain>/lean.sqlite`):
+  only the current 2^16-leaf shard of each commitment tree, stored note paths
+  for completed shards and the node's shard roots, so a 100,000-block restore
+  takes seconds and the database stays small. Witness trees are kept in memory
+  between sends and extended per block; every send first checks its tree roots
+  against the node's (`z_gettreestate`) and refuses to sign on a mismatch.
+  `wallet_store = "sdk"` keeps the Zakura SDK store instead; a lightwalletd
+  backend always uses it. An SDK wallet is migrated to the node store at start
+  (balances answer `-28` until it has caught up).
+- One scan serves every account; reorgs up to 100 blocks rewind in place.
+  Named wallets (`createwallet`, `loadwallet`, `/wallet/<name>`) are accounts
+  in the default wallet's node store, each with its own seed, passphrase,
+  addresses, events and webhooks tag: every block is fetched and
+  trial-decrypted once for all of them. A wallet joining an already-scanned
+  store catches up from its birthday on its own, then merges. A wallet sees
+  only its own account. `shared_node_store = false` gives new named wallets a
+  store and a scan of their own; a named wallet that already has one keeps it.
+- JSON-RPC on `127.0.0.1` with Bitcoin Core cookie authentication
+  (`<datadir>/<chain>/.cookie`), `rpcuser`/`rpcpassword` (16+ characters; or
+  `rpcpassword_file`, or `ZIPHERD_RPC_PASSWORD`) and salted `rpcauth`
+  credentials (`zipherd rpcauth <user>` prints one). `rpcallowedmethods` limits
+  every credential; `[rpcauth_methods]` narrows named users further, e.g. a
+  read-only monitoring login. JSON-RPC 1.0 and 2.0 envelopes, batches, and
+  Bitcoin Core's HTTP status and error codes. `getblockchaininfo`,
+  `getblockcount`, `getbestblockhash`, `getwalletinfo`, `getnewaddress`,
+  `z_getaddressforaccount` (receiver types, exact diversifier index),
+  `getbalance`, `getbalances`, `waitforsync`, `waitfor*`, `ping`, `getrpcinfo`,
+  `help`, `uptime`, `stop`.
+- Health endpoints for probes (`health_port`): `/healthz`, `/readyz` (`readiness`
+  = `synced`, `scanned` or `connected`; `max_scan_lag`) and `/status`. They
+  report sync state only and never wait on the wallet.
+- Sends: `walletpassphrase`/`walletlock` (timed unlock, as in Bitcoin Core),
+  `sendtoaddress`, `sendmany`, and `z_sendmany` (hex memos, zcashd privacy
+  policy for transparent recipients) with `z_getoperationstatus`,
+  `z_getoperationresult` and `z_listoperationids`. Fees follow ZIP-317.
+  Every send is built as a PCZT, proven, signed by a replaceable local signer,
+  stored, then broadcast. Unmined transactions are rebroadcast until mined or
+  expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
+  is refused before proving. `walletpassphrasechange` re-seals the seed
+  atomically; `sendrawtransaction` relays a transaction built elsewhere.
+- TEX addresses (ZIP 320, used by exchanges that only accept funds from
+  transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
+  `z_sendmany` (privacy policy `AllowRevealedRecipients` or weaker), as the
+  only recipient and without a memo. zipherd builds two transactions: the
+  amount plus a 10,000-zatoshi hop fee from shielded notes to a fresh one-time
+  transparent address of the wallet, then exactly that output to the TEX
+  address. The call returns the second transaction's txid (the payment); the
+  Idempotency-Key and `zipherd_sendstatus` follow it. History lists the
+  payment to the `tex` address with the hop's fee, and the hop as a fee-only
+  send. If the payment never confirms, the hop's output stays in the wallet as
+  transparent funds. Needs the node store.
+- Withdrawal idempotency: send an `Idempotency-Key` HTTP header. A retry with
+  the same key and the same payment (however the JSON is written) returns the
+  original txid or error and never builds a second transaction; reusing a key
+  for a different payment is refused. A request that fails before anything is
+  signed releases its key.
+- Send lifecycle, safe under crashes and lying backends: the signed transaction
+  is recorded before the wallet commits it (interrupted sends are reconciled at
+  startup); a backend rejection is never final, so the send is rebroadcast until
+  it is mined or the scanned chain is 10 blocks past its expiry. Only then does
+  the key resolve. As in Bitcoin Core, a send call returns the txid once the
+  transaction is committed, even if the node refused or could not be reached
+  on the first broadcast; never retry such a send with a new key.
+  `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
+  `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
+  new key), and the backend's last rejection reason, if any.
+- Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
+  transparent coinbase; until then it counts as pending.
+
+- Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
+  BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
+  lists confirmed transparent outputs with depth and coinbase flag;
+  `getbalances` reports a `transparent` section; `validateaddress` reports type
+  and `ismine`. `zipherd_shield` (extension) shields all transparent funds into
+  the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
+  operation). Shielding is a PCZT too: transparent inputs are signed with keys
+  matched by script against the wallet's own addresses. Zero-confirmation
+  outputs are never counted or shielded.
+
+- Exchange accounting: `listtransactions`, `gettransaction` (details and raw
+  `hex`) and `listsinceblock` (with `lastblock` checkpoints) in Bitcoin Core's
+  shapes, and `z_listtransactions` (per output, with pool, output index and
+  memo, and a `[start_height, end_height)` range for incremental reads). Each deposit is a `receive` on the exact address it was paid to, with
+  `pool` and, for shielded deposits, the `memo` (hex) and `memoStr`. Full
+  transactions are fetched from the backend after each sync so memos and raw
+  bytes are available. Payments between the wallet's own addresses are treated
+  as internal and not listed.
+
+- Notifications (the event log): `deposit.detected` (mined),
+  `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
+  least 100) — credit here, `deposit.reversed` (a reported deposit was reorged
+  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`, and with
+  `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
+  deposits still in the mempool (never credit these). Events are
+  written before delivery and numbered; delivery is in order and retried with
+  backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.
+  - Signed webhooks: `webhook_url` + `webhook_secret` (32+ chars). Each event is
+    one POST with `x-zipherd-event-id`, `x-zipherd-timestamp` and
+    `x-zipherd-signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`.
+    HTTPS required except for loopback/private hosts; redirects are not
+    followed. See `examples/webhook_receiver.py`.
+  - `walletnotify = "/path/to/cmd %s"`: run per event with the txid, directly
+    (no shell; arguments split on spaces), 30 s timeout, fired once.
+  - `zipherd_listevents ( after_id limit )`: pull the log and delivery status,
+    to catch up after downtime or instead of webhooks.
+  - Memos are left out of events unless `webhook_include_memos = true`. Events
+    contain addresses, amounts and txids and go only to your own endpoint.
+    `walletnotify` puts the txid on a command line (visible to local users in
+    `ps`), as Bitcoin Core does.
+
+Current send limits: shielded inputs are Orchard/Ironwood notes only;
+Sapling-only and TEX recipients and fee overrides are refused with clear errors.
+Sends never spend transparent funds directly; shield them first.
+
+## Quick start (testnet)
+
+```sh
+cargo build --release
+export ZIPHERD_PASSPHRASE='a long operator passphrase'
+./target/release/zipherd --testnet init            # next to a local testnet node
+./target/release/zipherd --testnet
+curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
+  '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":[]}' http://127.0.0.1:18282/
+```
+
+`~/.zipherd/zipherd.toml` accepts `chain`, `node_rpc` (default
+`http://127.0.0.1:8232`, testnet 18232) with `node_rpc_cookie` or
+`node_rpc_user`/`node_rpc_password`, or `lightwalletd`; `wallet_store`;
+`rpcbind`, `rpcport`, `rpcuser`, `rpcpassword`, `rpcpassword_file`, `rpcauth`,
+`rpcallowedmethods`, `[rpcauth_methods]`, `rpcallowremote`; `health_port`,
+`health_bind`, `readiness`, `max_scan_lag`; `sync_interval_secs`,
+`deposit_gap_limit` (issued-but-unfunded deposit addresses, default 1000; use
+the same value or larger when restoring), `deposit_confirmations`,
+`max_tx_bytes`, `shared_node_store`, `webhook_url`, `webhook_secret`, `webhook_include_memos`,
+`notify_mempool`, `walletnotify`, `sapling_params_dir` and `proxy`. A config
+holding a password or secret must be mode 600.
+
+## Security notes
+
+- The backend is trusted: it decides what is mined. Run zipherd next to your
+  own Zakura or Zebra node; it warns when the backend is not local. Sends check
+  the wallet's tree roots against the node's before signing.
+- Credentials are checked before a request body is read; bodies are capped at
+  1 MB; RPC is plain HTTP, so keep it on loopback or behind TLS.
+- Deposit addresses are never handed out past what a restore from the seed
+  would find (the last funded one plus `deposit_gap_limit`). Keep your own
+  address-to-customer records and back up the data directory.
+
+## Backend
+
+The default backend is a Zakura or Zebra node's JSON-RPC (`node_rpc`): compact
+blocks, tree states, shard roots, UTXOs and the mempool come from it, and
+transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
+(`lightwalletd`) remains as a fallback with the SDK store.
+
+## Roadmap
+
+1. Send coverage: Sapling outputs and inputs, TEX recipients,
+   `subtractfeefromamount`, optional auto-shielding of deposits.
+2. Multiple accounts over RPC (the store already scans several in one pass),
+   event scanning that scales to very large histories.
+3. Mining pools: batched payouts across action limits,
+   coinbase maturity, node passthrough (`getblocktemplate`, `submitblock`).
+4. Offline signing, then FROST multisig.
+5. Metrics, reproducible builds, audit.
+
+Method names and response shapes follow Bitcoin Core and zcashd, plus the
+common Zcash wallet-server extensions (`z_listtransactions`,
+`z_getaddressforaccount`, health endpoints), so existing tooling works
+unchanged.
+
+## Development
+
+```sh
+cargo test
+cargo clippy --all-targets
+```
+
+Besides unit and RPC tests, `cargo test` runs a differential test (the node
+store and the SDK store scan 1,801 recorded testnet blocks and must agree on
+every note and every tree root), property tests (balances, deposit events over
+random reorgs, address allocation, rewind-and-rescan, parsers) and a check that
+cached witness trees equal trees built from scratch.
+`cargo test --release sendprof -- --ignored --nocapture` profiles a send.
+
+Requires Rust 1.97. Dual-licensed under MIT or Apache-2.0.

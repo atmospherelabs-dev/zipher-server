@@ -1,0 +1,544 @@
+//! Background chain sync.
+//!
+//! Uses the Zakura SDK's reference sync driver (`zcash_client_backend::sync::run`)
+//! with an in-memory compact block cache: blocks are only needed until scanned,
+//! and everything the wallet keeps is in the SQLite store.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use async_trait::async_trait;
+use tokio::sync::{RwLock, watch};
+use zcash_client_backend::data_api::chain::{BlockCache, BlockSource, error::Error as ChainError};
+use zcash_client_backend::data_api::scanning::ScanRange;
+use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_protocol::consensus::BlockHeight;
+
+use crate::config::Config;
+use crate::send::BroadcastOutcome;
+use crate::store::{self, Store};
+use crate::{node, wallet};
+
+#[derive(Debug, thiserror::Error)]
+#[error("block cache: {0}")]
+pub struct CacheError(String);
+
+#[derive(Default)]
+pub struct MemoryBlockCache {
+    blocks: Mutex<BTreeMap<u32, CompactBlock>>,
+}
+
+impl MemoryBlockCache {
+    pub fn from_blocks(blocks: Vec<CompactBlock>) -> Self {
+        Self { blocks: Mutex::new(blocks.into_iter().map(|b| (b.height as u32, b)).collect()) }
+    }
+
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, BTreeMap<u32, CompactBlock>>, CacheError> {
+        self.blocks.lock().map_err(|_| CacheError("poisoned".into()))
+    }
+}
+
+fn height_of(block: &CompactBlock) -> Result<u32, CacheError> {
+    u32::try_from(block.height).map_err(|_| CacheError(format!("block height {} out of range", block.height)))
+}
+
+impl BlockSource for MemoryBlockCache {
+    type Error = CacheError;
+
+    fn with_blocks<F, WalletErrT>(
+        &self,
+        from_height: Option<BlockHeight>,
+        limit: Option<usize>,
+        mut with_block: F,
+    ) -> Result<(), ChainError<WalletErrT, Self::Error>>
+    where
+        F: FnMut(CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
+    {
+        let start = from_height.map(u32::from).unwrap_or(0);
+        // One block cloned at a time, so a batch is never held twice. The
+        // callback never touches this cache, so holding the lock is safe.
+        let guard = self.lock().map_err(ChainError::BlockSource)?;
+        for (_, block) in guard.range(start..).take(limit.unwrap_or(usize::MAX)) {
+            with_block(block.clone())?;
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BlockCache for MemoryBlockCache {
+    fn get_tip_height(&self, range: Option<&ScanRange>) -> Result<Option<BlockHeight>, Self::Error> {
+        let guard = self.lock()?;
+        let tip = match range {
+            Some(r) => {
+                let (start, end) = (u32::from(r.block_range().start), u32::from(r.block_range().end));
+                guard.range(start..end).next_back().map(|(h, _)| *h)
+            }
+            None => guard.keys().next_back().copied(),
+        };
+        Ok(tip.map(BlockHeight::from_u32))
+    }
+
+    async fn read(&self, range: &ScanRange) -> Result<Vec<CompactBlock>, Self::Error> {
+        let (start, end) = (u32::from(range.block_range().start), u32::from(range.block_range().end));
+        let guard = self.lock()?;
+        // Short reads are allowed, but the result must be contiguous from `start`.
+        Ok((start..)
+            .zip(guard.range(start..end))
+            .take_while(|(expected, (h, _))| *expected == **h)
+            .map(|(_, (_, b))| b.clone())
+            .collect())
+    }
+
+    async fn insert(&self, compact_blocks: Vec<CompactBlock>) -> Result<(), Self::Error> {
+        let mut guard = self.lock()?;
+        for b in compact_blocks {
+            guard.insert(height_of(&b)?, b);
+        }
+        Ok(())
+    }
+
+    async fn delete(&self, range: ScanRange) -> Result<(), Self::Error> {
+        let (start, end) = (u32::from(range.block_range().start), u32::from(range.block_range().end));
+        self.lock()?.retain(|h, _| !(start..end).contains(h));
+        Ok(())
+    }
+}
+
+/// What RPC callers can see about sync.
+#[derive(Debug, Clone, Default)]
+pub struct SyncStatus {
+    pub node_tip: Option<BlockHeight>,
+    pub last_success: Option<Instant>,
+    pub last_error: Option<String>,
+    /// Scanning reached the tip but full transactions found by the scan are
+    /// still being fetched: balances may still change (e.g. a transparent
+    /// spend not yet known).
+    pub fetching_transactions: bool,
+    /// The wallet's scanned height after the last successful pass (what the
+    /// health endpoints read, so probes never wait on the store).
+    pub scanned: Option<u32>,
+}
+
+pub type SharedStatus = Arc<RwLock<SyncStatus>>;
+
+/// Blocks per scan batch (default 5k keeps memory modest through dense
+/// stretches; see [`crate::tune::scan_batch`]).
+fn batch_size() -> u32 {
+    crate::tune::scan_batch() as u32
+}
+
+/// Run sync passes until `shutdown` flips to true.
+pub async fn run_forever(
+    config: Config,
+    status: SharedStatus,
+    store: Arc<Mutex<Store>>,
+    events: Arc<Mutex<crate::events::EventDb>>,
+    backend: crate::wstore::Backend,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let http = match crate::notify::http_client(config.proxy.as_deref()) {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::error!("webhook client unavailable: {e:#}");
+            return;
+        }
+    };
+    // Create delivery cursors before the first scan, so events that scan
+    // records are delivered rather than treated as pre-existing history.
+    if let Ok(ev) = events.lock() {
+        if config.notify.webhook_url.is_some()
+            && let Err(e) = ev.cursor("webhook")
+        {
+            tracing::error!("webhook cursor: {e:#}");
+        }
+        if config.notify.walletnotify.is_some()
+            && let Err(e) = ev.cursor("walletnotify")
+        {
+            tracing::error!("walletnotify cursor: {e:#}");
+        }
+    }
+    if let Err(e) = reconcile_prepared(&config, &backend, &store).await {
+        tracing::error!("reconciling prepared sends failed: {e:#}");
+    }
+    let mut backoff = Duration::from_secs(config.sync_interval_secs);
+    // Wallets sharing a node store follow its scanner: they wake when it
+    // finishes a pass and only look for their own sends and events.
+    let mut passes = backend.handle().map(|h| h.passes.subscribe());
+    let follower = backend.handle().is_some_and(|h| !h.scanner);
+    loop {
+        // A watch-only wallet waiting for `z_importviewingkey` has nothing to
+        // scan, unless it scans a store other wallets' accounts share.
+        let own = matches!(crate::wstore::with(&config, &backend, |w| w.has_account()).await, Ok(true));
+        let scan = match backend.handle() {
+            Some(h) if h.scanner => own || !h.store.lock().await.accounts.is_empty(),
+            Some(_) => false,
+            None => own,
+        };
+        if !own && !scan {
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                _ = shutdown.changed() => {}
+                _ = changed(&mut passes) => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            continue;
+        }
+        if scan {
+            match pass(&config, &status, &backend).await {
+                Ok(()) if backend.lean().is_some() => {
+                    // The lean scan already fetched full transactions and the mempool.
+                    mark_synced(&status).await;
+                    backoff = Duration::from_secs(config.sync_interval_secs);
+                }
+                Ok(()) => {
+                    mark_synced(&status).await;
+                    if let Ok(h) = crate::wstore::with(&config, &backend, |w| w.scanned_height()).await {
+                        status.write().await.scanned = h;
+                    }
+                    backoff = Duration::from_secs(config.sync_interval_secs);
+                    // Fetch full transactions (memos, raw bytes, transparent
+                    // spends) for what sync found. A fetched transaction can lead
+                    // to another (a transparent output it spends, then the spend
+                    // of its change), so repeat until nothing new turns up; only
+                    // then does the wallet's state match the scanned height.
+                    status.write().await.fetching_transactions = true;
+                    for round in 1..=8 {
+                        match crate::enhance::pass(&config).await {
+                            Ok(0) => break,
+                            Ok(n) => tracing::debug!("enhanced {n} transactions (round {round})"),
+                            Err(e) => {
+                                tracing::warn!("transaction enhancement failed: {e:#}");
+                                break;
+                            }
+                        }
+                    }
+                    status.write().await.fetching_transactions = false;
+                }
+                Err(e) => {
+                    tracing::warn!("sync pass failed: {e:#}");
+                    status.write().await.last_error = Some(format!("{e:#}"));
+                    backoff = (backoff * 2).min(Duration::from_secs(300));
+                }
+            }
+            if let Some(h) = backend.handle() {
+                h.passes.send_modify(|n| *n += 1);
+            }
+        }
+        if !own {
+            tokio::select! {
+                _ = tokio::time::sleep(backoff) => {}
+                _ = shutdown.changed() => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            continue;
+        }
+        // Settle and rebroadcast even when sync failed, so pending sends keep
+        // being offered to the network.
+        if let Err(e) = settle_sends(&config, &backend, &store).await {
+            tracing::warn!("send settlement failed: {e:#}");
+        }
+        match crate::notify::scan(&config, &config.notify, &backend, &store, &events).await {
+            Ok(0) => {}
+            Ok(n) => tracing::info!("recorded {n} new events"),
+            Err(e) => tracing::warn!("event scan failed: {e:#}"),
+        }
+        if let Err(e) = crate::notify::deliver(&config.notify, &events, &http).await {
+            tracing::warn!("event delivery failed: {e:#}");
+        }
+        let healthy = backoff == Duration::from_secs(config.sync_interval_secs);
+        tokio::select! {
+            _ = tokio::time::sleep(backoff) => {}
+            _ = shutdown.changed() => {}
+            _ = changed(&mut passes), if follower => {}
+            _ = node_changed(&config, &backend), if healthy => {}
+        }
+        if *shutdown.borrow() {
+            return;
+        }
+    }
+}
+
+/// How often the scanner looks at the node between passes.
+const WATCH: Duration = Duration::from_secs(2);
+
+/// Between passes, the scanner of a node store asks the node for its tip and
+/// mempool every `WATCH` and returns as soon as either differs from what the
+/// last pass saw, so a new block, a deposit or a spend of ours made elsewhere
+/// is picked up in about two seconds rather than at the next interval. Two
+/// cheap calls; the pass itself is unchanged. Never returns otherwise.
+async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
+    let (Some(h), Ok(crate::chain::Backend::Node(client))) =
+        (backend.handle().filter(|h| h.scanner), crate::chain::Backend::from_config(config))
+    else {
+        return std::future::pending().await;
+    };
+    loop {
+        tokio::time::sleep(WATCH).await;
+        let (Ok(tip), Ok(ids)) = (client.tip().await, crate::lean_m::mempool_ids(&client).await) else { continue };
+        let store = h.store.lock().await;
+        if store.scanned_height().is_some_and(|s| tip > s) || ids != store.mempool_seen {
+            return;
+        }
+    }
+}
+
+/// The scanner of a shared store finished a pass (never, without one).
+async fn changed(passes: &mut Option<watch::Receiver<u64>>) {
+    if let Some(rx) = passes
+        && rx.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
+/// Record a successful pass. The status guard is dropped on return: the sync
+/// loop takes the same (non-reentrant) lock again right after, and RPCs read
+/// it, so holding it across the rest of the loop would hang both.
+/// The node store's scanned height, for `getwalletinfo` and the health
+/// endpoints (`/readyz` compares it with the node's tip).
+async fn record_scanned(status: &SharedStatus, store: &crate::lean::SharedStore) {
+    let h = store.lock().await.scanned_height();
+    status.write().await.scanned = h;
+}
+
+async fn mark_synced(status: &SharedStatus) {
+    let mut s = status.write().await;
+    if s.last_error.is_some() || s.last_success.is_none() {
+        tracing::info!("synced to {}", s.node_tip.map(u32::from).unwrap_or(0));
+    }
+    s.last_success = Some(Instant::now());
+    s.last_error = None;
+}
+
+async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::Backend) -> Result<()> {
+    match crate::chain::Backend::from_config(config)? {
+        crate::chain::Backend::Node(client) if backend.lean().is_some() => {
+            let shared = backend.lean().expect("checked");
+            let tip = client.tip().await?;
+            status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
+            let from = {
+                let s = shared.lock().await;
+                match s.scanned_height() {
+                    Some(h) => h + 1,
+                    None => s.accounts.iter().map(|a| a.birthday).min().unwrap_or(tip).max(1),
+                }
+            };
+            let stats =
+                crate::lean::scan_shared(&client, config.chain.network(), from, tip.max(from - 1), shared).await?;
+            record_scanned(status, shared).await;
+            if stats.blocks > 0 {
+                tracing::debug!(
+                    "lean: scanned {} blocks to {tip} (waiting for blocks {} ms, decrypting {} ms, saving {} ms; \
+                     utxos {} ms, history {} ms, mempool {} ms)",
+                    stats.blocks,
+                    stats.fetch_wait_ms,
+                    stats.scan_ms,
+                    stats.store_ms,
+                    stats.utxo_ms,
+                    stats.hist_ms,
+                    stats.mempool_ms
+                );
+            }
+            Ok(())
+        }
+        crate::chain::Backend::Node(client) => {
+            let stats =
+                crate::node_sync::pass(&config.wallet_db_path(), config.chain.network(), &client, batch_size()).await?;
+            status.write().await.node_tip = Some(BlockHeight::from_u32(stats.tip));
+            if stats.blocks_scanned > 0 {
+                use std::sync::atomic::Ordering::Relaxed;
+                let st = &crate::node_rpc::STAGE;
+                tracing::debug!(
+                    "scanned {} blocks to tip {} (waiting for blocks {} ms, scanning {} ms; task totals: download {} ms, parse {} ms)",
+                    stats.blocks_scanned,
+                    stats.tip,
+                    stats.fetch_ms,
+                    stats.scan_ms,
+                    st.download_us.swap(0, Relaxed) / 1000,
+                    st.parse_us.swap(0, Relaxed) / 1000,
+                );
+            }
+            Ok(())
+        }
+        crate::chain::Backend::Lightwalletd(url, _) => lwd_pass(config, status, &url).await,
+    }
+}
+
+async fn lwd_pass(config: &Config, status: &SharedStatus, url: &str) -> Result<()> {
+    let mut client = node::connect(url, config.proxy.as_deref()).await?;
+    let tip = node::tip_height(&mut client).await?;
+    status.write().await.node_tip = Some(tip);
+
+    let network = config.chain.network();
+    let mut db = wallet::open(&config.wallet_db_path(), network)?;
+    let cache = MemoryBlockCache::default();
+    zcash_client_backend::sync::run(&mut client, &network, &cache, &mut db, batch_size())
+        .await
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(())
+}
+
+/// Settle zipherd's own transactions: mark mined or expired ones, and
+/// A send recorded as `prepared` was interrupted between signing and the
+/// wallet commit. If the wallet has it, it must still be broadcast; if not,
+/// nothing was committed or sent and its key is released.
+async fn reconcile_prepared(
+    config: &Config,
+    backend: &crate::wstore::Backend,
+    store: &Arc<Mutex<Store>>,
+) -> Result<()> {
+    let ids = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.prepared()?;
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let present: Vec<bool> = {
+        let ids = ids.clone();
+        crate::wstore::with(config, backend, move |w| {
+            ids.iter()
+                .map(|id| {
+                    let txid = zcash_protocol::TxId::from_hex(id).ok_or_else(|| anyhow::anyhow!("bad txid {id}"))?;
+                    w.has_tx(&txid)
+                })
+                .collect()
+        })
+        .await?
+    };
+    let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+    for (id, in_wallet) in ids.iter().zip(present) {
+        if in_wallet {
+            tracing::warn!("send {id} was committed before an interruption; queueing its broadcast");
+            s.mark_committed(id)?;
+        } else {
+            tracing::warn!("send {id} was signed but never committed or sent; abandoning it");
+            s.abandon(id)?;
+        }
+    }
+    Ok(())
+}
+
+/// Observe every unsettled send against the chain the wallet has scanned
+/// (not the backend's claimed tip, which a hostile backend could inflate to
+/// fake an expiry), then rebroadcast the ones that are due.
+async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: &Arc<Mutex<Store>>) -> Result<()> {
+    let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?;
+    let Some(tip) = scanned else { return Ok(()) };
+    let pending = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.unsettled(tip)?;
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = pending.iter().map(|p| p.txid.clone()).collect();
+    let heights: Vec<Option<u32>> = crate::wstore::with(config, backend, move |w| {
+        ids.iter()
+            .map(|id| {
+                let txid = zcash_protocol::TxId::from_hex(id).ok_or_else(|| anyhow::anyhow!("bad txid {id}"))?;
+                w.tx_height(&txid)
+            })
+            .collect()
+    })
+    .await?;
+
+    for (p, mined) in pending.iter().zip(heights) {
+        store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, tip)?;
+        if mined.is_some() || !store::due_for_broadcast(p) {
+            continue;
+        }
+        let outcome = crate::chain::Backend::from_config(config)?.broadcast(&p.raw).await;
+        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        match outcome {
+            BroadcastOutcome::Accepted => s.record_broadcast(&p.txid, true, None, None)?,
+            BroadcastOutcome::Unreachable(e) => s.record_broadcast(&p.txid, false, None, Some(&e))?,
+            BroadcastOutcome::Rejected(e) => {
+                tracing::warn!("rebroadcast of {} rejected: {e}", p.txid);
+                s.record_broadcast(&p.txid, false, Some(&e), None)?
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    // Regression (0577619 hung every wallet): after a successful pass the
+    // loop takes the status lock again and RPCs read it; neither may wait.
+    #[tokio::test]
+    async fn status_is_free_after_a_successful_pass() {
+        let status: super::SharedStatus = Default::default();
+        super::mark_synced(&status).await;
+        let free = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            status.write().await.fetching_transactions = true;
+            status.read().await.last_success.is_some()
+        })
+        .await;
+        assert_eq!(free.ok(), Some(true));
+    }
+
+    use super::*;
+    use zcash_client_backend::data_api::scanning::ScanPriority;
+
+    fn block(h: u64) -> CompactBlock {
+        CompactBlock { height: h, ..Default::default() }
+    }
+
+    fn range(a: u32, b: u32) -> ScanRange {
+        ScanRange::from_parts(BlockHeight::from_u32(a)..BlockHeight::from_u32(b), ScanPriority::Historic)
+    }
+
+    #[tokio::test]
+    async fn cache_reads_contiguous_prefix_and_deletes() {
+        let c = MemoryBlockCache::default();
+        c.insert(vec![block(10), block(11), block(13)]).await.unwrap();
+        let got: Vec<u64> = c.read(&range(10, 14)).await.unwrap().iter().map(|b| b.height).collect();
+        assert_eq!(got, vec![10, 11]);
+        assert_eq!(c.get_tip_height(None).unwrap(), Some(BlockHeight::from_u32(13)));
+        assert_eq!(c.get_tip_height(Some(&range(10, 12))).unwrap(), Some(BlockHeight::from_u32(11)));
+        c.delete(range(10, 12)).await.unwrap();
+        assert_eq!(c.get_tip_height(Some(&range(0, 12))).unwrap(), None);
+        c.truncate(BlockHeight::from_u32(12)).await.unwrap();
+        assert_eq!(c.get_tip_height(None).unwrap(), None);
+    }
+
+    #[test]
+    fn with_blocks_respects_start_and_limit() {
+        let c = MemoryBlockCache::default();
+        {
+            let mut g = c.blocks.lock().unwrap();
+            for h in 1..=5 {
+                g.insert(h, block(h.into()));
+            }
+        }
+        let mut seen = vec![];
+        c.with_blocks::<_, ()>(Some(BlockHeight::from_u32(2)), Some(2), |b| {
+            seen.push(b.height);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(seen, vec![2, 3]);
+    }
+}
+
+#[cfg(test)]
+mod scanned_tests {
+    use super::*;
+
+    /// Regression (mainnet run 2026-12-07): the node store's sync never set
+    /// `scanned`, so `/readyz` answered 503 "syncing" on a synced wallet.
+    #[tokio::test]
+    async fn the_node_store_pass_records_its_scanned_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        store.blocks.push_back((3_652_383, vec![1; 32], [0, 0, 0]));
+        let handle = crate::wstore::LeanHandle::own(store);
+        let status = SharedStatus::default();
+        assert_eq!(status.read().await.scanned, None);
+        record_scanned(&status, &handle.store).await;
+        assert_eq!(status.read().await.scanned, Some(3_652_383));
+    }
+}

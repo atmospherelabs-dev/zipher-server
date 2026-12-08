@@ -1,0 +1,624 @@
+//! Direct full-node backend: Zakura or Zebra JSON-RPC.
+//!
+//! Everything the wallet needs comes from the node itself, with no
+//! lightwalletd or Zaino in between:
+//! - blocks: `getblock <height> 0` (raw), converted to compact blocks here;
+//!   commitment tree sizes come from one verbose `getblock` at the start of a
+//!   range and are then advanced by counting each block's note commitments,
+//!   so a block costs one node call instead of two;
+//! - `z_gettreestate`, `z_getsubtreesbyindex`, `getblockchaininfo`,
+//!   `getrawtransaction`, `sendrawtransaction`, `getaddressutxos`.
+//!
+//! Requests are sent as JSON-RPC batches when the node accepts them (one HTTP
+//! round trip for many blocks), with a fallback to single calls.
+//!
+//! Parts of the block conversion are adapted from github.com/zecrocks/zecd
+//! (MIT OR Apache-2.0).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use zcash_client_backend::proto::compact_formats as pb;
+use zcash_client_backend::proto::service::TreeState;
+use zcash_primitives::block::Block;
+use zcash_protocol::ShieldedPool;
+use zcash_protocol::consensus::{BlockHeight, Network};
+
+#[derive(Clone)]
+pub struct NodeClient {
+    http: reqwest::Client,
+    url: String,
+    auth: Option<String>,
+    network: Network,
+    /// Cleared the first time the node rejects a batch request.
+    batching: Arc<AtomicBool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcError {
+    code: i64,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RpcReply {
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    error: Option<RpcError>,
+    #[serde(default)]
+    id: Option<Value>,
+}
+
+/// A transparent output reported by `getaddressutxos`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Utxo {
+    pub address: String,
+    /// Internal byte order.
+    pub txid: [u8; 32],
+    pub index: u32,
+    pub script: Vec<u8>,
+    pub value_zat: u64,
+    pub height: u32,
+}
+
+type BoxedCalls<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Result<Value>>>> + Send + 'a>>;
+
+/// Zakura's "batch response too large" (-32011).
+fn is_too_large(v: &Value) -> bool {
+    v["error"]["code"] == json!(-32011) || v["error"]["message"].as_str().is_some_and(|m| m.contains("too large"))
+}
+
+pub(crate) fn host_is_local(url: &reqwest::Url) -> bool {
+    match url.host() {
+        Some(url::Host::Domain(d)) => d == "localhost",
+        Some(url::Host::Ipv4(v4)) => v4.is_loopback() || v4.is_private(),
+        Some(url::Host::Ipv6(v6)) => v6.is_loopback(),
+        None => false,
+    }
+}
+
+impl NodeClient {
+    /// `auth` is `user:password`, or `None`. Credentials are only sent over
+    /// HTTPS or to a loopback/private host.
+    #[cfg(test)]
+    pub fn new(url: &str, auth: Option<String>, network: Network) -> Result<Self> {
+        Self::with_proxy(url, auth, network, None)
+    }
+
+    /// As [`NodeClient::new`], reaching a non-local node through a SOCKS5 proxy.
+    pub fn with_proxy(url: &str, auth: Option<String>, network: Network, proxy: Option<&str>) -> Result<Self> {
+        let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid node RPC URL {url}"))?;
+        if auth.is_some() && parsed.scheme() != "https" && !host_is_local(&parsed) {
+            bail!("refusing to send node RPC credentials over plain HTTP to {url}; use https or a local address");
+        }
+        let http = crate::proxy::http_builder(proxy)?
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(120))
+            .pool_max_idle_per_host(16)
+            .build()?;
+        Ok(Self {
+            http,
+            url: url.to_string(),
+            auth: auth.map(|a| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(a))),
+            network,
+            batching: Arc::new(AtomicBool::new(true)),
+        })
+    }
+
+    /// Read a Zebra/Zakura `.cookie` file (`__cookie__:<secret>`).
+    pub fn read_cookie(path: &std::path::Path) -> Result<String> {
+        let text = std::fs::read_to_string(path).with_context(|| format!("reading node cookie {}", path.display()))?;
+        let text = text.trim();
+        if !text.contains(':') {
+            bail!("node cookie {} is not in user:password form", path.display());
+        }
+        Ok(text.to_string())
+    }
+
+    async fn post(&self, body: Value) -> Result<Value> {
+        let mut req = self.http.post(&self.url).json(&body);
+        if let Some(a) = &self.auth {
+            req = req.header("authorization", a);
+        }
+        let resp = req.send().await.with_context(|| format!("node RPC {}", self.url))?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            bail!("node RPC rejected the credentials (HTTP 401)");
+        }
+        let text = resp.text().await?;
+        serde_json::from_str(&text).with_context(|| format!("node RPC returned HTTP {status} with a non-JSON body"))
+    }
+
+    pub async fn call(&self, method: &str, params: Value) -> Result<Value> {
+        let reply: RpcReply = serde_json::from_value(
+            self.post(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).await?,
+        )?;
+        match (reply.result, reply.error) {
+            (_, Some(e)) => bail!("{method}: node error {}: {}", e.code, e.message),
+            (Some(v), None) => Ok(v),
+            (None, None) => bail!("{method}: node returned neither result nor error"),
+        }
+    }
+
+    /// Many calls in one round trip when the node supports batches. A batch
+    /// whose response would exceed the node's size limit (Zakura: 50 MB, which
+    /// 50 large testnet blocks reach) is split in half and retried.
+    fn call_many<'a>(&'a self, calls: &'a [(&'a str, Value)]) -> BoxedCalls<'a> {
+        Box::pin(self.call_many_inner(calls))
+    }
+
+    async fn call_many_inner(&self, calls: &[(&str, Value)]) -> Result<Vec<Result<Value>>> {
+        if calls.len() > 1 && self.batching.load(Ordering::Relaxed) {
+            let body: Vec<Value> = calls
+                .iter()
+                .enumerate()
+                .map(|(i, (m, p))| json!({"jsonrpc": "2.0", "id": i, "method": m, "params": p}))
+                .collect();
+            match self.post(Value::Array(body)).await {
+                Ok(Value::Array(items)) if items.len() == calls.len() => {
+                    let mut out: Vec<Option<Result<Value>>> = (0..calls.len()).map(|_| None).collect();
+                    for item in items {
+                        let r: RpcReply = serde_json::from_value(item)?;
+                        let i = r.id.as_ref().and_then(Value::as_u64).map(|i| i as usize);
+                        let Some(i) = i.filter(|i| *i < calls.len()) else { bail!("node batch reply with a bad id") };
+                        out[i] = Some(match (r.result, r.error) {
+                            (_, Some(e)) => Err(anyhow!("{}: node error {}: {}", calls[i].0, e.code, e.message)),
+                            (Some(v), None) => Ok(v),
+                            (None, None) => Err(anyhow!("{}: empty reply", calls[i].0)),
+                        });
+                    }
+                    return out
+                        .into_iter()
+                        .map(|o| o.ok_or_else(|| anyhow!("node batch reply missing an id")))
+                        .collect();
+                }
+                Ok(v) if is_too_large(&v) => {
+                    let (a, b) = calls.split_at(calls.len() / 2);
+                    let mut out = self.call_many(a).await?;
+                    out.extend(self.call_many(b).await?);
+                    return Ok(out);
+                }
+                Ok(_) | Err(_) => {
+                    tracing::info!("node does not accept JSON-RPC batches; using single calls");
+                    self.batching.store(false, Ordering::Relaxed);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(calls.len());
+        for (m, p) in calls {
+            out.push(self.call(m, p.clone()).await);
+        }
+        Ok(out)
+    }
+
+    pub async fn tip(&self) -> Result<u32> {
+        let info = self.call("getblockchaininfo", json!([])).await?;
+        let blocks = info["blocks"].as_u64().ok_or_else(|| anyhow!("getblockchaininfo without blocks"))?;
+        Ok(u32::try_from(blocks)?)
+    }
+
+    pub async fn chain_name(&self) -> Result<String> {
+        let info = self.call("getblockchaininfo", json!([])).await?;
+        Ok(info["chain"].as_str().unwrap_or_default().to_string())
+    }
+
+    pub async fn tree_state(&self, height: u32) -> Result<TreeState> {
+        let v = self.call("z_gettreestate", json!([height.to_string()])).await?;
+        let got = v["height"].as_u64().ok_or_else(|| anyhow!("z_gettreestate without height"))?;
+        if got != u64::from(height) {
+            bail!("node returned the tree state for {got}, not {height}");
+        }
+        let frontier = |pool: &str| v[pool]["commitments"]["finalState"].as_str().unwrap_or_default().to_string();
+        Ok(TreeState {
+            network: match self.network {
+                Network::MainNetwork => "main".into(),
+                Network::TestNetwork => "test".into(),
+            },
+            height: got,
+            hash: v["hash"].as_str().unwrap_or_default().to_string(),
+            time: v["time"].as_u64().unwrap_or(0) as u32,
+            sapling_tree: frontier("sapling"),
+            orchard_tree: frontier("orchard"),
+            ironwood_tree: frontier("ironwood"),
+        })
+    }
+
+    /// Completed note commitment subtrees: (root bytes, completing height).
+    pub async fn subtree_roots(&self, pool: ShieldedPool) -> Result<Vec<(Vec<u8>, u32)>> {
+        let name = match pool {
+            ShieldedPool::Sapling => "sapling",
+            ShieldedPool::Orchard => "orchard",
+            ShieldedPool::Ironwood => "ironwood",
+        };
+        let v = match self.call("z_getsubtreesbyindex", json!([name, 0])).await {
+            Ok(v) => v,
+            // A node without that pool (e.g. Ironwood before activation on Zebra).
+            Err(e) if name == "ironwood" => {
+                tracing::debug!("no ironwood subtrees from node: {e:#}");
+                return Ok(vec![]);
+            }
+            Err(e) => return Err(e),
+        };
+        v["subtrees"]
+            .as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|s| {
+                let root = hex::decode(s["root"].as_str().unwrap_or_default()).context("subtree root hex")?;
+                let end = s["end_height"].as_u64().ok_or_else(|| anyhow!("subtree without end_height"))?;
+                Ok((root, u32::try_from(end)?))
+            })
+            .collect()
+    }
+
+    /// Commitment tree sizes at the end of `height`: (sapling, orchard, ironwood).
+    async fn tree_sizes(&self, height: u32) -> Result<(u32, u32, u32)> {
+        let v = self.call("getblock", json!([height.to_string(), 1])).await?;
+        let size = |pool: &str| v["trees"][pool]["size"].as_u64().unwrap_or(0) as u32;
+        Ok((size("sapling"), size("orchard"), size("ironwood")))
+    }
+
+    /// Compact blocks for `[start, end)`, in height order.
+    ///
+    /// Raw blocks are requested in JSON-RPC batches of [`crate::tune::node_batch`]
+    /// heights with [`crate::tune::node_inflight`] batches outstanding, delivered in order; parsing runs on
+    /// worker threads. Tree sizes come from one verbose `getblock` at
+    /// `start - 1` and are advanced by counting each block's commitments.
+    pub async fn compact_blocks(&self, start: u32, end: u32) -> Result<Vec<pb::CompactBlock>> {
+        use futures_util::StreamExt;
+        if start >= end {
+            return Ok(vec![]);
+        }
+        let sizes = if start == 0 { (0, 0, 0) } else { self.tree_sizes(start - 1).await? };
+        let batch = crate::tune::node_batch();
+        let chunks: Vec<(u32, u32)> = (start..end).step_by(batch).map(|a| (a, (a + batch as u32).min(end))).collect();
+        let network = self.network;
+        // Each chunk is its own task: download, then decode and parse on a
+        // blocking thread as soon as it arrives, so parsing overlaps the
+        // downloads and spreads over all cores.
+        let mut parts = futures_util::stream::iter(chunks)
+            .map(|(a, b)| {
+                let client = self.clone();
+                tokio::spawn(async move {
+                    let t = std::time::Instant::now();
+                    let hexes = client.raw_blocks(a, b).await?;
+                    STAGE.download_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    tokio::task::spawn_blocking(move || {
+                        let t = std::time::Instant::now();
+                        let r = parse_chunk(hexes, network, a);
+                        STAGE.parse_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        r
+                    })
+                    .await?
+                })
+            })
+            .buffered(crate::tune::node_inflight());
+        let mut blocks = Vec::with_capacity((end - start) as usize);
+        while let Some(part) = parts.next().await {
+            blocks.extend(part??);
+        }
+        thread_sizes(&mut blocks, sizes);
+        Ok(blocks)
+    }
+
+    /// Hex-encoded raw blocks for heights `[a, b)`.
+    async fn raw_blocks(&self, a: u32, b: u32) -> Result<Vec<String>> {
+        let calls: Vec<(&str, Value)> = (a..b).map(|x| ("getblock", json!([x.to_string(), 0]))).collect();
+        self.call_many(&calls)
+            .await?
+            .into_iter()
+            .enumerate()
+            .map(|(i, r)| match r? {
+                Value::String(h) => Ok(h),
+                _ => bail!("getblock {}: not hex", a + i as u32),
+            })
+            .collect()
+    }
+
+    /// Raw transaction and its mined height (`None` if in the mempool).
+    pub async fn fetch_tx(&self, txid_display: &str) -> Result<Option<(Vec<u8>, Option<u32>)>> {
+        match self.call("getrawtransaction", json!([txid_display, 1])).await {
+            Ok(v) => {
+                let raw = hex::decode(v["hex"].as_str().unwrap_or_default())?;
+                let height = v["height"].as_i64().filter(|h| *h > 0).map(|h| h as u32);
+                Ok(Some((raw, height)))
+            }
+            Err(e) if e.to_string().contains("-5") || e.to_string().to_lowercase().contains("not found") => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Ok(None)` = accepted; `Ok(Some(reason))` = rejected by the node.
+    pub async fn send_raw(&self, raw: &[u8]) -> Result<Option<String>> {
+        match self.call("sendrawtransaction", json!([hex::encode(raw)])).await {
+            Ok(_) => Ok(None),
+            Err(e) if e.to_string().contains("node error") => Ok(Some(e.to_string())),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn address_utxos(&self, addresses: &[String]) -> Result<Vec<Utxo>> {
+        if addresses.is_empty() {
+            return Ok(vec![]);
+        }
+        let v = self.call("getaddressutxos", json!([{"addresses": addresses}])).await?;
+        v.as_array()
+            .map(|a| a.as_slice())
+            .unwrap_or_default()
+            .iter()
+            .map(|u| {
+                let mut txid = hex::decode(u["txid"].as_str().unwrap_or_default())?;
+                txid.reverse();
+                Ok(Utxo {
+                    address: u["address"].as_str().unwrap_or_default().to_string(),
+                    txid: txid.try_into().map_err(|_| anyhow!("utxo txid is not 32 bytes"))?,
+                    index: u["outputIndex"].as_u64().ok_or_else(|| anyhow!("utxo without outputIndex"))? as u32,
+                    script: hex::decode(u["script"].as_str().unwrap_or_default())?,
+                    value_zat: u["satoshis"].as_u64().ok_or_else(|| anyhow!("utxo without satoshis"))?,
+                    height: u["height"].as_u64().unwrap_or(0) as u32,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Cumulative time per fetch stage, summed over concurrent tasks.
+pub struct Stages {
+    pub download_us: AtomicU64,
+    pub parse_us: AtomicU64,
+}
+pub static STAGE: Stages = Stages { download_us: AtomicU64::new(0), parse_us: AtomicU64::new(0) };
+
+/// Decode and parse hex blocks for consecutive heights from `start`. Tree
+/// sizes are left as each block's own counts; see [`thread_sizes`].
+fn parse_chunk(hexes: Vec<String>, network: Network, start: u32) -> Result<Vec<pb::CompactBlock>> {
+    hexes
+        .iter()
+        .enumerate()
+        .map(|(i, h)| {
+            let height = start + i as u32;
+            let raw = hex::decode(h.trim()).with_context(|| format!("decoding block {height}"))?;
+            compact_from_raw(&raw, &network, height, (0, 0, 0)).map(|(b, _)| b)
+        })
+        .collect()
+}
+
+/// Turn per-block commitment counts into running tree sizes from `sizes`.
+fn thread_sizes(blocks: &mut [pb::CompactBlock], sizes: (u32, u32, u32)) {
+    let (mut sapling, mut orchard, mut ironwood) = sizes;
+    for b in blocks {
+        let m = b.chain_metadata.as_mut().expect("set by compact_from_raw");
+        sapling += m.sapling_commitment_tree_size;
+        orchard += m.orchard_commitment_tree_size;
+        ironwood += m.ironwood_commitment_tree_size;
+        m.sapling_commitment_tree_size = sapling;
+        m.orchard_commitment_tree_size = orchard;
+        m.ironwood_commitment_tree_size = ironwood;
+    }
+}
+
+/// Parse a raw block and build its compact form. `sizes` are the commitment
+/// tree sizes at the end of the previous block; the returned sizes are at the
+/// end of this one.
+pub fn compact_from_raw(
+    raw: &[u8],
+    network: &Network,
+    height: u32,
+    sizes: (u32, u32, u32),
+) -> Result<(pb::CompactBlock, (u32, u32, u32))> {
+    let block = Block::read(raw, network).with_context(|| format!("parsing block {height}"))?;
+    if block.claimed_height() != BlockHeight::from_u32(height) {
+        bail!("node returned block {} for height {height}", u32::from(block.claimed_height()));
+    }
+    let header = block.header();
+    let (mut sapling, mut orchard, mut ironwood) = sizes;
+    let mut vtx = Vec::with_capacity(block.vtx().len());
+    for (index, tx) in block.vtx().iter().enumerate() {
+        let spends: Vec<pb::CompactSaplingSpend> =
+            tx.sapling_bundle().map(|b| b.shielded_spends().iter().map(Into::into).collect()).unwrap_or_default();
+        let outputs: Vec<pb::CompactSaplingOutput> =
+            tx.sapling_bundle().map(|b| b.shielded_outputs().iter().map(Into::into).collect()).unwrap_or_default();
+        let actions: Vec<pb::CompactOrchardAction> =
+            tx.orchard_bundle().map(|b| b.actions().iter().map(Into::into).collect()).unwrap_or_default();
+        let ironwood_actions: Vec<pb::CompactOrchardAction> =
+            tx.ironwood_bundle().map(|b| b.actions().iter().map(Into::into).collect()).unwrap_or_default();
+        sapling += outputs.len() as u32;
+        orchard += actions.len() as u32;
+        ironwood += ironwood_actions.len() as u32;
+        vtx.push(pb::CompactTx {
+            index: index as u64,
+            txid: tx.txid().as_ref().to_vec(),
+            fee: 0,
+            spends,
+            outputs,
+            actions,
+            ironwood_actions,
+            vin: vec![],
+            vout: vec![],
+        });
+    }
+    Ok((
+        pb::CompactBlock {
+            height: u64::from(height),
+            hash: header.hash().0.to_vec(),
+            prev_hash: header.prev_block.0.to_vec(),
+            time: header.time,
+            header: vec![],
+            vtx,
+            chain_metadata: Some(pb::ChainMetadata {
+                sapling_commitment_tree_size: sapling,
+                orchard_commitment_tree_size: orchard,
+                ironwood_commitment_tree_size: ironwood,
+            }),
+        },
+        (sapling, orchard, ironwood),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Json, Router, routing::post};
+
+    const BLOCK_415000: &str = include_str!("../testdata/block_mainnet_415000.hex");
+
+    #[test]
+    fn real_block_converts_and_height_is_checked() {
+        let raw = hex::decode(BLOCK_415000.trim()).unwrap();
+        let (cb, sizes) = compact_from_raw(&raw, &Network::MainNetwork, 415_000, (7, 8, 9)).unwrap();
+        assert_eq!(cb.height, 415_000);
+        assert!(!cb.vtx.is_empty());
+        assert_eq!(cb.hash.len(), 32);
+        // Pre-Sapling block: no commitments, sizes unchanged.
+        assert_eq!(sizes, (7, 8, 9));
+        assert!(compact_from_raw(&raw, &Network::MainNetwork, 415_001, (0, 0, 0)).is_err());
+        assert!(compact_from_raw(&raw[..raw.len() / 2], &Network::MainNetwork, 415_000, (0, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn chunks_thread_sizes_in_order() {
+        let mut blocks = parse_chunk(vec![BLOCK_415000.trim().to_string()], Network::MainNetwork, 415_000).unwrap();
+        thread_sizes(&mut blocks, (3, 4, 5));
+        let m = blocks[0].chain_metadata.as_ref().unwrap();
+        assert_eq!(
+            (m.sapling_commitment_tree_size, m.orchard_commitment_tree_size, m.ironwood_commitment_tree_size),
+            (3, 4, 5)
+        );
+    }
+
+    #[tokio::test]
+    async fn too_large_batches_are_split_not_abandoned() {
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<Value>| async move {
+                match body {
+                    Value::Array(items) if items.len() > 2 => {
+                        Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32011,"message":"The batch response was too large"}}))
+                    }
+                    Value::Array(items) => Json(Value::Array(
+                        items.iter().map(|i| json!({"jsonrpc":"2.0","id":i["id"],"result":i["params"][0]})).collect(),
+                    )),
+                    v => Json(json!({"jsonrpc":"2.0","id":v["id"],"result":v["params"][0]})),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let c = NodeClient::new(&format!("http://{addr}/"), None, Network::MainNetwork).unwrap();
+        let calls: Vec<(&str, Value)> = (0..7).map(|i| ("echo", json!([i]))).collect();
+        let got: Vec<Value> = c.call_many(&calls).await.unwrap().into_iter().map(Result::unwrap).collect();
+        assert_eq!(got, (0..7).map(|i| json!(i)).collect::<Vec<_>>());
+        assert!(c.batching.load(Ordering::Relaxed), "batching stays on");
+    }
+
+    /// A fake node: answers getblock with the real test block, and
+    /// getblockchaininfo; optionally refuses batches.
+    async fn fake_node(batches: bool) -> String {
+        async fn one(v: &Value) -> Value {
+            let id = v["id"].clone();
+            match v["method"].as_str().unwrap_or_default() {
+                "getblock" if v["params"][1] == json!(0) => {
+                    json!({"jsonrpc":"2.0","id":id,"result":BLOCK_415000.trim()})
+                }
+                "getblock" => {
+                    json!({"jsonrpc":"2.0","id":id,"result":{"trees":{"sapling":{"size":10},"orchard":{"size":20}}}})
+                }
+                "getblockchaininfo" => json!({"jsonrpc":"2.0","id":id,"result":{"blocks":415000,"chain":"main"}}),
+                "sendrawtransaction" => json!({"jsonrpc":"2.0","id":id,"error":{"code":-26,"message":"bad-txns"}}),
+                _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"no"}}),
+            }
+        }
+        let app = Router::new().route(
+            "/",
+            post(move |Json(body): Json<Value>| async move {
+                match body {
+                    Value::Array(items) if batches => {
+                        let mut out = vec![];
+                        for i in &items {
+                            out.push(one(i).await);
+                        }
+                        Json(Value::Array(out))
+                    }
+                    Value::Array(_) => {
+                        Json(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"batch"}}))
+                    }
+                    v => Json(one(&v).await),
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn a_remote_node_is_reached_through_the_proxy() {
+        let local = fake_node(true).await;
+        let upstream: std::net::SocketAddr = local.trim_start_matches("http://").trim_end_matches('/').parse().unwrap();
+        let (proxy, seen) = crate::proxy::tests::socks_server(upstream).await;
+        let c = NodeClient::with_proxy("http://node.example.onion:8232/", None, Network::MainNetwork, Some(&proxy))
+            .unwrap();
+        assert_eq!(c.tip().await.unwrap(), 415_000);
+        assert_eq!(seen.lock().unwrap().as_slice(), ["node.example.onion:8232"]);
+        // A local node is not sent through the proxy.
+        let c = NodeClient::with_proxy(&local, None, Network::MainNetwork, Some(&proxy)).unwrap();
+        assert_eq!(c.tip().await.unwrap(), 415_000);
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batched_and_unbatched_nodes_give_the_same_blocks() {
+        for batches in [true, false] {
+            let url = fake_node(batches).await;
+            let c = NodeClient::new(&url, None, Network::MainNetwork).unwrap();
+            assert_eq!(c.tip().await.unwrap(), 415_000);
+            // The fake serves the same block for every height, so only the
+            // one real height is requested.
+            let blocks = c.compact_blocks(415_000, 415_001).await.unwrap();
+            assert_eq!(blocks.len(), 1);
+            let m = blocks[0].chain_metadata.as_ref().unwrap();
+            assert_eq!(m.sapling_commitment_tree_size, 10);
+            assert_eq!(m.orchard_commitment_tree_size, 20);
+            // A multi-call request finds out whether batches are supported.
+            let two = [("getblockchaininfo", json!([])), ("getblockchaininfo", json!([]))];
+            assert_eq!(c.call_many(&two).await.unwrap().len(), 2);
+            assert_eq!(c.batching.load(Ordering::Relaxed), batches);
+        }
+    }
+
+    #[tokio::test]
+    async fn rejection_is_reported_not_raised() {
+        let c = NodeClient::new(&fake_node(true).await, None, Network::MainNetwork).unwrap();
+        assert!(c.send_raw(b"x").await.unwrap().unwrap().contains("bad-txns"));
+    }
+
+    #[test]
+    fn credentials_only_over_tls_or_to_local_hosts() {
+        let auth = Some("u:p".to_string());
+        assert!(NodeClient::new("http://127.0.0.1:8232", auth.clone(), Network::MainNetwork).is_ok());
+        assert!(NodeClient::new("http://10.0.0.2:8232", auth.clone(), Network::MainNetwork).is_ok());
+        assert!(NodeClient::new("https://node.example:8232", auth.clone(), Network::MainNetwork).is_ok());
+        assert!(NodeClient::new("http://node.example:8232", auth, Network::MainNetwork).is_err());
+        assert!(NodeClient::new("http://node.example:8232", None, Network::MainNetwork).is_ok());
+    }
+
+    #[test]
+    fn cookie_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join(".cookie");
+        std::fs::write(&p, "__cookie__:abc\n").unwrap();
+        assert_eq!(NodeClient::read_cookie(&p).unwrap(), "__cookie__:abc");
+        std::fs::write(&p, "nonsense").unwrap();
+        assert!(NodeClient::read_cookie(&p).is_err());
+    }
+}

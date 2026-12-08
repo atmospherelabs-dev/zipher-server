@@ -1,0 +1,576 @@
+//! zipherd's own state, kept apart from the SDK's wallet database:
+//! idempotency keys for withdrawals and the lifecycle of every transaction
+//! zipherd signs.
+//!
+//! A send is recorded as `prepared` (signed, raw bytes saved) *before* the
+//! wallet commits it, so no crash can lose a transaction the wallet knows
+//! about. Its state then moves:
+//!
+//! ```text
+//! prepared ──wallet commit──▶ pending ──node accepts──▶ accepted ──mined──▶ mined
+//!     │                         ▲  │                       │                 │
+//!     └─crash/failure──▶ abandoned  └──────── reorg ◀───────┴─────────────────┘
+//! pending/accepted ──tip > expiry + margin, never mined──▶ expired
+//! ```
+//!
+//! A node rejection is never final: lightwalletd can report an error for a
+//! transaction that did reach a mempool, so the send stays unresolved and is
+//! rebroadcast until it is mined or provably expired. Only then does its
+//! idempotency key resolve (`done` or `failed`), which is what tells a client
+//! it is safe to retry with a new key.
+
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
+
+/// Blocks past expiry (or below the tip, for mined) before an outcome is final.
+pub const FINALITY_MARGIN: u32 = 10;
+
+pub struct Store {
+    conn: Connection,
+    /// Sends left `prepared` by an earlier process. Only these are reconciled:
+    /// a send of this process sits in `prepared` while its commit runs.
+    interrupted: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyState {
+    /// First use of this key: the caller must build the transaction.
+    New,
+    /// Mined at least [`FINALITY_MARGIN`] deep.
+    Done { txid: String },
+    /// Resolved as failed: nothing was or ever will be paid by this key.
+    Failed { message: String, code: i64 },
+    /// A transaction exists and is not settled yet.
+    InFlight { txid: String, rejected: Option<String>, expiry_height: u32 },
+    /// Another request with this key is building right now.
+    Building,
+    /// The key was used for a different request.
+    Conflict,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unsettled {
+    pub txid: String,
+    pub raw: Vec<u8>,
+    pub expiry_height: u32,
+    pub state: String,
+    pub mined_height: Option<u32>,
+    /// Seconds since the last broadcast attempt or state change.
+    pub idle_secs: i64,
+    pub attempts: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settled {
+    pub txid: String,
+    pub paid: bool,
+    pub state: String,
+    pub mined_height: Option<u32>,
+    pub expiry_height: u32,
+    pub idempotency_key: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendStatus {
+    pub txid: String,
+    pub state: String,
+    pub expiry_height: u32,
+    pub mined_height: Option<u32>,
+    pub attempts: u32,
+    pub rejected_reason: Option<String>,
+    pub last_error: Option<String>,
+    pub idempotency_key: Option<String>,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let created = !path.exists();
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        #[cfg(unix)]
+        if created {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        }
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS idempotency_keys (
+                key TEXT PRIMARY KEY,
+                method TEXT NOT NULL,
+                request_hash TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('building','inflight','done','failed')),
+                txid TEXT,
+                error_code INTEGER,
+                error_message TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS sends (
+                txid TEXT PRIMARY KEY,
+                raw BLOB NOT NULL,
+                expiry_height INTEGER NOT NULL,
+                state TEXT NOT NULL
+                    CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned')),
+                mined_height INTEGER,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                rejected_reason TEXT,
+                last_error TEXT,
+                idempotency_key TEXT,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+             );",
+        )?;
+        // A key still `building` was claimed by a process that stopped before
+        // signing anything: nothing was sent, so it is free again.
+        let freed = conn.execute("DELETE FROM idempotency_keys WHERE state = 'building'", [])?;
+        if freed > 0 {
+            tracing::warn!("released {freed} idempotency key(s) whose send was interrupted before signing");
+        }
+        let interrupted = {
+            let mut stmt = conn.prepare("SELECT txid FROM sends WHERE state = 'prepared'")?;
+            let rows = stmt.query_map([], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(Self { conn, interrupted })
+    }
+
+    /// Claim `key` for a request. Atomic: two claims cannot both see `New`.
+    pub fn claim(&mut self, key: &str, method: &str, request_hash: &str) -> Result<KeyState> {
+        let tx = self.conn.transaction()?;
+        type Row = (String, String, String, Option<String>, Option<i64>, Option<String>);
+        let existing: Option<Row> = tx
+            .query_row(
+                "SELECT method, request_hash, state, txid, error_code, error_message
+                 FROM idempotency_keys WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .optional()?;
+        let state = match existing {
+            None => {
+                tx.execute(
+                    "INSERT INTO idempotency_keys (key, method, request_hash, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'building', unixepoch(), unixepoch())",
+                    params![key, method, request_hash],
+                )?;
+                KeyState::New
+            }
+            Some((m, h, ..)) if m != method || h != request_hash => KeyState::Conflict,
+            Some((_, _, state, txid, code, message)) => match state.as_str() {
+                "done" => KeyState::Done { txid: txid.unwrap_or_default() },
+                "failed" => KeyState::Failed { message: message.unwrap_or_default(), code: code.unwrap_or(-4) },
+                "inflight" => {
+                    let txid = txid.unwrap_or_default();
+                    let (rejected, expiry): (Option<String>, u32) = tx
+                        .query_row(
+                            "SELECT rejected_reason, expiry_height FROM sends WHERE txid = ?1",
+                            params![txid],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?
+                        .unwrap_or((None, 0));
+                    KeyState::InFlight { txid, rejected, expiry_height: expiry }
+                }
+                _ => KeyState::Building,
+            },
+        };
+        tx.commit()?;
+        Ok(state)
+    }
+
+    /// Forget a key whose request failed before anything was signed, so the
+    /// caller may retry it.
+    pub fn release_key(&self, key: &str) -> Result<()> {
+        self.conn.execute("DELETE FROM idempotency_keys WHERE key = ?1 AND state = 'building'", params![key])?;
+        Ok(())
+    }
+
+    /// A signed transaction about to be committed to the wallet.
+    pub fn record_prepared(&mut self, key: Option<&str>, txid: &str, raw: &[u8], expiry_height: u32) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "INSERT INTO sends (txid, raw, expiry_height, state, idempotency_key, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, unixepoch(), unixepoch())",
+            params![txid, raw, expiry_height, key],
+        )?;
+        if let Some(k) = key {
+            tx.execute(
+                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch() WHERE key = ?1",
+                params![k, txid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The wallet committed the transaction: it must now reach the network.
+    pub fn mark_committed(&self, txid: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sends SET state = 'pending', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
+            params![txid],
+        )?;
+        Ok(())
+    }
+
+    /// The wallet never committed the transaction and it was never broadcast:
+    /// nothing was paid. The key is released so the same request can be retried.
+    pub fn abandon(&mut self, txid: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let key: Option<Option<String>> = tx
+            .query_row("SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = 'prepared'", params![txid], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        tx.execute(
+            "UPDATE sends SET state = 'abandoned', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
+            params![txid],
+        )?;
+        if let Some(Some(k)) = key {
+            tx.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![k])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sends an earlier process left between signing and commit.
+    pub fn prepared(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT txid FROM sends WHERE state = 'prepared'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let now: Vec<String> = rows.collect::<rusqlite::Result<_>>()?;
+        Ok(now.into_iter().filter(|t| self.interrupted.contains(t)).collect())
+    }
+
+    /// Record a broadcast attempt. Acceptance clears an earlier rejection;
+    /// a rejection or transport error leaves the send unresolved.
+    pub fn record_broadcast(
+        &self,
+        txid: &str,
+        accepted: bool,
+        rejected: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        if accepted {
+            self.conn.execute(
+                "UPDATE sends SET state = CASE WHEN state = 'pending' THEN 'accepted' ELSE state END,
+                    rejected_reason = NULL, last_error = NULL, attempts = attempts + 1, updated_at = unixepoch()
+                 WHERE txid = ?1",
+                params![txid],
+            )?;
+        } else {
+            self.conn.execute(
+                "UPDATE sends SET rejected_reason = COALESCE(?2, rejected_reason), last_error = ?3,
+                    attempts = attempts + 1, updated_at = unixepoch()
+                 WHERE txid = ?1",
+                params![txid, rejected, error.or(rejected)],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Chain observation for one send.
+    pub fn observe(&mut self, txid: &str, mined_height: Option<u32>, tip: u32) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let row: Option<(String, u32, Option<String>)> = tx
+            .query_row("SELECT state, expiry_height, idempotency_key FROM sends WHERE txid = ?1", params![txid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((state, expiry, key)) = row else { return Ok(()) };
+        match mined_height {
+            Some(h) => {
+                tx.execute(
+                    "UPDATE sends SET state = 'mined', mined_height = ?2, rejected_reason = NULL, updated_at = unixepoch()
+                     WHERE txid = ?1",
+                    params![txid, h],
+                )?;
+                if tip.saturating_sub(h) + 1 >= FINALITY_MARGIN
+                    && let Some(k) = &key
+                {
+                    tx.execute(
+                        "UPDATE idempotency_keys SET state = 'done', updated_at = unixepoch() WHERE key = ?1",
+                        params![k],
+                    )?;
+                }
+            }
+            None if state == "mined" => {
+                // Reorged out: back to the broadcast queue.
+                tx.execute(
+                    "UPDATE sends SET state = 'pending', mined_height = NULL, updated_at = unixepoch() WHERE txid = ?1",
+                    params![txid],
+                )?;
+                if let Some(k) = &key {
+                    tx.execute(
+                        "UPDATE idempotency_keys SET state = 'inflight', updated_at = unixepoch() WHERE key = ?1",
+                        params![k],
+                    )?;
+                }
+            }
+            None if expiry != 0 && tip > expiry + FINALITY_MARGIN => {
+                tx.execute(
+                    "UPDATE sends SET state = 'expired', updated_at = unixepoch() WHERE txid = ?1",
+                    params![txid],
+                )?;
+                if let Some(k) = &key {
+                    tx.execute(
+                        "UPDATE idempotency_keys SET state = 'failed', error_code = -26,
+                            error_message = ?2, updated_at = unixepoch() WHERE key = ?1",
+                        params![
+                            k,
+                            format!(
+                                "Transaction {txid} expired unmined at height {expiry}; nothing was paid. Safe to retry with a new key."
+                            )
+                        ],
+                    )?;
+                }
+            }
+            None => {}
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Sends to watch: not yet broadcast-accepted, not yet mined, or mined
+    /// recently enough that a reorg could undo it.
+    pub fn unsettled(&self, tip: u32) -> Result<Vec<Unsettled>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT txid, raw, expiry_height, state, mined_height, unixepoch() - updated_at, attempts FROM sends
+             WHERE state IN ('pending','accepted')
+                OR (state = 'mined' AND (mined_height + ?1 > ?2
+                    -- keep watching until its key is resolved, even if the
+                    -- scanner jumped past the finality depth between checks
+                    OR EXISTS (SELECT 1 FROM idempotency_keys k
+                               WHERE k.key = sends.idempotency_key AND k.state = 'inflight')))
+             ORDER BY created_at",
+        )?;
+        let rows = stmt.query_map(params![FINALITY_MARGIN, tip], |r| {
+            Ok(Unsettled {
+                txid: r.get(0)?,
+                raw: r.get(1)?,
+                expiry_height: r.get(2)?,
+                state: r.get(3)?,
+                mined_height: r.get(4)?,
+                idle_secs: r.get(5)?,
+                attempts: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Sends whose outcome is final: mined at least `margin` deep (paid), or
+    /// expired/abandoned (not paid).
+    pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
+             WHERE (state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned')",
+        )?;
+        let rows = stmt.query_map(params![margin, tip], |r| {
+            let state: String = r.get(1)?;
+            Ok(Settled {
+                txid: r.get(0)?,
+                paid: state == "mined",
+                state,
+                mined_height: r.get(2)?,
+                expiry_height: r.get(3)?,
+                idempotency_key: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Status by txid or by idempotency key.
+    pub fn status(&self, txid_or_key: &str) -> Result<Option<SendStatus>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT txid, state, expiry_height, mined_height, attempts, rejected_reason, last_error, idempotency_key
+                 FROM sends WHERE txid = ?1 OR (idempotency_key = ?1 AND state != 'abandoned')
+                 ORDER BY created_at DESC LIMIT 1",
+                params![txid_or_key],
+                |r| {
+                    Ok(SendStatus {
+                        txid: r.get(0)?,
+                        state: r.get(1)?,
+                        expiry_height: r.get(2)?,
+                        mined_height: r.get(3)?,
+                        attempts: r.get(4)?,
+                        rejected_reason: r.get(5)?,
+                        last_error: r.get(6)?,
+                        idempotency_key: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+}
+
+/// Whether an unsettled send is due for another broadcast: pending sends back
+/// off exponentially (10 s → 10 min); accepted ones are re-sent every 10 min in
+/// case a mempool dropped them.
+pub fn due_for_broadcast(u: &Unsettled) -> bool {
+    match u.state.as_str() {
+        "pending" => u.idle_secs >= (10i64 << u.attempts.min(6)).min(600),
+        "accepted" => u.idle_secs >= 600,
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("z.sqlite")).unwrap();
+        (dir, s)
+    }
+
+    fn inflight(txid: &str) -> KeyState {
+        KeyState::InFlight { txid: txid.into(), rejected: None, expiry_height: 100 }
+    }
+
+    #[test]
+    fn key_resolves_only_when_mined_deep_enough() {
+        let (_d, mut s) = store();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::New);
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Building);
+        s.record_prepared(Some("k"), "tx1", b"raw", 100).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), inflight("tx1"));
+        s.mark_committed("tx1").unwrap();
+        s.record_broadcast("tx1", true, None, None).unwrap();
+        s.observe("tx1", Some(90), 95).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), inflight("tx1"));
+        s.observe("tx1", Some(90), 99).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx1".into() });
+        assert!(s.unsettled(99).unwrap().is_empty() || s.unsettled(99).unwrap()[0].state == "mined");
+        assert!(s.unsettled(200).unwrap().is_empty());
+    }
+
+    #[test]
+    fn key_resolves_even_if_scanner_jumps_past_finality_depth() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 1000).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.observe("tx", Some(100), 101).unwrap();
+        // Next observation happens 30 blocks later.
+        let due = s.unsettled(130).unwrap();
+        assert_eq!(due.len(), 1, "still watched while its key is in flight");
+        s.observe("tx", Some(100), 130).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx".into() });
+        assert!(s.unsettled(130).unwrap().is_empty());
+    }
+
+    #[test]
+    fn rejection_is_not_final_and_expiry_resolves_as_failed() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 100).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.record_broadcast("tx", false, Some("bad-txns"), None).unwrap();
+        assert_eq!(
+            s.claim("k", "m", "h").unwrap(),
+            KeyState::InFlight { txid: "tx".into(), rejected: Some("bad-txns".into()), expiry_height: 100 }
+        );
+        assert_eq!(s.unsettled(105).unwrap().len(), 1, "still rebroadcast");
+        s.observe("tx", None, 105).unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }), "within margin");
+        s.observe("tx", None, 100 + FINALITY_MARGIN + 1).unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::Failed { code: -26, .. }));
+        assert!(s.unsettled(200).unwrap().is_empty());
+    }
+
+    #[test]
+    fn reorg_returns_mined_send_to_the_queue() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 100).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.observe("tx", Some(50), 52).unwrap();
+        s.observe("tx", None, 52).unwrap();
+        let u = s.unsettled(52).unwrap();
+        assert_eq!(u[0].state, "pending");
+        assert_eq!(s.claim("k", "m", "h").unwrap(), inflight("tx"));
+    }
+
+    #[test]
+    fn settled_reports_final_outcomes_only() {
+        let (_d, mut s) = store();
+        for t in ["paid", "shallow", "gone"] {
+            s.record_prepared(None, t, b"r", 100).unwrap();
+            s.mark_committed(t).unwrap();
+        }
+        s.observe("paid", Some(50), 59).unwrap();
+        s.observe("shallow", Some(55), 59).unwrap();
+        s.observe("gone", None, 100 + FINALITY_MARGIN + 1).unwrap();
+        let mut got: Vec<(String, bool)> =
+            s.settled(59, FINALITY_MARGIN).unwrap().into_iter().map(|x| (x.txid, x.paid)).collect();
+        got.sort();
+        assert_eq!(got, vec![("gone".to_string(), false), ("paid".to_string(), true)]);
+    }
+
+    #[test]
+    fn abandoned_prepare_releases_key() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 100).unwrap();
+        // This process's own send is mid-commit, not interrupted.
+        assert!(s.prepared().unwrap().is_empty());
+        // After a restart it is reconciled.
+        let mut s = Store::open(&_d.path().join("z.sqlite")).unwrap();
+        assert_eq!(s.prepared().unwrap(), vec!["tx".to_string()]);
+        s.abandon("tx").unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::New);
+        assert!(s.unsettled(0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_key_left_building_by_a_crash_is_freed_on_restart() {
+        let (d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Building);
+        drop(s);
+        let mut s = Store::open(&d.path().join("z.sqlite")).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::New);
+    }
+
+    #[test]
+    fn conflicts_and_release() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h1").unwrap();
+        assert_eq!(s.claim("k", "m", "h2").unwrap(), KeyState::Conflict);
+        assert_eq!(s.claim("k", "other", "h1").unwrap(), KeyState::Conflict);
+        s.release_key("k").unwrap();
+        assert_eq!(s.claim("k", "m", "h2").unwrap(), KeyState::New);
+    }
+
+    #[test]
+    fn status_by_txid_or_key() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 100).unwrap();
+        assert_eq!(s.status("tx").unwrap().unwrap().state, "prepared");
+        assert_eq!(s.status("k").unwrap().unwrap().txid, "tx");
+        assert!(s.status("nope").unwrap().is_none());
+    }
+
+    #[test]
+    fn broadcast_backoff() {
+        let u = |state: &str, idle, attempts| Unsettled {
+            txid: String::new(),
+            raw: vec![],
+            expiry_height: 0,
+            state: state.into(),
+            mined_height: None,
+            idle_secs: idle,
+            attempts,
+        };
+        assert!(due_for_broadcast(&u("pending", 10, 0)));
+        assert!(!due_for_broadcast(&u("pending", 30, 3)));
+        assert!(due_for_broadcast(&u("pending", 600, 20)));
+        assert!(!due_for_broadcast(&u("accepted", 300, 1)));
+        assert!(due_for_broadcast(&u("accepted", 601, 1)));
+        assert!(!due_for_broadcast(&u("mined", 9999, 1)));
+    }
+}

@@ -1,0 +1,433 @@
+//! Turning wallet state into events, and delivering them.
+//!
+//! - Scanning runs after every sync pass: deposits from the wallet history are
+//!   diffed against what was already reported, and settled withdrawals are
+//!   recorded once. Confirmation depth comes from the chain the wallet scanned.
+//! - Webhooks: one signed HTTPS POST per event, strictly in order. The receiver
+//!   verifies `X-Zipherd-Signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`
+//!   and should reject timestamps older than a few minutes and ids it already
+//!   processed. Failures back off (5 s doubling to 1 h) and retry the same
+//!   event, so nothing is skipped.
+//! - `walletnotify`: Bitcoin Core-style command run per event with `%s`
+//!   replaced by the txid. Run directly (no shell), with a timeout.
+
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use hmac::{Hmac, Mac};
+use serde_json::{Value, json};
+use sha2::Sha256;
+
+use crate::config::Config;
+use crate::events::{DepositChange, EventDb};
+use crate::history::{Entry, Filter};
+use crate::store::{FINALITY_MARGIN, Store};
+
+pub const DEFAULT_DEPOSIT_CONFIRMATIONS: u32 = 10;
+
+/// Notification settings from `zipherd.toml`.
+#[derive(Debug, Clone, Default)]
+pub struct NotifyConfig {
+    pub webhook_url: Option<String>,
+    pub webhook_secret: Option<String>,
+    /// Shielded memos can carry customer data: off unless asked for.
+    pub include_memos: bool,
+    pub deposit_confirmations: u32,
+    pub walletnotify: Option<String>,
+    /// Named wallets tag their webhooks (`"wallet"` field and
+    /// `x-zipherd-wallet` header); the default wallet's payloads are unchanged.
+    pub wallet: Option<String>,
+    /// Also report deposits seen in the mempool (`deposit.pending`) and those
+    /// that left it unmined (`deposit.dropped`). Off by default.
+    pub mempool_events: bool,
+}
+
+impl NotifyConfig {
+    /// Refuse unsafe settings at startup.
+    pub fn validate(&self) -> Result<()> {
+        if let Some(url) = &self.webhook_url {
+            let secret = self.webhook_secret.as_deref().unwrap_or_default();
+            if secret.len() < 32 {
+                bail!("webhook_secret must be set and at least 32 characters when webhook_url is set");
+            }
+            let parsed = reqwest::Url::parse(url).map_err(|e| anyhow!("invalid webhook_url: {e}"))?;
+            match parsed.scheme() {
+                "https" => {}
+                "http" if host_is_local(parsed.host_str().unwrap_or_default()) => {}
+                _ => bail!("webhook_url must use https (plain http is allowed only for loopback or private hosts)"),
+            }
+        }
+        if let Some(cmd) = &self.walletnotify
+            && !cmd.contains("%s")
+        {
+            bail!("walletnotify must contain %s (replaced by the txid)");
+        }
+        if self.deposit_confirmations == 0 {
+            bail!("deposit_confirmations must be at least 1");
+        }
+        Ok(())
+    }
+}
+
+fn host_is_local(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host == "localhost" {
+        return true;
+    }
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => v4.is_loopback() || v4.is_private(),
+        Ok(IpAddr::V6(v6)) => v6.is_loopback(),
+        Err(_) => false,
+    }
+}
+
+/// `v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`
+pub fn signature(secret: &str, timestamp: i64, body: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    mac.update(timestamp.to_string().as_bytes());
+    mac.update(b".");
+    mac.update(body.as_bytes());
+    format!("v1={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// The `walletnotify` argument vector for `txid`, or `None` if the txid is not
+/// plain hex (it always is; this keeps anything else out of a command line).
+pub fn walletnotify_argv(template: &str, txid: &str) -> Option<Vec<String>> {
+    if txid.len() != 64 || !txid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let argv: Vec<String> = template.split_whitespace().map(|part| part.replace("%s", txid)).collect();
+    if argv.is_empty() { None } else { Some(argv) }
+}
+
+fn deposit_payload(e: &Entry, tip: u32, include_memos: bool) -> Value {
+    let confirmations = e.mined_height.map(|h| tip.saturating_sub(h) + 1).unwrap_or(0);
+    let mut p = json!({
+        "txid": e.txid,
+        "vout": e.vout,
+        "pool": e.pool,
+        "address": e.address,
+        "amount_zat": e.amount_zat,
+        "amount": format!("{}.{:08}", e.amount_zat / 100_000_000, e.amount_zat % 100_000_000),
+        "coinbase": e.coinbase,
+        "blockheight": e.mined_height,
+        "confirmations": confirmations,
+    });
+    if include_memos && let (Some(memo), Some(o)) = (&e.memo, p.as_object_mut()) {
+        o.insert("memo".into(), json!(hex::encode(memo)));
+    }
+    p
+}
+
+/// Record deposit events for `entries` at `tip`. The deposit tracker is
+/// shared, so `entries` must hold every account's history at once (a deposit
+/// missing from them is reported as reversed). `account_of` tags payloads with
+/// the receiving account when a store holds several.
+pub fn record_deposits(
+    ev: &mut EventDb,
+    entries: &[Entry],
+    tip: u32,
+    notify: &NotifyConfig,
+    account_of: &dyn Fn(&Entry) -> Option<u32>,
+) -> Result<usize> {
+    let tracked = ev.tracked_deposits()?;
+    let pending = ev.pending_deposits()?;
+    let changes = crate::events::diff_deposits_with(
+        &tracked,
+        &pending,
+        entries,
+        tip,
+        notify.deposit_confirmations,
+        notify.mempool_events,
+    );
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let with_payloads: Vec<(DepositChange, Value)> = changes
+        .into_iter()
+        .map(|c| {
+            let p = match &c {
+                DepositChange::Detected(e) | DepositChange::Confirmed(e) | DepositChange::Pending(e) => {
+                    let mut p = deposit_payload(e, tip, notify.include_memos);
+                    if let (Some(a), Some(o)) = (account_of(e), p.as_object_mut()) {
+                        o.insert("account".into(), json!(a));
+                    }
+                    p
+                }
+                DepositChange::Reversed(k) | DepositChange::Dropped(k) => {
+                    json!({"txid": k.txid, "vout": k.vout, "pool": k.pool})
+                }
+            };
+            (c, p)
+        })
+        .collect();
+    Ok(ev.apply_deposits(&with_payloads)?.len())
+}
+
+/// Record new events from the wallet and zipherd's send log.
+pub async fn scan(
+    config: &Config,
+    notify: &NotifyConfig,
+    backend: &crate::wstore::Backend,
+    store: &Arc<Mutex<Store>>,
+    events: &Arc<Mutex<EventDb>>,
+) -> Result<usize> {
+    let (entries, tip) = crate::wstore::with(config, backend, |w| {
+        let Some(tip) = w.scanned_height()? else { return Ok((vec![], 0)) };
+        Ok((w.history(Filter::All)?, tip))
+    })
+    .await?;
+    if tip == 0 {
+        return Ok(0);
+    }
+
+    let mut created = {
+        let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+        record_deposits(&mut ev, &entries, tip, notify, &|_| None)?
+    };
+
+    // Withdrawals that reached a final outcome.
+    let settled = store.lock().map_err(|_| anyhow!("store poisoned"))?.settled(tip, FINALITY_MARGIN)?;
+    let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+    for s in settled {
+        let kind = if s.paid { "withdrawal.final_paid" } else { "withdrawal.final_not_paid" };
+        let payload = json!({
+            "txid": s.txid,
+            "idempotency_key": s.idempotency_key,
+            "state": s.state,
+            "blockheight": s.mined_height,
+            "expiry_height": s.expiry_height,
+        });
+        if ev.withdrawal_outcome(&s.txid, kind, &payload)?.is_some() {
+            created += 1;
+        }
+    }
+    Ok(created)
+}
+
+/// Deliver pending events to every configured target. Returns events delivered.
+pub async fn deliver(notify: &NotifyConfig, events: &Arc<Mutex<EventDb>>, http: &reqwest::Client) -> Result<usize> {
+    let mut delivered = 0;
+    if let (Some(url), Some(secret)) = (&notify.webhook_url, &notify.webhook_secret) {
+        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), events, http).await?;
+    }
+    if let Some(template) = &notify.walletnotify {
+        let wallet = notify.wallet.as_deref().unwrap_or(crate::wallet::DEFAULT_ACCOUNT);
+        delivered += deliver_walletnotify(template, wallet, events).await?;
+    }
+    Ok(delivered)
+}
+
+fn now() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+async fn deliver_webhooks(
+    url: &str,
+    secret: &str,
+    wallet: Option<&str>,
+    events: &Arc<Mutex<EventDb>>,
+    http: &reqwest::Client,
+) -> Result<usize> {
+    let pending = {
+        let ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+        let (cursor, _attempts, next_at) = ev.cursor("webhook")?;
+        if next_at > now() {
+            return Ok(0);
+        }
+        ev.list(cursor, 50)?
+    };
+    let mut sent = 0;
+    for (id, mut payload) in pending {
+        if let (Some(w), Some(o)) = (wallet, payload.as_object_mut()) {
+            o.insert("wallet".into(), json!(w));
+        }
+        let body = payload.to_string();
+        let ts = now();
+        let mut req = http.post(url);
+        if let Some(w) = wallet {
+            req = req.header("x-zipherd-wallet", w);
+        }
+        let result = req
+            .header("content-type", "application/json")
+            .header("x-zipherd-event-id", id.to_string())
+            .header("x-zipherd-timestamp", ts.to_string())
+            .header("x-zipherd-signature", signature(secret, ts, &body))
+            .body(body)
+            .send()
+            .await;
+        let ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+        match result {
+            Ok(r) if r.status().is_success() => {
+                ev.delivered("webhook", id)?;
+                sent += 1;
+            }
+            Ok(r) => {
+                ev.delivery_failed("webhook", &format!("HTTP {}", r.status()))?;
+                tracing::warn!("webhook delivery of event {id} failed: HTTP {}", r.status());
+                break;
+            }
+            Err(e) => {
+                ev.delivery_failed("webhook", &e.to_string())?;
+                tracing::warn!("webhook delivery of event {id} failed: {e}");
+                break;
+            }
+        }
+    }
+    Ok(sent)
+}
+
+/// `%s` is the txid and `%w` the wallet name (Bitcoin Core's placeholders).
+async fn deliver_walletnotify(template: &str, wallet: &str, events: &Arc<Mutex<EventDb>>) -> Result<usize> {
+    let pending = {
+        let ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+        let (cursor, ..) = ev.cursor("walletnotify")?;
+        ev.list(cursor, 50)?
+    };
+    let mut ran = 0;
+    for (id, payload) in pending {
+        if let Some(mut argv) = payload["txid"].as_str().and_then(|t| walletnotify_argv(template, t)) {
+            // Wallet names are letters, digits, '-' and '_' only (see `wallets::check_name`).
+            for a in &mut argv {
+                *a = a.replace("%w", wallet);
+            }
+            let mut cmd = tokio::process::Command::new(&argv[0]);
+            cmd.args(&argv[1..]).kill_on_drop(true);
+            match tokio::time::timeout(Duration::from_secs(30), cmd.status()).await {
+                Ok(Ok(status)) if !status.success() => {
+                    tracing::warn!("walletnotify exited with {status} for event {id}")
+                }
+                Ok(Err(e)) => tracing::warn!("walletnotify failed to start for event {id}: {e}"),
+                Err(_) => tracing::warn!("walletnotify timed out for event {id}"),
+                Ok(Ok(_)) => {}
+            }
+        }
+        // Like Bitcoin Core, the command is fired once per event, not retried.
+        events.lock().map_err(|_| anyhow!("event log poisoned"))?.delivered("walletnotify", id)?;
+        ran += 1;
+    }
+    Ok(ran)
+}
+
+/// HTTP client for webhooks: no redirects, short timeouts.
+pub fn http_client(proxy: Option<&str>) -> Result<reqwest::Client> {
+    Ok(crate::proxy::http_builder(proxy)?
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .build()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signature_is_hmac_of_timestamp_and_body() {
+        let s = signature("k", 1700000000, "{}");
+        assert!(s.starts_with("v1="));
+        assert_eq!(s, signature("k", 1700000000, "{}"));
+        assert_ne!(s, signature("k", 1700000001, "{}"));
+        assert_ne!(s, signature("other", 1700000000, "{}"));
+        // RFC 4231-style check of the construction against a known value.
+        let mut mac = Hmac::<Sha256>::new_from_slice(b"k").unwrap();
+        mac.update(b"1700000000.{}");
+        assert_eq!(s, format!("v1={}", hex::encode(mac.finalize().into_bytes())));
+    }
+
+    #[test]
+    fn walletnotify_substitutes_only_hex_txids() {
+        let txid = "ab".repeat(32);
+        assert_eq!(
+            walletnotify_argv("/usr/bin/notify --tx %s", &txid).unwrap(),
+            vec!["/usr/bin/notify".to_string(), "--tx".into(), txid.clone()]
+        );
+        assert!(walletnotify_argv("/x %s", "ab; rm -rf /").is_none());
+        assert!(walletnotify_argv("/x %s", &"zz".repeat(32)).is_none());
+        assert!(walletnotify_argv("   ", &txid).is_none());
+    }
+
+    #[test]
+    fn config_validation() {
+        let ok = NotifyConfig {
+            webhook_url: Some("https://exchange.example/zipherd".into()),
+            webhook_secret: Some("x".repeat(32)),
+            deposit_confirmations: 10,
+            ..Default::default()
+        };
+        assert!(ok.validate().is_ok());
+        let mut c = ok.clone();
+        c.webhook_secret = Some("short".into());
+        assert!(c.validate().is_err());
+        let mut c = ok.clone();
+        c.webhook_url = Some("http://exchange.example/hook".into());
+        assert!(c.validate().is_err(), "plain http to a public host");
+        let mut c = ok.clone();
+        c.webhook_url = Some("http://127.0.0.1:9000/hook".into());
+        assert!(c.validate().is_ok());
+        let mut c = ok.clone();
+        c.walletnotify = Some("/bin/notify".into());
+        assert!(c.validate().is_err(), "walletnotify without %s");
+        let mut c = ok;
+        c.deposit_confirmations = 0;
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn repeated_passes_over_the_same_deposits_create_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        let e = |txid: &str, h: Option<u32>| Entry {
+            txid: txid.into(),
+            mined_height: h,
+            block_time: None,
+            expired: false,
+            coinbase: false,
+            category: "receive",
+            address: Some("addr".into()),
+            amount_zat: 1000,
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        // Two accounts' deposits in one pass, tagged by owner.
+        let entries = vec![e("a", Some(90)), e("b", Some(95)), e("c", None)];
+        let n = NotifyConfig { deposit_confirmations: 10, mempool_events: true, ..Default::default() };
+        let owner = |x: &Entry| Some(if x.txid == "a" { 0 } else { 1 });
+        assert_eq!(
+            record_deposits(&mut ev, &entries, 100, &n, &owner).unwrap(),
+            4,
+            "a detected+confirmed, b detected, c pending"
+        );
+        assert_eq!(record_deposits(&mut ev, &entries, 100, &n, &owner).unwrap(), 0);
+        assert_eq!(record_deposits(&mut ev, &entries, 104, &n, &owner).unwrap(), 1, "b confirmed");
+        let accounts: Vec<i64> = ev.list(0, 10).unwrap().iter().map(|(_, p)| p["account"].as_i64().unwrap()).collect();
+        assert_eq!(accounts, vec![0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn memos_are_excluded_unless_enabled() {
+        let e = Entry {
+            txid: "ab".repeat(32),
+            mined_height: Some(10),
+            block_time: None,
+            expired: false,
+            coinbase: false,
+            category: "receive",
+            address: Some("utest1x".into()),
+            amount_zat: 150_000_000,
+            fee_zat: None,
+            vout: 1,
+            pool: "orchard",
+            memo: Some(b"customer 42".to_vec()),
+        };
+        let p = deposit_payload(&e, 19, false);
+        assert!(p.get("memo").is_none());
+        assert_eq!(p["amount"], json!("1.50000000"));
+        assert_eq!(p["confirmations"], json!(10));
+        assert_eq!(deposit_payload(&e, 19, true)["memo"], json!(hex::encode(b"customer 42")));
+    }
+}

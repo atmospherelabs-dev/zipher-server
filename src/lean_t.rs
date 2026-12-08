@@ -1,0 +1,832 @@
+//! Transparent funds in the lean store.
+//!
+//! - **Addresses:** each account's BIP-44 external (deposit) and internal
+//!   (change) addresses are derived from its viewing key and kept in `taddrs`.
+//!   The store watches every address up to the highest used one (handed out or
+//!   funded) plus the gap limit: the deposit gap limit (default 1,000) for
+//!   external addresses, the SDK's default for change.
+//! - **UTXOs:** the node is the authority. Each refresh asks `getaddressutxos`
+//!   for all watched addresses and mirrors the answer into `utxos`; an output
+//!   the node no longer reports was spent (or reorged away) and is dropped.
+//!   A newly seen outpoint is checked once for coinbase (`getrawtransaction`),
+//!   since coinbase outputs need 100 confirmations and are only shielded.
+//! - **Pending spends:** an output spent by a transaction of ours that is not
+//!   mined yet is held back until that transaction is mined (the node then
+//!   stops reporting it) or expires.
+//!
+//! Spendability follows the SDK store: every transparent output counts as
+//! untrusted (10 confirmations under ZIP 315 unless zero-conf shielding is
+//! allowed), coinbase needs 100, and outputs worth no more than the marginal
+//! fee are skipped.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Result, anyhow, bail};
+use futures_util::StreamExt;
+use serde_json::json;
+use zcash_client_backend::data_api::CoinbaseFilter;
+use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_protocol::consensus::Network;
+use zcash_transparent::address::TransparentAddress;
+use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
+
+use crate::lean::{Bytes32, Store, arr};
+use crate::node_rpc::NodeClient;
+
+/// Coinbase outputs can be spent only after this many blocks.
+pub const COINBASE_MATURITY: u32 = 100;
+/// Outputs worth no more than this are not worth spending (ZIP 317 marginal fee).
+pub const MIN_VALUE_ZAT: u64 = 5_000;
+
+pub const EXTERNAL: u8 = 0;
+pub const INTERNAL: u8 = 1;
+/// ZIP 320 one-time addresses: the hop of a payment to a TEX address.
+pub const EPHEMERAL: u8 = 2;
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TAddr {
+    pub account: u32,
+    /// 0 external, 1 internal, 2 ephemeral (ZIP 320).
+    pub scope: u8,
+    pub index: u32,
+    pub address: TransparentAddress,
+    pub encoded: String,
+    pub script: Vec<u8>,
+    /// Chain tip when the address was handed out (or reserved for change).
+    pub exposed_at: Option<u32>,
+    /// It has received funds.
+    pub used: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct TUtxo {
+    pub txid: Bytes32,
+    pub index: u32,
+    pub value_zat: u64,
+    pub height: u32,
+    pub coinbase: bool,
+    /// Position of the receiving address in `Store::taddrs`.
+    pub addr: usize,
+    /// A transaction of ours spending it that is not mined yet: (txid, expiry height).
+    pub pending: Option<(Bytes32, u32)>,
+}
+
+pub(crate) const TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS taddrs(
+      account INTEGER NOT NULL, scope INTEGER NOT NULL, idx INTEGER NOT NULL,
+      address TEXT NOT NULL, script BLOB NOT NULL, exposed_at INTEGER, used INTEGER NOT NULL,
+      PRIMARY KEY(account, scope, idx)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS utxos(
+      txid BLOB NOT NULL, idx INTEGER NOT NULL, value_zat INTEGER NOT NULL, height INTEGER NOT NULL,
+      coinbase INTEGER NOT NULL, account INTEGER NOT NULL, scope INTEGER NOT NULL, addr_idx INTEGER NOT NULL,
+      pending_txid BLOB, pending_expiry INTEGER,
+      PRIMARY KEY(txid, idx)) WITHOUT ROWID;
+    -- Outputs our unmined transactions spend before the node reports them as
+    -- ours (the hop of a TEX payment): held as soon as they appear.
+    CREATE TABLE IF NOT EXISTS held_outpoints(
+      txid BLOB NOT NULL, idx INTEGER NOT NULL, spender BLOB NOT NULL, expiry INTEGER NOT NULL,
+      PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
+
+fn derive(ufvk: &UnifiedFullViewingKey, scope: u8, from: u32, to: u32) -> Result<Vec<TransparentAddress>> {
+    let Some(apk) = ufvk.transparent() else { return Ok(vec![]) };
+    let addr = |i: u32| -> Result<TransparentAddress> {
+        let i = NonHardenedChildIndex::from_index(i).ok_or_else(|| anyhow!("address index {i} out of range"))?;
+        match scope {
+            EXTERNAL => apk.derive_external_ivk()?.derive_address(i),
+            EPHEMERAL => apk.derive_ephemeral_ivk()?.derive_ephemeral_address(i),
+            _ => apk.derive_internal_ivk()?.derive_address(i),
+        }
+        .map_err(|e| anyhow!("deriving a transparent address: {e:?}"))
+    };
+    (from..to).map(addr).collect()
+}
+
+/// The address a standard P2PKH or P2SH `scriptPubKey` pays.
+pub fn from_script(s: &[u8]) -> Option<TransparentAddress> {
+    match s {
+        [0x76, 0xa9, 0x14, h @ .., 0x88, 0xac] if h.len() == 20 => {
+            Some(TransparentAddress::PublicKeyHash(h.try_into().ok()?))
+        }
+        [0xa9, 0x14, h @ .., 0x87] if h.len() == 20 => Some(TransparentAddress::ScriptHash(h.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+pub fn key_scope(scope: u8) -> TransparentKeyScope {
+    match scope {
+        EXTERNAL => TransparentKeyScope::EXTERNAL,
+        EPHEMERAL => TransparentKeyScope::EPHEMERAL,
+        _ => TransparentKeyScope::INTERNAL,
+    }
+}
+
+impl TAddr {
+    pub(crate) fn key(&self) -> (u32, u8, u32) {
+        (self.account, self.scope, self.index)
+    }
+}
+
+impl TUtxo {
+    /// Spendable at `target` (the height of the block a new transaction lands in)
+    /// with `min_conf` confirmations.
+    pub fn spendable(&self, target: u32, min_conf: u32, filter: CoinbaseFilter) -> bool {
+        let confs = target.saturating_sub(self.height);
+        let deep = min_conf == 0 || (self.height > 0 && confs >= min_conf);
+        let mature = !self.coinbase || confs >= COINBASE_MATURITY;
+        let kind = match filter {
+            CoinbaseFilter::AllTransparentOutputs => true,
+            CoinbaseFilter::CoinbaseOnly => self.coinbase,
+            CoinbaseFilter::NonCoinbaseOnly => !self.coinbase,
+        };
+        let free = self.pending.is_none_or(|(_, exp)| exp != 0 && exp < target);
+        deep && mature && kind && free && self.value_zat > MIN_VALUE_ZAT
+    }
+}
+
+impl Store {
+    pub(crate) fn load_transparent(&mut self) -> Result<()> {
+        let rows = self
+            .conn
+            .prepare("SELECT account, scope, idx, address, script, exposed_at, used FROM taddrs ORDER BY account, scope, idx")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, u8>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Option<u32>>(5)?,
+                    r.get::<_, bool>(6)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (account, scope, index, encoded, script, exposed_at, used) in rows {
+            let address =
+                from_script(&script).ok_or_else(|| anyhow!("stored transparent script {index} is not standard"))?;
+            self.taddr_index.insert(script.clone(), self.taddrs.len());
+            self.taddrs.push(TAddr { account, scope, index, address, encoded, script, exposed_at, used });
+        }
+        let rows = self
+            .conn
+            .prepare(
+                "SELECT txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry
+                 FROM utxos ORDER BY height, txid, idx",
+            )?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, Vec<u8>>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, bool>(4)?,
+                    (r.get::<_, u32>(5)?, r.get::<_, u8>(6)?, r.get::<_, u32>(7)?),
+                    r.get::<_, Option<Vec<u8>>>(8)?,
+                    r.get::<_, Option<u32>>(9)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (txid, index, value, height, coinbase, key, pt, pe) in rows {
+            let addr = self
+                .taddrs
+                .iter()
+                .position(|a| (a.account, a.scope, a.index) == key)
+                .ok_or_else(|| anyhow!("utxo of an unknown address"))?;
+            self.utxos.push(TUtxo {
+                txid: arr(&txid)?,
+                index,
+                value_zat: u64::try_from(value)?,
+                height,
+                coinbase,
+                addr,
+                pending: match (pt, pe) {
+                    (Some(t), Some(e)) => Some((arr(&t)?, e)),
+                    _ => None,
+                },
+            });
+        }
+        Ok(())
+    }
+
+    /// The highest index of `account`'s `scope` addresses that was handed out
+    /// or received funds.
+    fn last_used(&self, account: u32, scope: u8) -> Option<u32> {
+        self.taddrs
+            .iter()
+            .filter(|a| a.account == account && a.scope == scope && (a.used || a.exposed_at.is_some()))
+            .map(|a| a.index)
+            .max()
+    }
+
+    /// The highest deposit index a restore from the seed finds: it scans until
+    /// `gap` addresses in a row have no funds (BIP 44), so the gap past the
+    /// last funded index.
+    pub fn restore_horizon(&self, account: u32) -> u32 {
+        let funded =
+            self.taddrs.iter().filter(|a| a.account == account && a.scope == EXTERNAL && a.used).map(|a| a.index).max();
+        let gap = crate::wallet::gap_limits().external();
+        funded.map_or(gap.saturating_sub(1), |f| f.saturating_add(gap))
+    }
+
+    /// Whether a restore from the seed finds every deposit address this wallet
+    /// has handed out (false only after `allow_beyond_restore` was used).
+    pub fn restorable(&self, account: u32) -> bool {
+        let horizon = self.restore_horizon(account);
+        self.taddrs
+            .iter()
+            .all(|a| a.account != account || a.scope != EXTERNAL || a.exposed_at.is_none() || a.index <= horizon)
+    }
+
+    /// Derive addresses so each account watches its gap past the last used one.
+    /// Returns how many were added.
+    pub fn ensure_gap(&mut self, network: &Network) -> Result<usize> {
+        let limits = crate::wallet::gap_limits();
+        let mut added = vec![];
+        for acct in &self.accounts {
+            let ufvk = UnifiedFullViewingKey::decode(network, &acct.ufvk)
+                .map_err(|e| anyhow!("account {}: bad viewing key: {e}", acct.id))?;
+            for (scope, gap) in
+                [(EXTERNAL, limits.external()), (INTERNAL, limits.internal()), (EPHEMERAL, limits.ephemeral())]
+            {
+                let want = self.last_used(acct.id, scope).map_or(0, |i| i + 1) + gap;
+                let have = self.taddrs.iter().filter(|a| a.account == acct.id && a.scope == scope).count() as u32;
+                for (i, address) in derive(&ufvk, scope, have, want)?.into_iter().enumerate() {
+                    let script = crate::wallet::script_bytes(&address);
+                    added.push(TAddr {
+                        account: acct.id,
+                        scope,
+                        index: have + i as u32,
+                        encoded: crate::wallet::encode_taddr(&address, *network),
+                        address,
+                        script,
+                        exposed_at: None,
+                        used: false,
+                    });
+                }
+            }
+        }
+        let n = added.len();
+        if n > 0 {
+            let tx = self.conn.unchecked_transaction()?;
+            {
+                let mut q = tx.prepare_cached(
+                    "INSERT INTO taddrs(account, scope, idx, address, script, exposed_at, used) VALUES (?1, ?2, ?3, ?4, ?5, NULL, 0)",
+                )?;
+                for a in &added {
+                    q.execute(rusqlite::params![a.account, a.scope, a.index, a.encoded, a.script])?;
+                }
+            }
+            tx.commit()?;
+            // Keep the order the table loads in, (account, scope, index), and
+            // point each UTXO at its address's new position.
+            let keys: Vec<(u32, u8, u32)> = self.utxos.iter().map(|u| self.taddrs[u.addr].key()).collect();
+            self.taddrs.extend(added);
+            self.taddrs.sort_by_key(TAddr::key);
+            let pos: HashMap<(u32, u8, u32), usize> =
+                self.taddrs.iter().enumerate().map(|(i, a)| (a.key(), i)).collect();
+            for (u, k) in self.utxos.iter_mut().zip(keys) {
+                u.addr = pos[&k];
+            }
+            self.taddr_index = self.taddrs.iter().enumerate().map(|(i, a)| (a.script.clone(), i)).collect();
+        }
+        Ok(n)
+    }
+
+    /// Mark `account`'s address `(scope, index)` as handed out at `at` (migrating
+    /// from another store), deriving up to it first. Indices must come in
+    /// ascending order and each within the gap of the previous one, as any
+    /// wallet with the same gap limit produces.
+    pub fn import_exposed(&mut self, network: &Network, account: u32, scope: u8, index: u32, at: u32) -> Result<bool> {
+        self.ensure_gap(network)?;
+        let Some(i) = self.taddrs.iter().position(|a| a.account == account && a.scope == scope && a.index == index)
+        else {
+            return Ok(false);
+        };
+        if self.taddrs[i].exposed_at.is_none() {
+            self.taddrs[i].exposed_at = Some(at);
+            self.conn.execute(
+                "UPDATE taddrs SET exposed_at = ?1 WHERE account = ?2 AND scope = ?3 AND idx = ?4",
+                rusqlite::params![at, account, scope, index],
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Hand out the next unused address of `scope` and mark it exposed at the
+    /// current chain tip.
+    pub fn next_taddr(&mut self, network: &Network, account: u32, scope: u8) -> Result<TAddr> {
+        let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
+        if scope == EXTERNAL {
+            // Skip transparent-range indices a Unified Address already took
+            // (shielded-only addresses live from 2^32 up).
+            if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {
+                next = next.max(u32::try_from(j + 1).map_err(|_| anyhow!("address index out of range"))?);
+            }
+        }
+        // A deposit address past the restore horizon would be credited by this
+        // running wallet but not found by a restore from the seed.
+        if scope == EXTERNAL && !self.allow_beyond_restore {
+            let horizon = self.restore_horizon(account);
+            if next > horizon {
+                bail!(
+                    "address index {next} is beyond what a restore from the seed would find (up to {horizon}: \
+                     {} addresses past the last funded one); wait for deposits to earlier addresses, or raise \
+                     deposit_gap_limit",
+                    crate::wallet::gap_limits().external()
+                );
+            }
+        }
+        self.ensure_gap(network)?;
+        let i = self
+            .taddrs
+            .iter()
+            .position(|a| a.account == account && a.scope == scope && a.index == next)
+            .ok_or_else(|| anyhow!("account {account} has no transparent key"))?;
+        let at = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        self.taddrs[i].exposed_at = Some(at);
+        self.conn.execute(
+            "UPDATE taddrs SET exposed_at = ?1 WHERE account = ?2 AND scope = ?3 AND idx = ?4",
+            rusqlite::params![at, account, scope, next],
+        )?;
+        let a = self.taddrs[i].clone();
+        // Keep the full gap past the address just handed out.
+        self.ensure_gap(network)?;
+        Ok(a)
+    }
+
+    /// The deposit address at `index` (marked handed out), or the next one.
+    /// Refused past the restore horizon like [`Store::next_taddr`].
+    pub fn transparent_at(&mut self, network: &Network, account: u32, index: Option<u128>) -> Result<TAddr> {
+        let Some(j) = index else { return self.next_taddr(network, account, EXTERNAL) };
+        let j = u32::try_from(j).ok().filter(|j| *j < 1 << 31).ok_or_else(|| anyhow!("index must be below 2^31"))?;
+        if !self.allow_beyond_restore && j > self.restore_horizon(account) {
+            bail!(
+                "address index {j} is beyond what a restore from the seed would find (up to {})",
+                self.restore_horizon(account)
+            );
+        }
+        let at = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        if !self.import_exposed(network, account, EXTERNAL, j, at)? {
+            bail!("account {account} has no transparent key");
+        }
+        self.ensure_gap(network)?;
+        self.taddrs
+            .iter()
+            .find(|a| a.account == account && a.scope == EXTERNAL && a.index == j)
+            .cloned()
+            .ok_or_else(|| anyhow!("address {j} not derived"))
+    }
+
+    /// Record that the address paying to `script` received funds.
+    pub(crate) fn mark_taddr_used(&mut self, script: &[u8]) -> Result<()> {
+        if let Some(&i) = self.taddr_index.get(script)
+            && !self.taddrs[i].used
+        {
+            self.taddrs[i].used = true;
+            let a = &self.taddrs[i];
+            self.conn.execute(
+                "UPDATE taddrs SET used = 1 WHERE account = ?1 AND scope = ?2 AND idx = ?3",
+                rusqlite::params![a.account, a.scope, a.index],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn taddr_by_script(&self, script: &[u8]) -> Option<&TAddr> {
+        self.taddr_index.get(script).map(|&i| &self.taddrs[i])
+    }
+
+    /// Mirror the node's UTXO set for our addresses. `coinbase` says, for each
+    /// outpoint not yet in the store, whether it came from a coinbase.
+    /// Returns whether an address received funds for the first time (the
+    /// caller then extends the gap and asks again).
+    pub fn replace_utxos(
+        &mut self,
+        reported: &[crate::node_rpc::Utxo],
+        coinbase: &HashMap<(Bytes32, u32), bool>,
+    ) -> Result<bool> {
+        let held = self.held_outpoints()?;
+        let old: HashMap<(Bytes32, u32), TUtxo> = self.utxos.drain(..).map(|u| ((u.txid, u.index), u)).collect();
+        let by_addr: HashMap<String, usize> =
+            self.taddrs.iter().enumerate().map(|(i, a)| (a.encoded.clone(), i)).collect();
+        let mut seen = HashSet::new();
+        let mut newly_used = vec![];
+        for r in reported {
+            let Some(&addr) = by_addr.get(&r.address) else { continue };
+            if !seen.insert((r.txid, r.index)) {
+                continue;
+            }
+            let prev = old.get(&(r.txid, r.index));
+            let is_cb = match prev {
+                Some(p) => p.coinbase,
+                None => *coinbase.get(&(r.txid, r.index)).ok_or_else(|| anyhow!("coinbase flag missing"))?,
+            };
+            if !self.taddrs[addr].used {
+                self.taddrs[addr].used = true;
+                newly_used.push(addr);
+            }
+            self.utxos.push(TUtxo {
+                txid: r.txid,
+                index: r.index,
+                value_zat: r.value_zat,
+                height: r.height,
+                coinbase: is_cb,
+                addr,
+                pending: prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
+            });
+        }
+        self.utxos.sort_by_key(|u| (u.height, u.txid, u.index));
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute("DELETE FROM utxos", [])?;
+        {
+            let mut q = tx.prepare_cached(
+                "INSERT INTO utxos(txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            for u in &self.utxos {
+                let a = &self.taddrs[u.addr];
+                q.execute(rusqlite::params![
+                    &u.txid[..],
+                    u.index,
+                    i64::try_from(u.value_zat)?,
+                    u.height,
+                    u.coinbase,
+                    a.account,
+                    a.scope,
+                    a.index,
+                    u.pending.map(|p| p.0.to_vec()),
+                    u.pending.map(|p| p.1)
+                ])?;
+            }
+            let mut q =
+                tx.prepare_cached("UPDATE taddrs SET used = 1 WHERE account = ?1 AND scope = ?2 AND idx = ?3")?;
+            for &i in &newly_used {
+                let a = &self.taddrs[i];
+                q.execute(rusqlite::params![a.account, a.scope, a.index])?;
+            }
+        }
+        tx.commit()?;
+        Ok(!newly_used.is_empty())
+    }
+
+    /// Clear the pending spend of the outputs `outpoints`.
+    pub(crate) fn release_utxos(&mut self, outpoints: &[(Bytes32, u32)]) -> Result<()> {
+        for u in self.utxos.iter_mut().filter(|u| outpoints.contains(&(u.txid, u.index))) {
+            u.pending = None;
+            self.conn.execute(
+                "UPDATE utxos SET pending_txid = NULL, pending_expiry = NULL WHERE txid = ?1 AND idx = ?2",
+                rusqlite::params![&u.txid[..], u.index],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Mark the outputs `prevouts` as spent by our unmined transaction `txid`.
+    pub(crate) fn mark_utxos_pending(&mut self, txid: Bytes32, expiry: u32, prevouts: &[(Bytes32, u32)]) -> Result<()> {
+        for u in self.utxos.iter_mut().filter(|u| prevouts.contains(&(u.txid, u.index))) {
+            u.pending = Some((txid, expiry));
+            self.conn.execute(
+                "UPDATE utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
+                rusqlite::params![&txid[..], expiry, &u.txid[..], u.index],
+            )?;
+        }
+        // Outputs not reported yet (unmined parents): hold them once they are.
+        for (t, i) in prevouts.iter().filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p)) {
+            self.conn.execute(
+                "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![&t[..], i, &txid[..], expiry],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Holds on outputs not reported yet, by outpoint (expired ones are dropped).
+    fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
+        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        self.conn.execute("DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1", [tip])?;
+        let mut q = self.conn.prepare("SELECT txid, idx, spender, expiry FROM held_outpoints")?;
+        let rows = q.query_map([], |r| {
+            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u32>(3)?))
+        })?;
+        rows.map(|r| {
+            let (t, i, sp, e) = r?;
+            Ok(((crate::lean::arr(&t)?, i), (crate::lean::arr(&sp)?, e)))
+        })
+        .collect()
+    }
+}
+
+/// Whether the transaction `txid` (internal byte order) is a coinbase.
+async fn is_coinbase(client: &NodeClient, txid: Bytes32) -> Result<bool> {
+    let mut display = txid;
+    display.reverse();
+    let v = client.call("getrawtransaction", json!([hex::encode(display), 1])).await?;
+    let vin = v["vin"].as_array().ok_or_else(|| anyhow!("getrawtransaction: no vin"))?;
+    Ok(vin.first().is_some_and(|i| i.get("coinbase").is_some()))
+}
+
+/// Refresh the store's UTXOs from the node, extending the address gap while
+/// newly funded addresses turn up.
+pub async fn refresh(client: &NodeClient, network: Network, store: &mut Store) -> Result<RefreshStats> {
+    let mut stats = RefreshStats::default();
+    for _ in 0..16 {
+        stats.derived += store.ensure_gap(&network)?;
+        let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
+        stats.addresses = addrs.len();
+        let reported = client.address_utxos(&addrs).await?;
+        stats.queries += 1;
+        let known: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
+        let fresh: HashSet<Bytes32> =
+            reported.iter().filter(|u| !known.contains(&(u.txid, u.index))).map(|u| u.txid).collect();
+        stats.coinbase_checks += fresh.len();
+        let checks: Vec<(Bytes32, Result<bool>)> = futures_util::stream::iter(fresh)
+            .map(|txid| async move { (txid, is_coinbase(client, txid).await) })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let mut cb_tx = HashMap::new();
+        for (txid, r) in checks {
+            cb_tx.insert(txid, r?);
+        }
+        let coinbase: HashMap<(Bytes32, u32), bool> =
+            reported.iter().filter_map(|u| cb_tx.get(&u.txid).map(|&c| ((u.txid, u.index), c))).collect();
+        if !store.replace_utxos(&reported, &coinbase)? {
+            break;
+        }
+    }
+    stats.utxos = store.utxos.len();
+    Ok(stats)
+}
+
+#[derive(Debug, Default)]
+pub struct RefreshStats {
+    pub addresses: usize,
+    pub derived: usize,
+    pub queries: u32,
+    pub coinbase_checks: usize,
+    pub utxos: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lean::AccountRow;
+    use crate::lean_db::{LeanAccountId, LeanDb};
+    use crate::node_rpc::Utxo;
+    use zcash_client_backend::data_api::{InputSource, TargetValue, WalletRead, WalletWrite};
+    use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+    use zcash_protocol::consensus::BlockHeight;
+
+    const NET: Network = Network::TestNetwork;
+
+    fn store(dir: &tempfile::TempDir) -> (Store, UnifiedSpendingKey) {
+        let usk = UnifiedSpendingKey::from_seed(&NET, &[7u8; 32], zip32::AccountId::ZERO).unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(AccountRow {
+            id: 0,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.chain_tip = Some(1_000);
+        (s, usk)
+    }
+
+    fn utxo(s: &Store, scope: u8, index: u32, n: u8, value: u64, height: u32) -> Utxo {
+        let a = s.taddrs.iter().find(|a| a.scope == scope && a.index == index).unwrap();
+        Utxo { address: a.encoded.clone(), txid: [n; 32], index: 0, script: a.script.clone(), value_zat: value, height }
+    }
+
+    fn no_coinbase(r: &[Utxo]) -> HashMap<(Bytes32, u32), bool> {
+        r.iter().map(|u| ((u.txid, u.index), false)).collect()
+    }
+
+    #[test]
+    fn spendability_follows_the_sdk_rules() {
+        let u =
+            TUtxo { txid: [1; 32], index: 0, value_zat: 10_000, height: 100, coinbase: false, addr: 0, pending: None };
+        let all = CoinbaseFilter::AllTransparentOutputs;
+        assert!(!u.spendable(109, 10, all), "9 confirmations");
+        assert!(u.spendable(110, 10, all), "10 confirmations");
+        assert!(u.spendable(100, 0, all), "zero-conf shielding");
+        assert!(!TUtxo { value_zat: 5_000, ..u.clone() }.spendable(200, 10, all), "dust");
+        let cb = TUtxo { coinbase: true, ..u.clone() };
+        assert!(!cb.spendable(199, 10, all), "immature coinbase");
+        assert!(cb.spendable(200, 10, all));
+        assert!(!cb.spendable(200, 10, CoinbaseFilter::NonCoinbaseOnly));
+        assert!(!u.spendable(200, 10, CoinbaseFilter::CoinbaseOnly));
+        let p = TUtxo { pending: Some(([9; 32], 150)), ..u.clone() };
+        assert!(!p.spendable(150, 10, all), "spent by our unexpired transaction");
+        assert!(p.spendable(151, 10, all), "that transaction expired");
+        assert!(!TUtxo { pending: Some(([9; 32], 0)), ..u }.spendable(10_000, 10, all), "no expiry");
+    }
+
+    #[test]
+    fn an_output_spent_before_it_was_reported_is_held_when_it_appears() {
+        // A TEX payment spends its hop's output before the hop is mined: the
+        // hold is kept until the node reports the output, then applied.
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, usk) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.chain_tip = Some(1_000);
+        let hop = s.next_taddr(&NET, 0, EPHEMERAL).unwrap();
+        assert_eq!(hop.index, 0);
+        assert_eq!(s.next_taddr(&NET, 0, EPHEMERAL).unwrap().index, 1, "one-time addresses are not reused");
+        let want = usk
+            .transparent()
+            .to_account_pubkey()
+            .derive_ephemeral_ivk()
+            .unwrap()
+            .derive_ephemeral_address(NonHardenedChildIndex::ZERO)
+            .unwrap();
+        assert_eq!(hop.address, want, "ZIP 320 derivation");
+        s.mark_utxos_pending([9; 32], 1_040, &[([7; 32], 0)]).unwrap();
+        let reported = vec![utxo(&s, EPHEMERAL, 0, 7, 60_000, 1_001)];
+        s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
+        assert_eq!(s.utxos[0].pending, Some(([9; 32], 1_040)));
+        // Expired holds are dropped.
+        s.mark_utxos_pending([8; 32], 900, &[([6; 32], 0)]).unwrap();
+        let reported = vec![utxo(&s, EPHEMERAL, 1, 6, 60_000, 1_001)];
+        s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
+        assert_eq!(s.utxos.iter().find(|u| u.txid == [6; 32]).unwrap().pending, None);
+    }
+
+    #[test]
+    fn scripts_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, usk) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let a = &s.taddrs[3];
+        assert_eq!(from_script(&a.script), Some(a.address));
+        let p2sh = TransparentAddress::ScriptHash([5; 20]);
+        assert_eq!(from_script(&crate::wallet::script_bytes(&p2sh)), Some(p2sh));
+        // The derivation matches the spending key's.
+        let pk = usk.transparent().to_account_pubkey();
+        let want =
+            pk.derive_external_ivk().unwrap().derive_address(NonHardenedChildIndex::from_index(3).unwrap()).unwrap();
+        assert_eq!(a.address, want);
+    }
+
+    #[test]
+    fn the_gap_follows_used_addresses_and_utxos_mirror_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        let limits = crate::wallet::gap_limits();
+        s.ensure_gap(&NET).unwrap();
+        let ext = |s: &Store| s.taddrs.iter().filter(|a| a.scope == EXTERNAL).count() as u32;
+        let int = |s: &Store| s.taddrs.iter().filter(|a| a.scope == INTERNAL).count() as u32;
+        assert_eq!((ext(&s), int(&s)), (limits.external(), limits.internal()));
+
+        // Handing out addresses keeps the full gap after the last one.
+        assert_eq!(s.next_taddr(&NET, 0, EXTERNAL).unwrap().index, 0);
+        assert_eq!(s.next_taddr(&NET, 0, EXTERNAL).unwrap().index, 1);
+        assert_eq!(ext(&s), 2 + limits.external());
+
+        // A deposit at the edge of the gap extends it.
+        let edge = ext(&s) - 1;
+        let reported = vec![utxo(&s, EXTERNAL, edge, 1, 50_000, 900), utxo(&s, INTERNAL, 0, 2, 7_000, 950)];
+        assert!(s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap());
+        s.ensure_gap(&NET).unwrap();
+        assert_eq!(ext(&s), edge + 1 + limits.external());
+        assert_eq!(int(&s), 1 + limits.internal());
+        // Nothing new the second time.
+        assert!(!s.replace_utxos(&reported, &HashMap::new()).unwrap());
+
+        // Our unmined spend holds the output back; it survives a refresh.
+        s.mark_utxos_pending([9; 32], 1_040, &[([1; 32], 0)]).unwrap();
+        assert!(!s.replace_utxos(&reported, &HashMap::new()).unwrap());
+        assert_eq!(s.utxos.iter().find(|u| u.txid == [1; 32]).unwrap().pending, Some(([9; 32], 1_040)));
+
+        // Everything survives a reload.
+        let (taddrs, utxos) = (s.taddrs.clone(), s.utxos.clone());
+        drop(s);
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!((s.taddrs.clone(), s.utxos.clone()), (taddrs, utxos));
+
+        // Once mined, the node stops reporting it and it is gone.
+        let left = vec![reported[1].clone()];
+        assert!(!s.replace_utxos(&left, &HashMap::new()).unwrap());
+        assert_eq!(s.utxos.len(), 1);
+        drop(s);
+        assert_eq!(Store::open(&dir.path().join("lean.sqlite")).unwrap().utxos.len(), 1);
+    }
+
+    #[test]
+    fn deposit_addresses_stop_at_the_restore_horizon() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        let gap = crate::wallet::gap_limits().external();
+        assert_eq!(s.restore_horizon(0), gap - 1);
+        for i in 0..gap {
+            assert_eq!(s.next_taddr(&NET, 0, EXTERNAL).unwrap().index, i);
+        }
+        let err = s.next_taddr(&NET, 0, EXTERNAL).unwrap_err().to_string();
+        assert!(err.contains("beyond what a restore"), "{err}");
+        assert!(s.restorable(0));
+        // Change addresses are not limited: our own transactions fund them.
+        assert!(s.next_taddr(&NET, 0, INTERNAL).is_ok());
+
+        // A deposit to index 3 moves the horizon to 3 + gap.
+        let r = vec![utxo(&s, EXTERNAL, 3, 1, 50_000, 900)];
+        s.replace_utxos(&r, &no_coinbase(&r)).unwrap();
+        assert_eq!(s.restore_horizon(0), 3 + gap);
+        for _ in 0..4 {
+            s.next_taddr(&NET, 0, EXTERNAL).unwrap();
+        }
+        assert!(s.next_taddr(&NET, 0, EXTERNAL).is_err());
+
+        // Allowed explicitly: handed out, and reported as not restorable.
+        s.allow_beyond_restore = true;
+        assert_eq!(s.next_taddr(&NET, 0, EXTERNAL).unwrap().index, 4 + gap);
+        assert!(!s.restorable(0));
+    }
+
+    #[test]
+    fn the_sdk_sees_receivers_balances_and_selects_largest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, usk) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let mut reported = vec![
+            utxo(&s, EXTERNAL, 0, 1, 20_000, 900),
+            utxo(&s, EXTERNAL, 1, 2, 300_000, 900),
+            utxo(&s, EXTERNAL, 2, 3, 100_000, 995), // 6 confirmations at target 1,001
+            utxo(&s, INTERNAL, 0, 4, 4_000, 900),   // dust
+        ];
+        reported.push(utxo(&s, EXTERNAL, 3, 5, 80_000, 950));
+        let mut cb = no_coinbase(&reported);
+        cb.insert(([5; 32], 0), true); // immature coinbase
+        s.replace_utxos(&reported, &cb).unwrap();
+        let mut s = s;
+        let mut db = LeanDb::new(&mut s, NET);
+        let id = LeanAccountId(0);
+        let target = zcash_client_backend::data_api::wallet::TargetHeight::from(BlockHeight::from_u32(1_001));
+        let policy = crate::wallet::default_policy();
+
+        let limits = crate::wallet::gap_limits();
+        assert_eq!(db.get_transparent_receivers(id, false, false).unwrap().len() as u32, limits.external());
+        assert_eq!(
+            db.get_transparent_receivers(id, true, false).unwrap().len() as u32,
+            limits.external() + limits.internal()
+        );
+
+        let bal = db.get_transparent_balances(id, target, policy).unwrap();
+        let spendable: u64 = bal.values().map(|(_, b)| u64::from(b.spendable_value())).sum();
+        let total: u64 = bal.values().map(|(_, b)| u64::from(b.total())).sum();
+        assert_eq!(spendable, 320_000);
+        assert_eq!(total, 504_000);
+
+        let pick = |db: &LeanDb, want: u64, allow: Option<&[TransparentAddress]>| -> Vec<u64> {
+            db.select_spendable_transparent_outputs(
+                id,
+                target,
+                policy,
+                CoinbaseFilter::AllTransparentOutputs,
+                allow,
+                TargetValue::AtLeast(zcash_protocol::value::Zatoshis::from_u64(want).unwrap()),
+                10,
+                &zcash_client_backend::fees::StandardFeeRule::Zip317,
+                zcash_client_backend::data_api::wallet::input_selection::LockFilter::Unfiltered,
+            )
+            .unwrap()
+            .iter()
+            .map(|o| u64::from(o.txout().value()))
+            .collect()
+        };
+        assert_eq!(pick(&db, 100_000, None), vec![300_000]);
+        assert_eq!(pick(&db, 296_000, None), vec![300_000, 20_000], "net of the marginal fee");
+        let first = db.store.taddrs[0].address;
+        assert_eq!(pick(&db, 100_000, Some(&[first])), vec![20_000]);
+        let op = zcash_transparent::bundle::OutPoint::new([2; 32], 0);
+        assert!(db.get_unspent_transparent_output(&op, target).unwrap().is_some());
+
+        // Change addresses come from the internal chain and are marked exposed.
+        let change = db.reserve_next_n_internal_addresses(id, 2).unwrap();
+        let int1 = usk
+            .transparent()
+            .to_account_pubkey()
+            .derive_internal_ivk()
+            .unwrap()
+            .derive_address(NonHardenedChildIndex::from_index(1).unwrap())
+            .unwrap();
+        assert_eq!(change[0].0, int1, "index 0 already received funds");
+        // A new deposit address is a Unified Address whose transparent receiver is the next external one.
+        let (ua, j) = db
+            .get_next_available_address(
+                id,
+                UnifiedAddressRequest::unsafe_custom(
+                    zcash_keys::keys::ReceiverRequirement::Require,
+                    zcash_keys::keys::ReceiverRequirement::Omit,
+                    zcash_keys::keys::ReceiverRequirement::Require,
+                ),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(u32::try_from(j).unwrap(), 4);
+        assert_eq!(
+            ua.transparent(),
+            Some(&db.store.taddrs.iter().find(|a| a.scope == EXTERNAL && a.index == 4).unwrap().address)
+        );
+    }
+}

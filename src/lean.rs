@@ -1,0 +1,1795 @@
+//! Prototype: a lean wallet store for a wallet that sits next to its own node.
+//!
+//! The SDK's SQLite store keeps the whole note commitment tree up to date while
+//! it scans; profiling a 100,000-block testnet restore put 15-17 s of a 44 s
+//! sync into that tree work. This store keeps only what our own notes need,
+//! as wallets traditionally do:
+//!
+//! - **Scan:** fetch compact blocks from the node, trial-decrypt them in
+//!   parallel, record each received note with its tree position, and find
+//!   spends by matching each block's nullifiers against our notes.
+//! - **Current shard only:** per pool we keep the commitments of the current,
+//!   incomplete 2^16-leaf shard (plus the left-side hashes from the node's
+//!   frontier when the scan starts mid-shard). When a shard fills up and holds
+//!   one of our notes, we hash it once, check its root against the node's
+//!   subtree root, and store each of our notes' 16-hash path inside the shard.
+//!   Those paths never change again. Shards without our notes are never hashed.
+//! - **Witness at spend time:** our stored in-shard path (or the current shard's
+//!   commitments), plus the completed shard roots from `z_getsubtreesbyindex`
+//!   for the 16 levels above. No blocks are fetched, so the node learns nothing
+//!   about which notes are ours. Every witness is checked against the node's
+//!   anchor from `z_gettreestate` before use.
+//! - **Reorgs:** the last 100 blocks' hashes and tree sizes are kept, and so is
+//!   any shard completed within the last 100 blocks. A rewind drops notes and
+//!   spends above the fork, truncates the current shard, and if needed restores
+//!   the previous shard and clears the paths computed from it.
+//!
+//! It runs as `zipherd lean-bench` next to an existing wallet (read-only: it
+//! only reads the account's viewing key) and writes `lean.sqlite`.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::time::Instant;
+
+use anyhow::{Context, Result, anyhow, bail};
+use incrementalmerkletree::frontier::NonEmptyFrontier;
+use incrementalmerkletree::{Hashable, Level};
+use orchard::tree::MerkleHashOrchard;
+use rayon::prelude::*;
+use zcash_client_backend::proto::compact_formats::CompactBlock;
+use zcash_client_backend::scanning::{Nullifiers, ScanningKeys, scan_block};
+use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_primitives::merkle_tree::HashSer;
+use zcash_protocol::ShieldedPool;
+use zcash_protocol::consensus::Network;
+
+use crate::node_rpc::NodeClient;
+
+pub const SHARD_HEIGHT: u8 = 16;
+const SHARD_SIZE: u64 = 1 << SHARD_HEIGHT;
+const TREE_DEPTH: u8 = 32;
+/// Blocks of history kept for rewinding a reorg.
+const REORG_DEPTH: u32 = 100;
+
+pub const POOLS: [Pool; 3] = [Pool::Sapling, Pool::Orchard, Pool::Ironwood];
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub enum Pool {
+    Sapling = 0,
+    Orchard = 1,
+    Ironwood = 2,
+}
+
+impl Pool {
+    pub fn protocol(self) -> ShieldedPool {
+        match self {
+            Pool::Sapling => ShieldedPool::Sapling,
+            Pool::Orchard => ShieldedPool::Orchard,
+            Pool::Ironwood => ShieldedPool::Ironwood,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Pool::Sapling => "sapling",
+            Pool::Orchard => "orchard",
+            Pool::Ironwood => "ironwood",
+        }
+    }
+    fn from_u8(v: u8) -> Result<Self> {
+        POOLS.get(v as usize).copied().ok_or_else(|| anyhow!("bad pool {v}"))
+    }
+}
+
+pub type Bytes32 = [u8; 32];
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Note {
+    pub pool: Pool,
+    pub txid: Bytes32,
+    pub index: u32,
+    pub height: u32,
+    pub position: u64,
+    pub value_zat: u64,
+    pub nf: Bytes32,
+    pub cm: Bytes32,
+    pub is_change: bool,
+    /// An output of a coinbase transaction: spendable only 100 blocks after
+    /// it was mined (ZIP 213 applies the transparent rule to shielded coinbase).
+    pub coinbase: bool,
+    pub spent: Option<(u32, Bytes32)>,
+    /// The 16 sibling hashes inside its shard, once that shard is complete.
+    pub path: Option<Vec<Bytes32>>,
+    /// Account (lean store id) and key scope (0 external, 1 internal).
+    pub account: u32,
+    pub scope: u8,
+    /// Note plaintext needed to spend it: raw recipient address (43 bytes),
+    /// rseed, rho (Orchard/Ironwood) and the note version (2 or 3; Sapling 0,
+    /// or 1 for a pre-ZIP 212 Sapling rseed).
+    pub recipient: Vec<u8>,
+    pub rseed: Bytes32,
+    pub rho: Bytes32,
+    pub version: u8,
+    /// A transaction of ours spending it that is not mined yet: (txid, expiry height).
+    pub pending: Option<(Bytes32, u32)>,
+}
+
+/// Blocks a coinbase output waits before it can be spent.
+pub const COINBASE_MATURITY: u32 = 100;
+
+impl Note {
+    /// Whether a transaction at `height` may spend it (coinbase maturity).
+    pub fn mature_at(&self, height: u32) -> bool {
+        !self.coinbase || height >= self.height.saturating_add(COINBASE_MATURITY)
+    }
+}
+
+/// What one block contributed.
+pub struct BlockOut {
+    pub height: u32,
+    pub hash: Vec<u8>,
+    pub prev_hash: Vec<u8>,
+    pub notes: Vec<Note>,
+    /// (pool, nullifier, spending txid)
+    pub spends: Vec<(Pool, Bytes32, Bytes32)>,
+    /// Note commitments per pool, in tree order.
+    pub leaves: [Vec<Bytes32>; 3],
+    /// Tree sizes per pool at the end of the block.
+    pub sizes: [u64; 3],
+}
+
+pub type Keys = ScanningKeys<u32, (u32, zip32::Scope)>;
+
+fn scope_code(s: Option<zip32::Scope>) -> u8 {
+    match s {
+        Some(zip32::Scope::Internal) => 1,
+        _ => 0,
+    }
+}
+
+pub fn arr(b: &[u8]) -> Result<Bytes32> {
+    b.try_into().map_err(|_| anyhow!("expected 32 bytes, got {}", b.len()))
+}
+
+fn scan_one(network: &Network, keys: &Keys, block: CompactBlock) -> Result<BlockOut> {
+    let height = u32::try_from(block.height)?;
+    let (hash, prev_hash) = (block.hash.clone(), block.prev_hash.clone());
+    let m = block.chain_metadata.as_ref().ok_or_else(|| anyhow!("block {height} without tree sizes"))?;
+    let sizes = [
+        u64::from(m.sapling_commitment_tree_size),
+        u64::from(m.orchard_commitment_tree_size),
+        u64::from(m.ironwood_commitment_tree_size),
+    ];
+    let mut spends = vec![];
+    let mut leaves: [Vec<Bytes32>; 3] = Default::default();
+    for tx in &block.vtx {
+        let txid = arr(&tx.txid)?;
+        for s in &tx.spends {
+            spends.push((Pool::Sapling, arr(&s.nf)?, txid));
+        }
+        for o in &tx.outputs {
+            leaves[0].push(arr(&o.cmu)?);
+        }
+        for a in &tx.actions {
+            spends.push((Pool::Orchard, arr(&a.nullifier)?, txid));
+            leaves[1].push(arr(&a.cmx)?);
+        }
+        for a in &tx.ironwood_actions {
+            spends.push((Pool::Ironwood, arr(&a.nullifier)?, txid));
+            leaves[2].push(arr(&a.cmx)?);
+        }
+    }
+    let scanned = scan_block(network, block, keys, &Nullifiers::empty(), None).map_err(|e| anyhow!("{e}"))?;
+    let mut notes = vec![];
+    for wtx in scanned.transactions() {
+        let txid = *wtx.txid().as_ref();
+        let coinbase = u32::from(wtx.block_index()) == 0;
+        for o in wtx.sapling_outputs() {
+            notes.push(Note {
+                pool: Pool::Sapling,
+                txid,
+                index: o.index() as u32,
+                height,
+                position: u64::from(o.note_commitment_tree_position()),
+                value_zat: o.note().value().inner(),
+                nf: o.nf().ok_or_else(|| anyhow!("sapling note without nullifier"))?.0,
+                cm: o.note().cmu().to_bytes(),
+                is_change: o.is_change(),
+                coinbase,
+                spent: None,
+                path: None,
+                account: *o.account_id(),
+                scope: scope_code(o.recipient_key_scope()),
+                recipient: o.note().recipient().to_bytes().to_vec(),
+                rseed: match o.note().rseed() {
+                    sapling::Rseed::AfterZip212(b) => *b,
+                    sapling::Rseed::BeforeZip212(fr) => fr.to_bytes(),
+                },
+                rho: [0; 32],
+                version: match o.note().rseed() {
+                    sapling::Rseed::AfterZip212(_) => 0,
+                    sapling::Rseed::BeforeZip212(_) => 1,
+                },
+                pending: None,
+            });
+        }
+        for (pool, outs) in [(Pool::Orchard, wtx.orchard_outputs()), (Pool::Ironwood, wtx.ironwood_outputs())] {
+            for o in outs {
+                let (note, _) = o.note();
+                notes.push(Note {
+                    pool,
+                    txid,
+                    index: o.index() as u32,
+                    height,
+                    position: u64::from(o.note_commitment_tree_position()),
+                    value_zat: note.value().inner(),
+                    nf: o.nf().ok_or_else(|| anyhow!("{} note without nullifier", pool.name()))?.to_bytes(),
+                    cm: orchard::note::ExtractedNoteCommitment::from(note.commitment()).to_bytes(),
+                    is_change: o.is_change(),
+                    coinbase,
+                    spent: None,
+                    path: None,
+                    account: *o.account_id(),
+                    scope: scope_code(o.recipient_key_scope()),
+                    recipient: note.recipient().to_raw_address_bytes().to_vec(),
+                    rseed: *note.rseed().as_bytes(),
+                    rho: note.rho().to_bytes(),
+                    version: match note.version() {
+                        orchard::note::NoteVersion::V2 => 2,
+                        orchard::note::NoteVersion::V3 => 3,
+                    },
+                    pending: None,
+                });
+            }
+        }
+    }
+    Ok(BlockOut { height, hash, prev_hash, notes, spends, leaves, sizes })
+}
+
+// ---------------------------------------------------------------------------
+// Merkle layers
+
+/// The layers of a (sub)tree whose bottom layer starts at index `starts[0]`.
+/// Nodes left of a layer's start are known only where needed: the left
+/// sibling (`ommers[l]`) when the start index at level `l` is odd.
+struct Layers<H> {
+    base: u8,
+    starts: Vec<u64>,
+    nodes: Vec<Vec<H>>,
+    ommers: Vec<Option<H>>,
+}
+
+impl<H: Hashable + Clone + Send + Sync> Layers<H> {
+    fn build(start: u64, leaves: Vec<H>, ommers: Vec<Option<H>>, base: u8, levels: u8) -> Result<Self> {
+        let mut starts = vec![start];
+        let mut nodes = vec![leaves];
+        for l in 0..levels as usize {
+            let level = Level::from(base + l as u8);
+            let (s, cur) = (starts[l], &nodes[l]);
+            let aligned = s & !1;
+            let next: Vec<H> = if cur.is_empty() {
+                vec![]
+            } else if s % 2 == 1 {
+                let left = ommers
+                    .get(l)
+                    .cloned()
+                    .flatten()
+                    .ok_or_else(|| anyhow!("missing left-side hash at level {}", base as usize + l))?;
+                let mut v = Vec::with_capacity(cur.len() + 1);
+                v.push(left);
+                v.extend_from_slice(cur);
+                combine_layer(level, &v)
+            } else {
+                combine_layer(level, cur)
+            };
+            starts.push(aligned / 2);
+            nodes.push(next);
+        }
+        Ok(Layers { base, starts, nodes, ommers })
+    }
+
+    fn levels(&self) -> usize {
+        self.nodes.len() - 1
+    }
+
+    fn root(&self) -> H {
+        let top = self.levels();
+        self.nodes[top].first().cloned().unwrap_or_else(|| H::empty_root(Level::from(self.base + top as u8)))
+    }
+
+    /// Sibling hashes from the bottom layer up for node `index`.
+    fn path(&self, index: u64) -> Result<Vec<H>> {
+        let mut p = Vec::with_capacity(self.levels());
+        for l in 0..self.levels() {
+            let sib = (index >> l) ^ 1;
+            let s = self.starts[l];
+            let node = if sib < s {
+                if sib + 1 != s {
+                    bail!("index {index} is left of the known part of the tree");
+                }
+                self.ommers.get(l).cloned().flatten().ok_or_else(|| anyhow!("missing left-side hash"))?
+            } else {
+                match self.nodes[l].get((sib - s) as usize) {
+                    Some(n) => n.clone(),
+                    None => H::empty_root(Level::from(self.base + l as u8)),
+                }
+            };
+            p.push(node);
+        }
+        Ok(p)
+    }
+}
+
+fn combine_layer<H: Hashable + Clone + Send + Sync>(level: Level, nodes: &[H]) -> Vec<H> {
+    nodes.par_chunks(2).map(|p| H::combine(level, &p[0], p.get(1).unwrap_or(&H::empty_root(level)))).collect()
+}
+
+fn root_from_path<H: Hashable + Clone>(leaf: H, position: u64, path: &[H]) -> H {
+    let mut node = leaf;
+    for (l, sib) in path.iter().enumerate() {
+        let level = Level::from(l as u8);
+        node = if (position >> l) & 1 == 0 { H::combine(level, &node, sib) } else { H::combine(level, sib, &node) };
+    }
+    node
+}
+
+fn to_bytes<H: HashSer>(h: &H) -> Bytes32 {
+    let mut v = Vec::with_capacity(32);
+    h.write(&mut v).expect("writing to a Vec");
+    v.try_into().expect("32-byte node")
+}
+
+fn read<H: HashSer>(b: &Bytes32) -> Result<H> {
+    Ok(H::read(&b[..])?)
+}
+
+// ---------------------------------------------------------------------------
+// Per-pool shard state
+
+/// The current shard of one pool, as far as we know it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ShardState {
+    /// Tree position of `leaves[0]`.
+    pub start: u64,
+    /// Left-side hashes inside the shard for positions before `start`, by level.
+    pub ommers: Vec<Option<Bytes32>>,
+    pub leaves: Vec<Bytes32>,
+    /// Height at which this shard was completed (retired shards only).
+    pub completed_at: Option<u32>,
+}
+
+impl ShardState {
+    fn fresh(start: u64) -> Self {
+        ShardState { start, ommers: vec![None; SHARD_HEIGHT as usize], leaves: vec![], completed_at: None }
+    }
+
+    /// Start from the node's frontier at the block before the scan.
+    pub(crate) fn from_frontier<H: HashSer>(f: Option<&NonEmptyFrontier<H>>) -> Self {
+        let Some(f) = f else { return Self::fresh(0) };
+        let pos = u64::from(f.position());
+        if (pos + 1) % SHARD_SIZE == 0 {
+            return Self::fresh(pos + 1);
+        }
+        let mut ommers = vec![None; SHARD_HEIGHT as usize];
+        let mut it = f.ommers().iter();
+        for l in 0..TREE_DEPTH {
+            if (pos >> l) & 1 == 1 {
+                let o = it.next();
+                if l < SHARD_HEIGHT {
+                    ommers[l as usize] = o.map(to_bytes);
+                }
+            }
+        }
+        ShardState { start: pos, ommers, leaves: vec![to_bytes(f.leaf())], completed_at: None }
+    }
+
+    pub(crate) fn shard(&self) -> u64 {
+        self.start >> SHARD_HEIGHT
+    }
+    fn end(&self) -> u64 {
+        self.start + self.leaves.len() as u64
+    }
+    fn is_full(&self) -> bool {
+        self.end() == (self.shard() + 1) << SHARD_HEIGHT
+    }
+
+    fn layers<H: Hashable + HashSer + Clone + Send + Sync>(&self) -> Result<Layers<H>> {
+        let leaves: Vec<H> = self.leaves.par_iter().map(read).collect::<Result<_>>()?;
+        let ommers: Vec<Option<H>> =
+            self.ommers.iter().map(|o| o.as_ref().map(read).transpose()).collect::<Result<_>>()?;
+        Layers::build(self.start & (SHARD_SIZE - 1), leaves, ommers, 0, SHARD_HEIGHT)
+    }
+}
+
+/// Shard root and the in-shard paths of `positions`, as bytes.
+fn hash_shard(pool: Pool, s: &ShardState, positions: &[u64]) -> Result<(Bytes32, Vec<Vec<Bytes32>>)> {
+    fn go<H: Hashable + HashSer + Clone + Send + Sync>(
+        s: &ShardState,
+        positions: &[u64],
+    ) -> Result<(Bytes32, Vec<Vec<Bytes32>>)> {
+        let layers = s.layers::<H>()?;
+        let paths = positions
+            .iter()
+            .map(|p| Ok(layers.path(p & (SHARD_SIZE - 1))?.iter().map(to_bytes).collect()))
+            .collect::<Result<_>>()?;
+        Ok((to_bytes(&layers.root()), paths))
+    }
+    match pool {
+        Pool::Sapling => go::<sapling::Node>(s, positions),
+        _ => go::<MerkleHashOrchard>(s, positions),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The store
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TreeStats {
+    pub shards_completed: u64,
+    pub shards_hashed: u64,
+    pub hash_ms: u128,
+}
+
+/// An account the store scans for.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountRow {
+    pub id: u32,
+    pub name: Option<String>,
+    /// Encoded Unified Full Viewing Key.
+    pub ufvk: String,
+    pub birthday: u32,
+    /// ZIP 32 derivation for seed-derived accounts.
+    pub seed_fingerprint: Option<Bytes32>,
+    pub zip32_index: Option<u32>,
+}
+
+/// Notes, current shards, retired shards and recent blocks.
+pub type Snapshot = (Vec<Note>, [ShardState; 3], [Vec<ShardState>; 3], Vec<(u32, Vec<u8>, [u64; 3])>);
+
+pub struct Store {
+    pub(crate) conn: rusqlite::Connection,
+    pub accounts: Vec<AccountRow>,
+    /// Node chain tip seen by the last sync.
+    pub chain_tip: Option<u32>,
+    /// Our transactions seen mined since the last persist: (txid, height).
+    mined_ours: Vec<(Bytes32, u32)>,
+    pub notes: Vec<Note>,
+    pub(crate) by_nf: HashMap<(Pool, Bytes32), usize>,
+    /// Watched transparent addresses and the node's UTXOs for them.
+    pub taddrs: Vec<crate::lean_t::TAddr>,
+    pub(crate) taddr_index: HashMap<Vec<u8>, usize>,
+    pub utxos: Vec<crate::lean_t::TUtxo>,
+    /// After a scan, refresh UTXOs, history and the mempool (off for the
+    /// throwaway store of an account catch-up).
+    pub post_scan: bool,
+    /// Rebroadcast our recorded, unmined sends after each scan (off in the
+    /// service, whose send log already does it).
+    pub rebroadcast: bool,
+    /// Hand out deposit addresses past the restore horizon (off by default).
+    pub allow_beyond_restore: bool,
+    /// Mempool txids already looked at (in memory only).
+    pub mempool_seen: std::collections::HashSet<Bytes32>,
+    /// Current shard per pool.
+    pub shards: [ShardState; 3],
+    /// Shards completed within the last `REORG_DEPTH` blocks, oldest first.
+    pub retired: [Vec<ShardState>; 3],
+    /// (height, hash, tree sizes) of the last `REORG_DEPTH` + 1 blocks.
+    pub blocks: VecDeque<(u32, Vec<u8>, [u64; 3])>,
+    /// Completed shard roots from the node, per pool (refreshed each scan).
+    pub node_roots: [Vec<Bytes32>; 3],
+    /// Hash every completed shard (and check it against the node) as if it
+    /// held one of our notes: the worst case for a wallet that receives often.
+    pub busy: bool,
+    pub stats: TreeStats,
+    /// The witness trees sends use, kept between sends and extended with each
+    /// scanned block (see `LeanDb::tree`). `tree_gen` changes whenever history
+    /// is rewritten (reorg rewind, accounts merged or removed, a new start),
+    /// which drops them.
+    pub(crate) tree_gen: u64,
+    /// Sends that reused a cached tree (for tests and stats).
+    pub(crate) stats_tree_hits: std::sync::atomic::AtomicU64,
+    pub(crate) tree_cache: std::sync::Mutex<[Option<Box<dyn std::any::Any + Send>>; 3]>,
+    new_from: usize,
+    spent_dirty: Vec<usize>,
+    path_dirty: Vec<usize>,
+    rewrite_notes: bool,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+             CREATE TABLE IF NOT EXISTS notes(
+               pool INTEGER NOT NULL, txid BLOB NOT NULL, idx INTEGER NOT NULL,
+               height INTEGER NOT NULL, position INTEGER NOT NULL, value_zat INTEGER NOT NULL,
+               nf BLOB NOT NULL, cm BLOB NOT NULL, is_change INTEGER NOT NULL,
+               spent_height INTEGER, spent_txid BLOB, shard_path BLOB,
+               account INTEGER NOT NULL, scope INTEGER NOT NULL, recipient BLOB NOT NULL,
+               rseed BLOB NOT NULL, rho BLOB NOT NULL, version INTEGER NOT NULL,
+               pending_txid BLOB, pending_expiry INTEGER, coinbase INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY(pool, txid, idx)) WITHOUT ROWID;
+             CREATE UNIQUE INDEX IF NOT EXISTS notes_nf ON notes(pool, nf);
+             CREATE TABLE IF NOT EXISTS blocks(
+               height INTEGER PRIMARY KEY, hash BLOB NOT NULL,
+               sapling_size INTEGER NOT NULL, orchard_size INTEGER NOT NULL, ironwood_size INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS accounts(
+               id INTEGER PRIMARY KEY, name TEXT, ufvk TEXT NOT NULL, birthday INTEGER NOT NULL,
+               seed_fingerprint BLOB, zip32_index INTEGER);
+             CREATE TABLE IF NOT EXISTS sent_txs(
+               txid BLOB PRIMARY KEY, raw BLOB NOT NULL, target_height INTEGER NOT NULL,
+               expiry_height INTEGER NOT NULL, fee_zat INTEGER NOT NULL, account INTEGER NOT NULL,
+               created_unix INTEGER NOT NULL, mined_height INTEGER) WITHOUT ROWID;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS shards(
+               pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
+               completed_at INTEGER, ommers BLOB NOT NULL, leaves BLOB NOT NULL,
+               PRIMARY KEY(pool, slot));",
+        )?;
+        // Stores written before shielded coinbase maturity was tracked.
+        let has_coinbase: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name = 'coinbase'")?.exists([])?;
+        if !has_coinbase {
+            conn.execute_batch("ALTER TABLE notes ADD COLUMN coinbase INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch(crate::lean_t::TABLES)?;
+        conn.execute_batch(crate::lean_h::TABLES)?;
+        let mut store = Store {
+            conn,
+            accounts: vec![],
+            chain_tip: None,
+            mined_ours: vec![],
+            notes: vec![],
+            by_nf: HashMap::new(),
+            taddrs: vec![],
+            taddr_index: HashMap::new(),
+            utxos: vec![],
+            mempool_seen: Default::default(),
+            allow_beyond_restore: false,
+            post_scan: true,
+            rebroadcast: true,
+            shards: std::array::from_fn(|_| ShardState::fresh(0)),
+            retired: Default::default(),
+            blocks: VecDeque::new(),
+            node_roots: Default::default(),
+            busy: false,
+            stats: TreeStats::default(),
+            tree_gen: 0,
+            stats_tree_hits: Default::default(),
+            tree_cache: Default::default(),
+            new_from: 0,
+            spent_dirty: vec![],
+            path_dirty: vec![],
+            rewrite_notes: false,
+        };
+        store.load()?;
+        Ok(store)
+    }
+
+    fn load(&mut self) -> Result<()> {
+        let mut q = self
+            .conn
+            .prepare("SELECT id, name, ufvk, birthday, seed_fingerprint, zip32_index FROM accounts ORDER BY id")?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, Option<String>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, Option<Vec<u8>>>(4)?,
+                    r.get::<_, Option<u32>>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (id, name, ufvk, birthday, fp, zip32_index) in rows {
+            let seed_fingerprint = fp.map(|f| arr(&f)).transpose()?;
+            self.accounts.push(AccountRow { id, name, ufvk, birthday, seed_fingerprint, zip32_index });
+        }
+        self.chain_tip =
+            self.conn.query_row("SELECT value FROM meta WHERE key = 'chain_tip'", [], |r| r.get::<_, u32>(0)).ok();
+        let mut q = self.conn.prepare(
+            "SELECT pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid, shard_path,
+                    account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase
+             FROM notes ORDER BY height, position",
+        )?;
+        let notes = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u8>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    r.get::<_, u32>(2)?,
+                    r.get::<_, u32>(3)?,
+                    r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, Vec<u8>>(6)?,
+                    r.get::<_, Vec<u8>>(7)?,
+                    r.get::<_, bool>(8)?,
+                    r.get::<_, Option<u32>>(9)?,
+                    r.get::<_, Option<Vec<u8>>>(10)?,
+                    r.get::<_, Option<Vec<u8>>>(11)?,
+                    (
+                        r.get::<_, u32>(12)?,
+                        r.get::<_, u8>(13)?,
+                        r.get::<_, Vec<u8>>(14)?,
+                        r.get::<_, Vec<u8>>(15)?,
+                        r.get::<_, Vec<u8>>(16)?,
+                        r.get::<_, u8>(17)?,
+                        r.get::<_, Option<Vec<u8>>>(18)?,
+                        r.get::<_, Option<u32>>(19)?,
+                        r.get::<_, bool>(20)?,
+                    ),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (pool, txid, index, height, position, value, nf, cm, is_change, sh, st, path, extra) in notes {
+            let (account, scope, recipient, rseed, rho, version, pt, pe, coinbase) = extra;
+            let spent = match (sh, st) {
+                (Some(h), Some(t)) => Some((h, arr(&t)?)),
+                _ => None,
+            };
+            let path = path.map(|p| p.chunks(32).map(arr).collect::<Result<Vec<_>>>()).transpose()?;
+            let n = Note {
+                pool: Pool::from_u8(pool)?,
+                txid: arr(&txid)?,
+                index,
+                height,
+                position: u64::try_from(position)?,
+                value_zat: u64::try_from(value)?,
+                nf: arr(&nf)?,
+                cm: arr(&cm)?,
+                is_change,
+                coinbase,
+                spent,
+                path,
+                account,
+                scope,
+                recipient,
+                rseed: arr(&rseed)?,
+                rho: arr(&rho)?,
+                version,
+                pending: match (pt, pe) {
+                    (Some(t), Some(e)) => Some((arr(&t)?, e)),
+                    _ => None,
+                },
+            };
+            self.by_nf.insert((n.pool, n.nf), self.notes.len());
+            self.notes.push(n);
+        }
+        let mut q = self
+            .conn
+            .prepare("SELECT height, hash, sapling_size, orchard_size, ironwood_size FROM blocks ORDER BY height")?;
+        self.blocks = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u32>(0)?,
+                    r.get::<_, Vec<u8>>(1)?,
+                    [r.get::<_, i64>(2)? as u64, r.get::<_, i64>(3)? as u64, r.get::<_, i64>(4)? as u64],
+                ))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        drop(q);
+        let mut q = self
+            .conn
+            .prepare("SELECT pool, slot, start, completed_at, ommers, leaves FROM shards ORDER BY pool, slot")?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, u8>(0)?,
+                    r.get::<_, u32>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<u32>>(3)?,
+                    r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Vec<u8>>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (pool, slot, start, completed_at, ommers, leaves) in rows {
+            let s = ShardState {
+                start: u64::try_from(start)?,
+                ommers: ommers
+                    .chunks(33)
+                    .map(|c| if c[0] == 1 { arr(&c[1..]).map(Some) } else { Ok(None) })
+                    .collect::<Result<_>>()?,
+                leaves: leaves.chunks(32).map(arr).collect::<Result<_>>()?,
+                completed_at,
+            };
+            let p = Pool::from_u8(pool)? as usize;
+            if slot == 0 {
+                self.shards[p] = s;
+            } else {
+                self.retired[p].push(s);
+            }
+        }
+        drop(q);
+        self.new_from = self.notes.len();
+        self.load_transparent()
+    }
+
+    pub fn scanned_height(&self) -> Option<u32> {
+        self.blocks.back().map(|b| b.0)
+    }
+
+    /// Apply blocks in order. Stops at a block that does not connect and
+    /// returns its height (a reorg); the caller rewinds and rescans.
+    fn apply(&mut self, blocks: Vec<BlockOut>) -> Result<Option<u32>> {
+        for b in blocks {
+            if let Some((_, prev, _)) = self.blocks.back()
+                && *prev != b.prev_hash
+            {
+                return Ok(Some(b.height));
+            }
+            // Notes first: a later transaction in the same block may spend
+            // them, and the block may complete their shard.
+            for n in b.notes {
+                self.by_nf.insert((n.pool, n.nf), self.notes.len());
+                self.notes.push(n);
+            }
+            for (pool, nf, txid) in b.spends {
+                if let Some(&i) = self.by_nf.get(&(pool, nf)) {
+                    self.notes[i].spent = Some((b.height, txid));
+                    self.notes[i].pending = None;
+                    self.spent_dirty.push(i);
+                    self.mined_ours.push((txid, b.height));
+                }
+            }
+            for pool in POOLS {
+                let p = pool as usize;
+                let first = b.sizes[p] - b.leaves[p].len() as u64;
+                if first != self.shards[p].end() {
+                    bail!(
+                        "{} tree at {}: expected position {}, block starts at {first}",
+                        pool.name(),
+                        b.height,
+                        self.shards[p].end()
+                    );
+                }
+                for leaf in &b.leaves[p] {
+                    self.shards[p].leaves.push(*leaf);
+                    if self.shards[p].is_full() {
+                        self.complete_shard(pool, b.height)?;
+                    }
+                }
+            }
+            self.blocks.push_back((b.height, b.hash, b.sizes));
+            while self.blocks.len() > REORG_DEPTH as usize + 1 {
+                self.blocks.pop_front();
+            }
+        }
+        let floor = self.scanned_height().unwrap_or(0).saturating_sub(REORG_DEPTH);
+        for r in &mut self.retired {
+            r.retain(|s| s.completed_at.is_some_and(|h| h > floor));
+        }
+        Ok(None)
+    }
+
+    fn complete_shard(&mut self, pool: Pool, height: u32) -> Result<()> {
+        let p = pool as usize;
+        let shard = self.shards[p].shard();
+        self.stats.shards_completed += 1;
+        let mine: Vec<usize> = (0..self.notes.len())
+            .filter(|&i| self.notes[i].pool == pool && self.notes[i].position >> SHARD_HEIGHT == shard)
+            .collect();
+        if !mine.is_empty() || self.busy {
+            let t = Instant::now();
+            let positions: Vec<u64> = mine.iter().map(|&i| self.notes[i].position).collect();
+            let (root, paths) = hash_shard(pool, &self.shards[p], &positions)?;
+            if let Some(node_root) = self.node_roots[p].get(shard as usize)
+                && *node_root != root
+            {
+                bail!("{} shard {shard}: our root differs from the node's subtree root", pool.name());
+            }
+            for (i, path) in mine.into_iter().zip(paths) {
+                self.notes[i].path = Some(path);
+                self.path_dirty.push(i);
+            }
+            self.stats.shards_hashed += 1;
+            self.stats.hash_ms += t.elapsed().as_millis();
+        }
+        let next = ShardState::fresh((shard + 1) << SHARD_HEIGHT);
+        let mut done = std::mem::replace(&mut self.shards[p], next);
+        done.completed_at = Some(height);
+        self.retired[p].push(done);
+        Ok(())
+    }
+
+    /// Undo everything above `height` (a reorg). Fails if `height` is older
+    /// than the kept history; the wallet must then rescan from its birthday.
+    pub fn rewind(&mut self, height: u32) -> Result<()> {
+        let sizes = self
+            .blocks
+            .iter()
+            .find(|b| b.0 == height)
+            .map(|b| b.2)
+            .ok_or_else(|| anyhow!("cannot rewind to {height}: older than the last {REORG_DEPTH} blocks"))?;
+        self.invalidate_trees();
+        self.rewind_history(height)?;
+        // Our own sends un-mined by the reorg hold their inputs again until they
+        // are mined again or expire, as when they were first sent.
+        let ours: HashMap<Bytes32, u32> = self
+            .conn
+            .prepare("SELECT txid, expiry_height FROM sent_txs WHERE mined_height > ?1")?
+            .query_map([height], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)))?
+            .map(|r| {
+                let (t, e) = r?;
+                Ok((arr(&t)?, e))
+            })
+            .collect::<Result<_>>()?;
+        self.blocks.retain(|b| b.0 <= height);
+        self.notes.retain(|n| n.height <= height);
+        for n in &mut self.notes {
+            if let Some((h, txid)) = n.spent
+                && h > height
+            {
+                n.spent = None;
+                n.pending = ours.get(&txid).map(|&exp| (txid, exp));
+            }
+        }
+        // Transactions seen in the mempool before may be back there now.
+        self.mempool_seen.clear();
+        for pool in POOLS {
+            let p = pool as usize;
+            while sizes[p] < self.shards[p].start {
+                self.shards[p] =
+                    self.retired[p].pop().ok_or_else(|| anyhow!("{}: shard history too short", pool.name()))?;
+            }
+            let s = &mut self.shards[p];
+            s.leaves.truncate((sizes[p] - s.start) as usize);
+            s.completed_at = None;
+            let current = s.shard();
+            for n in self.notes.iter_mut().filter(|n| n.pool == pool && n.position >> SHARD_HEIGHT >= current) {
+                n.path = None;
+            }
+        }
+        self.by_nf = self.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+        self.rewrite_notes = true;
+        self.mined_ours.clear();
+        self.conn.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
+        Ok(())
+    }
+
+    /// Write everything that changed since the last persist, in one transaction.
+    pub(crate) fn persist(&mut self) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let (start, rewrite) = if self.rewrite_notes {
+                tx.execute("DELETE FROM notes", [])?;
+                (0, true)
+            } else {
+                (self.new_from, false)
+            };
+            let mut ins = tx.prepare_cached(
+                "INSERT INTO notes(pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid,
+                                   shard_path, account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+            )?;
+            for n in &self.notes[start..] {
+                ins.execute(rusqlite::params![
+                    n.pool as u8,
+                    &n.txid[..],
+                    n.index,
+                    n.height,
+                    i64::try_from(n.position)?,
+                    i64::try_from(n.value_zat)?,
+                    &n.nf[..],
+                    &n.cm[..],
+                    n.is_change,
+                    n.spent.map(|s| s.0),
+                    n.spent.map(|s| s.1.to_vec()),
+                    n.path.as_ref().map(|p| p.concat()),
+                    n.account,
+                    n.scope,
+                    &n.recipient,
+                    &n.rseed[..],
+                    &n.rho[..],
+                    n.version,
+                    n.pending.map(|p| p.0.to_vec()),
+                    n.pending.map(|p| p.1),
+                    n.coinbase,
+                ])?;
+            }
+            if !rewrite {
+                let mut upd = tx.prepare_cached(
+                    "UPDATE notes SET spent_height = ?1, spent_txid = ?2, shard_path = ?3, pending_txid = ?6, pending_expiry = ?7
+                     WHERE pool = ?4 AND nf = ?5",
+                )?;
+                let mut dirty: Vec<usize> =
+                    self.spent_dirty.iter().chain(&self.path_dirty).copied().filter(|&i| i < start).collect();
+                dirty.sort_unstable();
+                dirty.dedup();
+                for i in dirty {
+                    let n = &self.notes[i];
+                    upd.execute(rusqlite::params![
+                        n.spent.map(|s| s.0),
+                        n.spent.map(|s| s.1.to_vec()),
+                        n.path.as_ref().map(|p| p.concat()),
+                        n.pool as u8,
+                        &n.nf[..],
+                        n.pending.map(|p| p.0.to_vec()),
+                        n.pending.map(|p| p.1),
+                    ])?;
+                }
+            }
+            tx.execute("DELETE FROM blocks", [])?;
+            let mut blk = tx.prepare_cached(
+                "INSERT INTO blocks(height, hash, sapling_size, orchard_size, ironwood_size) VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (h, hash, s) in &self.blocks {
+                blk.execute(rusqlite::params![h, hash, s[0] as i64, s[1] as i64, s[2] as i64])?;
+            }
+            let mut mined = tx.prepare_cached("UPDATE sent_txs SET mined_height = ?1 WHERE txid = ?2")?;
+            for (txid, h) in &self.mined_ours {
+                mined.execute(rusqlite::params![h, &txid[..]])?;
+            }
+            if let Some(t) = self.chain_tip {
+                tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('chain_tip', ?1)", [t])?;
+            }
+            tx.execute("DELETE FROM shards", [])?;
+            let mut sh = tx.prepare_cached(
+                "INSERT INTO shards(pool, slot, start, completed_at, ommers, leaves) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for pool in POOLS {
+                let p = pool as usize;
+                for (slot, s) in std::iter::once(&self.shards[p]).chain(self.retired[p].iter()).enumerate() {
+                    let ommers: Vec<u8> = s
+                        .ommers
+                        .iter()
+                        .flat_map(|o| match o {
+                            Some(b) => std::iter::once(1u8).chain(b.iter().copied()).collect::<Vec<_>>(),
+                            None => vec![0u8; 33],
+                        })
+                        .collect();
+                    sh.execute(rusqlite::params![
+                        p as u8,
+                        slot as u32,
+                        i64::try_from(s.start)?,
+                        s.completed_at,
+                        ommers,
+                        s.leaves.concat()
+                    ])?;
+                }
+            }
+        }
+        tx.commit()?;
+        self.new_from = self.notes.len();
+        self.mined_ours.clear();
+        self.spent_dirty.clear();
+        self.path_dirty.clear();
+        self.rewrite_notes = false;
+        Ok(())
+    }
+
+    /// Set or clear the transaction holding note `i` back (not persisted until
+    /// the next `persist`).
+    pub(crate) fn set_note_pending(&mut self, i: usize, pending: Option<(Bytes32, u32)>) {
+        if self.notes[i].pending != pending {
+            self.notes[i].pending = pending;
+            self.spent_dirty.push(i);
+        }
+    }
+
+    pub fn add_account(&mut self, row: AccountRow) -> Result<()> {
+        if self.accounts.iter().any(|a| a.id == row.id || a.ufvk == row.ufvk) {
+            bail!("account {} is already in the store", row.id);
+        }
+        self.conn.execute(
+            "INSERT INTO accounts(id, name, ufvk, birthday, seed_fingerprint, zip32_index) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            rusqlite::params![
+                row.id,
+                row.name,
+                row.ufvk,
+                row.birthday,
+                row.seed_fingerprint.map(|f| f.to_vec()),
+                row.zip32_index
+            ],
+        )?;
+        self.accounts.push(row);
+        Ok(())
+    }
+
+    /// Trial-decryption keys for every account.
+    pub fn scanning_keys(&self, network: &Network) -> Result<Keys> {
+        let ufvks = self
+            .accounts
+            .iter()
+            .map(|a| {
+                UnifiedFullViewingKey::decode(network, &a.ufvk)
+                    .map(|k| (a.id, k))
+                    .map_err(|e| anyhow!("account {}: bad viewing key: {e}", a.id))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(ScanningKeys::from_account_ufvks(ufvks))
+    }
+
+    /// Record a transaction of ours about to be broadcast and mark the notes
+    /// it spends as pending. `nullifiers` are its spends' (pool, nullifier).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sent(
+        &mut self,
+        txid: Bytes32,
+        raw: &[u8],
+        target_height: u32,
+        expiry_height: u32,
+        fee_zat: u64,
+        account: u32,
+        nullifiers: &[(Pool, Bytes32)],
+    ) -> Result<()> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        self.conn.execute(
+            "INSERT OR IGNORE INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            rusqlite::params![
+                &txid[..],
+                raw,
+                target_height,
+                expiry_height,
+                i64::try_from(fee_zat)?,
+                account,
+                now as i64
+            ],
+        )?;
+        for key in nullifiers {
+            if let Some(&i) = self.by_nf.get(key) {
+                self.notes[i].pending = Some((txid, expiry_height));
+                self.spent_dirty.push(i);
+            }
+        }
+        self.persist()
+    }
+
+    /// Notes of `pool` that can be selected: unspent, not pending in an
+    /// unexpired transaction of ours.
+    pub fn spendable(&self, at_height: u32) -> impl Iterator<Item = &Note> {
+        self.notes
+            .iter()
+            .filter(move |n| n.spent.is_none() && n.pending.is_none_or(|(_, exp)| exp != 0 && exp < at_height))
+            .filter(move |n| n.mature_at(at_height))
+    }
+
+    /// A sent transaction's raw bytes and target height.
+    pub fn sent_raw(&self, txid: &Bytes32) -> Result<Option<(Vec<u8>, u32)>> {
+        let mut q = self.conn.prepare_cached("SELECT raw, target_height FROM sent_txs WHERE txid = ?1")?;
+        let mut rows = q.query([&txid[..]])?;
+        Ok(match rows.next()? {
+            Some(r) => Some((r.get(0)?, r.get(1)?)),
+            None => None,
+        })
+    }
+
+    pub fn checkpoint(&self) -> Result<()> {
+        self.conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+        Ok(())
+    }
+
+    pub fn unspent_by_pool(&self) -> [u64; 3] {
+        let mut t = [0u64; 3];
+        for n in self.notes.iter().filter(|n| n.spent.is_none()) {
+            t[n.pool as usize] += n.value_zat;
+        }
+        t
+    }
+
+    /// A hash of everything the store holds (notes, shards, recent blocks,
+    /// addresses, UTXOs, history, sends), for checking that a store recovered
+    /// from a crash equals one that never crashed.
+    pub fn digest(&self) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        let mut notes: Vec<&Note> = self.notes.iter().collect();
+        notes.sort_by_key(|n| (n.pool, n.position));
+        h.update(format!("{notes:?}{:?}{:?}{:?}", self.shards, self.retired, self.blocks));
+        let mut t: Vec<_> = self.taddrs.iter().map(|a| (a.account, a.scope, a.index, a.used, a.exposed_at)).collect();
+        t.sort();
+        h.update(format!("{t:?}"));
+        let mut u: Vec<_> =
+            self.utxos.iter().map(|u| (u.txid, u.index, u.value_zat, u.height, u.coinbase, u.pending)).collect();
+        u.sort();
+        h.update(format!("{u:?}"));
+        for sql in [
+            "SELECT hex(txid) || ':' || IFNULL(height, -1) || ':' || coinbase || ':' || IFNULL(fee_zat, -1) FROM txs ORDER BY txid",
+            "SELECT hex(txid) || ':' || pool || ':' || idx || ':' || account || ':' || kind || ':' || IFNULL(address, '') || ':' || value_zat || ':' || IFNULL(hex(memo), '') FROM tx_outputs ORDER BY txid, pool, idx, account, kind",
+            "SELECT hex(txid) || ':' || IFNULL(mined_height, -1) FROM sent_txs ORDER BY txid",
+            "SELECT id || ':' || ufvk || ':' || birthday FROM accounts ORDER BY id",
+        ] {
+            let rows: Vec<String> =
+                self.conn.prepare(sql)?.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            h.update(rows.join("\n"));
+        }
+        Ok(hex::encode(h.finalize()))
+    }
+
+    /// Everything that defines the wallet's state, for equality checks.
+    pub fn snapshot(&self) -> Snapshot {
+        (self.notes.clone(), self.shards.clone(), self.retired.clone(), self.blocks.iter().cloned().collect())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Scanning
+
+#[derive(Debug, Default)]
+pub struct ScanStats {
+    pub blocks: u64,
+    pub reorgs: u32,
+    pub fetch_wait_ms: u128,
+    pub scan_ms: u128,
+    pub store_ms: u128,
+    pub utxo_ms: u128,
+    pub hist_ms: u128,
+    pub hist_fetched: usize,
+    pub mempool_ms: u128,
+    /// Extending the cached witness trees to the new tip.
+    pub tree_ms: u128,
+    /// (transactions in the mempool, fetched this time)
+    pub mempool: (usize, usize),
+    /// Our recorded, unmined transactions sent to the node again.
+    pub rebroadcast: usize,
+    /// The pass stopped early because accounts changed under it.
+    pub keys_changed: bool,
+}
+
+#[derive(Debug)]
+struct ReorgAt(u32);
+
+type Fetch = (u32, u32, tokio::task::JoinHandle<Result<Vec<CompactBlock>>>);
+
+/// Scan from the store's height (or `from` for a new store) to `to`.
+impl Store {
+    /// Start an empty store just below `from`, from the node's tree state at
+    /// `from - 1`.
+    /// Drop the cached witness trees: history below their tip changed.
+    /// Drop everything in memory and read the store back from disk, keeping
+    /// the runtime settings. Used after a failed apply, which may have changed
+    /// memory without saving it.
+    pub(crate) fn reload(&mut self) -> Result<()> {
+        let path = self.conn.path().map(str::to_string).context("store has no file")?;
+        let mut fresh = Store::open(Path::new(&path))?;
+        fresh.node_roots = std::mem::take(&mut self.node_roots);
+        fresh.busy = self.busy;
+        fresh.post_scan = self.post_scan;
+        fresh.rebroadcast = self.rebroadcast;
+        fresh.allow_beyond_restore = self.allow_beyond_restore;
+        fresh.tree_gen = self.tree_gen.wrapping_add(1);
+        *self = fresh;
+        Ok(())
+    }
+
+    pub(crate) fn invalidate_trees(&mut self) {
+        self.tree_gen += 1;
+        *self.tree_cache.get_mut().unwrap_or_else(|e| e.into_inner()) = Default::default();
+    }
+
+    pub(crate) fn start_from(
+        &mut self,
+        from: u32,
+        state: &zcash_client_backend::proto::service::TreeState,
+    ) -> Result<()> {
+        self.invalidate_trees();
+        let hash = hex::decode(&state.hash).context("tree state hash")?.into_iter().rev().collect::<Vec<u8>>();
+        let cs = state.to_chain_state().context("invalid tree state")?;
+        self.shards = [
+            ShardState::from_frontier(cs.final_sapling_tree().value()),
+            ShardState::from_frontier(cs.final_orchard_tree().value()),
+            ShardState::from_frontier(cs.final_ironwood_tree().value()),
+        ];
+        let sizes = std::array::from_fn(|p| self.shards[p].end());
+        self.blocks.push_back((from - 1, hash, sizes));
+        Ok(())
+    }
+
+    /// Trial-decrypt and apply `blocks` (in order) for all accounts, then save.
+    /// Returns the height of a block that does not connect, if any.
+    #[cfg(test)]
+    pub(crate) fn apply_compact(&mut self, network: &Network, blocks: Vec<CompactBlock>) -> Result<Option<u32>> {
+        let keys = self.scanning_keys(network)?;
+        let outs: Vec<BlockOut> = blocks.into_par_iter().map(|b| scan_one(network, &keys, b)).collect::<Result<_>>()?;
+        let r = self.apply(outs)?;
+        self.persist()?;
+        Ok(r)
+    }
+}
+
+/// A lean store shared between the sync task and RPC handlers.
+pub type SharedStore = std::sync::Arc<tokio::sync::Mutex<Store>>;
+
+/// Scan from the store's height (or `from` for a new store) to `to`.
+pub async fn scan(
+    client: &NodeClient,
+    network: Network,
+    from: u32,
+    to: u32,
+    store: Store,
+) -> Result<(Store, ScanStats)> {
+    let shared: SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(store));
+    let stats = scan_shared(client, network, from, to, &shared).await?;
+    let store = std::sync::Arc::try_unwrap(shared).map_err(|_| anyhow!("store still shared"))?.into_inner();
+    Ok((store, stats))
+}
+
+/// As [`scan`], on a store other tasks also use: the lock is held while a
+/// batch is applied and saved, not while blocks are fetched, so readers are
+/// served between batches during a long sync.
+pub async fn scan_shared(
+    client: &NodeClient,
+    network: Network,
+    from: u32,
+    to: u32,
+    shared: &SharedStore,
+) -> Result<ScanStats> {
+    let mut roots: [Vec<Bytes32>; 3] = Default::default();
+    for pool in POOLS {
+        roots[pool as usize] =
+            client.subtree_roots(pool.protocol()).await?.into_iter().map(|(r, _)| arr(&r)).collect::<Result<_>>()?;
+    }
+    let (keys, keyed, needs_start) = {
+        let mut store = shared.lock().await;
+        store.node_roots = roots;
+        let keyed: Vec<u32> = store.accounts.iter().map(|a| a.id).collect();
+        (std::sync::Arc::new(store.scanning_keys(&network)?), keyed, store.scanned_height().is_none())
+    };
+    if needs_start {
+        // A new store starts from the node's tree state just below `from`.
+        let state = client.tree_state(from - 1).await?;
+        shared.lock().await.start_from(from, &state)?;
+    }
+    let batch = crate::tune::scan_batch() as u32;
+    let depth = crate::tune::prefetch().max(1);
+    let mut stats = ScanStats::default();
+    let mut next = shared.lock().await.scanned_height().map_or(from, |h| h + 1);
+    let mut queue: VecDeque<Fetch> = VecDeque::new();
+    let mut last_rewind: Option<u32> = None;
+    loop {
+        // One batch to scan now, and `depth` more downloading while it scans.
+        let mut fill = |queue: &mut VecDeque<Fetch>, want: usize| {
+            while queue.len() < want && next <= to {
+                let (a, b) = (next, (next + batch).min(to + 1));
+                let c = client.clone();
+                queue.push_back((a, b, tokio::spawn(async move { c.compact_blocks(a, b).await })));
+                next = b;
+            }
+        };
+        fill(&mut queue, 1);
+        let Some((a, b, handle)) = queue.pop_front() else { break };
+        fill(&mut queue, depth);
+        let t = Instant::now();
+        let blocks = handle.await?.with_context(|| format!("fetching {a}..{b}"))?;
+        stats.fetch_wait_ms += t.elapsed().as_millis();
+
+        let keys = keys.clone();
+        // Trial-decrypt without the lock; take it only to apply and save.
+        let t = Instant::now();
+        let outs = tokio::task::spawn_blocking(move || -> Result<Vec<BlockOut>> {
+            blocks.into_par_iter().map(|b| scan_one(&network, &keys, b)).collect()
+        })
+        .await??;
+        stats.scan_ms += t.elapsed().as_millis();
+        let guard = shared.clone().lock_owned().await;
+        if guard.accounts.iter().map(|a| a.id).ne(keyed.iter().copied()) {
+            // An account was added or removed while this batch was decrypted
+            // with the old keys: stop here; the next pass uses the new keys.
+            for (_, _, handle) in queue.drain(..) {
+                handle.abort();
+            }
+            stats.keys_changed = true;
+            drop(guard);
+            break;
+        }
+        let (mut guard, outcome, store_ms) = tokio::task::spawn_blocking(move || {
+            let mut s = guard;
+            let t = Instant::now();
+            let n = outs.len() as u64;
+            let r = match s.apply(outs) {
+                Ok(Some(h)) => Err(anyhow::Error::msg(format!("reorg at {h}")).context(ReorgAt(h))),
+                Ok(None) => s.persist().map(|_| n),
+                Err(e) => Err(e),
+            };
+            // A failed apply or save may have changed memory halfway through a
+            // block; go back to what is on disk so a retry starts clean.
+            if let Err(e) = &r
+                && e.downcast_ref::<ReorgAt>().is_none()
+                && let Err(re) = s.reload()
+            {
+                tracing::error!("reloading the store after a failed scan failed: {re:#}");
+            }
+            (s, r, t.elapsed().as_millis())
+        })
+        .await?;
+        stats.store_ms += store_ms;
+        match outcome {
+            Ok(n) => stats.blocks += n,
+            Err(e) => {
+                let Some(ReorgAt(h)) = e.downcast_ref::<ReorgAt>() else { return Err(e) };
+                // Rewind below the fork and fetch again from there.
+                let oldest = guard.blocks.front().map_or(0, |b| b.0);
+                let target = h.saturating_sub(10).max(oldest);
+                if target == oldest && last_rewind == Some(target) {
+                    bail!(
+                        "chain reorg deeper than the last {REORG_DEPTH} blocks kept (fork below {oldest}); \
+                         rescan the wallet from its birthday"
+                    );
+                }
+                last_rewind = Some(target);
+                tracing::warn!("chain reorg at {h}; rewinding to {target}");
+                for (_, _, handle) in queue.drain(..) {
+                    handle.abort();
+                }
+                guard.rewind(target)?;
+                guard.persist()?;
+                stats.reorgs += 1;
+                next = target + 1;
+            }
+        }
+    }
+    let mut store = shared.lock().await;
+    store.chain_tip = Some(store.chain_tip.map_or(to, |t| t.max(to)));
+    store.persist()?;
+    // Bring the witness trees up to the new tip now, so a send does not.
+    let t = Instant::now();
+    crate::lean_db::LeanDb::new(&mut store, network).warm_trees();
+    stats.tree_ms = t.elapsed().as_millis();
+    if !store.post_scan {
+        return Ok(stats);
+    }
+    let t = Instant::now();
+    crate::lean_t::refresh(client, network, &mut store).await?;
+    stats.utxo_ms = t.elapsed().as_millis();
+    let t = Instant::now();
+    stats.hist_fetched = crate::lean_h::enhance(client, network, &mut store).await?.fetched;
+    stats.hist_ms = t.elapsed().as_millis();
+    let t = Instant::now();
+    let m = crate::lean_m::refresh_mempool(client, network, &mut store).await?;
+    stats.mempool = (m.in_mempool, m.fetched);
+    if store.rebroadcast {
+        stats.rebroadcast = crate::lean_m::rebroadcast(client, &mut store).await?;
+    }
+    stats.mempool_ms = t.elapsed().as_millis();
+    Ok(stats)
+}
+
+impl std::fmt::Display for ReorgAt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "reorg at {}", self.0)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Witnesses at spend time
+
+#[derive(Debug, Default)]
+pub struct WitnessStats {
+    pub pool: &'static str,
+    pub notes: usize,
+    pub verified: usize,
+    pub from_stored_path: usize,
+    pub anchor_height: u32,
+    pub ms: u128,
+}
+
+/// Build and check a witness at the store's height for every unspent note of
+/// `pool`. Only the node's completed shard roots and its anchor are fetched.
+pub async fn witnesses(client: &NodeClient, pool: Pool, store: &Store) -> Result<WitnessStats> {
+    let anchor_height = store.scanned_height().ok_or_else(|| anyhow!("nothing scanned"))?;
+    let roots: Vec<Bytes32> =
+        client.subtree_roots(pool.protocol()).await?.into_iter().map(|(r, _)| arr(&r)).collect::<Result<_>>()?;
+    let state = client.tree_state(anchor_height).await?.to_chain_state().context("invalid tree state")?;
+    let t = Instant::now();
+    let mut stats = match pool {
+        Pool::Sapling => {
+            let f = state.final_sapling_tree();
+            witnesses_with::<sapling::Node>(pool, store, &roots, f.root(), tree_size(f.value()))?
+        }
+        Pool::Orchard => {
+            let f = state.final_orchard_tree();
+            witnesses_with::<MerkleHashOrchard>(pool, store, &roots, f.root(), tree_size(f.value()))?
+        }
+        Pool::Ironwood => {
+            let f = state.final_ironwood_tree();
+            witnesses_with::<MerkleHashOrchard>(pool, store, &roots, f.root(), tree_size(f.value()))?
+        }
+    };
+    stats.ms = t.elapsed().as_millis();
+    stats.anchor_height = anchor_height;
+    Ok(stats)
+}
+
+fn tree_size<H>(f: Option<&NonEmptyFrontier<H>>) -> u64 {
+    f.map_or(0, |v| u64::from(v.position()) + 1)
+}
+
+fn witnesses_with<H: Hashable + HashSer + Clone + PartialEq + Send + Sync>(
+    pool: Pool,
+    store: &Store,
+    roots: &[Bytes32],
+    anchor: H,
+    size: u64,
+) -> Result<WitnessStats> {
+    let mut stats = WitnessStats { pool: pool.name(), ..Default::default() };
+    let mine: Vec<&Note> = store.notes.iter().filter(|n| n.pool == pool && n.spent.is_none()).collect();
+    stats.notes = mine.len();
+    if mine.is_empty() {
+        return Ok(stats);
+    }
+    let cur = &store.shards[pool as usize];
+    if cur.end() != size {
+        bail!("{}: node tree size {size} at the anchor, ours {}", pool.name(), cur.end());
+    }
+    let shard = cur.shard() as usize;
+    if roots.len() < shard {
+        bail!("{}: node has {} shard roots, we need {shard}", pool.name(), roots.len());
+    }
+    let layers = cur.layers::<H>()?;
+    let mut cap_leaves: Vec<H> = roots[..shard].iter().map(read).collect::<Result<_>>()?;
+    if cur.end() > (shard as u64) << SHARD_HEIGHT {
+        cap_leaves.push(layers.root());
+    }
+    let cap = Layers::build(0, cap_leaves, vec![], SHARD_HEIGHT, TREE_DEPTH - SHARD_HEIGHT)?;
+    if cap.root() != anchor {
+        bail!("{}: our tree root differs from the node's anchor", pool.name());
+    }
+    for n in mine {
+        let s = (n.position >> SHARD_HEIGHT) as usize;
+        let mut path: Vec<H> = if s == shard {
+            if cur.leaves.get((n.position - cur.start) as usize) != Some(&n.cm) {
+                bail!("note at {} is not our current-shard leaf", n.position);
+            }
+            layers.path(n.position & (SHARD_SIZE - 1))?
+        } else {
+            stats.from_stored_path += 1;
+            n.path
+                .as_ref()
+                .ok_or_else(|| anyhow!("note at {} has no stored path", n.position))?
+                .iter()
+                .map(read)
+                .collect::<Result<_>>()?
+        };
+        path.extend(cap.path(s as u64)?);
+        if root_from_path(read::<H>(&n.cm)?, n.position, &path) == anchor {
+            stats.verified += 1;
+        }
+    }
+    Ok(stats)
+}
+
+/// Peak resident memory of this process in KiB (Linux), if known.
+pub fn peak_rss_kb() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/self/status").ok()?;
+    s.lines().find(|l| l.starts_with("VmHWM:"))?.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use incrementalmerkletree::frontier::Frontier;
+
+    fn leaf(i: u64) -> Bytes32 {
+        let mut b = [0u8; 32];
+        b[..8].copy_from_slice(&i.to_le_bytes());
+        b
+    }
+
+    fn frontier_of(n: u64) -> Frontier<sapling::Node, 32> {
+        let mut f = Frontier::<sapling::Node, 32>::empty();
+        for i in 0..n {
+            assert!(f.append(read(&leaf(i)).unwrap()));
+        }
+        f
+    }
+
+    /// A note at `position` whose commitment is that leaf.
+    fn note(position: u64, height: u32) -> Note {
+        Note {
+            pool: Pool::Sapling,
+            txid: leaf(1_000_000 + position),
+            index: 0,
+            height,
+            position,
+            value_zat: 1000 + position,
+            nf: leaf(2_000_000 + position),
+            cm: leaf(position),
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![0; 43],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 2,
+            pending: None,
+        }
+    }
+
+    /// Blocks of `per` Sapling leaves each, from position `first` up to `end`,
+    /// one height per block from `h0`, each linking to the previous hash.
+    fn chain(first: u64, end: u64, per: u64, h0: u32, notes_at: &[u64]) -> Vec<BlockOut> {
+        let mut out = vec![];
+        let (mut p, mut h) = (first, h0);
+        while p < end {
+            let q = (p + per).min(end);
+            out.push(BlockOut {
+                height: h,
+                hash: leaf(u64::from(h) + 5_000_000).to_vec(),
+                prev_hash: leaf(u64::from(h) - 1 + 5_000_000).to_vec(),
+                notes: notes_at.iter().filter(|&&n| (p..q).contains(&n)).map(|&n| note(n, h)).collect(),
+                spends: vec![],
+                leaves: [(p..q).map(leaf).collect(), vec![], vec![]],
+                sizes: [q, 0, 0],
+            });
+            p = q;
+            h += 1;
+        }
+        out
+    }
+
+    fn new_store(dir: &tempfile::TempDir, start: u64, h: u32) -> Store {
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let f = frontier_of(start);
+        s.shards[0] = ShardState::from_frontier(f.value());
+        s.blocks.push_back((h, leaf(u64::from(h) + 5_000_000).to_vec(), [start, 0, 0]));
+        s
+    }
+
+    /// Check every note's witness against a reference frontier root.
+    fn check_witnesses(s: &Store, total: u64) {
+        let anchor = frontier_of(total).root();
+        let cur = &s.shards[0];
+        let shard = cur.shard();
+        let layers = cur.layers::<sapling::Node>().unwrap();
+        let mut caps: Vec<sapling::Node> = (0..shard)
+            .map(|k| {
+                // Completed shard roots, as the node would serve them.
+                let ls: Vec<sapling::Node> =
+                    (k * SHARD_SIZE..(k + 1) * SHARD_SIZE).map(|i| read(&leaf(i)).unwrap()).collect();
+                Layers::build(0, ls, vec![], 0, SHARD_HEIGHT).unwrap().root()
+            })
+            .collect();
+        if cur.end() > shard << SHARD_HEIGHT {
+            caps.push(layers.root());
+        }
+        let cap = Layers::build(0, caps, vec![], SHARD_HEIGHT, TREE_DEPTH - SHARD_HEIGHT).unwrap();
+        assert_eq!(cap.root(), anchor);
+        for n in &s.notes {
+            let sh = n.position >> SHARD_HEIGHT;
+            let mut path: Vec<sapling::Node> = if sh == shard {
+                layers.path(n.position & (SHARD_SIZE - 1)).unwrap()
+            } else {
+                n.path.as_ref().expect("stored path").iter().map(|b| read(b).unwrap()).collect()
+            };
+            path.extend(cap.path(sh).unwrap());
+            assert_eq!(root_from_path(read(&n.cm).unwrap(), n.position, &path), anchor, "note {}", n.position);
+        }
+    }
+
+    #[test]
+    fn mid_shard_start_completion_and_witnesses() {
+        // Start mid-shard from a frontier (as a restore does), cross a shard
+        // boundary with notes on both sides, then check every witness.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        let notes = [40_001, 50_000, 65_535, 65_536, 69_000];
+        assert_eq!(s.apply(chain(40_001, 70_000, 997, 100, &notes)).unwrap(), None);
+        assert_eq!(s.stats.shards_completed, 1);
+        assert_eq!(s.stats.shards_hashed, 1);
+        assert!(s.notes.iter().filter(|n| n.position < 65_536).all(|n| n.path.is_some()));
+        check_witnesses(&s, 70_000);
+    }
+
+    #[test]
+    fn an_account_added_later_is_merged_with_valid_witnesses() {
+        // The store holds account 0 from its start; account 1 arrives later
+        // with a birthday mid-shard and is caught up in a separate store over
+        // the same blocks, then merged.
+        let dir = tempfile::tempdir().unwrap();
+        let mut main = new_store(&dir, 40_001, 99);
+        assert_eq!(main.apply(chain(40_001, 70_000, 997, 100, &[50_000])).unwrap(), None);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut blocks = chain(40_001, 70_000, 997, 100, &[60_000, 66_000]);
+        let k = 15; // the catch-up starts at block 115, position 54,956
+        let start = 40_001 + 997 * k as u64;
+        let mut temp = new_store(&dir2, start, 99 + k as u32);
+        let mut late: Vec<BlockOut> = blocks.drain(k..).collect();
+        for b in &mut late {
+            for n in &mut b.notes {
+                n.account = 1;
+            }
+        }
+        assert_eq!(temp.apply(late).unwrap(), None);
+        assert!(temp.notes.iter().find(|n| n.position == 60_000).unwrap().path.is_some(), "shard 0 completed");
+
+        assert_eq!(main.merge_account(&temp, 1).unwrap(), 2);
+        assert_eq!(main.merge_account(&temp, 1).unwrap(), 0, "merging twice adds nothing");
+        assert_eq!(main.notes.len(), 3);
+        check_witnesses(&main, 70_000);
+        // And after a reload from disk.
+        drop(main);
+        let main = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(main.notes.iter().filter(|n| n.account == 1).count(), 2);
+        check_witnesses(&main, 70_000);
+
+        // A catch-up that ended on another block is refused.
+        let dir3 = tempfile::tempdir().unwrap();
+        let mut short = new_store(&dir3, start, 99 + k as u32);
+        short.apply(chain(start, 60_000, 997, 100 + k as u32, &[])).unwrap();
+        let mut main = main;
+        assert!(main.merge_account(&short, 1).is_err());
+    }
+
+    #[test]
+    fn an_account_with_an_older_birthday_joins_a_store_started_mid_shard() {
+        // The store started at position 54,956 of shard 0. The joining account's
+        // birthday is earlier: its note at 50,000 sits before the store's first
+        // leaf, in the same shard, which completes only after the merge.
+        let dir = tempfile::tempdir().unwrap();
+        let k = 15;
+        let start = 40_001 + 997 * k as u64;
+        let mut main = new_store(&dir, start, 99 + k as u32);
+        let mut before = chain(40_001, 70_000, 997, 100, &[60_000, 66_000]);
+        let after = before.split_off(20);
+        assert_eq!(main.apply(before.split_off(k)).unwrap(), None);
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut temp = new_store(&dir2, 40_001, 99);
+        let mut theirs = chain(40_001, 70_000, 997, 100, &[50_000]);
+        theirs.truncate(20);
+        for b in &mut theirs {
+            for n in &mut b.notes {
+                n.account = 1;
+            }
+        }
+        assert_eq!(temp.apply(theirs).unwrap(), None);
+        assert_eq!(main.merge_account(&temp, 1).unwrap(), 1);
+        assert_eq!(main.shards[0].start, 40_000, "the fuller copy of the shard is taken");
+        // Completing the shard now hashes a path for the merged note too.
+        assert_eq!(main.apply(after).unwrap(), None);
+        assert!(main.notes.iter().all(|n| n.position >= 65_536 || n.path.is_some()));
+        check_witnesses(&main, 70_000);
+        main.persist().unwrap();
+        drop(main);
+        check_witnesses(&Store::open(&dir.path().join("lean.sqlite")).unwrap(), 70_000);
+    }
+
+    #[test]
+    fn shielded_coinbase_waits_100_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let mut n = note(5, 100);
+        n.coinbase = true;
+        s.notes.push(n);
+        assert_eq!(s.spendable(150).count(), 0);
+        assert_eq!(s.spendable(199).count(), 0);
+        assert_eq!(s.spendable(200).count(), 1);
+        s.notes[0].coinbase = false;
+        assert_eq!(s.spendable(150).count(), 1);
+        // The flag survives a save and reload.
+        s.notes[0].coinbase = true;
+        s.rewrite_notes = true;
+        s.persist().unwrap();
+        drop(s);
+        assert!(Store::open(&dir.path().join("lean.sqlite")).unwrap().notes[0].coinbase);
+    }
+
+    #[test]
+    fn shards_without_notes_are_not_hashed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        s.apply(chain(40_001, 70_000, 997, 100, &[69_000])).unwrap();
+        assert_eq!((s.stats.shards_completed, s.stats.shards_hashed), (1, 0));
+        check_witnesses(&s, 70_000);
+    }
+
+    #[test]
+    fn rewind_across_a_shard_boundary_then_rescan_is_identical() {
+        let dir = tempfile::tempdir().unwrap();
+        let notes = [50_000, 65_000, 66_000, 69_500];
+        let mut s = new_store(&dir, 40_001, 99);
+        let blocks = chain(40_001, 70_000, 997, 100, &notes);
+        // The block that completes shard 0, and a fork point 3 blocks before it.
+        let boundary = blocks.iter().find(|b| b.sizes[0] >= 65_536).unwrap().height;
+        s.apply(blocks).unwrap();
+        // A spend of the first note after the fork, which the rewind must undo.
+        s.notes[0].spent = Some((boundary + 1, leaf(9)));
+        // It is our own send: un-mined by the reorg, it must hold the note again.
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix, mined_height)
+                 VALUES (?1, x'00', ?2, ?3, 10000, 0, 0, ?2)",
+                rusqlite::params![&leaf(9)[..], boundary + 1, boundary + 40],
+            )
+            .unwrap();
+        s.persist().unwrap();
+        let reference = {
+            let mut r = s.snapshot();
+            r.0[0].spent = None;
+            r.0[0].pending = Some((leaf(9), boundary + 40));
+            r
+        };
+
+        let fork = boundary - 3;
+        s.rewind(fork).unwrap();
+        assert!(s.notes.iter().all(|n| n.path.is_none() && n.height <= fork && n.spent.is_none()));
+        assert_eq!(s.notes[0].pending, Some((leaf(9), boundary + 40)), "our un-mined send holds its input");
+        assert!(s.spendable(fork + 1).all(|n| n.position != s.notes[0].position));
+        assert_eq!(s.shards[0].shard(), 0, "the completed shard is restored");
+        s.persist().unwrap();
+        let tip = s.scanned_height().unwrap();
+        assert_eq!(tip, fork);
+        let first = s.shards[0].end();
+        s.apply(chain(first, 70_000, 997, fork + 1, &notes)).unwrap();
+        s.persist().unwrap();
+        assert_eq!(s.snapshot(), reference);
+        check_witnesses(&s, 70_000);
+
+        // And what was persisted reloads to the same state.
+        drop(s);
+        let reloaded = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(reloaded.snapshot(), reference);
+    }
+
+    /// The SDK-facing witness tree must give the same roots and witnesses as
+    /// a reference tree, at the tip and at an older checkpoint.
+    fn check_sdk_tree(s: Store, notes: &[u64], total: u64, older: Option<(u32, u64)>) {
+        use incrementalmerkletree::Position;
+        let tip = zcash_protocol::consensus::BlockHeight::from_u32(s.scanned_height().unwrap());
+        let mut s = s;
+        let db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        let tree = db.tree::<sapling::Node>(Pool::Sapling).unwrap();
+        let anchor = frontier_of(total).root();
+        assert_eq!(tree.root_at_checkpoint_id(&tip).unwrap(), Some(anchor));
+        for &n in notes {
+            let w = tree.witness_at_checkpoint_id(Position::from(n), &tip).unwrap().expect("witness");
+            assert_eq!(w.root(read(&leaf(n)).unwrap()), anchor, "note {n}");
+        }
+        if let Some((h, size)) = older {
+            let h = zcash_protocol::consensus::BlockHeight::from_u32(h);
+            assert_eq!(tree.root_at_checkpoint_id(&h).unwrap(), Some(frontier_of(size).root()));
+        }
+    }
+
+    #[test]
+    fn sdk_tree_with_a_recently_completed_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        let notes = [50_000, 65_535, 65_536, 69_000];
+        s.apply(chain(40_001, 70_000, 997, 100, &notes)).unwrap();
+        assert_eq!(s.retired[0].len(), 1, "shard 0 is still held");
+        let older = s.blocks[s.blocks.len() - 4].clone();
+        check_sdk_tree(s, &notes, 70_000, Some((older.0, older.2[0])));
+    }
+
+    #[test]
+    fn sdk_tree_with_stored_paths_and_node_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        let notes = [50_000, 65_535, 66_500];
+        s.apply(chain(40_001, 66_000, 997, 100, &notes)).unwrap();
+        let next = s.scanned_height().unwrap() + 1;
+        s.apply(chain(66_000, 70_000, 10, next, &notes)).unwrap();
+        assert!(s.retired[0].is_empty(), "shard 0 has aged out");
+        // The node's root for shard 0.
+        let shard0: Vec<sapling::Node> = (0..SHARD_SIZE).map(|i| read(&leaf(i)).unwrap()).collect();
+        s.node_roots[0] = vec![to_bytes(&Layers::build(0, shard0, vec![], 0, SHARD_HEIGHT).unwrap().root())];
+        check_sdk_tree(s, &notes, 70_000, None);
+    }
+
+    #[test]
+    fn a_block_that_does_not_connect_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let mut blocks = chain(10, 100, 10, 100, &[]);
+        blocks[5].prev_hash = vec![7; 32];
+        assert_eq!(s.apply(blocks).unwrap(), Some(105));
+        assert_eq!(s.scanned_height(), Some(104));
+    }
+
+    #[test]
+    fn a_rewind_older_than_the_history_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 2_000, 10, 100, &[])).unwrap();
+        assert!(s.rewind(150).is_err());
+        assert!(s.rewind(s.scanned_height().unwrap() - 50).is_ok());
+    }
+}

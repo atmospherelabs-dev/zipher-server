@@ -1,0 +1,752 @@
+//! Wallet storage behind the RPCs: the SDK store or the lean store.
+//!
+//! Next to its own node (`node_rpc`), a wallet keeps its notes, addresses,
+//! UTXOs and history in the lean store (`lean.sqlite`, see `lean.rs`). Behind a
+//! lightwalletd server it keeps the SDK store (`wallet.sqlite`): the lean
+//! store's spend-time witnesses ask the backend for shard roots and tree
+//! states, which a remote server should not learn about. `wallet_store =
+//! "sdk"` keeps the SDK store next to a node too.
+//!
+//! RPC handlers call [`with`] (reads and retryable writes) or [`with_once`]
+//! (sends) with a closure over [`WalletOps`]; the SDK store is opened per call
+//! as before, the lean store is shared with the sync task behind a lock.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use anyhow::{Result, anyhow};
+use rusqlite::OptionalExtension;
+use secrecy::SecretVec;
+use zcash_client_backend::data_api::wallet::input_selection::LockFilter;
+use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
+use zcash_client_backend::data_api::{CoinbaseFilter, InputSource, WalletRead};
+use zcash_keys::keys::UnifiedFullViewingKey;
+use zcash_primitives::transaction::TxId;
+use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::value::Zatoshis;
+use zcash_transparent::address::TransparentAddress;
+use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
+
+use crate::config::Config;
+use crate::history::{Entry, Filter};
+use crate::lean::{SharedStore, Store};
+use crate::lean_db::{LeanAccountId, LeanDb, LeanNoteRef};
+use crate::send::{Job, SendError, Signed};
+use crate::wallet;
+
+/// The default wallet's account in a node store it created.
+pub const LEAN_ACCOUNT: u32 = 0;
+
+/// The account name of named wallet `name` in the shared node store. Wallet
+/// names cannot contain '/', so these never clash with "default".
+pub fn owner_name(wallet: &str) -> String {
+    if wallet == wallet::DEFAULT_ACCOUNT { wallet.to_string() } else { format!("wallet/{wallet}") }
+}
+
+pub type Receivers = HashMap<TransparentAddress, (TransparentKeyScope, NonHardenedChildIndex)>;
+
+/// A spendable transparent output for `listunspent`.
+pub struct UtxoRow {
+    pub txid: String,
+    pub vout: u32,
+    pub address: TransparentAddress,
+    pub value: Zatoshis,
+    pub confirmations: u32,
+    pub coinbase: bool,
+}
+
+/// What the RPCs need from a wallet store.
+pub trait WalletOps {
+    fn has_account(&self) -> Result<bool>;
+    fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>>;
+    /// Height the wallet has fully scanned to.
+    fn scanned_height(&self) -> Result<Option<u32>>;
+    fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
+    fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
+    fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
+    fn new_address(&mut self) -> Result<String>;
+    fn new_transparent_address(&mut self) -> Result<String>;
+    /// `z_getaddressforaccount`: an address of `kind` at `index` (or the next
+    /// valid one), or the next unused one; with its index and receiver types.
+    fn address_for_account(
+        &mut self,
+        kind: crate::parity_rpc::AddressKind,
+        index: Option<u128>,
+    ) -> Result<(String, u128, Vec<&'static str>)>;
+    /// Shielded/Unified Addresses handed out (encoded).
+    fn handed_out_addresses(&self) -> Result<Vec<String>>;
+    fn transparent_receivers(&self) -> Result<Receivers>;
+    fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>>;
+    fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>>;
+    fn tx_height(&self, txid: &TxId) -> Result<Option<u32>>;
+    /// Whether the wallet recorded `txid` (one of its own transactions).
+    fn has_tx(&self, txid: &TxId) -> Result<bool>;
+    /// Mined transparent outputs at `addrs` with at least `minconf` confirmations.
+    fn spendable_utxos(&mut self, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>>;
+    fn build_signed(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+    ) -> Result<Signed, SendError>;
+    /// Check the store's tree roots at `height` against the node's (lean store;
+    /// the SDK store checks its own anchors).
+    fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()>;
+    /// Record a signed transaction as ours (before it is broadcast).
+    fn commit(&mut self, signed: Signed) -> Result<(), SendError>;
+}
+
+/// The wallet is still catching up after moving to the lean store: balances
+/// and history would be incomplete, so they are refused (Bitcoin Core's -28)
+/// rather than reported low.
+#[derive(Debug)]
+pub struct Warmup(pub String);
+
+impl std::fmt::Display for Warmup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Warmup {}
+
+/// Which store a wallet uses.
+#[derive(Clone)]
+pub enum Backend {
+    Sdk,
+    Lean(LeanHandle),
+}
+
+/// A wallet's view of a node store: the store (possibly shared with other
+/// wallets, one account each), which account is this wallet's, and whether
+/// this wallet's sync task is the one that scans it.
+#[derive(Clone)]
+pub struct LeanHandle {
+    pub store: SharedStore,
+    /// The name of this wallet's account row (see [`owner_name`]).
+    pub owner: String,
+    /// This wallet's sync task scans the store; the others follow it.
+    pub scanner: bool,
+    /// Bumped by the scanner after every pass, so the wallets following it
+    /// look for new events at once.
+    pub passes: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+}
+
+impl LeanHandle {
+    /// A store this wallet scans itself.
+    pub fn own(store: Store) -> Self {
+        Self {
+            store: std::sync::Arc::new(tokio::sync::Mutex::new(store)),
+            owner: wallet::DEFAULT_ACCOUNT.to_string(),
+            scanner: true,
+            passes: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+        }
+    }
+
+    /// Wallet `name`'s view of the store `self` scans.
+    pub fn follower(&self, name: &str) -> Self {
+        Self { store: self.store.clone(), owner: owner_name(name), scanner: false, passes: self.passes.clone() }
+    }
+}
+
+impl Backend {
+    pub fn lean(&self) -> Option<&SharedStore> {
+        self.handle().map(|h| &h.store)
+    }
+    pub fn handle(&self) -> Option<&LeanHandle> {
+        match self {
+            Backend::Lean(h) => Some(h),
+            Backend::Sdk => None,
+        }
+    }
+}
+
+pub fn lean_db_path(config: &Config) -> PathBuf {
+    config.datadir.join("lean.sqlite")
+}
+
+/// Whether `config` keeps this wallet in the lean store.
+pub fn uses_lean(config: &Config) -> bool {
+    matches!(config.backend, crate::config::BackendConfig::Node { .. }) && !config.wallet_store_sdk
+}
+
+/// Open the lean store for a wallet. A wallet that so far only has the SDK
+/// store (`wallet.sqlite`) is migrated: its account's viewing key and birthday
+/// are copied into a new lean store, which then scans from the birthday. The
+/// SDK store is left untouched.
+pub fn open_lean(config: &Config) -> Result<Store> {
+    if let crate::config::BackendConfig::Node { url, .. } = &config.backend
+        && reqwest::Url::parse(url).is_ok_and(|u| !crate::node_rpc::host_is_local(&u))
+    {
+        tracing::warn!(
+            "the node at {url} is not on this machine or private network: it sees which transparent addresses and \
+             transactions belong to this wallet (UTXO, history and transaction lookups). Run the node yourself."
+        );
+    }
+    let path = lean_db_path(config);
+    let mut store = Store::open(&path)?;
+    store.rebroadcast = false; // the service's send log rebroadcasts
+    reclassify_history(&mut store, &config.chain.network())?;
+    if store.accounts.is_empty() && config.wallet_db_path().exists() {
+        let network = config.chain.network();
+        let db = wallet::open(&config.wallet_db_path(), network)?;
+        if wallet::has_account(&db)? {
+            use zcash_client_backend::data_api::Account;
+            let id = wallet::default_account(&db)?;
+            let account = db.get_account(id)?.ok_or_else(|| anyhow!("account missing"))?;
+            let ufvk = account.ufvk().ok_or_else(|| anyhow!("account has no full viewing key"))?;
+            let birthday = u32::from(db.get_account_birthday(id)?);
+            // Until the lean store has scanned as far as the SDK store had,
+            // balances and history are refused rather than reported low.
+            let reached = wallet::fully_scanned_height(&db)?.map(u32::from);
+            let derivation = account.source().key_derivation();
+            store.add_account(crate::lean::AccountRow {
+                id: LEAN_ACCOUNT,
+                name: Some(wallet::DEFAULT_ACCOUNT.into()),
+                ufvk: ufvk.encode(&network),
+                birthday,
+                seed_fingerprint: derivation.map(|d| d.seed_fingerprint().to_bytes()),
+                zip32_index: derivation.map(|d| u32::from(d.account_index())),
+            })?;
+            if let Some(h) = reached {
+                store.conn.execute(
+                    "INSERT INTO meta(key, value) VALUES ('warmup_until', ?1)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    [h],
+                )?;
+            }
+            match import_from_sdk(&mut store, config, LEAN_ACCOUNT) {
+                Ok((uas, taddrs, sends)) => tracing::info!(
+                    "created the node store from the SDK wallet ({uas} handed-out addresses, {taddrs} transparent \
+                     addresses, {sends} recorded sends); it scans from height {birthday}"
+                ),
+                Err(e) => tracing::warn!(
+                    "created the node store from the SDK wallet's viewing key (birthday {birthday}), but could not \
+                     copy its address book and send records: {e:#}"
+                ),
+            }
+        }
+    }
+    Ok(store)
+}
+
+/// Version of the rules that classify stored outputs (receive, send, change).
+/// 2: a payment to one of our own shielded addresses is a send and a
+/// receive, not change. 3: a transaction of only change (shielding,
+/// consolidation) shows its fee as a send of 0.
+const HISTORY_RULES: u32 = 3;
+
+/// Classify stored transactions again once after the rules changed.
+fn reclassify_history(store: &mut Store, network: &Network) -> Result<()> {
+    let have: u32 =
+        store.conn.query_row("SELECT value FROM meta WHERE key = 'history_rules'", [], |r| r.get(0)).unwrap_or(1);
+    if have >= HISTORY_RULES {
+        return Ok(());
+    }
+    if !store.accounts.is_empty() {
+        let n = store.reapply_history(network, u32::MAX)?;
+        tracing::info!("classified {n} stored transactions again (history rules {have} -> {HISTORY_RULES})");
+    }
+    store.conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('history_rules', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [HISTORY_RULES],
+    )?;
+    Ok(())
+}
+
+/// Copy from the SDK store what the chain cannot give back: the Unified
+/// Addresses handed out (so receives keep their exact address), which deposit
+/// addresses were handed out (the restore-horizon guard), and the recorded
+/// sends with the exact requested addresses and memos (outgoing keys cannot
+/// recover every output, e.g. a Sapling output of an Orchard-funded send).
+/// Reads the SDK database read-only; nothing in it changes.
+/// (diversifier index big-endian, address, transparent child index, exposed at)
+type SdkAddress = (Vec<u8>, String, Option<u32>, Option<u32>);
+/// (txid, pool, output index, address, value, memo)
+type SdkSend = (Vec<u8>, u8, u32, String, i64, Option<Vec<u8>>);
+
+pub(crate) fn import_from_sdk(store: &mut Store, config: &Config, account_id: u32) -> Result<(usize, usize, usize)> {
+    let network = config.chain.network();
+    let sdk = crate::history::open_read_only(&config.wallet_db_path())?;
+    // Handed-out addresses (external scope). The SDK stores the diversifier
+    // index big-endian; the lean store keys it little-endian.
+    let rows: Vec<SdkAddress> = sdk
+        .prepare(
+            "SELECT diversifier_index_be, address, transparent_child_index, exposed_at_height
+             FROM addresses WHERE key_scope = 0 ORDER BY transparent_child_index, diversifier_index_be",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let (mut uas, mut taddrs) = (0, 0);
+    for (be, address, child, exposed) in rows {
+        if let Some(at) = exposed {
+            if address.starts_with('u') && be.len() == 11 {
+                let mut le: [u8; 11] = be.as_slice().try_into().expect("checked");
+                le.reverse();
+                store.remember_ua(account_id, &zip32::DiversifierIndex::from(le), &address)?;
+                uas += 1;
+            }
+            if let Some(i) = child
+                && store.import_exposed(&network, account_id, crate::lean_t::EXTERNAL, i, at)?
+            {
+                taddrs += 1;
+            }
+        }
+    }
+    // Recorded sends to other wallets: exact addresses, values and memos.
+    let account: Vec<u8> = sdk.query_row("SELECT uuid FROM accounts LIMIT 1", [], |r| r.get(0))?;
+    let sends: Vec<SdkSend> = sdk
+        .prepare(
+            "SELECT txid, output_pool, output_index, to_address, value, memo FROM v_tx_outputs
+             WHERE from_account_uuid = ?1 AND to_account_uuid IS NULL AND to_address IS NOT NULL AND is_change = 0",
+        )?
+        .query_map([&account], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let n = sends.len();
+    {
+        let t = store.conn.unchecked_transaction()?;
+        {
+            let mut q = t.prepare_cached(
+                "INSERT OR IGNORE INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for (txid, pool, idx, address, value, memo) in &sends {
+                let memo = memo.as_deref().and_then(crate::lean_h::meaningful_memo);
+                q.execute(rusqlite::params![txid, pool, idx, account_id, crate::lean_h::SEND, address, value, memo])?;
+            }
+        }
+        t.commit()?;
+    }
+    Ok((uas, taddrs, n))
+}
+
+/// Run `f` on the wallet's store, retrying a busy SDK database.
+pub async fn with<T, F>(config: &Config, backend: &Backend, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn WalletOps) -> Result<T> + Send + 'static,
+{
+    let network = config.chain.network();
+    match backend {
+        Backend::Lean(h) => {
+            let mut guard = h.store.clone().lock_owned().await;
+            let owner = h.owner.clone();
+            tokio::task::spawn_blocking(move || {
+                let account = guard.account_of(&owner);
+                f(&mut LeanOps { store: &mut guard, network, account })
+            })
+            .await?
+        }
+        Backend::Sdk => {
+            let path = config.wallet_db_path();
+            tokio::task::spawn_blocking(move || {
+                wallet::retry_busy(
+                    |e: &anyhow::Error| format!("{e:#}"),
+                    || {
+                        let mut ops = SdkOps::open(path.clone(), network)?;
+                        f(&mut ops)
+                    },
+                )
+            })
+            .await?
+        }
+    }
+}
+
+/// Run `f` once (no retry), for sends that handle their own retries.
+pub async fn with_once<T, F>(config: &Config, backend: &Backend, f: F) -> Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut dyn WalletOps) -> Result<T> + Send + 'static,
+{
+    let network = config.chain.network();
+    match backend {
+        Backend::Lean(h) => {
+            let mut guard = h.store.clone().lock_owned().await;
+            let owner = h.owner.clone();
+            tokio::task::spawn_blocking(move || {
+                let account = guard.account_of(&owner);
+                f(&mut LeanOps { store: &mut guard, network, account })
+            })
+            .await?
+        }
+        Backend::Sdk => {
+            let path = config.wallet_db_path();
+            tokio::task::spawn_blocking(move || {
+                let mut ops = SdkOps::open(path, network)?;
+                f(&mut ops)
+            })
+            .await?
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// SDK store
+
+pub struct SdkOps {
+    pub db: wallet::Db,
+    path: PathBuf,
+    network: Network,
+}
+
+impl SdkOps {
+    pub fn open(path: PathBuf, network: Network) -> Result<Self> {
+        Ok(SdkOps { db: wallet::open(&path, network)?, path, network })
+    }
+
+    fn account(&self) -> Result<zcash_client_sqlite::AccountUuid> {
+        wallet::default_account(&self.db)
+    }
+
+    fn history_conn(&self) -> Result<rusqlite::Connection> {
+        crate::history::open_read_only(&self.path)
+    }
+}
+
+impl WalletOps for SdkOps {
+    fn has_account(&self) -> Result<bool> {
+        wallet::has_account(&self.db)
+    }
+    fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>> {
+        use zcash_client_backend::data_api::Account;
+        let id = self.account()?;
+        Ok(self.db.get_account(id)?.and_then(|a| a.ufvk().cloned()))
+    }
+    fn scanned_height(&self) -> Result<Option<u32>> {
+        Ok(wallet::fully_scanned_height(&self.db)?.map(u32::from))
+    }
+    fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
+        crate::history::block_hash_at(&self.history_conn()?, height)
+    }
+    fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>> {
+        crate::history::height_of_block(&self.history_conn()?, display_hash)
+    }
+    fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
+        wallet::balances(&self.db, policy)
+    }
+    fn new_address(&mut self) -> Result<String> {
+        wallet::new_address(&mut self.db, self.network)
+    }
+    fn new_transparent_address(&mut self) -> Result<String> {
+        wallet::new_transparent_address(&mut self.db, self.network)
+    }
+    fn address_for_account(
+        &mut self,
+        kind: crate::parity_rpc::AddressKind,
+        index: Option<u128>,
+    ) -> Result<(String, u128, Vec<&'static str>)> {
+        use crate::parity_rpc::{AddressKind, check_index, div_u128, receiver_types};
+        use zcash_client_backend::data_api::WalletWrite;
+        check_index(kind, index)?;
+        let account = self.account()?;
+        let (request, bare_t) = match kind {
+            AddressKind::Transparent => (wallet::TRANSPARENT_REQUEST, true),
+            AddressKind::Unified { request, .. } => (request, false),
+        };
+        let (ua, j) = match index {
+            None => self
+                .db
+                .get_next_available_address(account, request)
+                .map_err(|e| anyhow!("generating address: {e}"))?
+                .ok_or_else(|| anyhow!("account cannot generate this address"))?,
+            Some(j) => {
+                let ufvk = self.ufvk()?.ok_or_else(|| anyhow!("account has no viewing key"))?;
+                let start = zip32::DiversifierIndex::try_from(j).map_err(|_| anyhow!("bad diversifier index"))?;
+                let (_, found) = ufvk.find_address(start, request).map_err(|e| anyhow!("generating address: {e}"))?;
+                let ua = self
+                    .db
+                    .get_address_for_index(account, found, request)
+                    .map_err(|e| anyhow!("generating address: {e}"))?
+                    .ok_or_else(|| anyhow!("no address at index {j}"))?;
+                (ua, found)
+            }
+        };
+        let encoded = if bare_t {
+            let t = ua.transparent().ok_or_else(|| anyhow!("generated address has no transparent receiver"))?;
+            zcash_keys::address::Address::Transparent(*t).encode(&self.network)
+        } else {
+            ua.encode(&self.network)
+        };
+        let types = receiver_types(&self.network, &encoded);
+        Ok((encoded, div_u128(&j), types))
+    }
+    fn handed_out_addresses(&self) -> Result<Vec<String>> {
+        let account = self.account()?;
+        Ok(self.db.list_addresses(account)?.iter().map(|i| i.address().encode(&self.network)).collect())
+    }
+    fn transparent_receivers(&self) -> Result<Receivers> {
+        wallet::transparent_receivers(&self.db, self.account()?)
+    }
+    fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>> {
+        let account = self.account()?;
+        crate::history::entries(&self.history_conn()?, account.expose_uuid().as_bytes(), filter)
+    }
+    fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
+        let account = self.account()?;
+        crate::history::raw_tx(&self.history_conn()?, account.expose_uuid().as_bytes(), txid)
+    }
+    fn tx_height(&self, txid: &TxId) -> Result<Option<u32>> {
+        Ok(self.db.get_tx_height(*txid)?.map(u32::from))
+    }
+    fn has_tx(&self, txid: &TxId) -> Result<bool> {
+        Ok(self.db.get_transaction(*txid)?.is_some())
+    }
+    fn spendable_utxos(&mut self, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>> {
+        let Some(tip) = self.db.chain_height()? else { return Ok(vec![]) };
+        utxo_rows(&self.db, u32::from(tip), addrs, minconf)
+    }
+    fn build_signed(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+    ) -> Result<Signed, SendError> {
+        let network = self.network;
+        wallet::retry_busy(
+            |e: &SendError| e.message.clone(),
+            || crate::send::build_signed(&mut self.db, network, seed, sapling_params, job.clone()),
+        )
+    }
+    fn check_anchor(&mut self, _: u32, _: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
+        Ok(())
+    }
+    fn commit(&mut self, signed: Signed) -> Result<(), SendError> {
+        let network = self.network;
+        wallet::retry_busy(
+            |e: &SendError| e.message.clone(),
+            || crate::send::commit(&mut self.db, network, signed.clone()),
+        )
+    }
+}
+
+/// Spendable transparent outputs through the SDK's `InputSource` (both stores
+/// implement it).
+fn utxo_rows<D>(db: &D, tip: u32, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>>
+where
+    D: InputSource,
+    D::Error: std::fmt::Display,
+{
+    let target = TargetHeight::from(BlockHeight::from_u32(tip + 1));
+    // Zero-conf shielding must stay off: with it unmined outputs would be
+    // returned, and an exchange would credit unconfirmed deposits.
+    let policy =
+        ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(minconf.max(1)).expect("at least 1"), false);
+    let fetch = |f: CoinbaseFilter| {
+        db.get_spendable_transparent_outputs_for_addresses(addrs, target, policy, f, LockFilter::Unfiltered)
+            .map_err(|e| anyhow!("listing transparent outputs: {e}"))
+    };
+    let all = fetch(CoinbaseFilter::AllTransparentOutputs)?;
+    let coinbase: Vec<_> = fetch(CoinbaseFilter::CoinbaseOnly)?.iter().map(|o| o.outpoint().clone()).collect();
+    Ok(all
+        .into_iter()
+        .map(|o| UtxoRow {
+            txid: o.outpoint().txid().to_string(),
+            vout: o.outpoint().n(),
+            address: *o.recipient_address(),
+            value: o.txout().value(),
+            confirmations: o.mined_height().map(|h| tip.saturating_sub(u32::from(h)) + 1).unwrap_or(0),
+            coinbase: coinbase.contains(o.outpoint()),
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
+// Lean store
+
+pub struct LeanOps<'a> {
+    pub store: &'a mut Store,
+    pub network: Network,
+    /// This wallet's account; `None` for a watch-only wallet still waiting
+    /// for its viewing key.
+    pub account: Option<u32>,
+}
+
+impl LeanOps<'_> {
+    fn id(&self) -> Result<u32> {
+        self.account.ok_or_else(|| anyhow!("this wallet has no account yet (import a viewing key first)"))
+    }
+
+    /// Refuse while a migrated wallet has not scanned as far as before.
+    fn ready(&self) -> Result<()> {
+        let until: Option<u32> =
+            self.store.conn.query_row("SELECT value FROM meta WHERE key = 'warmup_until'", [], |r| r.get(0)).ok();
+        match (until, self.store.scanned_height()) {
+            (Some(t), h) if h.is_none_or(|h| h < t) => Err(Warmup(format!(
+                "Loading wallet: rescanning after the move to the node store, at height {} of {t}",
+                h.unwrap_or(0)
+            ))
+            .into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl WalletOps for LeanOps<'_> {
+    fn has_account(&self) -> Result<bool> {
+        Ok(self.account.is_some())
+    }
+    fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>> {
+        let Some(id) = self.account else { return Ok(None) };
+        self.store
+            .accounts
+            .iter()
+            .find(|a| a.id == id)
+            .map(|a| UnifiedFullViewingKey::decode(&self.network, &a.ufvk).map_err(|e| anyhow!("{e}")))
+            .transpose()
+    }
+    fn scanned_height(&self) -> Result<Option<u32>> {
+        Ok(self.store.scanned_height())
+    }
+    fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
+        self.store.block_hash_at(height)
+    }
+    fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>> {
+        let Some(internal) = crate::history::internal_bytes(display_hash) else { return Ok(None) };
+        if let Some(b) = self.store.blocks.iter().find(|b| b.1 == internal) {
+            return Ok(Some(b.0));
+        }
+        Ok(self
+            .store
+            .conn
+            .query_row("SELECT height FROM txs WHERE block_hash = ?1 LIMIT 1", [&internal[..]], |r| r.get(0))
+            .ok())
+    }
+    fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
+        self.ready()?;
+        let b = self.store.balances(self.id()?, policy)?;
+        let z = |v: u64| Zatoshis::from_u64(v).map_err(|_| anyhow!("balance out of range"));
+        Ok(wallet::Balances {
+            spendable: z(b.spendable)?,
+            pending: z(b.pending)?,
+            total: z(b.spendable + b.pending)?,
+            transparent_spendable: z(b.transparent_spendable)?,
+            transparent_pending: z(b.transparent_pending)?,
+        })
+    }
+    fn new_address(&mut self) -> Result<String> {
+        self.store.new_shielded_ua(&self.network, self.id()?)
+    }
+    fn address_for_account(
+        &mut self,
+        kind: crate::parity_rpc::AddressKind,
+        index: Option<u128>,
+    ) -> Result<(String, u128, Vec<&'static str>)> {
+        use crate::parity_rpc::{AddressKind, check_index, receiver_types};
+        check_index(kind, index)?;
+        let network = self.network;
+        let (encoded, j) = match kind {
+            AddressKind::Transparent => {
+                let a = self.store.transparent_at(&network, self.id()?, index)?;
+                (a.encoded, u128::from(a.index))
+            }
+            AddressKind::Unified { request, transparent: true } => {
+                let ufvk = self.ufvk()?.ok_or_else(|| anyhow!("account has no viewing key"))?;
+                let a = self.store.transparent_at(&network, self.id()?, index)?;
+                let j = zip32::DiversifierIndex::from(a.index);
+                let ua = ufvk.address(j, request).map_err(|e| {
+                    anyhow!("no address with these receivers at index {} ({e}); try another index", a.index)
+                })?;
+                let encoded = ua.encode(&network);
+                self.store.remember_ua(self.id()?, &j, &encoded)?;
+                (encoded, u128::from(a.index))
+            }
+            AddressKind::Unified { request, transparent: false } => {
+                self.store.shielded_ua_at(&network, self.id()?, request, index)?
+            }
+        };
+        let types = receiver_types(&network, &encoded);
+        Ok((encoded, j, types))
+    }
+    fn new_transparent_address(&mut self) -> Result<String> {
+        use zcash_client_backend::data_api::WalletWrite;
+        let network = self.network;
+        let id = self.id()?;
+        let mut db = LeanDb::new(self.store, network);
+        let (ua, _) = db
+            .get_next_available_address(LeanAccountId(id), wallet::TRANSPARENT_REQUEST)
+            .map_err(|e| anyhow!("generating address: {e}"))?
+            .ok_or_else(|| anyhow!("account cannot generate a transparent address"))?;
+        let t = ua.transparent().ok_or_else(|| anyhow!("generated address has no transparent receiver"))?;
+        Ok(zcash_keys::address::Address::Transparent(*t).encode(&network))
+    }
+    /// Addresses handed out, plus those that received funds (a watch-only or
+    /// restored wallet hands none out, as the SDK store records them on receipt).
+    fn handed_out_addresses(&self) -> Result<Vec<String>> {
+        let mut out = self.store.handed_out_uas(self.id()?)?;
+        out.extend(self.store.received_shielded_addresses(self.id()?)?);
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+    fn transparent_receivers(&self) -> Result<Receivers> {
+        let id = self.id()?;
+        Ok(self
+            .store
+            .taddrs
+            .iter()
+            .filter(|a| a.account == id)
+            .filter_map(|a| {
+                NonHardenedChildIndex::from_index(a.index).map(|i| (a.address, (crate::lean_t::key_scope(a.scope), i)))
+            })
+            .collect())
+    }
+    fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>> {
+        self.ready()?;
+        self.store.history(self.id()?, filter)
+    }
+    fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
+        self.store.raw_tx_of(self.id()?, txid)
+    }
+    fn tx_height(&self, txid: &TxId) -> Result<Option<u32>> {
+        // The scan records our sends' mined height itself; history enhancement
+        // (which can lag) is only the fallback, for sends spending no note.
+        let id = &txid.as_ref()[..];
+        let scanned = self
+            .store
+            .conn
+            .query_row("SELECT mined_height FROM sent_txs WHERE txid = ?1", [id], |r| r.get::<_, Option<u32>>(0))
+            .optional()?
+            .flatten();
+        if scanned.is_some() {
+            return Ok(scanned);
+        }
+        Ok(self
+            .store
+            .conn
+            .query_row("SELECT height FROM txs WHERE txid = ?1", [id], |r| r.get::<_, Option<u32>>(0))
+            .optional()?
+            .flatten())
+    }
+    fn has_tx(&self, txid: &TxId) -> Result<bool> {
+        Ok(self.store.sent_raw(txid.as_ref())?.is_some())
+    }
+    fn spendable_utxos(&mut self, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>> {
+        self.ready()?;
+        // The shared store holds other wallets' addresses: never report their outputs.
+        let own = self.transparent_receivers()?;
+        let addrs: Vec<_> = addrs.iter().filter(|a| own.contains_key(a)).cloned().collect();
+        let Some(tip) = self.store.chain_tip.or(self.store.scanned_height()) else { return Ok(vec![]) };
+        let network = self.network;
+        let db = LeanDb::new(self.store, network);
+        utxo_rows(&db, tip, &addrs, minconf)
+    }
+    fn build_signed(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+    ) -> Result<Signed, SendError> {
+        let network = self.network;
+        let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
+        crate::lean_db::build_signed(&mut LeanDb::new(self.store, network), account, seed, sapling_params, job)
+    }
+    fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
+        let network = self.network;
+        LeanDb::new(self.store, network).check_anchor_against(height, node)
+    }
+    fn commit(&mut self, signed: Signed) -> Result<(), SendError> {
+        let network = self.network;
+        crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
+    }
+}

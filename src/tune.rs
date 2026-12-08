@@ -1,0 +1,44 @@
+//! Sync tuning knobs, read once from the environment.
+//!
+//! The defaults suit a local node; operators (and benchmarks) can override
+//! them without a rebuild. Values outside `1..=max` fall back to the default.
+
+use std::sync::OnceLock;
+
+fn read(name: &str, default: usize, max: usize) -> usize {
+    match std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()) {
+        Some(v) if (1..=max).contains(&v) => v,
+        Some(_) => {
+            tracing::warn!("{name} out of range 1..={max}; using {default}");
+            default
+        }
+        None => default,
+    }
+}
+
+macro_rules! knob {
+    ($(#[$m:meta])* $fn:ident, $env:literal, $default:expr, $max:expr) => {
+        $(#[$m])*
+        pub fn $fn() -> usize {
+            static V: OnceLock<usize> = OnceLock::new();
+            *V.get_or_init(|| read($env, $default, $max))
+        }
+    };
+}
+
+knob!(
+    /// Blocks requested per JSON-RPC batch (`ZIPHERD_NODE_BATCH`).
+    node_batch, "ZIPHERD_NODE_BATCH", 50, 1000
+);
+knob!(
+    /// JSON-RPC batch requests outstanding at once (`ZIPHERD_NODE_INFLIGHT`).
+    node_inflight, "ZIPHERD_NODE_INFLIGHT", 8, 256
+);
+knob!(
+    /// Blocks per scan batch (`ZIPHERD_SCAN_BATCH`).
+    scan_batch, "ZIPHERD_SCAN_BATCH", 5_000, 100_000
+);
+knob!(
+    /// Scan batches fetched ahead of the one being scanned (`ZIPHERD_PREFETCH`).
+    prefetch, "ZIPHERD_PREFETCH", 1, 16
+);

@@ -1,0 +1,297 @@
+//! Compatibility RPCs that exchange and pool software probes for: address
+//! introspection, fee probes, block waits and read-only node information.
+//!
+//! Node information (`getblockhash`, `getpeerinfo`, `getrawmempool`, ...) is
+//! forwarded to the Zakura/Zebra node when zipherd syncs from one, so the
+//! answers are the node's real view rather than placeholders.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use zcash_keys::address::{Address, UnifiedAddress};
+use zcash_transparent::address::TransparentAddress;
+
+use crate::chain::Backend;
+use crate::rpc::{AppState, RpcError, code};
+use crate::{transparent_rpc, wallet};
+
+type RpcResult = Result<Value, RpcError>;
+
+fn param_err(msg: impl Into<String>) -> RpcError {
+    RpcError::new(code::INVALID_PARAMETER, msg)
+}
+
+/// Read-only node methods forwarded unchanged.
+pub const NODE_METHODS: &[&str] = &[
+    "getblockhash",
+    "getblockheader",
+    "getnetworkinfo",
+    "getconnectioncount",
+    "getpeerinfo",
+    "getmempoolinfo",
+    "getrawmempool",
+    "getrawtransaction",
+    "getdifficulty",
+    "getmininginfo",
+];
+
+pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Value]) -> RpcResult {
+    let backend = Backend::from_config(&state.config).map_err(|e| RpcError::new(code::MISC_ERROR, e.to_string()))?;
+    let Backend::Node(node) = backend else {
+        return Err(RpcError::new(code::METHOD_NOT_FOUND, format!("{method} needs the node backend")));
+    };
+    let result = node.call(method, Value::Array(params.to_vec())).await;
+    // Zakura does not implement `getconnectioncount`: count `getpeerinfo`.
+    if method == "getconnectioncount"
+        && let Err(e) = &result
+        && format!("{e:#}").contains("-32601")
+    {
+        return node
+            .call("getpeerinfo", json!([]))
+            .await
+            .map(|peers| connection_count(&peers))
+            .map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")));
+    }
+    result.map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")))
+}
+
+fn connection_count(peers: &Value) -> Value {
+    Value::from(peers.as_array().map_or(0, Vec::len))
+}
+
+/// `estimatesmartfee ( conf_target )`: Zcash fees are ZIP 317 and computed at
+/// build time; return the conventional rate so fee probes succeed.
+pub fn estimatesmartfee(params: &[Value]) -> RpcResult {
+    let blocks = params.first().and_then(Value::as_i64).unwrap_or(6);
+    Ok(json!({ "feerate": 0.00001, "blocks": blocks }))
+}
+
+pub fn settxfee() -> RpcResult {
+    Err(param_err("Fees follow ZIP 317 (5000 zatoshis per logical action) and cannot be set"))
+}
+
+async fn ownership(state: &Arc<AppState>, parsed: Address, encoded: String) -> Result<(bool, Option<bool>), RpcError> {
+    crate::rpc::with_w(state, move |w| {
+        Ok(match &parsed {
+            Address::Transparent(t) => match w.transparent_receivers()?.get(t) {
+                Some((scope, _)) => (true, Some(*scope == zcash_transparent::keys::TransparentKeyScope::INTERNAL)),
+                None => (false, None),
+            },
+            _ => (w.handed_out_addresses()?.contains(&encoded), Some(false)),
+        })
+    })
+    .await
+}
+
+/// Whether `address` is one of this wallet's transparent addresses.
+pub async fn owns_transparent(state: &Arc<AppState>, address: &str) -> Result<bool, RpcError> {
+    let network = state.config.chain.network();
+    match Address::decode(&network, address) {
+        Some(a @ Address::Transparent(_)) => Ok(ownership(state, a, address.to_string()).await?.0),
+        _ => Ok(false),
+    }
+}
+
+/// `getaddressinfo "address"`: Bitcoin Core's shape for the fields that apply.
+pub async fn getaddressinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let addr = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
+    let network = state.config.chain.network();
+    let parsed =
+        Address::decode(&network, addr).ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?;
+    let script = match &parsed {
+        Address::Transparent(t) => hex::encode(wallet::script_bytes(t)),
+        _ => String::new(),
+    };
+    let isscript = matches!(parsed, Address::Transparent(TransparentAddress::ScriptHash(_)));
+    let kind = transparent_rpc::address_type(&parsed);
+    let (ismine, ischange) = ownership(state, parsed, addr.to_string()).await?;
+    let mut out = json!({
+        "address": addr,
+        "address_type": kind,
+        "scriptPubKey": script,
+        "ismine": ismine,
+        "iswatchonly": ismine && state.config.is_watch_only(),
+        "solvable": ismine,
+        "isscript": isscript,
+        "iswitness": false,
+        "labels": [],
+    });
+    if let Some(c) = ischange {
+        out["ischange"] = json!(c);
+    }
+    Ok(out)
+}
+
+/// `z_validateaddress "address"` (zcashd shape: `isvalid`, `address`, `address_type`, `ismine`).
+pub async fn z_validateaddress(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let addr = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
+    let network = state.config.chain.network();
+    let Some(parsed) = Address::decode(&network, addr) else {
+        return Ok(json!({ "isvalid": false }));
+    };
+    let kind = transparent_rpc::address_type(&parsed);
+    let (ismine, _) = ownership(state, parsed, addr.to_string()).await?;
+    Ok(json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine }))
+}
+
+/// `z_listunifiedreceivers "unified_address"` → each receiver as a
+/// standalone address (an Orchard receiver as a single-receiver UA).
+pub fn z_listunifiedreceivers(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let addr = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
+    let network = state.config.chain.network();
+    let Some(Address::Unified(ua)) = Address::decode(&network, addr) else {
+        return Err(RpcError::new(code::INVALID_ADDRESS, "Not a unified address of this network"));
+    };
+    let mut out = serde_json::Map::new();
+    if let Some(o) = ua.orchard() {
+        let single = UnifiedAddress::from_receivers(Some(*o), None, None).expect("an Orchard receiver is a valid UA");
+        out.insert("orchard".into(), json!(single.encode(&network)));
+    }
+    if let Some(s) = ua.sapling() {
+        out.insert("sapling".into(), json!(Address::Sapling(*s).encode(&network)));
+    }
+    match ua.transparent() {
+        Some(t @ TransparentAddress::PublicKeyHash(_)) => {
+            out.insert("p2pkh".into(), json!(Address::Transparent(*t).encode(&network)));
+        }
+        Some(t @ TransparentAddress::ScriptHash(_)) => {
+            out.insert("p2sh".into(), json!(Address::Transparent(*t).encode(&network)));
+        }
+        None => {}
+    }
+    Ok(Value::Object(out))
+}
+
+/// Unconfirmed (mined but below the default depth) shielded balance.
+pub async fn getunconfirmedbalance(state: &Arc<AppState>) -> RpcResult {
+    let b = crate::rpc::with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
+    Ok(json!(wallet::zec_amount(b.pending)))
+}
+
+pub(crate) fn timeout(v: Option<&Value>) -> Result<Option<Duration>, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(0) => Ok(None),
+            Some(ms) => Ok(Some(Duration::from_millis(ms))),
+            None => Err(RpcError::new(code::TYPE_ERROR, "timeout must be milliseconds")),
+        },
+    }
+}
+
+pub(crate) async fn scanned(state: &Arc<AppState>) -> Result<Option<(u32, Option<String>)>, RpcError> {
+    crate::rpc::with_w(state, |w| {
+        let Some(h) = w.scanned_height()? else { return Ok(None) };
+        Ok(Some((h, w.block_hash_hex(h)?)))
+    })
+    .await
+}
+
+/// Wait until `done` holds for the wallet's scanned tip, or the timeout
+/// passes; then return the tip as `{"hash", "height"}` (Bitcoin Core).
+async fn wait_until(
+    state: &Arc<AppState>,
+    limit: Option<Duration>,
+    done: impl Fn(u32, Option<&str>) -> bool,
+) -> RpcResult {
+    // Without a timeout, a wait still ends eventually so a client never hangs forever.
+    let deadline = Instant::now() + limit.unwrap_or(Duration::from_secs(3600));
+    let mut shutdown = state.shutdown.subscribe();
+    loop {
+        let tip = scanned(state).await?;
+        let reached = tip.as_ref().is_some_and(|(h, hash)| done(*h, hash.as_deref()));
+        if reached || Instant::now() >= deadline || *shutdown.borrow() {
+            let (height, hash) = tip.map(|(h, hash)| (h, hash.unwrap_or_default())).unwrap_or_default();
+            return Ok(json!({ "hash": hash, "height": height }));
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+            _ = shutdown.changed() => {}
+        }
+    }
+}
+
+/// `waitfornewblock ( timeout )`
+pub async fn waitfornewblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let limit = timeout(params.first())?;
+    let start = scanned(state).await?.map(|(h, _)| h);
+    wait_until(state, limit, move |h, _| Some(h) != start).await
+}
+
+/// `waitforblockheight height ( timeout )`
+pub async fn waitforblockheight(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let target = params
+        .first()
+        .and_then(Value::as_u64)
+        .and_then(|h| u32::try_from(h).ok())
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "height must be a non-negative integer"))?;
+    let limit = timeout(params.get(1))?;
+    wait_until(state, limit, move |h, _| h >= target).await
+}
+
+/// `waitforblock "blockhash" ( timeout )`: until the scanned tip is that block.
+pub async fn waitforblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let want = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "blockhash must be a string"))?
+        .to_lowercase();
+    let limit = timeout(params.get(1))?;
+    wait_until(state, limit, move |_, hash| hash == Some(want.as_str())).await
+}
+
+/// `z_waitforoperation "opid" ( timeout )` → the finished operation, or the
+/// current status if the timeout passes first.
+pub async fn z_waitforoperation(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let id = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operationid must be a string"))?;
+    let deadline = Instant::now() + timeout(params.get(1))?.unwrap_or(Duration::from_secs(3600));
+    loop {
+        let status = crate::send_rpc::z_getoperationstatus(state, &[json!([id])]).await?;
+        let Some(op) = status.as_array().and_then(|a| a.first()).cloned() else {
+            return Err(param_err(format!("Unknown operation {id}")));
+        };
+        let finished = matches!(op["status"].as_str(), Some("success" | "failed" | "cancelled"));
+        if finished || Instant::now() >= deadline {
+            return Ok(op);
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_count_is_the_number_of_peers() {
+        assert_eq!(connection_count(&json!([{"addr": "a"}, {"addr": "b"}])), json!(2));
+        assert_eq!(connection_count(&json!(null)), json!(0));
+    }
+
+    #[test]
+    fn fee_probes_get_the_conventional_rate() {
+        assert_eq!(estimatesmartfee(&[json!(2)]).unwrap(), json!({"feerate": 0.00001, "blocks": 2}));
+        assert_eq!(settxfee().unwrap_err().code, code::INVALID_PARAMETER);
+    }
+
+    #[test]
+    fn timeouts_parse() {
+        assert_eq!(timeout(None).unwrap(), None);
+        assert_eq!(timeout(Some(&json!(0))).unwrap(), None);
+        assert_eq!(timeout(Some(&json!(1500))).unwrap(), Some(Duration::from_millis(1500)));
+        assert!(timeout(Some(&json!("x"))).is_err());
+    }
+}

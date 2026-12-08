@@ -1,0 +1,1887 @@
+//! Bitcoin Core-compatible JSON-RPC server.
+//!
+//! Request/response envelopes, HTTP status codes, Basic authentication and
+//! error codes follow Bitcoin Core so existing exchange and pool tooling can
+//! talk to zipherd unchanged.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::Result;
+use axum::Router;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use serde_json::{Value, json};
+use tokio::sync::watch;
+use zcash_protocol::consensus::BlockHeight;
+
+use crate::config::Config;
+use crate::extra_rpc;
+use crate::history_rpc;
+use crate::send_rpc::{self, Ctx};
+use crate::store::Store;
+use crate::sync::SharedStatus;
+use crate::transparent_rpc;
+use crate::unlock::Keystore;
+use crate::wallet;
+use crate::wallet_rpc;
+
+/// Bitcoin Core error codes (src/rpc/protocol.h).
+pub mod code {
+    pub const INVALID_REQUEST: i64 = -32600;
+    pub const METHOD_NOT_FOUND: i64 = -32601;
+    pub const PARSE_ERROR: i64 = -32700;
+    pub const MISC_ERROR: i64 = -1;
+    pub const TYPE_ERROR: i64 = -3;
+    pub const WALLET_ERROR: i64 = -4;
+    pub const INVALID_PARAMETER: i64 = -8;
+    pub const IN_WARMUP: i64 = -28;
+    pub const INVALID_ADDRESS: i64 = -5;
+    pub const INSUFFICIENT_FUNDS: i64 = -6;
+    pub const UNLOCK_NEEDED: i64 = -13;
+    pub const PASSPHRASE_INCORRECT: i64 = -14;
+    pub const VERIFY_REJECTED: i64 = -26;
+}
+
+#[derive(Debug)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcError {
+    pub fn new(code: i64, message: impl Into<String>) -> Self {
+        Self { code, message: message.into() }
+    }
+}
+
+impl From<anyhow::Error> for RpcError {
+    fn from(e: anyhow::Error) -> Self {
+        if e.downcast_ref::<crate::wstore::Warmup>().is_some() {
+            return RpcError::new(code::IN_WARMUP, format!("{e:#}"));
+        }
+        RpcError::new(code::WALLET_ERROR, format!("{e:#}"))
+    }
+}
+
+type RpcResult = Result<Value, RpcError>;
+
+pub struct AppState {
+    pub config: Config,
+    /// `default`, or the name of a wallet created with `createwallet`.
+    pub wallet_name: String,
+    /// Every loaded wallet (for `/wallet/<name>` and the wallet RPCs).
+    pub wallets: std::sync::Weak<crate::wallets::Registry>,
+    pub status: SharedStatus,
+    pub started: Instant,
+    /// The accepted credentials and their method allowlists.
+    pub auth: Arc<crate::auth::Auth>,
+    pub shutdown: watch::Sender<bool>,
+    pub keystore: Arc<Keystore>,
+    pub store: Arc<std::sync::Mutex<Store>>,
+    /// Serializes sends. Shared so the send task can own its guard.
+    pub send_lock: Arc<tokio::sync::Mutex<()>>,
+    pub operations: send_rpc::Operations,
+    /// One `walletpassphrase` (scrypt, ~128 MiB) at a time.
+    pub unlock_lock: tokio::sync::Mutex<()>,
+    pub events: Arc<std::sync::Mutex<crate::events::EventDb>>,
+    /// The wallet's store: the lean store next to a node, else the SDK store.
+    pub backend: crate::wstore::Backend,
+}
+
+/// Largest accepted request body; Bitcoin Core-style requests are tiny.
+const MAX_BODY_BYTES: usize = 1 << 20;
+
+pub fn router(state: Arc<AppState>) -> Router {
+    Router::new()
+        .route("/", post(handle))
+        .route("/wallet/{name}", post(handle_wallet))
+        // Credentials are checked before the body is read.
+        .route_layer(axum::middleware::from_fn_with_state(Arc::clone(&state), require_auth))
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(state)
+}
+
+async fn require_auth(
+    State(state): State<Arc<AppState>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
+    match state.auth.check(header) {
+        Some(p) => {
+            let mut req = req;
+            req.extensions_mut().insert(p);
+            next.run(req).await
+        }
+        None => unauthorized(),
+    }
+}
+
+async fn handle_wallet(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    principal: Option<axum::Extension<crate::auth::Principal>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    // `/wallet/<name>` reaches that wallet; `/wallet/` and `/wallet/default`
+    // the default one.
+    let target = match state.wallets.upgrade() {
+        Some(r) => r.get(&name).await,
+        None if name.is_empty() || name == wallet::DEFAULT_ACCOUNT => Some(Arc::clone(&state)),
+        None => None,
+    };
+    let Some(state) = target else {
+        return envelope_error(
+            Value::Null,
+            RpcError::new(-18, format!("Requested wallet does not exist or is not loaded: {name}")),
+            false,
+        );
+    };
+    match ctx_from(&headers, principal.map(|p| p.0)) {
+        Ok(ctx) => dispatch_body(state, ctx, body).await,
+        Err(e) => envelope_error(Value::Null, e, false),
+    }
+}
+
+async fn handle(
+    State(state): State<Arc<AppState>>,
+    principal: Option<axum::Extension<crate::auth::Principal>>,
+    headers: HeaderMap,
+    body: String,
+) -> Response {
+    match ctx_from(&headers, principal.map(|p| p.0)) {
+        Ok(ctx) => dispatch_body(state, ctx, body).await,
+        Err(e) => envelope_error(Value::Null, e, false),
+    }
+}
+
+fn ctx_from(headers: &HeaderMap, principal: Option<crate::auth::Principal>) -> Result<Ctx, RpcError> {
+    let key = match headers.get("idempotency-key") {
+        None => None,
+        Some(v) => {
+            let k =
+                v.to_str().map_err(|_| RpcError::new(code::INVALID_REQUEST, "Idempotency-Key must be ASCII"))?.trim();
+            if k.is_empty() || k.len() > 128 || !k.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(RpcError::new(
+                    code::INVALID_REQUEST,
+                    "Idempotency-Key must be 1-128 visible ASCII characters",
+                ));
+            }
+            Some(k.to_string())
+        }
+    };
+    Ok(Ctx { idempotency_key: key, principal })
+}
+
+const SENDING_METHODS: &[&str] =
+    &["sendtoaddress", "sendmany", "z_sendmany", "z_shieldcoinbase", "z_mergetoaddress", "zipherd_shield"];
+
+fn unauthorized() -> Response {
+    (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"jsonrpc\"")], "").into_response()
+}
+
+/// Refuse JSON with a repeated object key. serde_json keeps only the last
+/// value, so `sendmany {"t1..":1,"t1..":2}` would quietly pay once; Bitcoin
+/// Core refuses it ("duplicated address").
+fn duplicate_key(body: &str) -> Option<String> {
+    use serde::de::{Deserialize, Deserializer, Error, MapAccess, SeqAccess, Visitor};
+    struct Any;
+    impl<'de> Deserialize<'de> for Any {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(Walk)
+        }
+    }
+    struct Walk;
+    impl<'de> Visitor<'de> for Walk {
+        type Value = Any;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("JSON")
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_unit<E>(self) -> Result<Any, E> {
+            Ok(Any)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Any, A::Error> {
+            while seq.next_element::<Any>()?.is_some() {}
+            Ok(Any)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Any, A::Error> {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(k) = map.next_key::<String>()? {
+                if !seen.insert(k.clone()) {
+                    return Err(A::Error::custom(format!("duplicated key {k:?}")));
+                }
+                map.next_value::<Any>()?;
+            }
+            Ok(Any)
+        }
+    }
+    match serde_json::from_str::<Any>(body) {
+        Err(e) if e.to_string().starts_with("duplicated key") => Some(e.to_string()),
+        _ => None,
+    }
+}
+
+async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response {
+    if let Some(dup) = duplicate_key(&body) {
+        return envelope_error(
+            Value::Null,
+            RpcError::new(code::INVALID_PARAMETER, format!("Invalid parameter, {dup}")),
+            false,
+        );
+    }
+    let parsed: Value = match serde_json::from_str(&body) {
+        Ok(v) => v,
+        Err(e) => {
+            return envelope_error(Value::Null, RpcError::new(code::PARSE_ERROR, format!("Parse error: {e}")), false);
+        }
+    };
+    match parsed {
+        Value::Array(batch) => {
+            // One key cannot cover several withdrawals.
+            if ctx.idempotency_key.is_some()
+                && batch
+                    .iter()
+                    .filter(|r| r.get("method").and_then(Value::as_str).is_some_and(|m| SENDING_METHODS.contains(&m)))
+                    .count()
+                    > 1
+            {
+                return envelope_error(
+                    Value::Null,
+                    RpcError::new(code::INVALID_REQUEST, "An Idempotency-Key batch may contain at most one send"),
+                    false,
+                );
+            }
+            let mut out = Vec::with_capacity(batch.len());
+            for req in batch {
+                out.push(single(&state, &ctx, req).await.1);
+            }
+            (StatusCode::OK, axum::Json(Value::Array(out))).into_response()
+        }
+        req => {
+            let (status, body) = single(&state, &ctx, req).await;
+            (status, axum::Json(body)).into_response()
+        }
+    }
+}
+
+/// Process one request. Returns the HTTP status Bitcoin Core would use and
+/// the response object.
+async fn single(state: &Arc<AppState>, ctx: &Ctx, req: Value) -> (StatusCode, Value) {
+    let Value::Object(obj) = req else {
+        return error_obj(Value::Null, RpcError::new(code::INVALID_REQUEST, "Invalid Request object"), false);
+    };
+    let id = obj.get("id").cloned().unwrap_or(Value::Null);
+    let v2 = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return error_obj(id, RpcError::new(code::INVALID_REQUEST, "Method must be a string"), v2);
+    };
+    let params = match obj.get("params") {
+        None | Some(Value::Null) => vec![],
+        Some(Value::Array(a)) => a.clone(),
+        Some(Value::Object(_)) => {
+            return error_obj(id, RpcError::new(code::INVALID_PARAMETER, "Named parameters are not supported yet"), v2);
+        }
+        Some(_) => return error_obj(id, RpcError::new(code::INVALID_REQUEST, "Params must be an array"), v2),
+    };
+    match call(state, ctx, method, &params).await {
+        Ok(result) => {
+            let body = if v2 {
+                json!({"jsonrpc": "2.0", "result": result, "id": id})
+            } else {
+                json!({"result": result, "error": null, "id": id})
+            };
+            (StatusCode::OK, body)
+        }
+        Err(e) => error_obj(id, e, v2),
+    }
+}
+
+fn error_obj(id: Value, e: RpcError, v2: bool) -> (StatusCode, Value) {
+    let err = json!({"code": e.code, "message": e.message});
+    if v2 {
+        return (StatusCode::OK, json!({"jsonrpc": "2.0", "error": err, "id": id}));
+    }
+    // Bitcoin Core's legacy (1.0) mode signals errors in the HTTP status too.
+    let status = match e.code {
+        code::METHOD_NOT_FOUND => StatusCode::NOT_FOUND,
+        code::INVALID_REQUEST | code::PARSE_ERROR => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    (status, json!({"result": null, "error": err, "id": id}))
+}
+
+fn envelope_error(id: Value, e: RpcError, v2: bool) -> Response {
+    let (status, body) = error_obj(id, e, v2);
+    (status, axum::Json(body)).into_response()
+}
+
+const METHODS: &[(&str, &str)] = &[
+    ("sendmany", "sendmany \"\" {\"address\":amount,...} ( minconf )"),
+    ("sendtoaddress", "sendtoaddress \"address\" amount"),
+    ("walletlock", "walletlock"),
+    ("walletpassphrase", "walletpassphrase \"passphrase\" timeout"),
+    ("z_getoperationresult", "z_getoperationresult ( [\"operationid\",...] )"),
+    ("z_getoperationstatus", "z_getoperationstatus ( [\"operationid\",...] )"),
+    ("z_listoperationids", "z_listoperationids ( \"status\" )"),
+    (
+        "z_sendmany",
+        "z_sendmany \"fromaddress\"|\"ANY_ORCHARD\"|\"ANY_TADDR\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf fee \"privacyPolicy\" )",
+    ),
+    ("gettransaction", "gettransaction \"txid\""),
+    ("listsinceblock", "listsinceblock ( \"blockhash\" target_confirmations )"),
+    ("listtransactions", "listtransactions ( \"*\" count skip )"),
+    ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
+    ("listunspent", "listunspent ( minconf maxconf [\"address\",...] )  (transparent outputs)"),
+    ("validateaddress", "validateaddress \"address\""),
+    (
+        "z_mergetoaddress",
+        "z_mergetoaddress [\"fromaddress\",..] \"toaddress\" ( fee transparent_limit shielded_limit \"memo\" \"privacyPolicy\" )",
+    ),
+    ("z_shieldcoinbase", "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\""),
+    ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
+    ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
+    (
+        "createwallet",
+        "createwallet \"wallet_name\" ( disable_private_keys blank \"passphrase\" avoid_reuse descriptors load_on_startup )",
+    ),
+    ("loadwallet", "loadwallet \"filename\" ( load_on_startup )"),
+    ("unloadwallet", "unloadwallet ( \"wallet_name\" load_on_startup )"),
+    ("listwallets", "listwallets"),
+    ("listwalletdir", "listwalletdir"),
+    ("z_exportviewingkey", "z_exportviewingkey ( \"address\" )  (the wallet's Unified Full Viewing Key)"),
+    (
+        "z_importviewingkey",
+        "z_importviewingkey \"vkey\" ( \"whenkeyisnew\"|\"yes\"|\"no\" startHeight )  (watch-only wallets)",
+    ),
+    ("getaddressinfo", "getaddressinfo \"address\""),
+    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf )"),
+    ("listreceivedbyaddress", "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" )"),
+    ("z_validateaddress", "z_validateaddress \"address\""),
+    ("signmessage", "signmessage \"t-address\" \"message\""),
+    ("verifymessage", "verifymessage \"t-address\" \"signature\" \"message\""),
+    ("z_listunifiedreceivers", "z_listunifiedreceivers \"unified_address\""),
+    ("getunconfirmedbalance", "getunconfirmedbalance"),
+    ("estimatesmartfee", "estimatesmartfee ( conf_target )  (ZIP 317; conventional rate)"),
+    ("estimatefee", "estimatefee  (ZIP 317; conventional rate)"),
+    ("settxfee", "settxfee amount  (refused: fees follow ZIP 317)"),
+    ("waitfornewblock", "waitfornewblock ( timeout_ms )"),
+    ("waitforblockheight", "waitforblockheight height ( timeout_ms )"),
+    ("waitforblock", "waitforblock \"blockhash\" ( timeout_ms )"),
+    ("waitforsync", "waitforsync ( timeout_ms )"),
+    ("ping", "ping"),
+    ("walletpassphrasechange", "walletpassphrasechange \"oldpassphrase\" \"newpassphrase\""),
+    ("encryptwallet", "encryptwallet \"passphrase\""),
+    ("getrpcinfo", "getrpcinfo"),
+    ("sendrawtransaction", "sendrawtransaction \"hexstring\" ( maxfeerate )"),
+    ("z_getaddressforaccount", "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index )"),
+    ("z_listtransactions", "z_listtransactions ( count from includeWatchonly start_height end_height )"),
+    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_ms )"),
+    ("getblockhash", "getblockhash height  (forwarded to the node)"),
+    ("getblockheader", "getblockheader \"hash\" ( verbose )  (forwarded to the node)"),
+    ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )  (forwarded to the node)"),
+    ("getrawmempool", "getrawmempool ( verbose )  (forwarded to the node)"),
+    ("getmempoolinfo", "getmempoolinfo  (forwarded to the node)"),
+    ("getnetworkinfo", "getnetworkinfo  (forwarded to the node)"),
+    ("getpeerinfo", "getpeerinfo  (forwarded to the node)"),
+    ("getconnectioncount", "getconnectioncount  (forwarded to the node)"),
+    ("getdifficulty", "getdifficulty  (forwarded to the node)"),
+    ("getmininginfo", "getmininginfo  (forwarded to the node)"),
+    ("getbalance", "getbalance ( \"*\" minconf )"),
+    ("getbalances", "getbalances"),
+    ("getbestblockhash", "getbestblockhash"),
+    ("getblockchaininfo", "getblockchaininfo"),
+    ("getblockcount", "getblockcount"),
+    ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\" )"),
+    ("getwalletinfo", "getwalletinfo"),
+    ("help", "help ( \"command\" )"),
+    ("stop", "stop"),
+    ("uptime", "uptime"),
+];
+
+async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) -> RpcResult {
+    let _active = crate::parity_rpc::Active::enter(method);
+    if let Some(p) = ctx.principal.as_ref().filter(|p| !p.may_call(method)) {
+        tracing::warn!("RPC user {} may not call {method}", p.user);
+        return Err(RpcError::new(
+            code::METHOD_NOT_FOUND,
+            format!("Method not found: {method} (not allowed for this credential)"),
+        ));
+    }
+    if state.config.is_watch_only()
+        && (SENDING_METHODS.contains(&method)
+            || matches!(method, "walletpassphrase" | "walletpassphrasechange" | "encryptwallet" | "signmessage"))
+    {
+        return Err(RpcError::new(code::WALLET_ERROR, "Error: Private keys are disabled for this wallet"));
+    }
+    match method {
+        "walletpassphrase" => send_rpc::walletpassphrase(state, params).await,
+        "walletlock" => send_rpc::walletlock(state).await,
+        "walletpassphrasechange" => send_rpc::walletpassphrasechange(state, params).await,
+        // Seeds are encrypted when the wallet is created.
+        "encryptwallet" => {
+            Err(RpcError::new(-15, "Error: running with an encrypted wallet, but encryptwallet was called."))
+        }
+        "sendtoaddress" => send_rpc::sendtoaddress(state, ctx, params).await,
+        "sendmany" => send_rpc::sendmany(state, ctx, params).await,
+        "z_sendmany" => send_rpc::z_sendmany(state, ctx, params).await,
+        "z_getoperationstatus" => send_rpc::z_getoperationstatus(state, params).await,
+        "z_getoperationresult" => send_rpc::z_getoperationresult(state, params).await,
+        "z_listoperationids" => send_rpc::z_listoperationids(state, params).await,
+        "validateaddress" => transparent_rpc::validateaddress(state, params).await,
+        "listunspent" => transparent_rpc::listunspent(state, params).await,
+        "z_shieldcoinbase" => transparent_rpc::z_shieldcoinbase(state, ctx, params).await,
+        "z_mergetoaddress" => send_rpc::z_mergetoaddress(state, ctx, params).await,
+        "createwallet" => wallet_rpc::createwallet(state, params).await,
+        "loadwallet" => wallet_rpc::loadwallet(state, params).await,
+        "unloadwallet" => wallet_rpc::unloadwallet(state, params).await,
+        "listwallets" => wallet_rpc::listwallets(state).await,
+        "listwalletdir" => wallet_rpc::listwalletdir(state),
+        "z_importviewingkey" => wallet_rpc::z_importviewingkey(state, params).await,
+        "z_exportviewingkey" => wallet_rpc::z_exportviewingkey(state, params).await,
+        "getaddressinfo" => extra_rpc::getaddressinfo(state, params).await,
+        "getreceivedbyaddress" => history_rpc::getreceivedbyaddress(state, params).await,
+        "listreceivedbyaddress" => history_rpc::listreceivedbyaddress(state, params).await,
+        "z_validateaddress" => extra_rpc::z_validateaddress(state, params).await,
+        "signmessage" => crate::message_rpc::signmessage(state, params).await,
+        "verifymessage" => crate::message_rpc::verifymessage(state, params),
+        "z_listunifiedreceivers" => extra_rpc::z_listunifiedreceivers(state, params),
+        "getunconfirmedbalance" => extra_rpc::getunconfirmedbalance(state).await,
+        "estimatesmartfee" => extra_rpc::estimatesmartfee(params),
+        "estimatefee" => Ok(json!(0.00001)),
+        "settxfee" => extra_rpc::settxfee(),
+        "waitfornewblock" => extra_rpc::waitfornewblock(state, params).await,
+        "waitforblockheight" => extra_rpc::waitforblockheight(state, params).await,
+        "waitforblock" => extra_rpc::waitforblock(state, params).await,
+        "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
+        m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
+        "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
+        "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
+        "listtransactions" => history_rpc::listtransactions(state, params).await,
+        "gettransaction" => history_rpc::gettransaction(state, params).await,
+        "listsinceblock" => history_rpc::listsinceblock(state, params).await,
+        "zipherd_listevents" => zipherd_listevents(state, params),
+        "help" => help(params),
+        "ping" => Ok(Value::Null),
+        "getrpcinfo" => crate::parity_rpc::getrpcinfo(),
+        "waitforsync" => crate::parity_rpc::waitforsync(state, params).await,
+        "sendrawtransaction" => crate::parity_rpc::sendrawtransaction(state, params).await,
+        "z_getaddressforaccount" => crate::parity_rpc::z_getaddressforaccount(state, params).await,
+        "z_listtransactions" => crate::parity_rpc::z_listtransactions(state, params).await,
+        "uptime" => Ok(json!(state.started.elapsed().as_secs())),
+        "stop" => {
+            let _ = state.shutdown.send(true);
+            Ok(json!("zipherd stopping"))
+        }
+        "getblockcount" => Ok(json!(u32::from(scanned_height(state).await?))),
+        "getbestblockhash" => {
+            let h = scanned_height(state).await?;
+            let hash = with_w(state, move |w| w.block_hash_hex(u32::from(h))).await?;
+            hash.map(Value::from).ok_or_else(|| RpcError::new(code::IN_WARMUP, "Best block hash not known yet"))
+        }
+        "getblockchaininfo" => blockchain_info(state).await,
+        "getwalletinfo" => wallet_info(state).await,
+        "getnewaddress" => {
+            let addr = match params.get(1).and_then(Value::as_str) {
+                None | Some("unified") => with_w(state, |w| w.new_address()).await?,
+                Some("transparent" | "legacy" | "p2pkh") => with_w(state, |w| w.new_transparent_address()).await?,
+                Some(t) => {
+                    return Err(RpcError::new(
+                        code::INVALID_PARAMETER,
+                        format!("Unknown address type '{t}'; supported: unified, transparent (legacy)"),
+                    ));
+                }
+            };
+            Ok(json!(addr))
+        }
+        "getbalance" => {
+            if let Some(d) = params.first()
+                && !(d.is_null() || d.as_str() == Some("*"))
+            {
+                return Err(RpcError::new(
+                    code::INVALID_PARAMETER,
+                    "dummy first argument must be excluded or set to \"*\"",
+                ));
+            }
+            let minconf = opt_u32(params, 1, "minconf")?;
+            let policy = wallet::confirmations_policy(minconf)
+                .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
+            let b = with_w(state, move |w| w.balances(policy)).await?;
+            Ok(json!(wallet::zec_amount(b.spendable)))
+        }
+        "getbalances" => {
+            let b = with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
+            Ok(json!({"mine": {
+                "trusted": wallet::zec_amount(b.spendable),
+                "untrusted_pending": wallet::zec_amount(b.pending),
+                "immature": 0.0,
+            },
+            "transparent": {
+                "trusted": wallet::zec_amount(b.transparent_spendable),
+                "untrusted_pending": wallet::zec_amount(b.transparent_pending),
+            }}))
+        }
+        _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
+    }
+}
+
+/// `zipherd_listevents ( after_id limit )` → events after `after_id`, oldest
+/// first, plus delivery status: the pull side of webhooks, so a receiver that
+/// was down catches up from its last processed id.
+fn zipherd_listevents(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let after = match params.first() {
+        None | Some(Value::Null) => 0,
+        Some(v) => v
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "after_id must be a non-negative integer"))?,
+    };
+    let limit = match params.get(1) {
+        None | Some(Value::Null) => 100,
+        Some(v) => v
+            .as_u64()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "limit must be 1-1000"))? as usize,
+    };
+    let ev = state.events.lock().map_err(|_| RpcError::new(code::MISC_ERROR, "event log poisoned"))?;
+    let events: Vec<Value> = ev.list(after, limit)?.into_iter().map(|(_, p)| p).collect();
+    Ok(json!({
+        "events": events,
+        "last_id": ev.last_id()?,
+        "deliveries": ev.delivery_status()?,
+    }))
+}
+
+/// Whether `m` is a method zipherd serves (for allowlist validation).
+pub(crate) fn is_known_method(m: &str) -> bool {
+    METHODS.iter().any(|(n, _)| *n == m) || extra_rpc::NODE_METHODS.contains(&m)
+}
+
+fn help(params: &[Value]) -> RpcResult {
+    match params.first().and_then(Value::as_str) {
+        None => Ok(json!(METHODS.iter().map(|(_, h)| *h).collect::<Vec<_>>().join("\n"))),
+        Some(m) => METHODS
+            .iter()
+            .find(|(name, _)| *name == m)
+            .map(|(_, h)| json!(h))
+            .ok_or_else(|| RpcError::new(code::MISC_ERROR, format!("help: unknown command: {m}"))),
+    }
+}
+
+fn opt_u32(params: &[Value], idx: usize, name: &str) -> Result<Option<u32>, RpcError> {
+    match params.get(idx) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .map(Some)
+            .ok_or_else(|| RpcError::new(code::TYPE_ERROR, format!("{name} must be a non-negative integer"))),
+    }
+}
+
+/// Run `f` on the wallet's store (SDK or lean, see `wstore`).
+pub(crate) async fn with_w<T, F>(state: &Arc<AppState>, f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    crate::wstore::with(&state.config, &state.backend, f).await.map_err(RpcError::from)
+}
+
+async fn scanned_height(state: &Arc<AppState>) -> Result<BlockHeight, RpcError> {
+    with_w(state, |w| Ok(w.scanned_height()?.map(BlockHeight::from_u32)))
+        .await?
+        .ok_or_else(|| RpcError::new(code::IN_WARMUP, "Wallet has not scanned any blocks yet"))
+}
+
+async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
+    let scanned = with_w(state, |w| Ok(w.scanned_height()?.map(BlockHeight::from_u32))).await?;
+    let status = state.status.read().await.clone();
+    let blocks = scanned.map(u32::from).unwrap_or(0);
+    let headers = status.node_tip.map(u32::from).unwrap_or(blocks);
+    let best = match scanned {
+        Some(h) => with_w(state, move |w| w.block_hash_hex(u32::from(h))).await?,
+        None => None,
+    };
+    let progress = if headers == 0 { 0.0 } else { (blocks as f64 / headers as f64).min(1.0) };
+    Ok(json!({
+        "chain": state.config.chain.bitcoind_name(),
+        "blocks": blocks,
+        "headers": headers,
+        "bestblockhash": best,
+        "verificationprogress": progress,
+        "initialblockdownload": headers.saturating_sub(blocks) > 1,
+        "pruned": false,
+        "warnings": status.last_error.map(|e| format!("sync: {e}")).unwrap_or_default(),
+    }))
+}
+
+async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
+    let (balances, scanned) = with_w(state, |w| {
+        Ok((w.balances(wallet::confirmations_policy(None)?)?, w.scanned_height()?.map(BlockHeight::from_u32)))
+    })
+    .await?;
+    let (tip, fetching) = {
+        let s = state.status.read().await;
+        (s.node_tip, s.fetching_transactions)
+    };
+    let scanning = match (scanned, tip) {
+        (Some(s), Some(t)) if s < t => json!({"progress": u32::from(s) as f64 / u32::from(t) as f64}),
+        // Blocks are scanned; full transactions found in them are still being fetched.
+        _ if fetching => json!({"progress": 1.0, "fetching_transactions": true}),
+        _ => json!(false),
+    };
+    Ok(json!({
+        "walletname": state.wallet_name,
+        "balance": wallet::zec_amount(balances.spendable),
+        "unconfirmed_balance": wallet::zec_amount(balances.pending),
+        "private_keys_enabled": !state.config.is_watch_only(),
+        "unlocked_until": state.keystore.unlocked_until().await,
+        "scanning": scanning,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request;
+    use base64::Engine as _;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use crate::config::{Chain, FileConfig};
+
+    fn state(dir: &std::path::Path) -> Arc<AppState> {
+        let config =
+            Config::load_from(dir, FileConfig::default(), Some(Chain::Test), Some("https://x:443".into())).unwrap();
+        std::fs::create_dir_all(&config.datadir).unwrap();
+        let mut db = wallet::open(&config.wallet_db_path(), config.chain.network()).unwrap();
+        wallet::init_or_migrate(&mut db, None).unwrap();
+        let (tx, _rx) = watch::channel(false);
+        let store = Store::open(&config.store_path()).unwrap();
+        let events = crate::events::EventDb::open(&config.store_path()).unwrap();
+        Arc::new(AppState {
+            config,
+            wallet_name: wallet::DEFAULT_ACCOUNT.into(),
+            wallets: std::sync::Weak::new(),
+            status: Default::default(),
+            started: Instant::now(),
+            auth: crate::auth::Auth::single("__cookie__:secret"),
+            shutdown: tx,
+            keystore: Default::default(),
+            store: Arc::new(std::sync::Mutex::new(store)),
+            send_lock: Default::default(),
+            operations: Default::default(),
+            unlock_lock: Default::default(),
+            events: Arc::new(std::sync::Mutex::new(events)),
+            backend: crate::wstore::Backend::Sdk,
+        })
+    }
+
+    async fn post(state: Arc<AppState>, auth: Option<&str>, body: &str) -> (StatusCode, Value) {
+        let mut req = Request::post("/").header("content-type", "application/json");
+        if let Some(a) = auth {
+            req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(a)));
+        }
+        let resp = router(state).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn rejects_missing_or_wrong_auth() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let body = r#"{"method":"uptime","id":1}"#;
+        assert_eq!(post(s.clone(), None, body).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(s.clone(), Some("__cookie__:wrong"), body).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(s, Some("__cookie__:secret"), body).await.0, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn bitcoind_v1_envelope_and_status_codes() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let (st, v) = post(s.clone(), Some("__cookie__:secret"), r#"{"method":"nope","id":"a"}"#).await;
+        assert_eq!(st, StatusCode::NOT_FOUND);
+        assert_eq!(v, json!({"result": null, "error": {"code": -32601, "message": "Method not found"}, "id": "a"}));
+
+        let (st, v) =
+            post(s.clone(), Some("__cookie__:secret"), r#"{"method":"help","params":["getbalance"],"id":2}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["error"], Value::Null);
+        assert_eq!(v["id"], json!(2));
+
+        let (st, v) = post(s, Some("__cookie__:secret"), "{not json").await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(v["error"]["code"], json!(-32700));
+    }
+
+    #[tokio::test]
+    async fn jsonrpc_v2_errors_use_http_200() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let (st, v) = post(s, Some("__cookie__:secret"), r#"{"jsonrpc":"2.0","method":"nope","id":1}"#).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v["error"]["code"], json!(-32601));
+        assert!(v.get("result").is_none());
+    }
+
+    #[tokio::test]
+    async fn wallet_methods_before_account_and_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let (_, v) = post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getblockcount","id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::IN_WARMUP));
+        let (_, v) = post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getnewaddress","id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
+        let (_, v) =
+            post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        let (_, v) = post(s, Some("__cookie__:secret"), r#"{"method":"getblockchaininfo","id":1}"#).await;
+        assert_eq!(v["result"]["chain"], json!("test"));
+        assert_eq!(v["result"]["blocks"], json!(0));
+    }
+
+    /// A wallet on the lean store (next to a node), with a scanned height,
+    /// deposit addresses, a mined transparent deposit and its history row.
+    fn lean_state(dir: &std::path::Path) -> Arc<AppState> {
+        lean_state_with(dir, crate::auth::Auth::single("__cookie__:secret"))
+    }
+
+    fn lean_state_with(dir: &std::path::Path, auth: Arc<crate::auth::Auth>) -> Arc<AppState> {
+        let file = FileConfig { node_rpc: Some("http://127.0.0.1:1".into()), ..Default::default() };
+        let config = Config::load_from(dir, file, Some(Chain::Test), None).unwrap();
+        assert!(crate::wstore::uses_lean(&config));
+        std::fs::create_dir_all(&config.datadir).unwrap();
+        let network = config.chain.network();
+        let mut lean = crate::wstore::open_lean(&config).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[7u8; 32], zip32::AccountId::ZERO).unwrap();
+        lean.add_account(crate::lean::AccountRow {
+            id: crate::wstore::LEAN_ACCOUNT,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&network),
+            birthday: 900,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        lean.blocks.push_back((1_000, vec![0xab; 32], [0, 0, 0]));
+        lean.chain_tip = Some(1_000);
+        lean.ensure_gap(&network).unwrap();
+        // A deposit of 50,000 zat to deposit index 0, mined at 950 (51 confirmations).
+        let a0 = lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
+        let u = crate::node_rpc::Utxo {
+            address: a0.encoded.clone(),
+            txid: [5; 32],
+            index: 0,
+            script: a0.script.clone(),
+            value_zat: 50_000,
+            height: 950,
+        };
+        lean.replace_utxos(&[u], &[(([5u8; 32], 0u32), false)].into()).unwrap();
+        lean.conn
+            .execute(
+                "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw) VALUES (?1, 950, ?2, 1700000000, 0, NULL, 0, x'00')",
+                rusqlite::params![vec![5u8; 32], vec![0xcdu8; 32]],
+            )
+            .unwrap();
+        lean.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 0, 0, ?2, 50000)",
+                rusqlite::params![vec![5u8; 32], a0.encoded],
+            )
+            .unwrap();
+        let (tx, _rx) = watch::channel(false);
+        let store = Store::open(&config.store_path()).unwrap();
+        let events = crate::events::EventDb::open(&config.store_path()).unwrap();
+        Arc::new(AppState {
+            config,
+            wallet_name: wallet::DEFAULT_ACCOUNT.into(),
+            wallets: std::sync::Weak::new(),
+            status: Default::default(),
+            started: Instant::now(),
+            auth,
+            shutdown: tx,
+            keystore: Default::default(),
+            store: Arc::new(std::sync::Mutex::new(store)),
+            send_lock: Default::default(),
+            operations: Default::default(),
+            unlock_lock: Default::default(),
+            events: Arc::new(std::sync::Mutex::new(events)),
+            backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(lean)),
+        })
+    }
+
+    #[tokio::test]
+    async fn wallet_rpcs_on_the_lean_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        assert_eq!(call(r#"{"method":"getblockcount","id":1}"#.into()).await["result"], json!(1000));
+        let best = call(r#"{"method":"getbestblockhash","id":1}"#.into()).await;
+        assert_eq!(best["result"], json!("ab".repeat(32)));
+
+        // Addresses: two unified, then a transparent one; no index is shared.
+        let ua1 = call(r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        let ua2 = call(r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        assert!(ua1.starts_with("utest") && ua1 != ua2);
+        let shielded = s.backend.lean().unwrap().lock().await.max_ua_index(0).unwrap().unwrap();
+        assert!(shielded >= 1 << 32, "shielded-only addresses use indices from 2^32");
+        let t = call(r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#.into()).await;
+        let t = t["result"].as_str().unwrap().to_string();
+        assert!(t.starts_with("tm"));
+        for a in [&ua1, &ua2, &t] {
+            let v = call(format!(r#"{{"method":"validateaddress","params":["{a}"],"id":1}}"#)).await;
+            assert_eq!(v["result"]["ismine"], json!(true), "{a}");
+        }
+        let lean = s.backend.lean().unwrap().lock().await;
+        let t_index = lean.taddrs.iter().find(|x| x.encoded == t).unwrap().index;
+        assert_eq!(t_index, 1, "deposit index 0 is funded, so the next one is 1");
+        drop(lean);
+        let t2 = call(r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#.into()).await;
+        let lean = s.backend.lean().unwrap().lock().await;
+        let t2_index = lean.taddrs.iter().find(|x| Some(x.encoded.as_str()) == t2["result"].as_str()).unwrap().index;
+        assert_eq!(t2_index, 2);
+        let deposit = lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap().encoded.clone();
+        drop(lean);
+
+        // Funds and history.
+        let u = call(r#"{"method":"listunspent","id":1}"#.into()).await;
+        assert_eq!(u["result"][0]["amount"], json!(0.0005));
+        assert_eq!(u["result"][0]["confirmations"], json!(51));
+        assert_eq!(u["result"][0]["address"], json!(deposit));
+        let b = call(r#"{"method":"getbalances","id":1}"#.into()).await;
+        assert_eq!(b["result"]["transparent"]["trusted"], json!(0.0005));
+        assert_eq!(b["result"]["mine"]["trusted"], json!(0.0));
+        let l = call(r#"{"method":"listtransactions","id":1}"#.into()).await;
+        assert_eq!(l["result"][0]["category"], json!("receive"));
+        assert_eq!(l["result"][0]["confirmations"], json!(51));
+        let txid = "05".repeat(32);
+        let g = call(format!(r#"{{"method":"gettransaction","params":["{txid}"],"id":1}}"#)).await;
+        assert_eq!(g["result"]["amount"], json!(0.0005));
+        assert_eq!(g["result"]["blockhash"], json!("cd".repeat(32)));
+        let r = call(format!(r#"{{"method":"getreceivedbyaddress","params":["{deposit}"],"id":1}}"#)).await;
+        assert_eq!(r["result"], json!(0.0005));
+        let w = call(r#"{"method":"getwalletinfo","id":1}"#.into()).await;
+        assert_eq!(w["result"]["balance"], json!(0.0));
+    }
+
+    /// A named wallet in the default wallet's node store: its own account
+    /// (another seed), deposit and history; neither wallet sees the other's.
+    #[tokio::test]
+    async fn wallets_sharing_a_node_store_see_only_their_own_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = lean_state(dir.path());
+        let handle = default.backend.handle().unwrap().clone();
+        let network = default.config.chain.network();
+        {
+            let mut lean = handle.store.lock().await;
+            let usk =
+                zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[9u8; 32], zip32::AccountId::ZERO).unwrap();
+            let id = lean.next_account_id();
+            assert_eq!(id, 1);
+            lean.add_account(crate::lean::AccountRow {
+                id,
+                name: Some(crate::wstore::owner_name("hot")),
+                ufvk: usk.to_unified_full_viewing_key().encode(&network),
+                birthday: 900,
+                seed_fingerprint: None,
+                zip32_index: Some(0),
+            })
+            .unwrap();
+            lean.ensure_gap(&network).unwrap();
+            // Both wallets' deposits: the node reports UTXOs for every account.
+            let utxo = |a: &crate::lean_t::TAddr, txid: u8, value_zat: u64| crate::node_rpc::Utxo {
+                address: a.encoded.clone(),
+                txid: [txid; 32],
+                index: 0,
+                script: a.script.clone(),
+                value_zat,
+                height: 950,
+            };
+            let d0 = lean.taddrs.iter().find(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap().clone();
+            let h0 = lean.taddrs.iter().find(|a| a.account == 1 && a.scope == 0 && a.index == 0).unwrap().clone();
+            assert_ne!(d0.encoded, h0.encoded);
+            lean.replace_utxos(
+                &[utxo(&d0, 5, 50_000), utxo(&h0, 6, 70_000)],
+                &[(([5u8; 32], 0u32), false), (([6u8; 32], 0u32), false)].into(),
+            )
+            .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw) VALUES (?1, 950, ?2, 1700000000, 0, NULL, 0, x'01')",
+                    rusqlite::params![vec![6u8; 32], vec![0xcdu8; 32]],
+                )
+                .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 1, 0, ?2, 70000)",
+                    rusqlite::params![vec![6u8; 32], h0.encoded],
+                )
+                .unwrap();
+        }
+        let hot_dir = dir.path().join("hot");
+        std::fs::create_dir_all(&hot_dir).unwrap();
+        let (tx, _rx) = watch::channel(false);
+        let mut config = default.config.clone();
+        config.datadir = hot_dir.clone();
+        let hot = Arc::new(AppState {
+            config: config.clone(),
+            wallet_name: "hot".into(),
+            wallets: std::sync::Weak::new(),
+            status: default.status.clone(),
+            started: Instant::now(),
+            auth: default.auth.clone(),
+            shutdown: tx,
+            keystore: Default::default(),
+            store: Arc::new(std::sync::Mutex::new(Store::open(&config.store_path()).unwrap())),
+            send_lock: Default::default(),
+            operations: Default::default(),
+            unlock_lock: Default::default(),
+            events: Arc::new(std::sync::Mutex::new(crate::events::EventDb::open(&config.store_path()).unwrap())),
+            backend: crate::wstore::Backend::Lean(handle.follower("hot")),
+        });
+        let call = |s: &Arc<AppState>, body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        // Balances, unspent outputs and history: each wallet's own.
+        for (s, amount, txid) in [(&default, 0.0005, "05"), (&hot, 0.0007, "06")] {
+            let b = call(s, r#"{"method":"getbalances","id":1}"#.into()).await;
+            assert_eq!(b["result"]["transparent"]["trusted"], json!(amount), "{}", s.wallet_name);
+            let u = call(s, r#"{"method":"listunspent","id":1}"#.into()).await;
+            assert_eq!(u["result"].as_array().unwrap().len(), 1, "{}", s.wallet_name);
+            assert_eq!(u["result"][0]["amount"], json!(amount));
+            let l = call(s, r#"{"method":"listtransactions","id":1}"#.into()).await;
+            assert_eq!(l["result"].as_array().unwrap().len(), 1, "{}", s.wallet_name);
+            assert_eq!(l["result"][0]["txid"], json!(txid.repeat(32)));
+        }
+        // The other wallet's transaction is not found.
+        let g = call(&hot, format!(r#"{{"method":"gettransaction","params":["{}"],"id":1}}"#, "05".repeat(32))).await;
+        assert!(g["error"].is_object(), "{g}");
+        let g =
+            call(&default, format!(r#"{{"method":"gettransaction","params":["{}"],"id":1}}"#, "06".repeat(32))).await;
+        assert!(g["error"].is_object(), "{g}");
+        {
+            let lean = handle.store.lock().await;
+            assert!(lean.raw_tx_of(1, &[5u8; 32]).unwrap().is_none());
+            assert_eq!(lean.raw_tx_of(1, &[6u8; 32]).unwrap(), Some(vec![1]));
+        }
+        // New addresses come from each wallet's own keys.
+        let a = call(&hot, r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        for (s, mine) in [(&hot, true), (&default, false)] {
+            let v = call(s, format!(r#"{{"method":"validateaddress","params":["{a}"],"id":1}}"#)).await;
+            assert_eq!(v["result"]["ismine"], json!(mine), "{}", s.wallet_name);
+        }
+        let k0 = call(&default, r#"{"method":"z_exportviewingkey","id":1}"#.into()).await;
+        let k1 = call(&hot, r#"{"method":"z_exportviewingkey","id":1}"#.into()).await;
+        assert!(k0["result"].is_string() && k1["result"].is_string());
+        assert_ne!(k0["result"], k1["result"]);
+    }
+
+    #[tokio::test]
+    async fn credentials_only_reach_their_allowed_methods() {
+        let dir = tempfile::tempdir().unwrap();
+        let (watch, _) = crate::auth::generate("watch", Some("watch-password-12345")).unwrap();
+        let cfg = crate::auth::AuthConfig {
+            rpcauth: vec![watch],
+            allowed_methods: None,
+            user_methods: [("watch".to_string(), ["getblockcount", "getbalance"].map(String::from).into())].into(),
+        };
+        let s = lean_state_with(dir.path(), Arc::new(crate::auth::Auth::new(&cfg, "ops:ops-password-123456").unwrap()));
+        let (st, r) = post(s.clone(), Some("watch:watch-password-12345"), r#"{"method":"getblockcount","id":1}"#).await;
+        assert_eq!((st, &r["result"]), (StatusCode::OK, &json!(1000)));
+        let (_, r) = post(s.clone(), Some("watch:watch-password-12345"), r#"{"method":"getnewaddress","id":1}"#).await;
+        assert_eq!(r["error"]["code"], json!(code::METHOD_NOT_FOUND), "{r}");
+        // A batch is checked call by call.
+        let (_, r) = post(
+            s.clone(),
+            Some("watch:watch-password-12345"),
+            r#"[{"method":"getblockcount","id":1},{"method":"sendtoaddress","params":["x",1],"id":2}]"#,
+        )
+        .await;
+        assert_eq!(r[0]["result"], json!(1000));
+        assert_eq!(r[1]["error"]["code"], json!(code::METHOD_NOT_FOUND));
+        let (_, r) = post(s.clone(), Some("ops:ops-password-123456"), r#"{"method":"getnewaddress","id":1}"#).await;
+        assert!(r["result"].as_str().unwrap().starts_with("utest"));
+        let (st, _) = post(s.clone(), Some("watch:wrong"), r#"{"method":"getblockcount","id":1}"#).await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wallet_server_rpcs_on_the_lean_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let r = call(r#"{"method":"ping","id":1}"#.into()).await;
+        assert_eq!(r["result"], Value::Null);
+        assert!(r["error"].is_null());
+        let r = call(r#"{"method":"getrpcinfo","id":1}"#.into()).await;
+        // The registry is process-wide: other tests' calls may be listed too.
+        let active = r["result"]["active_commands"].as_array().unwrap();
+        assert!(active.iter().any(|c| c["method"] == json!("getrpcinfo") && c["duration"].is_u64()), "{r}");
+
+        // z_getaddressforaccount: shielded-only from 2^32; bare transparent;
+        // a UA with a transparent receiver at an exact index.
+        let a = call(r#"{"method":"z_getaddressforaccount","params":[0],"id":1}"#.into()).await;
+        assert!(a["result"]["address"].as_str().unwrap().starts_with("utest"), "{a}");
+        assert!(a["result"]["diversifier_index"].as_u64().unwrap() >= 1 << 32);
+        assert!(!a["result"]["receiver_types"].as_array().unwrap().contains(&json!("p2pkh")));
+        let t = call(r#"{"method":"z_getaddressforaccount","params":[0,["p2pkh"]],"id":1}"#.into()).await;
+        assert!(t["result"]["address"].as_str().unwrap().starts_with("tm"));
+        assert_eq!(t["result"]["diversifier_index"], json!(1), "index 0 is funded");
+        assert_eq!(t["result"]["receiver_types"], json!(["p2pkh"]));
+        let u = call(r#"{"method":"z_getaddressforaccount","params":[0,["p2pkh","orchard"],5],"id":1}"#.into()).await;
+        assert_eq!(u["result"]["diversifier_index"], json!(5), "{u}");
+        assert_eq!(u["result"]["receiver_types"], json!(["p2pkh", "orchard"]));
+        let ua = u["result"]["address"].as_str().unwrap().to_string();
+        let v = call(format!(r#"{{"method":"validateaddress","params":["{ua}"],"id":1}}"#)).await;
+        assert_eq!(v["result"]["ismine"], json!(true));
+        // The same index again gives the same address; the next deposit address follows it.
+        let again =
+            call(r#"{"method":"z_getaddressforaccount","params":[0,["p2pkh","orchard"],5],"id":1}"#.into()).await;
+        assert_eq!(again["result"]["address"], json!(ua));
+        let next = call(r#"{"method":"z_getaddressforaccount","params":[0,["p2pkh"]],"id":1}"#.into()).await;
+        assert_eq!(next["result"]["diversifier_index"], json!(6));
+        let low = call(r#"{"method":"z_getaddressforaccount","params":[0,["orchard"],7],"id":1}"#.into()).await;
+        assert!(low["error"]["message"].as_str().unwrap().contains("2^32"), "{low}");
+        let far = call(r#"{"method":"z_getaddressforaccount","params":[0,["p2pkh"],5000],"id":1}"#.into()).await;
+        assert!(far["error"]["message"].as_str().unwrap().contains("restore"), "{far}");
+        let acct = call(r#"{"method":"z_getaddressforaccount","params":[1],"id":1}"#.into()).await;
+        assert_eq!(acct["error"]["code"], json!(code::WALLET_ERROR));
+        let bad = call(r#"{"method":"z_getaddressforaccount","params":[-1],"id":1}"#.into()).await;
+        assert_eq!(bad["error"]["code"], json!(code::INVALID_PARAMETER));
+        let p2sh = call(r#"{"method":"z_getaddressforaccount","params":[0,["p2sh"]],"id":1}"#.into()).await;
+        assert_eq!(p2sh["error"]["code"], json!(code::INVALID_PARAMETER));
+
+        // z_listtransactions: per output, with pool and index; height range.
+        let l = call(r#"{"method":"z_listtransactions","id":1}"#.into()).await;
+        let e = &l["result"][0];
+        assert_eq!(e["category"], json!("receive"), "{l}");
+        assert_eq!(e["pool"], json!("transparent"));
+        assert_eq!(e["amountZat"], json!(50_000));
+        assert_eq!(e["outindex"], json!(0));
+        assert_eq!(e["status"], json!("mined"));
+        assert_eq!(e["confirmations"], json!(51));
+        assert_eq!(e["blockheight"], json!(950));
+        let l = call(r#"{"method":"z_listtransactions","params":[10,0,false,951],"id":1}"#.into()).await;
+        assert_eq!(l["result"], json!([]));
+        let l = call(r#"{"method":"z_listtransactions","params":[10,0,false,950,951],"id":1}"#.into()).await;
+        assert_eq!(l["result"].as_array().unwrap().len(), 1);
+        let l = call(r#"{"method":"z_listtransactions","params":[10,0,false,951,950],"id":1}"#.into()).await;
+        assert_eq!(l["error"]["code"], json!(code::INVALID_PARAMETER));
+
+        // sendrawtransaction refuses what does not parse; waitforsync reports where it is.
+        let r = call(r#"{"method":"sendrawtransaction","params":["zz"],"id":1}"#.into()).await;
+        assert_eq!(r["error"]["code"], json!(-22));
+        let r = call(r#"{"method":"sendrawtransaction","params":["00"],"id":1}"#.into()).await;
+        assert_eq!(r["error"]["code"], json!(-22));
+        let w = call(r#"{"method":"waitforsync","params":[1],"id":1}"#.into()).await;
+        assert_eq!(w["result"]["height"], json!(1000), "{w}");
+        assert_eq!(w["result"]["synced"], json!(false), "the node tip is unknown");
+    }
+
+    #[tokio::test]
+    async fn a_migrated_wallet_refuses_balances_until_caught_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        s.backend
+            .lean()
+            .unwrap()
+            .lock()
+            .await
+            .conn
+            .execute("INSERT INTO meta(key, value) VALUES ('warmup_until', 2000)", [])
+            .unwrap();
+        for m in ["getbalances", "listtransactions", "listunspent", "getwalletinfo"] {
+            let (_, v) = post(s.clone(), Some("__cookie__:secret"), &format!(r#"{{"method":"{m}","id":1}}"#)).await;
+            assert_eq!(v["error"]["code"], json!(code::IN_WARMUP), "{m}: {v}");
+        }
+        // Addresses can still be handed out while it catches up.
+        let (_, v) = post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getnewaddress","id":1}"#).await;
+        assert!(v["result"].is_string());
+        s.backend.lean().unwrap().lock().await.blocks.push_back((2_000, vec![1; 32], [0, 0, 0]));
+        let (_, v) = post(s, Some("__cookie__:secret"), r#"{"method":"getbalances","id":1}"#).await;
+        assert!(v["error"].is_null(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn batch_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let (st, v) =
+            post(s, Some("__cookie__:secret"), r#"[{"method":"uptime","id":1},{"method":"nope","id":2}]"#).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(v[0]["id"], json!(1));
+        assert_eq!(v[1]["error"]["code"], json!(-32601));
+    }
+
+    #[tokio::test]
+    async fn stop_signals_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let mut rx = s.shutdown.subscribe();
+        post(s, Some("__cookie__:secret"), r#"{"method":"stop","id":1}"#).await;
+        assert!(*rx.borrow_and_update());
+    }
+
+    const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+    const UA: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
+    const TADDR: &str = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
+
+    /// A wallet with an account and a sealed seed, but no funds and no sync.
+    fn wallet_state(dir: &std::path::Path) -> Arc<AppState> {
+        use zcash_client_backend::data_api::AccountBirthday;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_primitives::block::BlockHash;
+        let s = state(dir);
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(PHRASE).unwrap();
+        let seed = secrecy::SecretVec::new(mnemonic.to_seed("").to_vec());
+        let mut db = wallet::open(&s.config.wallet_db_path(), s.config.chain.network()).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(BlockHeight::from_u32(279_999), BlockHash([0; 32])), None);
+        wallet::create_account(&mut db, &seed, &birthday).unwrap();
+        {
+            use zcash_client_backend::data_api::WalletWrite;
+            db.update_chain_tip(BlockHeight::from_u32(280_100)).unwrap();
+        }
+        crate::secrets::write_sealed(&s.config.seed_path(), PHRASE, "correct horse battery", "test").unwrap();
+        s
+    }
+
+    async fn post_with(state: Arc<AppState>, key: Option<&str>, body: &str) -> (StatusCode, Value) {
+        let mut req = Request::post("/").header(
+            "authorization",
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("__cookie__:secret")),
+        );
+        if let Some(k) = key {
+            req = req.header("idempotency-key", k);
+        }
+        let resp = router(state).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let status = resp.status();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    fn send_body(addr: &str, amount: &str) -> String {
+        format!(r#"{{"method":"sendtoaddress","params":["{addr}",{amount}],"id":1}}"#)
+    }
+
+    #[tokio::test]
+    async fn sends_require_unlock_and_release_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(s.clone(), Some("w-1"), &send_body(UA, "0.001")).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
+        // Nothing was built, so the same key can be retried.
+        let (_, v) = post_with(s, Some("w-1"), &send_body(UA, "0.001")).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
+    }
+
+    #[tokio::test]
+    async fn signmessage_and_verifymessage_follow_zcashd() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let rpc = |body: String| {
+            let s = s.clone();
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let (_, t) =
+            post_with(s.clone(), None, r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+        let t = t["result"].as_str().unwrap().to_string();
+        let sign = |addr: &str, msg: &str| format!(r#"{{"method":"signmessage","params":["{addr}","{msg}"],"id":1}}"#);
+        let verify = |addr: &str, sig: &str, msg: &str| {
+            format!(r#"{{"method":"verifymessage","params":["{addr}","{sig}","{msg}"],"id":1}}"#)
+        };
+
+        // Locked wallet first, as zcashd checks the unlock before the address.
+        assert_eq!(rpc(sign("nope", "m")).await["error"]["code"], json!(code::UNLOCK_NEEDED));
+        rpc(r#"{"method":"walletpassphrase","params":["correct horse battery",60],"id":1}"#.into()).await;
+
+        // A valid P2PKH address whose key the wallet does not have.
+        let other = zcash_keys::address::Address::Transparent(
+            zcash_transparent::address::TransparentAddress::PublicKeyHash([2; 20]),
+        )
+        .encode(&s.config.chain.network());
+        let v = rpc(sign(&t, "proof of reserves 2026-12-06")).await;
+        let sig = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        assert_eq!(rpc(verify(&t, &sig, "proof of reserves 2026-12-06")).await["result"], json!(true));
+        assert_eq!(rpc(verify(&t, &sig, "proof of reserves 2026-12-07")).await["result"], json!(false));
+        assert_eq!(rpc(verify(&other, &sig, "proof of reserves 2026-12-06")).await["result"], json!(false));
+
+        // zcashd's errors.
+        let enc = |t| zcash_keys::address::Address::Transparent(t).encode(&s.config.chain.network());
+        let p2sh = enc(zcash_transparent::address::TransparentAddress::ScriptHash([1; 20]));
+        let err = |v: Value| {
+            (v["error"]["code"].as_i64().unwrap_or(0), v["error"]["message"].as_str().unwrap_or("").to_string())
+        };
+        assert_eq!(
+            err(rpc(sign("nope", "m")).await),
+            (code::INVALID_ADDRESS, "Invalid Zcash transparent address: nope".into())
+        );
+        assert_eq!(err(rpc(sign(UA, "m")).await).0, code::INVALID_ADDRESS);
+        assert_eq!(err(rpc(sign(&p2sh, "m")).await), (code::TYPE_ERROR, "Address does not refer to key".into()));
+        assert_eq!(err(rpc(sign(&other, "m")).await), (code::WALLET_ERROR, "Private key not available".into()));
+        assert_eq!(err(rpc(verify("nope", &sig, "m")).await), (code::TYPE_ERROR, "Invalid address".into()));
+        assert_eq!(err(rpc(verify(&p2sh, &sig, "m")).await).1, "Address does not refer to key");
+        assert_eq!(err(rpc(verify(&t, "@@@", "m")).await), (code::INVALID_ADDRESS, "Malformed base64 encoding".into()));
+        assert_eq!(rpc(verify(&t, "AAAA", "m")).await["result"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn walletpassphrase_and_walletlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"walletpassphrase","params":["wrong",60],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::PASSPHRASE_INCORRECT));
+        let (_, v) =
+            post_with(s.clone(), None, r#"{"method":"walletpassphrase","params":["correct horse battery",60],"id":1}"#)
+                .await;
+        assert_eq!(v["error"], Value::Null);
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert!(v["result"]["unlocked_until"].as_u64().unwrap() > 0);
+        post_with(s.clone(), None, r#"{"method":"walletlock","id":1}"#).await;
+        let (_, v) = post_with(s, None, r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["result"]["unlocked_until"], json!(0));
+    }
+
+    #[tokio::test]
+    async fn unlocked_unsynced_wallet_refuses_without_building() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        post_with(s.clone(), None, r#"{"method":"walletpassphrase","params":["correct horse battery",60],"id":1}"#)
+            .await;
+        let (_, v) = post_with(s.clone(), Some("w-2"), &send_body(UA, "0.001")).await;
+        let code = v["error"]["code"].as_i64().unwrap();
+        assert!(code == code::IN_WARMUP || code == code::INSUFFICIENT_FUNDS, "{v}");
+        // Key released: a retry is evaluated again, not replayed as pending.
+        let (_, v2) = post_with(s.clone(), Some("w-2"), &send_body(UA, "0.001")).await;
+        assert_eq!(v2["error"]["code"], v["error"]["code"]);
+        // Same key, different request.
+        s.store.lock().unwrap().claim("w-3", "sendtoaddress", "other").unwrap();
+        let (_, v) = post_with(s, Some("w-3"), &send_body(UA, "0.001")).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+    }
+
+    #[tokio::test]
+    async fn idempotent_replay_returns_recorded_txid() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let body = send_body(UA, "0.001");
+        // Same payment written with a different number format.
+        let body_reformatted = send_body(UA, "0.00100");
+        let work = send_rpc::Work::Pay {
+            recipients: vec![crate::send::Recipient {
+                address: UA.into(),
+                amount: zcash_protocol::value::Zatoshis::from_u64(100_000).unwrap(),
+                memo: None,
+            }],
+            minconf: None,
+            source: crate::send::Source::Shielded,
+        };
+        let hash = work.canonical_hash("sendtoaddress");
+        let txid = "ab".repeat(32);
+        {
+            let mut st = s.store.lock().unwrap();
+            st.claim("w-4", "sendtoaddress", &hash).unwrap();
+            st.record_prepared(Some("w-4"), &txid, b"raw", 10).unwrap();
+            st.mark_committed(&txid).unwrap();
+        }
+        // Wallet is locked, yet the replay succeeds: no new transaction is attempted.
+        let (_, v) = post_with(s.clone(), Some("w-4"), &body).await;
+        assert_eq!(v["result"], json!(txid));
+        let (_, v) = post_with(s.clone(), Some("w-4"), &body_reformatted).await;
+        assert_eq!(v["result"], json!(txid));
+        // A rejected broadcast stays unresolved: the replay still returns the txid
+        // (never an error that invites paying again) and the status says why.
+        s.store.lock().unwrap().record_broadcast(&txid, false, Some("bad-txns"), None).unwrap();
+        let (_, v) = post_with(s.clone(), Some("w-4"), &body).await;
+        assert_eq!(v["result"], json!(txid));
+        let (_, v) = post_with(s, None, r#"{"method":"zipherd_sendstatus","params":["w-4"],"id":1}"#).await;
+        assert_eq!(v["result"]["outcome"], json!("unresolved"));
+        assert_eq!(v["result"]["rejected_reason"], json!("bad-txns"));
+    }
+
+    #[test]
+    fn repeated_keys_are_refused() {
+        assert!(duplicate_key(r#"{"method":"sendmany","params":["",{"t1a":1,"t1a":2}]}"#).is_some());
+        assert!(duplicate_key(r#"[{"a":1},{"a":1}]"#).is_none(), "separate objects may share keys");
+        assert!(duplicate_key(r#"{"a":{"b":1},"c":{"b":2.5e-3}}"#).is_none());
+        assert!(duplicate_key("not json").is_none(), "parse errors are reported by the main parser");
+    }
+
+    #[tokio::test]
+    async fn send_parameter_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(s.clone(), None, &send_body("tmNotAnAddress", "1")).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        let (_, v) = post_with(s.clone(), None, &send_body(UA, "0.123456789")).await;
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR));
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"sendtoaddress","params":["{UA}",1,"","",true],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{TADDR}","amount":1}}]],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":1}}],1,0.0001],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        // TEX (ZIP 320): alone, without a memo, and never as a merge destination.
+        let tex =
+            { zcash_keys::address::Address::Tex([7; 20]).encode(&zcash_protocol::consensus::Network::TestNetwork) };
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"sendmany","params":["",{{"{tex}":1,"{UA}":1}}],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("only recipient"));
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{tex}","amount":1,"memo":"00"}}],1,null,"AllowRevealedRecipients"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{tex}","amount":1}}]],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "a TEX payment reveals its recipient: {v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_mergetoaddress","params":[["ANY_ORCHARD"],"{tex}"],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        let (_, v) = post_with(s, Some("k"), &format!(r#"[{},{}]"#, send_body(UA, "1"), send_body(UA, "2"))).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_REQUEST));
+    }
+
+    #[tokio::test]
+    async fn z_sendmany_runs_as_an_operation() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":0.5,"memo":"68656c6c6f"}}]],"id":1}}"#),
+        )
+        .await;
+        let opid = v["result"].as_str().unwrap().to_string();
+        // The operation fails (wallet locked) and is reported zcashd-style.
+        let mut result = Value::Null;
+        for _ in 0..50 {
+            let (_, r) = post_with(
+                s.clone(),
+                None,
+                &format!(r#"{{"method":"z_getoperationresult","params":[["{opid}"]],"id":1}}"#),
+            )
+            .await;
+            if !r["result"].as_array().unwrap().is_empty() {
+                result = r["result"][0].clone();
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(result["status"], json!("failed"));
+        assert_eq!(result["error"]["code"], json!(code::UNLOCK_NEEDED));
+        // Results are consumed once.
+        let (_, r) = post_with(s, None, r#"{"method":"z_listoperationids","id":1}"#).await;
+        assert_eq!(r["result"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn transparent_deposit_addresses() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) =
+            post_with(s.clone(), None, r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+        let t1 = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        assert!(t1.starts_with("tm"), "{v}");
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"getnewaddress","params":["","legacy"],"id":1}"#).await;
+        let t2 = v["result"].as_str().unwrap().to_string();
+        assert_ne!(t1, t2, "each call must hand out a new address");
+
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{t1}"],"id":1}}"#)).await;
+        assert_eq!(v["result"]["isvalid"], json!(true));
+        assert_eq!(v["result"]["address_type"], json!("p2pkh"));
+        assert_eq!(v["result"]["ismine"], json!(true));
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{TADDR}"],"id":1}}"#)).await;
+        assert_eq!(v["result"]["ismine"], json!(false));
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"validateaddress","params":["nope"],"id":1}"#).await;
+        assert_eq!(v["result"], json!({"isvalid": false}));
+
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"getnewaddress","id":1}"#).await;
+        let ua = v["result"].as_str().unwrap().to_string();
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{ua}"],"id":1}}"#)).await;
+        assert_eq!(v["result"]["address_type"], json!("unified"));
+        assert_eq!(v["result"]["ismine"], json!(true));
+
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"getbalances","id":1}"#).await;
+        assert_eq!(v["result"]["transparent"]["trusted"], json!(0.0));
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","id":1}"#).await;
+        assert_eq!(v["result"], json!([]));
+        let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[0],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+    }
+
+    #[tokio::test]
+    async fn shielding_requires_funds_and_unlock() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) =
+            post_with(s.clone(), None, r#"{"method":"z_shieldcoinbase","params":["*","ANY_ORCHARD"],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"z_shieldcoinbase","params":["*","{TADDR}"],"id":1}}"#))
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"zipherd_shield","id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
+        let (_, v) = post_with(s, None, r#"{"method":"zipherd_shield","params":["nonsense"],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+    }
+
+    #[tokio::test]
+    async fn sapling_recipients_need_revealed_amounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let call = |s: Arc<AppState>, method: &str, params: String| {
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        // A Sapling address (the wallet's own addresses are Orchard-only).
+        let network = s.config.chain.network();
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(PHRASE).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &mnemonic.to_seed(""), zip32::AccountId::ZERO)
+                .unwrap();
+        let (_, pa) = usk.to_unified_full_viewing_key().sapling().unwrap().default_address();
+        let zs = zcash_keys::address::Address::Sapling(pa).encode(&network);
+        let ua = call(s.clone(), "getnewaddress", "[]".into()).await["result"].as_str().unwrap().to_string();
+        let pay = |to: &str, policy: &str| {
+            format!(r#"["ANY_ORCHARD",[{{"address":"{to}","amount":0.1}}],1,null,"{policy}"]"#)
+        };
+        let refused = |v: &Value| {
+            v["error"]["code"] == json!(code::INVALID_PARAMETER)
+                && v["error"]["message"].as_str().unwrap_or("").contains("AllowRevealedAmounts")
+        };
+
+        let v = call(s.clone(), "z_sendmany", pay(&zs, "FullPrivacy")).await;
+        assert!(refused(&v), "{v}");
+        // Policies at or above AllowRevealedAmounts pass the check and queue.
+        for policy in ["AllowRevealedAmounts", "AllowRevealedRecipients", "NoPrivacy"] {
+            let v = call(s.clone(), "z_sendmany", pay(&zs, policy)).await;
+            assert!(v["result"].is_string(), "{policy}: {v}");
+        }
+        // A Unified Address with an Orchard receiver stays in Orchard: no check.
+        let v = call(s.clone(), "z_sendmany", pay(&ua, "FullPrivacy")).await;
+        assert!(v["result"].is_string(), "{v}");
+        // Merging into a Sapling address follows the same rule.
+        let v = call(s.clone(), "z_mergetoaddress", format!(r#"[["ANY_ORCHARD"],"{zs}"]"#)).await;
+        assert!(refused(&v), "{v}");
+        let v = call(
+            s.clone(),
+            "z_mergetoaddress",
+            format!(r#"[["ANY_ORCHARD"],"{zs}",null,null,null,null,"AllowRevealedAmounts"]"#),
+        )
+        .await;
+        assert!(v["result"]["opid"].is_string(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn transparent_sources_follow_privacy_policies() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let call = |s: Arc<AppState>, method: &str, params: String| {
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let t2t = |policy: &str| format!(r#"["ANY_TADDR",[{{"address":"{TADDR}","amount":0.1}}],1,null,"{policy}"]"#);
+        for policy in ["FullPrivacy", "AllowRevealedRecipients", "AllowRevealedSenders"] {
+            let v = call(s.clone(), "z_sendmany", t2t(policy)).await;
+            assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{policy}");
+        }
+        let v = call(s.clone(), "z_sendmany", t2t("AllowFullyTransparent")).await;
+        assert!(v["result"].as_str().is_some_and(|o| o.starts_with("opid-")), "{v}");
+        let v = call(s.clone(), "z_sendmany", t2t("Bogus")).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        // Transparent to shielded needs revealed senders only.
+        let t2z = |policy: &str| format!(r#"["ANY_TADDR",[{{"address":"{UA}","amount":0.1}}],1,null,"{policy}"]"#);
+        let v = call(s.clone(), "z_sendmany", t2z("AllowRevealedRecipients")).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        let v = call(s.clone(), "z_sendmany", t2z("AllowRevealedSenders")).await;
+        assert!(v["result"].as_str().is_some(), "{v}");
+        // A t-address that is not ours cannot be a source.
+        let foreign = "tmP3uLtGx5GPddkq8a6ddmXhqJJ3vy6tpTE";
+        let v = call(
+            s.clone(),
+            "z_sendmany",
+            format!(r#"["{foreign}",[{{"address":"{UA}","amount":0.1}}],1,null,"NoPrivacy"]"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+    }
+
+    #[tokio::test]
+    async fn merge_validates_sources_and_destination() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let merge = |params: String| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_mergetoaddress","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let bad = [
+            format!(r#"[["ANY_TADDR","ANY_ORCHARD"],"{UA}",null,null,null,null,"NoPrivacy"]"#),
+            format!(r#"[["ANY_TADDR"],"{TADDR}",null,null,null,null,"NoPrivacy"]"#),
+            format!(r#"[["ANY_TADDR"],"{UA}"]"#),
+            format!(r#"[["ANY_ORCHARD"],"{TADDR}"]"#),
+            format!(r#"[["ANY_SAPLING"],"{UA}"]"#),
+            format!(r#"[[],"{UA}"]"#),
+        ];
+        for p in bad {
+            let v = merge(p.clone()).await;
+            assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{p}: {v}");
+        }
+        let v = merge(format!(r#"[["ANY_ORCHARD","ANY_IRONWOOD"],"{UA}"]"#)).await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+        let v = merge(format!(r#"[["ANY_ORCHARD"],"{TADDR}",null,null,null,null,"AllowRevealedRecipients"]"#)).await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+    }
+
+    #[tokio::test]
+    async fn compatibility_rpcs_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let (_, v) =
+            post_with(s.clone(), None, r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+        let taddr = v["result"].as_str().unwrap().to_string();
+        let v = call(format!(r#"{{"method":"getaddressinfo","params":["{taddr}"],"id":1}}"#)).await;
+        assert_eq!(v["result"]["ismine"], json!(true), "{v}");
+        assert_eq!(v["result"]["ischange"], json!(false));
+        assert!(v["result"]["scriptPubKey"].as_str().unwrap().starts_with("76a914"));
+        let v = call(r#"{"method":"getaddressinfo","params":["nope"],"id":1}"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        let v = call(r#"{"method":"z_validateaddress","params":["nope"],"id":1}"#.into()).await;
+        assert_eq!(v["result"]["isvalid"], json!(false));
+        let v = call(format!(r#"{{"method":"z_listunifiedreceivers","params":["{UA}"],"id":1}}"#)).await;
+        assert!(v["result"]["orchard"].as_str().is_some_and(|a| a.starts_with("utest1")), "{v}");
+        let v = call(r#"{"method":"estimatesmartfee","params":[3],"id":1}"#.into()).await;
+        assert_eq!(v["result"]["blocks"], json!(3));
+        let v = call(r#"{"method":"settxfee","params":[0.001],"id":1}"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        let v = call(r#"{"method":"waitforblockheight","params":[999999999,300],"id":1}"#.into()).await;
+        assert!(v["result"]["height"].is_u64(), "{v}");
+        let v = call(r#"{"method":"getunconfirmedbalance","id":1}"#.into()).await;
+        assert_eq!(v["result"], json!(0.0));
+
+        let v = call(format!(r#"{{"method":"getreceivedbyaddress","params":["{taddr}"],"id":1}}"#)).await;
+        assert_eq!(v["result"], json!(0.0), "{v}");
+        let v =
+            call(r#"{"method":"getreceivedbyaddress","params":["tmP3uLtGx5GPddkq8a6ddmXhqJJ3vy6tpTE"],"id":1}"#.into())
+                .await;
+        assert!(
+            v["error"]["code"] == json!(code::WALLET_ERROR) || v["error"]["code"] == json!(code::INVALID_ADDRESS),
+            "{v}"
+        );
+        let v = call(r#"{"method":"listreceivedbyaddress","id":1}"#.into()).await;
+        assert_eq!(v["result"], json!([]));
+        let v = call(r#"{"method":"listreceivedbyaddress","params":[1,true],"id":1}"#.into()).await;
+        let rows = v["result"].as_array().unwrap();
+        assert!(rows.iter().any(|r| r["address"] == json!(taddr) && r["amount"] == json!(0.0)), "{v}");
+        let v = call(format!(r#"{{"method":"listreceivedbyaddress","params":[1,true,false,"{taddr}"],"id":1}}"#)).await;
+        assert_eq!(v["result"].as_array().unwrap().len(), 1);
+    }
+
+    /// A wallet with an account (from `phrase`) in `dir`, sealed with a test passphrase.
+    fn make_wallet(config: &Config, phrase: &str) {
+        use zcash_client_backend::data_api::AccountBirthday;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_primitives::block::BlockHash;
+        std::fs::create_dir_all(&config.datadir).unwrap();
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(phrase).unwrap();
+        let seed = secrecy::SecretVec::new(mnemonic.to_seed("").to_vec());
+        let mut db = wallet::open(&config.wallet_db_path(), config.chain.network()).unwrap();
+        wallet::init_or_migrate(&mut db, Some(&seed)).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(BlockHeight::from_u32(279_999), BlockHash([0; 32])), None);
+        wallet::create_account(&mut db, &seed, &birthday).unwrap();
+        {
+            use zcash_client_backend::data_api::WalletWrite;
+            db.update_chain_tip(BlockHeight::from_u32(280_100)).unwrap();
+        }
+        crate::secrets::write_sealed(&config.seed_path(), phrase, "correct horse battery", "test").unwrap();
+    }
+
+    async fn post_to(state: Arc<AppState>, path: &str, body: &str) -> Value {
+        let req = Request::post(path).header(
+            "authorization",
+            format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("__cookie__:secret")),
+        );
+        let resp = router(state).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    #[tokio::test]
+    async fn wallets_load_route_and_unload() {
+        use crate::wallets::{DEFAULT, Registry, Shared};
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            Config::load_from(dir.path(), FileConfig::default(), Some(Chain::Test), Some("https://127.0.0.1:1".into()))
+                .unwrap();
+        make_wallet(&config, PHRASE);
+        let (tx, _rx) = watch::channel(false);
+        let registry = Registry::new(
+            config.clone(),
+            Shared {
+                auth: crate::auth::Auth::single("__cookie__:secret"),
+                shutdown: tx.clone(),
+                started: Instant::now(),
+            },
+        );
+        make_wallet(
+            &registry.config_for("hot"),
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
+        );
+        let default = registry.load(DEFAULT).await.unwrap();
+        let rpc = |path: &'static str, body: &'static str| post_to(Arc::clone(&default), path, body);
+
+        let v = rpc("/", r#"{"method":"listwalletdir","id":1}"#).await;
+        assert_eq!(v["result"]["wallets"], json!([{"name": "default"}, {"name": "hot"}]), "{v}");
+        assert_eq!(rpc("/", r#"{"method":"listwallets","id":1}"#).await["result"], json!(["default"]));
+        let v = rpc("/wallet/hot", r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(-18));
+
+        let v = rpc("/", r#"{"method":"loadwallet","params":["hot"],"id":1}"#).await;
+        assert_eq!(v["result"]["name"], json!("hot"), "{v}");
+        assert_eq!(rpc("/", r#"{"method":"loadwallet","params":["hot"],"id":1}"#).await["error"]["code"], json!(-35));
+        assert_eq!(rpc("/", r#"{"method":"loadwallet","params":["nope"],"id":1}"#).await["error"]["code"], json!(-18));
+        assert_eq!(registry.autoload_names().unwrap(), vec!["hot".to_string()]);
+        assert_eq!(rpc("/", r#"{"method":"listwallets","id":1}"#).await["result"], json!(["default", "hot"]));
+
+        // Each path reaches its own wallet: different seeds, different addresses.
+        let v = rpc("/wallet/hot", r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["result"]["walletname"], json!("hot"), "{v}");
+        let v = rpc("/", r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["result"]["walletname"], json!("default"));
+        let a = rpc("/", r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+        let b = rpc("/wallet/hot", r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+        assert!(a["result"].is_string() && b["result"].is_string(), "{a} {b}");
+        assert_ne!(a["result"], b["result"]);
+        let ta = a["result"].as_str().unwrap().to_string();
+        let body = format!(r#"{{"method":"getaddressinfo","params":["{ta}"],"id":1}}"#);
+        assert_eq!(post_to(Arc::clone(&default), "/wallet/hot", &body).await["result"]["ismine"], json!(false));
+        assert_eq!(post_to(Arc::clone(&default), "/", &body).await["result"]["ismine"], json!(true));
+
+        assert_eq!(
+            rpc("/", r#"{"method":"unloadwallet","params":["default"],"id":1}"#).await["error"]["code"],
+            json!(code::WALLET_ERROR)
+        );
+        let v = rpc("/wallet/hot", r#"{"method":"unloadwallet","id":1}"#).await;
+        assert_eq!(v["result"]["warning"], json!(""), "{v}");
+        assert_eq!(rpc("/", r#"{"method":"listwallets","id":1}"#).await["result"], json!(["default"]));
+        assert!(registry.autoload_names().unwrap().is_empty());
+        assert_eq!(rpc("/wallet/hot", r#"{"method":"getwalletinfo","id":1}"#).await["error"]["code"], json!(-18));
+
+        for bad in [
+            r#"{"method":"createwallet","params":["cold"],"id":1}"#,
+            r#"{"method":"createwallet","params":["cold",false,false,""],"id":1}"#,
+            r#"{"method":"createwallet","params":["default",false,false,"long enough passphrase"],"id":1}"#,
+            r#"{"method":"createwallet","params":["../x",false,false,"long enough passphrase"],"id":1}"#,
+            r#"{"method":"createwallet","params":["cold",true,false,"long enough passphrase"],"id":1}"#,
+        ] {
+            assert_eq!(rpc("/", bad).await["error"]["code"], json!(code::INVALID_PARAMETER), "{bad}");
+        }
+        let v =
+            rpc("/", r#"{"method":"createwallet","params":["hot",false,false,"long enough passphrase"],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "{v}");
+        let _ = tx.send(true);
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn watch_only_wallets_track_a_viewing_key_and_cannot_spend() {
+        use crate::wallets::{DEFAULT, Registry, Shared};
+        use zcash_client_backend::data_api::AccountBirthday;
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_primitives::block::BlockHash;
+        let dir = tempfile::tempdir().unwrap();
+        let config =
+            Config::load_from(dir.path(), FileConfig::default(), Some(Chain::Test), Some("https://127.0.0.1:1".into()))
+                .unwrap();
+        make_wallet(&config, PHRASE);
+        let (tx, _rx) = watch::channel(false);
+        let registry = Registry::new(
+            config.clone(),
+            Shared {
+                auth: crate::auth::Auth::single("__cookie__:secret"),
+                shutdown: tx.clone(),
+                started: Instant::now(),
+            },
+        );
+        let default = registry.load(DEFAULT).await.unwrap();
+        let rpc = |path: &'static str, body: String| post_to(Arc::clone(&default), path, body.leak());
+
+        let v = rpc("/", r#"{"method":"z_exportviewingkey","id":1}"#.into()).await;
+        let ufvk = v["result"].as_str().unwrap().to_string();
+        assert!(ufvk.starts_with("uviewtest"), "{v}");
+        let v = rpc("/", r#"{"method":"getwalletinfo","id":1}"#.into()).await;
+        assert_eq!(v["result"]["private_keys_enabled"], json!(true));
+
+        // Watch-only wallets take no passphrase.
+        let v = rpc(
+            "/",
+            r#"{"method":"createwallet","params":["watch",true,false,"long enough passphrase"],"id":1}"#.into(),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        let v = rpc("/", r#"{"method":"createwallet","params":["watch",true],"id":1}"#.into()).await;
+        assert_eq!(v["result"]["name"], json!("watch"), "{v}");
+        assert!(!registry.config_for("watch").seed_path().exists());
+
+        // Before the key is imported: no account, no keys, nothing to spend.
+        let v = rpc("/wallet/watch", r#"{"method":"getwalletinfo","id":1}"#.into()).await;
+        assert!(v["error"].is_object() || v["result"]["private_keys_enabled"] == json!(false), "{v}");
+        let v =
+            rpc("/wallet/watch", r#"{"method":"z_importviewingkey","params":["uviewtest1nonsense"],"id":1}"#.into())
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+        let body = format!(r#"{{"method":"z_importviewingkey","params":["{ufvk}"],"id":1}}"#);
+        let v = rpc("/", body.clone()).await;
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "seeded wallets refuse imports: {v}");
+
+        // Import through the wallet layer (the RPC also asks the node for the birthday's tree state).
+        {
+            let wc = registry.config_for("watch");
+            let mut db = wallet::open(&wc.wallet_db_path(), wc.chain.network()).unwrap();
+            let key = zcash_keys::keys::UnifiedFullViewingKey::decode(&wc.chain.network(), &ufvk).unwrap();
+            let birthday = AccountBirthday::from_parts(
+                ChainState::empty(BlockHeight::from_u32(279_999), BlockHash([0; 32])),
+                None,
+            );
+            wallet::import_viewing_key(&mut db, &key, &birthday).unwrap();
+            use zcash_client_backend::data_api::WalletWrite;
+            db.update_chain_tip(BlockHeight::from_u32(280_100)).unwrap();
+            assert!(wallet::import_viewing_key(&mut db, &key, &birthday).is_err());
+        }
+        let v = rpc("/wallet/watch", body).await;
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "second import refused: {v}");
+
+        let v = rpc("/wallet/watch", r#"{"method":"getwalletinfo","id":1}"#.into()).await;
+        assert_eq!(v["result"]["private_keys_enabled"], json!(false), "{v}");
+        assert_eq!(v["result"]["walletname"], json!("watch"));
+        let v = rpc("/wallet/watch", r#"{"method":"z_exportviewingkey","id":1}"#.into()).await;
+        assert_eq!(v["result"], json!(ufvk), "same key back");
+
+        // The watch wallet sees the seeded wallet's addresses as its own, watch-only.
+        let t = rpc("/", r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#.into()).await;
+        let t = t["result"].as_str().unwrap().to_string();
+        let tw = rpc("/wallet/watch", r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#.into()).await;
+        assert_eq!(tw["result"], json!(t), "same key, same first address");
+        let info = rpc("/wallet/watch", format!(r#"{{"method":"getaddressinfo","params":["{t}"],"id":1}}"#)).await;
+        assert_eq!(info["result"]["ismine"], json!(true), "{info}");
+        assert_eq!(info["result"]["iswatchonly"], json!(true));
+        let v = rpc("/wallet/watch", r#"{"method":"getbalances","id":1}"#.into()).await;
+        assert!(v["result"]["mine"].is_object(), "{v}");
+
+        // Every spending path is refused before anything is attempted.
+        for body in [
+            r#"{"method":"walletpassphrase","params":["long enough passphrase",60],"id":1}"#.to_string(),
+            format!(r#"{{"method":"sendtoaddress","params":["{t}",0.001],"id":1}}"#),
+            format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{t}","amount":0.001}}]],"id":1}}"#
+            ),
+            format!(r#"{{"method":"z_mergetoaddress","params":[["ANY_ORCHARD"],"{t}"],"id":1}}"#),
+            r#"{"method":"z_shieldcoinbase","params":["*","ANY_ORCHARD"],"id":1}"#.to_string(),
+            r#"{"method":"zipherd_shield","id":1}"#.to_string(),
+            format!(r#"{{"method":"signmessage","params":["{t}","m"],"id":1}}"#),
+        ] {
+            let v = rpc("/wallet/watch", body.clone()).await;
+            assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "{body}: {v}");
+            assert!(v["error"]["message"].as_str().unwrap().contains("Private keys are disabled"), "{v}");
+        }
+        let _ = tx.send(true);
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_and_unauthenticated_bodies_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let big = format!(r#"{{"method":"help","params":["{}"],"id":1}}"#, "x".repeat(MAX_BODY_BYTES + 1));
+        assert_eq!(post(s.clone(), None, &big).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(post(s, Some("__cookie__:secret"), &big).await.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn deposit_addresses_go_past_the_sdk_default_gap_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..25 {
+            let (_, v) =
+                post_with(s.clone(), None, r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#).await;
+            let a = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+            assert!(seen.insert(a));
+        }
+    }
+}

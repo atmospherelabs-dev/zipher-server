@@ -1,0 +1,1685 @@
+//! The SDK's wallet interfaces over the lean store.
+//!
+//! Proposals (`propose_transfer`, `propose_send_max_transfer`), PCZT creation
+//! and storing sent transactions stay in the SDK: they carry the consensus and
+//! privacy rules for Ironwood (cross-pool change, zero-value spends, padding,
+//! ZIP 318 expiry). This module answers the SDK's questions from the lean
+//! store. For witnesses it builds a small in-memory commitment tree from the
+//! node's shard roots, our notes' stored paths and the current shard's
+//! commitments, with a checkpoint at each of the last 100 blocks.
+//!
+//! Parts not built yet return [`LeanError::Unsupported`]: transparent funds,
+//! memos and history, address generation and account creation through the SDK.
+
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::num::NonZeroU32;
+
+use incrementalmerkletree::{Address, Level, Position, Retention};
+use secrecy::{ExposeSecret, SecretVec};
+use shardtree::error::ShardTreeError;
+use shardtree::store::memory::MemoryShardStore;
+use shardtree::{LocatedTree, PrunableTree, RetentionFlags, ShardTree};
+use subtle::ConditionallySelectable;
+use zcash_client_backend::data_api::chain::{ChainState, CommitmentTreeRoot};
+use zcash_client_backend::data_api::scanning::{ScanPriority, ScanRange};
+use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
+use zcash_client_backend::data_api::{
+    Account, AccountBirthday, AccountMeta, AccountPurpose, AccountSource, AddressInfo, BlockMetadata,
+    DecryptedTransaction, InputSource, NoteFilter, NullifierQuery, PoolMeta, ReceivedNotes, ReceivedTransactionOutput,
+    SeedRelevance, SentTransaction, TargetValue, TransactionDataRequest, TransactionStatus, WalletCommitmentTrees,
+    WalletRead, WalletSummary, WalletWrite, Zip32Derivation,
+};
+use zcash_client_backend::wallet::{Note, NoteId, ReceivedNote, WalletTransparentOutput};
+use zcash_keys::address::UnifiedAddress;
+use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedIncomingViewingKey, UnifiedSpendingKey};
+use zcash_primitives::block::BlockHash;
+use zcash_primitives::merkle_tree::HashSer;
+use zcash_primitives::transaction::{Transaction, TxId};
+use zcash_protocol::consensus::{BlockHeight, BranchId, Network, Parameters};
+use zcash_protocol::memo::Memo;
+use zcash_protocol::{PoolType, ShieldedPool};
+use zip32::{DiversifierIndex, Scope};
+
+use zcash_client_backend::data_api::CoinbaseFilter;
+use zcash_client_backend::wallet::TransparentAddressMetadata;
+use zcash_transparent::address::TransparentAddress;
+use zcash_transparent::keys::NonHardenedChildIndex;
+
+use crate::lean::{self, Bytes32, Pool, SHARD_HEIGHT, Store};
+use crate::lean_h;
+use crate::lean_t;
+
+#[derive(Debug, Clone)]
+pub enum LeanError {
+    Unsupported(&'static str),
+    Other(String),
+}
+
+impl std::fmt::Display for LeanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LeanError::Unsupported(what) => write!(f, "the node store does not support {what} yet"),
+            LeanError::Other(e) => f.write_str(e),
+        }
+    }
+}
+
+impl std::error::Error for LeanError {}
+
+impl From<anyhow::Error> for LeanError {
+    fn from(e: anyhow::Error) -> Self {
+        LeanError::Other(format!("{e:#}"))
+    }
+}
+impl From<rusqlite::Error> for LeanError {
+    fn from(e: rusqlite::Error) -> Self {
+        LeanError::Other(e.to_string())
+    }
+}
+impl From<std::io::Error> for LeanError {
+    fn from(e: std::io::Error) -> Self {
+        LeanError::Other(e.to_string())
+    }
+}
+
+type R<T> = Result<T, LeanError>;
+
+/// A witness tree kept between sends (see `LeanDb::with_tree`).
+struct CachedTree<H: Clone + incrementalmerkletree::Hashable + PartialEq> {
+    generation: u64,
+    /// Tree size covered.
+    at: u64,
+    /// Last checkpoint.
+    height: Option<u32>,
+    tree: WitnessTree<H>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct LeanAccountId(pub u32);
+
+impl ConditionallySelectable for LeanAccountId {
+    fn conditional_select(a: &Self, b: &Self, choice: subtle::Choice) -> Self {
+        LeanAccountId(u32::conditional_select(&a.0, &b.0, choice))
+    }
+}
+
+/// A note's identity in the lean store: its pool and tree position.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct LeanNoteRef {
+    pub pool: u8,
+    pub position: u64,
+}
+
+impl std::fmt::Display for LeanNoteRef {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.pool, self.position)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct LeanAccount {
+    id: LeanAccountId,
+    name: Option<String>,
+    birthday: BlockHeight,
+    source: AccountSource,
+    ufvk: UnifiedFullViewingKey,
+}
+
+impl Account for LeanAccount {
+    type AccountId = LeanAccountId;
+    fn id(&self) -> LeanAccountId {
+        self.id
+    }
+    fn name(&self) -> Option<&str> {
+        self.name.as_deref()
+    }
+    fn birthday_height(&self) -> BlockHeight {
+        self.birthday
+    }
+    fn source(&self) -> &AccountSource {
+        &self.source
+    }
+    fn ufvk(&self) -> Option<&UnifiedFullViewingKey> {
+        Some(&self.ufvk)
+    }
+    fn uivk(&self) -> UnifiedIncomingViewingKey {
+        self.ufvk.to_unified_incoming_viewing_key()
+    }
+}
+
+type WitnessTree<H> = ShardTree<MemoryShardStore<H, BlockHeight>, 32, 16>;
+
+/// The SDK's view of a lean store, borrowed for one operation (the store
+/// itself is shared by the sync task and RPCs behind a lock).
+pub struct LeanDb<'a> {
+    pub store: &'a mut Store,
+    pub network: Network,
+}
+
+impl<'a> LeanDb<'a> {
+    pub fn new(store: &'a mut Store, network: Network) -> Self {
+        LeanDb { store, network }
+    }
+
+    fn account_row(&self, id: LeanAccountId) -> Option<&lean::AccountRow> {
+        self.store.accounts.iter().find(|a| a.id == id.0)
+    }
+
+    fn to_account(&self, row: &lean::AccountRow) -> R<LeanAccount> {
+        let ufvk = UnifiedFullViewingKey::decode(&self.network, &row.ufvk)
+            .map_err(|e| LeanError::Other(format!("account {}: {e}", row.id)))?;
+        let derivation = match (row.seed_fingerprint, row.zip32_index) {
+            (Some(fp), Some(i)) => Some(Zip32Derivation::new(
+                zip32::fingerprint::SeedFingerprint::from_bytes(fp),
+                zip32::AccountId::try_from(i).map_err(|_| LeanError::Other("bad account index".into()))?,
+            )),
+            _ => None,
+        };
+        let source = match derivation {
+            Some(derivation) => AccountSource::Derived { derivation, key_source: None },
+            None => {
+                AccountSource::Imported { purpose: AccountPurpose::Spending { derivation: None }, key_source: None }
+            }
+        };
+        Ok(LeanAccount {
+            id: LeanAccountId(row.id),
+            name: row.name.clone(),
+            birthday: BlockHeight::from_u32(row.birthday),
+            source,
+            ufvk,
+        })
+    }
+
+    /// The commitment tree of `pool` as of the last 100 blocks, with a
+    /// checkpoint at each of them and our unspent notes marked.
+    /// Everything below our first held commitment: node shard roots, our
+    /// notes' stored paths and the left-side hashes. Returns the tree and the
+    /// position commitments continue from.
+    fn tree_base<H>(&self, pool: Pool) -> R<(WitnessTree<H>, u64)>
+    where
+        H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug,
+    {
+        let p = pool as usize;
+        let s = &self.store;
+        let read = |b: &Bytes32| -> R<H> { Ok(H::read(&b[..])?) };
+        let err = |e: ShardTreeError<Infallible>| LeanError::Other(format!("{} tree: {e}", pool.name()));
+        let mut tree: WitnessTree<H> = ShardTree::new(MemoryShardStore::empty(), 128);
+        let segments: Vec<&lean::ShardState> = s.retired[p].iter().chain(std::iter::once(&s.shards[p])).collect();
+        let first_start = segments[0].start;
+        let first_shard = first_start >> SHARD_HEIGHT;
+        let mine: HashSet<u64> =
+            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none()).map(|n| n.position).collect();
+
+        // Completed shards before the ones we hold commitments for: the
+        // node's roots, plus our stored paths for notes in them.
+        if (s.node_roots[p].len() as u64) < first_shard {
+            return Err(LeanError::Other(format!("{}: missing shard roots from the node", pool.name())));
+        }
+        // A shard holding one of our notes gets the note's path instead of its
+        // root: a root inserted as a single hash would hide the path below it.
+        let note_shards: HashSet<u64> = s
+            .notes
+            .iter()
+            .filter(|n| n.pool == pool && n.spent.is_none())
+            .map(|n| n.position >> SHARD_HEIGHT)
+            .collect();
+        for (i, root) in s.node_roots[p].iter().enumerate().take(first_shard as usize) {
+            if !note_shards.contains(&(i as u64)) {
+                tree.insert(Address::from_parts(Level::from(SHARD_HEIGHT), i as u64), read(root)?).map_err(err)?;
+            }
+        }
+        for n in
+            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none() && n.position >> SHARD_HEIGHT < first_shard)
+        {
+            let path = n.path.as_ref().ok_or_else(|| {
+                LeanError::Other(format!("{} note at {} has no stored path", pool.name(), n.position))
+            })?;
+            // The note's leaf is marked (unmarked subtrees collapse to a hash),
+            // with its siblings as hashes up to the shard root.
+            let mut node: PrunableTree<H> = shardtree::Tree::leaf((read(&n.cm)?, RetentionFlags::MARKED));
+            for (l, sib) in path.iter().enumerate() {
+                let index = (n.position >> l) ^ 1;
+                // A sibling holding another of our notes is built from that
+                // note's own path; its hash here would hide that detail.
+                let sib: PrunableTree<H> = if mine.iter().any(|&q| q >> l == index) {
+                    shardtree::Tree::empty()
+                } else {
+                    shardtree::Tree::leaf((read(sib)?, RetentionFlags::EPHEMERAL))
+                };
+                node = if (n.position >> l) & 1 == 0 {
+                    shardtree::Tree::parent(None, node, sib)
+                } else {
+                    shardtree::Tree::parent(None, sib, node)
+                };
+            }
+            let shard = Address::from_parts(Level::from(SHARD_HEIGHT), n.position >> SHARD_HEIGHT);
+            let located = LocatedTree::from_parts(shard, node)
+                .map_err(|a| LeanError::Other(format!("bad path tree at {a:?}")))?;
+            tree.insert_tree(located, Default::default()).map_err(err)?;
+        }
+        // Left-side hashes where our commitments start mid-shard.
+        for (l, o) in segments[0].ommers.iter().enumerate() {
+            if let Some(o) = o
+                && (first_start >> l) & 1 == 1
+            {
+                tree.insert(Address::from_parts(Level::from(l as u8), (first_start >> l) - 1), read(o)?)
+                    .map_err(err)?;
+            }
+        }
+        Ok((tree, first_start))
+    }
+
+    /// The witness tree of `pool` at the scanned tip, built from scratch or
+    /// taken from the cache and extended. Not put back: see [`Self::with_tree`].
+    #[cfg(test)]
+    pub fn tree<H>(&self, pool: Pool) -> R<WitnessTree<H>>
+    where
+        H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static,
+    {
+        Ok(self.take_tree::<H>(pool)?.tree)
+    }
+
+    /// Run `f` on the witness tree of `pool` at the scanned tip, then keep the
+    /// tree for the next call. It is built once (the base below plus every
+    /// commitment, with a checkpoint per recent block); later calls only
+    /// append the blocks scanned since. Anything that rewrites history drops
+    /// it (`Store::invalidate_trees`), and every send still checks the roots
+    /// against the node's.
+    pub fn with_tree<H, T>(&self, pool: Pool, f: impl FnOnce(&mut WitnessTree<H>) -> T) -> R<T>
+    where
+        H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let mut c = self.take_tree::<H>(pool)?;
+        let out = f(&mut c.tree);
+        let mut guard = self.store.tree_cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard[pool as usize] = Some(Box::new(c));
+        Ok(out)
+    }
+
+    fn take_tree<H>(&self, pool: Pool) -> R<CachedTree<H>>
+    where
+        H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug + Send + Sync + 'static,
+    {
+        let p = pool as usize;
+        let s = &self.store;
+        let cached = {
+            let mut guard = s.tree_cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard[p].take().and_then(|b| b.downcast::<CachedTree<H>>().ok()).filter(|c| c.generation == s.tree_gen)
+        };
+        let segments: Vec<&lean::ShardState> = s.retired[p].iter().chain(std::iter::once(&s.shards[p])).collect();
+        let first_start = segments[0].start;
+        // A cache older than the leaves still held cannot be extended.
+        let mut c = match cached {
+            Some(c) if c.at >= first_start => {
+                s.stats_tree_hits.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                *c
+            }
+            _ => {
+                let (tree, at) = self.tree_base::<H>(pool)?;
+                CachedTree { generation: s.tree_gen, at, height: None, tree }
+            }
+        };
+        let read = |b: &Bytes32| -> R<H> { Ok(H::read(&b[..])?) };
+        let err = |e: ShardTreeError<Infallible>| LeanError::Other(format!("{} tree: {e}", pool.name()));
+        let mine: HashSet<u64> =
+            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none()).map(|n| n.position).collect();
+        let leaves: Vec<&Bytes32> = segments.iter().flat_map(|g| g.leaves.iter()).collect();
+        for (height, _, sizes) in &s.blocks {
+            if c.height.is_some_and(|l| *height <= l) {
+                continue;
+            }
+            let size = sizes[p];
+            if size < first_start {
+                continue;
+            }
+            if size > c.at {
+                let chunk = leaves[(c.at - first_start) as usize..(size - first_start) as usize]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let pos = c.at + i as u64;
+                        let r = if mine.contains(&pos) { Retention::Marked } else { Retention::Ephemeral };
+                        read(b).map(|h| (h, r))
+                    })
+                    .collect::<R<Vec<_>>>()?;
+                c.tree.batch_insert(Position::from(c.at), chunk.into_iter()).map_err(err)?;
+                c.at = size;
+            }
+            c.tree.checkpoint(BlockHeight::from_u32(*height)).map_err(err)?;
+            c.height = Some(*height);
+        }
+        Ok(c)
+    }
+
+    /// Check our tree roots at `height` against the node's anchors there.
+    pub async fn check_anchor(&self, client: &crate::node_rpc::NodeClient, height: u32) -> anyhow::Result<()> {
+        let state = client.tree_state(height).await?.to_chain_state()?;
+        self.check_anchor_against(height, &state)
+    }
+
+    /// Our commitment-tree roots at `height` must equal the node's.
+    pub fn check_anchor_against(&self, height: u32, state: &ChainState) -> anyhow::Result<()> {
+        // A mismatch from cached trees is retried on trees built from scratch
+        // before the send is refused, so a bad cache can never wedge sends.
+        match self.check_anchor_once(height, state) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let had_cache = self.drop_cached_trees();
+                if !had_cache {
+                    return Err(e);
+                }
+                tracing::warn!("anchor check failed on cached trees ({e:#}); retrying on rebuilt trees");
+                self.check_anchor_once(height, state)
+            }
+        }
+    }
+
+    /// Build or extend the cached witness trees of every pool. A failure is
+    /// logged: the next send builds them itself (and checks its anchor).
+    pub fn warm_trees(&self) {
+        use orchard::tree::MerkleHashOrchard;
+        let r = self
+            .with_tree::<sapling::Node, _>(Pool::Sapling, |_| ())
+            .and_then(|_| self.with_tree::<MerkleHashOrchard, _>(Pool::Orchard, |_| ()))
+            .and_then(|_| self.with_tree::<MerkleHashOrchard, _>(Pool::Ironwood, |_| ()));
+        if let Err(e) = r {
+            tracing::debug!("witness trees not warmed: {e}");
+        }
+    }
+
+    /// Forget the cached witness trees; whether there were any.
+    fn drop_cached_trees(&self) -> bool {
+        let mut guard = self.store.tree_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let had = guard.iter().any(Option::is_some);
+        *guard = Default::default();
+        had
+    }
+
+    fn check_anchor_once(&self, height: u32, state: &ChainState) -> anyhow::Result<()> {
+        use orchard::tree::MerkleHashOrchard;
+        let h = BlockHeight::from_u32(height);
+        let ours = self.with_tree::<sapling::Node, _>(Pool::Sapling, |t| t.root_at_checkpoint_id(&h))??;
+        anyhow::ensure!(
+            ours == Some(state.final_sapling_tree().root()),
+            "sapling anchor at {height} differs from the node"
+        );
+        let ours = self.with_tree::<MerkleHashOrchard, _>(Pool::Orchard, |t| t.root_at_checkpoint_id(&h))??;
+        anyhow::ensure!(
+            ours == Some(state.final_orchard_tree().root()),
+            "orchard anchor at {height} differs from the node"
+        );
+        let ours = self.with_tree::<MerkleHashOrchard, _>(Pool::Ironwood, |t| t.root_at_checkpoint_id(&h))??;
+        anyhow::ensure!(
+            ours == Some(state.final_ironwood_tree().root()),
+            "ironwood anchor at {height} differs from the node"
+        );
+        Ok(())
+    }
+
+    fn received_note<T>(&self, n: &lean::Note, note: T) -> ReceivedNote<LeanNoteRef, T> {
+        ReceivedNote::from_parts(
+            LeanNoteRef { pool: n.pool as u8, position: n.position },
+            TxId::from_bytes(n.txid),
+            n.index as u16,
+            note,
+            if n.scope == 1 { Scope::Internal } else { Scope::External },
+            Position::from(n.position),
+            Some(BlockHeight::from_u32(n.height)),
+            None,
+        )
+    }
+
+    pub fn orchard_note(n: &lean::Note) -> R<orchard::Note> {
+        let bad = || LeanError::Other(format!("stored note at {} is invalid", n.position));
+        let recipient: [u8; 43] = n.recipient.as_slice().try_into().map_err(|_| bad())?;
+        let recipient = Option::from(orchard::Address::from_raw_address_bytes(&recipient)).ok_or_else(bad)?;
+        let rho = Option::from(orchard::note::Rho::from_bytes(&n.rho)).ok_or_else(bad)?;
+        let rseed = Option::from(orchard::note::RandomSeed::from_bytes(n.rseed, &rho)).ok_or_else(bad)?;
+        let version = match n.version {
+            3 => orchard::note::NoteVersion::V3,
+            _ => orchard::note::NoteVersion::V2,
+        };
+        let note: orchard::Note = Option::from(orchard::Note::from_parts(
+            recipient,
+            orchard::value::NoteValue::from_raw(n.value_zat),
+            rho,
+            rseed,
+            version,
+        ))
+        .ok_or_else(bad)?;
+        // The rebuilt note must be the one the chain committed to.
+        if orchard::note::ExtractedNoteCommitment::from(note.commitment()).to_bytes() != n.cm {
+            return Err(bad());
+        }
+        Ok(note)
+    }
+
+    pub fn sapling_note(n: &lean::Note) -> R<sapling::Note> {
+        let bad = || LeanError::Other(format!("stored sapling note at {} is invalid", n.position));
+        if n.version == 1 {
+            return Err(LeanError::Unsupported("spending pre-ZIP 212 Sapling notes"));
+        }
+        let recipient: [u8; 43] = n.recipient.as_slice().try_into().map_err(|_| bad())?;
+        let recipient = sapling::PaymentAddress::from_bytes(&recipient).ok_or_else(bad)?;
+        let note = sapling::Note::from_parts(
+            recipient,
+            sapling::value::NoteValue::from_raw(n.value_zat),
+            sapling::Rseed::AfterZip212(n.rseed),
+        );
+        if note.cmu().to_bytes() != n.cm {
+            return Err(bad());
+        }
+        Ok(note)
+    }
+
+    /// Notes of `account` in `pools` that are spendable at `target`.
+    fn eligible(
+        &self,
+        account: LeanAccountId,
+        pools: &[ShieldedPool],
+        target: TargetHeight,
+        policy: Option<ConfirmationsPolicy>,
+        exclude: &[LeanNoteRef],
+    ) -> Vec<&lean::Note> {
+        let target_u = u32::from(target);
+        let pools: Vec<Pool> = pools
+            .iter()
+            .map(|p| match p {
+                ShieldedPool::Sapling => Pool::Sapling,
+                ShieldedPool::Orchard => Pool::Orchard,
+                ShieldedPool::Ironwood => Pool::Ironwood,
+            })
+            .collect();
+        self.store
+            .spendable(target_u)
+            .filter(|n| n.account == account.0 && pools.contains(&n.pool))
+            .filter(|n| !exclude.contains(&LeanNoteRef { pool: n.pool as u8, position: n.position }))
+            .filter(|n| {
+                policy.is_none_or(|p| {
+                    p.confirmations_until_spendable(
+                        target,
+                        PoolType::Shielded(n.pool.protocol()),
+                        Some(if n.scope == 1 { Scope::Internal } else { Scope::External }),
+                        Some(BlockHeight::from_u32(n.height)),
+                        false,
+                        None,
+                        false,
+                    ) == 0
+                })
+            })
+            .collect()
+    }
+
+    fn to_received_notes(&self, notes: Vec<&lean::Note>) -> R<ReceivedNotes<LeanNoteRef>> {
+        let (mut s, mut o, mut i) = (vec![], vec![], vec![]);
+        for n in notes {
+            match n.pool {
+                Pool::Sapling => s.push(self.received_note(n, Self::sapling_note(n)?)),
+                Pool::Orchard => o.push(self.received_note(n, Self::orchard_note(n)?)),
+                Pool::Ironwood => i.push(self.received_note(n, Self::orchard_note(n)?)),
+            }
+        }
+        Ok(ReceivedNotes::new(s, o, i))
+    }
+}
+
+impl WalletRead for LeanDb<'_> {
+    type Error = LeanError;
+    type AccountId = LeanAccountId;
+    type Account = LeanAccount;
+
+    fn get_account_ids(&self) -> R<Vec<LeanAccountId>> {
+        Ok(self.store.accounts.iter().map(|a| LeanAccountId(a.id)).collect())
+    }
+    fn get_account(&self, id: LeanAccountId) -> R<Option<LeanAccount>> {
+        self.account_row(id).map(|r| self.to_account(r)).transpose()
+    }
+    fn get_derived_account(&self, d: &Zip32Derivation) -> R<Option<LeanAccount>> {
+        let fp = d.seed_fingerprint().to_bytes();
+        let idx = u32::from(d.account_index());
+        self.store
+            .accounts
+            .iter()
+            .find(|a| a.seed_fingerprint == Some(fp) && a.zip32_index == Some(idx))
+            .map(|r| self.to_account(r))
+            .transpose()
+    }
+    fn validate_seed(&self, id: LeanAccountId, seed: &SecretVec<u8>) -> R<bool> {
+        let Some(row) = self.account_row(id) else { return Ok(false) };
+        let index = zip32::AccountId::try_from(row.zip32_index.unwrap_or(0))
+            .map_err(|_| LeanError::Other("bad account index".into()))?;
+        let usk = UnifiedSpendingKey::from_seed(&self.network, seed.expose_secret(), index)
+            .map_err(|e| LeanError::Other(format!("{e:?}")))?;
+        Ok(usk.to_unified_full_viewing_key().encode(&self.network) == row.ufvk)
+    }
+    fn seed_relevance_to_derived_accounts(&self, seed: &SecretVec<u8>) -> R<SeedRelevance<LeanAccountId>> {
+        if self.store.accounts.is_empty() {
+            return Ok(SeedRelevance::NoAccounts);
+        }
+        let ids: Vec<LeanAccountId> = self
+            .store
+            .accounts
+            .iter()
+            .filter(|a| self.validate_seed(LeanAccountId(a.id), seed).unwrap_or(false))
+            .map(|a| LeanAccountId(a.id))
+            .collect();
+        Ok(match nonempty::NonEmpty::from_vec(ids) {
+            Some(account_ids) => SeedRelevance::Relevant { account_ids },
+            None => SeedRelevance::NotRelevant,
+        })
+    }
+    fn get_account_for_ufvk(&self, ufvk: &UnifiedFullViewingKey) -> R<Option<LeanAccount>> {
+        let enc = ufvk.encode(&self.network);
+        self.store.accounts.iter().find(|a| a.ufvk == enc).map(|r| self.to_account(r)).transpose()
+    }
+    fn list_addresses(&self, _: LeanAccountId) -> R<Vec<AddressInfo>> {
+        Ok(vec![])
+    }
+    fn find_account_for_address<P: zcash_protocol::consensus::Parameters>(
+        &self,
+        _: &P,
+        address: &zcash_client_backend::address::Address,
+    ) -> Result<Option<LeanAccountId>, zcash_client_backend::data_api::error::FindAccountForAddressError<LeanError>>
+    {
+        use zcash_client_backend::address::Address as A;
+        for row in &self.store.accounts {
+            let acc = self
+                .to_account(row)
+                .map_err(zcash_client_backend::data_api::error::FindAccountForAddressError::Backend)?;
+            let orchard_mine =
+                |o: &orchard::Address| acc.ufvk.orchard().is_some_and(|f| f.scope_for_address(o).is_some());
+            let sapling_mine =
+                |s: &sapling::PaymentAddress| acc.ufvk.sapling().is_some_and(|f| f.decrypt_diversifier(s).is_some());
+            let mine = match address {
+                A::Sapling(s) => sapling_mine(s),
+                A::Unified(ua) => ua.orchard().is_some_and(orchard_mine) || ua.sapling().is_some_and(sapling_mine),
+                _ => false,
+            };
+            if mine {
+                return Ok(Some(acc.id));
+            }
+        }
+        Ok(None)
+    }
+    fn get_last_generated_address_matching(
+        &self,
+        _: LeanAccountId,
+        _: UnifiedAddressRequest,
+    ) -> R<Option<UnifiedAddress>> {
+        Ok(None)
+    }
+    fn get_account_birthday(&self, id: LeanAccountId) -> R<BlockHeight> {
+        self.account_row(id)
+            .map(|a| BlockHeight::from_u32(a.birthday))
+            .ok_or_else(|| LeanError::Other(format!("no account {}", id.0)))
+    }
+    fn get_wallet_birthday(&self) -> R<Option<BlockHeight>> {
+        Ok(self.store.accounts.iter().map(|a| a.birthday).min().map(BlockHeight::from_u32))
+    }
+    fn get_wallet_recover_until(&self) -> R<Option<BlockHeight>> {
+        Ok(None)
+    }
+    fn get_wallet_summary(&self, _: ConfirmationsPolicy) -> R<Option<WalletSummary<LeanAccountId>>> {
+        Err(LeanError::Unsupported("wallet summaries"))
+    }
+    fn chain_height(&self) -> R<Option<BlockHeight>> {
+        Ok(self.store.scanned_height().map(BlockHeight::from_u32))
+    }
+    fn get_block_hash(&self, h: BlockHeight) -> R<Option<BlockHash>> {
+        Ok(self
+            .store
+            .blocks
+            .iter()
+            .find(|b| b.0 == u32::from(h))
+            .and_then(|b| <[u8; 32]>::try_from(b.1.as_slice()).ok())
+            .map(BlockHash))
+    }
+    fn block_metadata(&self, h: BlockHeight) -> R<Option<BlockMetadata>> {
+        Ok(self.store.blocks.iter().find(|b| b.0 == u32::from(h)).and_then(|b| {
+            let hash = <[u8; 32]>::try_from(b.1.as_slice()).ok()?;
+            Some(BlockMetadata::from_parts(
+                h,
+                BlockHash(hash),
+                Some(b.2[0] as u32),
+                Some(b.2[1] as u32),
+                Some(b.2[2] as u32),
+            ))
+        }))
+    }
+    fn block_fully_scanned(&self) -> R<Option<BlockMetadata>> {
+        self.block_max_scanned()
+    }
+    fn get_max_height_hash(&self) -> R<Option<(BlockHeight, BlockHash)>> {
+        Ok(self.block_max_scanned()?.map(|m| (m.block_height(), m.block_hash())))
+    }
+    fn block_max_scanned(&self) -> R<Option<BlockMetadata>> {
+        match self.store.scanned_height() {
+            Some(h) => self.block_metadata(BlockHeight::from_u32(h)),
+            None => Ok(None),
+        }
+    }
+    fn suggest_scan_ranges(&self) -> R<Vec<ScanRange>> {
+        Ok(vec![])
+    }
+    fn get_target_and_anchor_heights(&self, min_confirmations: NonZeroU32) -> R<Option<(TargetHeight, BlockHeight)>> {
+        let Some(h) = self.store.scanned_height() else { return Ok(None) };
+        let target = h + 1;
+        let anchor = target.saturating_sub(u32::from(min_confirmations));
+        let oldest = self.store.blocks.front().map_or(h, |b| b.0);
+        if anchor < oldest {
+            return Err(LeanError::Other(format!("anchor {anchor} is older than the kept history")));
+        }
+        Ok(Some((TargetHeight::from(BlockHeight::from_u32(target)), BlockHeight::from_u32(anchor))))
+    }
+    fn get_tx_height(&self, txid: TxId) -> R<Option<BlockHeight>> {
+        let id = *txid.as_ref();
+        if let Some(n) = self.store.notes.iter().find(|n| n.txid == id) {
+            return Ok(Some(BlockHeight::from_u32(n.height)));
+        }
+        Ok(self
+            .store
+            .notes
+            .iter()
+            .find_map(|n| n.spent.filter(|(_, t)| *t == id).map(|(h, _)| BlockHeight::from_u32(h))))
+    }
+    fn get_unified_full_viewing_keys(&self) -> R<HashMap<LeanAccountId, UnifiedFullViewingKey>> {
+        self.store.accounts.iter().map(|r| Ok((LeanAccountId(r.id), self.to_account(r)?.ufvk))).collect()
+    }
+    fn get_memo(&self, _: NoteId) -> R<Option<Memo>> {
+        Ok(None)
+    }
+    fn get_transaction(&self, txid: TxId) -> R<Option<Transaction>> {
+        match self.store.sent_raw(txid.as_ref())? {
+            Some((raw, target)) => {
+                let branch = BranchId::for_height(&self.network, BlockHeight::from_u32(target));
+                Ok(Some(Transaction::read(&raw[..], branch)?))
+            }
+            None => Ok(None),
+        }
+    }
+    fn get_sapling_nullifiers(&self, q: NullifierQuery) -> R<Vec<(LeanAccountId, sapling::Nullifier)>> {
+        Ok(self
+            .store
+            .notes
+            .iter()
+            .filter(|n| n.pool == Pool::Sapling && (matches!(q, NullifierQuery::All) || n.spent.is_none()))
+            .map(|n| (LeanAccountId(n.account), sapling::Nullifier(n.nf)))
+            .collect())
+    }
+    fn get_ironwood_nullifiers(&self, q: NullifierQuery) -> R<Vec<(LeanAccountId, orchard::note::Nullifier)>> {
+        Ok(self.orchard_nullifiers(Pool::Ironwood, q))
+    }
+    fn get_orchard_nullifiers(&self, q: NullifierQuery) -> R<Vec<(LeanAccountId, orchard::note::Nullifier)>> {
+        Ok(self.orchard_nullifiers(Pool::Orchard, q))
+    }
+    fn get_transparent_receivers(
+        &self,
+        account: LeanAccountId,
+        include_change: bool,
+        _: bool,
+    ) -> R<HashMap<TransparentAddress, TransparentAddressMetadata>> {
+        Ok(self
+            .store
+            .taddrs
+            .iter()
+            .filter(|a| {
+                a.account == account.0
+                    && (a.scope == lean_t::EXTERNAL || (include_change && a.scope == lean_t::INTERNAL))
+            })
+            .map(|a| (a.address, self.taddr_meta(a)))
+            .collect())
+    }
+    fn get_ephemeral_transparent_receivers(
+        &self,
+        account: LeanAccountId,
+        _: u32,
+        _: bool,
+    ) -> R<
+        HashMap<
+            zcash_transparent::address::TransparentAddress,
+            zcash_client_backend::wallet::TransparentAddressMetadata,
+        >,
+    > {
+        Ok(self
+            .store
+            .taddrs
+            .iter()
+            .filter(|a| a.account == account.0 && a.scope == lean_t::EPHEMERAL)
+            .map(|a| (a.address, self.taddr_meta(a)))
+            .collect())
+    }
+    fn get_transparent_balances(
+        &self,
+        account: LeanAccountId,
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+    ) -> R<zcash_client_backend::data_api::TransparentBalances> {
+        let min_conf = min_conf(policy);
+        let mut out: zcash_client_backend::data_api::TransparentBalances = HashMap::new();
+        for u in &self.store.utxos {
+            let a = &self.store.taddrs[u.addr];
+            if a.account != account.0 || u.pending.is_some() {
+                continue;
+            }
+            let (_, bal) = out.entry(a.address).or_insert_with(|| {
+                (
+                    zcash_client_backend::data_api::TransparentKeyOrigin::Derived { scope: lean_t::key_scope(a.scope) },
+                    zcash_client_backend::data_api::Balance::ZERO,
+                )
+            });
+            let v = zat(u.value_zat)?;
+            if u.spendable(u32::from(target), min_conf, CoinbaseFilter::AllTransparentOutputs) {
+                bal.add_spendable_value(v)
+            } else {
+                bal.add_pending_spendable_value(v)
+            }
+            .map_err(|e| LeanError::Other(format!("balance: {e:?}")))?;
+        }
+        Ok(out)
+    }
+    fn get_transparent_address_metadata(
+        &self,
+        account: LeanAccountId,
+        address: &TransparentAddress,
+    ) -> R<Option<TransparentAddressMetadata>> {
+        Ok(self
+            .store
+            .taddr_by_script(&crate::wallet::script_bytes(address))
+            .filter(|a| a.account == account.0)
+            .map(|a| self.taddr_meta(a)))
+    }
+    fn utxo_query_height(&self, account: LeanAccountId) -> R<BlockHeight> {
+        self.get_account_birthday(account)
+    }
+    fn transaction_data_requests(&self) -> R<Vec<TransactionDataRequest>> {
+        Ok(vec![])
+    }
+    fn get_received_outputs(
+        &self,
+        _: TxId,
+        _: TargetHeight,
+        _: ConfirmationsPolicy,
+    ) -> R<Vec<ReceivedTransactionOutput>> {
+        Ok(vec![])
+    }
+}
+
+fn zat(v: u64) -> R<zcash_protocol::value::Zatoshis> {
+    zcash_protocol::value::Zatoshis::from_u64(v).map_err(|_| LeanError::Other("value out of range".into()))
+}
+
+/// Confirmations a transparent output needs: every one is untrusted (ZIP 315),
+/// as in the SDK store.
+fn min_conf(p: ConfirmationsPolicy) -> u32 {
+    if p.allow_zero_conf_shielding() { 0 } else { u32::from(p.untrusted()) }
+}
+
+impl LeanDb<'_> {
+    fn taddr_meta(&self, a: &lean_t::TAddr) -> TransparentAddressMetadata {
+        use zcash_client_backend::wallet::{Exposure, GapMetadata};
+        let limits = crate::wallet::gap_limits();
+        let gap_limit = match a.scope {
+            lean_t::EXTERNAL => limits.external(),
+            lean_t::EPHEMERAL => limits.ephemeral(),
+            _ => limits.internal(),
+        };
+        let exposure = match a.exposed_at {
+            Some(h) => Exposure::Exposed {
+                at_height: BlockHeight::from_u32(h),
+                gap_metadata: GapMetadata::GapRecoverable { gap_limit },
+            },
+            None => Exposure::Unknown,
+        };
+        TransparentAddressMetadata::derived(
+            lean_t::key_scope(a.scope),
+            NonHardenedChildIndex::from_index(a.index).expect("stored indices are non-hardened"),
+            exposure,
+            None,
+        )
+    }
+
+    fn wallet_output(&self, u: &lean_t::TUtxo) -> R<WalletTransparentOutput<LeanAccountId>> {
+        use zcash_transparent::bundle::{OutPoint, TxOut};
+        let a = &self.store.taddrs[u.addr];
+        WalletTransparentOutput::from_parts(
+            OutPoint::new(u.txid, u.index),
+            TxOut::new(
+                zat(u.value_zat)?,
+                zcash_transparent::address::Script(zcash_script::script::Code(a.script.clone())),
+            ),
+            Some(BlockHeight::from_u32(u.height)),
+            Some(LeanAccountId(a.account)),
+            Some(lean_t::key_scope(a.scope)),
+            None,
+        )
+        .ok_or_else(|| LeanError::Other("a stored UTXO has a non-standard script".into()))
+    }
+
+    /// Our UTXOs spendable at `target`, largest first.
+    fn spendable_utxos(
+        &self,
+        target: TargetHeight,
+        min_conf: u32,
+        filter: CoinbaseFilter,
+        keep: impl Fn(&lean_t::TAddr) -> bool,
+    ) -> Vec<&lean_t::TUtxo> {
+        let mut v: Vec<_> = self
+            .store
+            .utxos
+            .iter()
+            .filter(|u| keep(&self.store.taddrs[u.addr]) && u.spendable(u32::from(target), min_conf, filter))
+            .collect();
+        v.sort_by(|a, b| {
+            b.value_zat.cmp(&a.value_zat).then((a.height, a.txid, a.index).cmp(&(b.height, b.txid, b.index)))
+        });
+        v
+    }
+
+    fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
+        self.store
+            .notes
+            .iter()
+            .filter(|n| n.pool == pool && (matches!(q, NullifierQuery::All) || n.spent.is_none()))
+            .filter_map(|n| {
+                Option::from(orchard::note::Nullifier::from_bytes(&n.nf)).map(|nf| (LeanAccountId(n.account), nf))
+            })
+            .collect()
+    }
+}
+
+impl InputSource for LeanDb<'_> {
+    type Error = LeanError;
+    type AccountId = LeanAccountId;
+    type NoteRef = LeanNoteRef;
+
+    fn get_unspent_transparent_output(
+        &self,
+        outpoint: &zcash_transparent::bundle::OutPoint,
+        target: TargetHeight,
+    ) -> R<Option<WalletTransparentOutput<LeanAccountId>>> {
+        self.store
+            .utxos
+            .iter()
+            .find(|u| u.txid == *outpoint.hash() && u.index == outpoint.n())
+            .filter(|u| u.spendable(u32::from(target), 0, CoinbaseFilter::AllTransparentOutputs))
+            .map(|u| self.wallet_output(u))
+            .transpose()
+    }
+    fn get_spendable_transparent_outputs(
+        &self,
+        address: &TransparentAddress,
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+        filter: CoinbaseFilter,
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<Vec<WalletTransparentOutput<LeanAccountId>>> {
+        self.spendable_utxos(target, min_conf(policy), filter, |a| a.address == *address)
+            .into_iter()
+            .map(|u| self.wallet_output(u))
+            .collect()
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn select_spendable_transparent_outputs(
+        &self,
+        account: LeanAccountId,
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+        filter: CoinbaseFilter,
+        allow: Option<&[TransparentAddress]>,
+        target_value: TargetValue,
+        max_inputs: usize,
+        _: &zcash_client_backend::fees::StandardFeeRule,
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<Vec<WalletTransparentOutput<LeanAccountId>>> {
+        let utxos = self.spendable_utxos(target, min_conf(policy), filter, |a| {
+            a.account == account.0 && allow.is_none_or(|l| l.contains(&a.address))
+        });
+        // Largest first until the value net of each input's marginal fee
+        // (ZIP 317: 5,000 zatoshis per P2PKH input) covers the target.
+        let mut out = vec![];
+        let mut net = 0u64;
+        for u in utxos.into_iter().take(max_inputs) {
+            if let TargetValue::AtLeast(want) = target_value
+                && net >= u64::from(want)
+            {
+                break;
+            }
+            net += u.value_zat - lean_t::MIN_VALUE_ZAT;
+            out.push(self.wallet_output(u)?);
+        }
+        Ok(out)
+    }
+
+    fn get_spendable_note(
+        &self,
+        txid: &TxId,
+        protocol: ShieldedPool,
+        index: u32,
+        target: TargetHeight,
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<Option<ReceivedNote<LeanNoteRef, Note>>> {
+        let pool = match protocol {
+            ShieldedPool::Sapling => Pool::Sapling,
+            ShieldedPool::Orchard => Pool::Orchard,
+            ShieldedPool::Ironwood => Pool::Ironwood,
+        };
+        let Some(n) = self
+            .store
+            .spendable(u32::from(target))
+            .find(|n| n.pool == pool && n.txid == *txid.as_ref() && n.index == index)
+        else {
+            return Ok(None);
+        };
+        Ok(Some(match pool {
+            Pool::Sapling => self.received_note(n, Note::Sapling(Self::sapling_note(n)?)),
+            Pool::Orchard => {
+                self.received_note(n, Note::Orchard { note: Self::orchard_note(n)?, pool: orchard::ValuePool::Orchard })
+            }
+            Pool::Ironwood => self
+                .received_note(n, Note::Orchard { note: Self::orchard_note(n)?, pool: orchard::ValuePool::Ironwood }),
+        }))
+    }
+
+    fn select_spendable_notes(
+        &self,
+        account: LeanAccountId,
+        target_value: TargetValue,
+        sources: &[ShieldedPool],
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+        exclude: &[LeanNoteRef],
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<ReceivedNotes<LeanNoteRef>> {
+        let mut notes = self.eligible(account, sources, target, Some(policy), exclude);
+        if let TargetValue::AtLeast(want) = target_value {
+            // Largest first, skipping notes worth no more than the marginal fee.
+            notes.retain(|n| n.value_zat > 5_000);
+            notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
+            let mut sum = 0u64;
+            let mut take = 0;
+            for n in &notes {
+                if sum >= u64::from(want) {
+                    break;
+                }
+                sum += n.value_zat;
+                take += 1;
+            }
+            notes.truncate(take);
+        }
+        self.to_received_notes(notes)
+    }
+
+    fn select_unspent_notes(
+        &self,
+        account: LeanAccountId,
+        sources: &[ShieldedPool],
+        target: TargetHeight,
+        exclude: &[LeanNoteRef],
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<ReceivedNotes<LeanNoteRef>> {
+        let notes = self.eligible(account, sources, target, None, exclude);
+        self.to_received_notes(notes)
+    }
+
+    fn get_account_metadata(
+        &self,
+        account: LeanAccountId,
+        filter: &NoteFilter,
+        target: TargetHeight,
+        exclude: &[LeanNoteRef],
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<AccountMeta> {
+        let min = match filter {
+            NoteFilter::ExceedsMinValue(v) => u64::from(*v),
+            _ => 0,
+        };
+        let meta = |pool: ShieldedPool| -> R<Option<PoolMeta>> {
+            let notes: Vec<_> = self
+                .eligible(account, &[pool], target, None, exclude)
+                .into_iter()
+                .filter(|n| n.value_zat > min)
+                .collect();
+            let value: u64 = notes.iter().map(|n| n.value_zat).sum();
+            let value = zcash_protocol::value::Zatoshis::from_u64(value)
+                .map_err(|_| LeanError::Other("value overflow".into()))?;
+            Ok(Some(PoolMeta::new(notes.len(), value)))
+        };
+        Ok(AccountMeta::new(meta(ShieldedPool::Sapling)?, meta(ShieldedPool::Orchard)?, meta(ShieldedPool::Ironwood)?))
+    }
+}
+
+impl zcash_client_backend::data_api::OutputLockStore for LeanDb<'_> {
+    type Error = LeanError;
+    type AccountId = LeanAccountId;
+
+    // Sends are serialized by zipherd, so locking is a no-op.
+    fn lock_outputs(
+        &mut self,
+        outputs: &[zcash_client_backend::wallet::OutputRef],
+        _: zcash_client_backend::data_api::locking::LockOwner,
+        _: BlockHeight,
+    ) -> Result<usize, zcash_client_backend::data_api::locking::LockError<LeanError>> {
+        Ok(outputs.len())
+    }
+    fn unlock_output(
+        &mut self,
+        _: &zcash_client_backend::wallet::OutputRef,
+        _: zcash_client_backend::data_api::locking::LockOwner,
+    ) -> R<bool> {
+        Ok(true)
+    }
+    fn clear_locked_outputs(&mut self, _: Self::AccountId) -> R<usize> {
+        Ok(0)
+    }
+    fn get_locked_outputs(&self, _: Self::AccountId) -> R<Vec<zcash_client_backend::wallet::OutputRef>> {
+        Ok(vec![])
+    }
+}
+
+impl WalletWrite for LeanDb<'_> {
+    type UtxoRef = u32;
+
+    fn create_account(
+        &mut self,
+        _: &str,
+        _: &SecretVec<u8>,
+        _: &AccountBirthday,
+        _: Option<&str>,
+    ) -> R<(LeanAccountId, UnifiedSpendingKey)> {
+        Err(LeanError::Unsupported("creating accounts through the SDK"))
+    }
+    fn import_account_hd(
+        &mut self,
+        _: &str,
+        _: &SecretVec<u8>,
+        _: zip32::AccountId,
+        _: &AccountBirthday,
+        _: Option<&str>,
+    ) -> R<(LeanAccount, UnifiedSpendingKey)> {
+        Err(LeanError::Unsupported("importing accounts through the SDK"))
+    }
+    fn import_account_ufvk(
+        &mut self,
+        _: &str,
+        _: &UnifiedFullViewingKey,
+        _: &AccountBirthday,
+        _: AccountPurpose,
+        _: Option<&str>,
+    ) -> R<LeanAccount> {
+        Err(LeanError::Unsupported("importing accounts through the SDK"))
+    }
+    fn delete_account(&mut self, _: LeanAccountId) -> R<()> {
+        Err(LeanError::Unsupported("deleting accounts"))
+    }
+    /// Addresses with a transparent receiver use the next unused BIP-44
+    /// deposit index as their diversifier index, as the SDK store does.
+    fn get_next_available_address(
+        &mut self,
+        account: LeanAccountId,
+        request: UnifiedAddressRequest,
+    ) -> R<Option<(UnifiedAddress, DiversifierIndex)>> {
+        let row = self.account_row(account).cloned().ok_or_else(|| LeanError::Other("no such account".into()))?;
+        let ufvk = UnifiedFullViewingKey::decode(&self.network, &row.ufvk).map_err(LeanError::Other)?;
+        let a = self.store.next_taddr(&self.network, account.0, lean_t::EXTERNAL)?;
+        let j = DiversifierIndex::from(a.index);
+        let ua = ufvk.address(j, request).map_err(|e| LeanError::Other(format!("address generation: {e}")))?;
+        if ua.transparent() != Some(&a.address) {
+            return Err(LeanError::Unsupported("address requests without a transparent receiver"));
+        }
+        self.store.remember_ua(account.0, &j, &ua.encode(&self.network))?;
+        Ok(Some((ua, j)))
+    }
+    fn get_address_for_index(
+        &mut self,
+        _: LeanAccountId,
+        _: DiversifierIndex,
+        _: UnifiedAddressRequest,
+    ) -> R<Option<UnifiedAddress>> {
+        Err(LeanError::Unsupported("address generation"))
+    }
+    fn reserve_next_n_ephemeral_addresses(
+        &mut self,
+        account: LeanAccountId,
+        n: usize,
+    ) -> R<
+        Vec<(zcash_transparent::address::TransparentAddress, zcash_client_backend::wallet::TransparentAddressMetadata)>,
+    > {
+        (0..n)
+            .map(|_| {
+                let a = self.store.next_taddr(&self.network, account.0, lean_t::EPHEMERAL)?;
+                Ok((a.address, self.taddr_meta(&a)))
+            })
+            .collect()
+    }
+    fn reserve_next_n_internal_addresses(
+        &mut self,
+        account: LeanAccountId,
+        n: usize,
+    ) -> R<Vec<(TransparentAddress, TransparentAddressMetadata)>> {
+        (0..n)
+            .map(|_| {
+                let a = self.store.next_taddr(&self.network, account.0, lean_t::INTERNAL)?;
+                Ok((a.address, self.taddr_meta(&a)))
+            })
+            .collect()
+    }
+    fn schedule_next_check(
+        &mut self,
+        _: &zcash_transparent::address::TransparentAddress,
+        _: u32,
+    ) -> R<Option<std::time::SystemTime>> {
+        Ok(None)
+    }
+    fn mark_transparent_addresses_exposed(
+        &mut self,
+        _: &[(zcash_transparent::address::TransparentAddress, BlockHeight)],
+    ) -> R<()> {
+        Ok(())
+    }
+    fn notify_address_checked(
+        &mut self,
+        _: zcash_client_backend::data_api::TransactionsInvolvingAddress,
+        _: BlockHeight,
+    ) -> R<()> {
+        Ok(())
+    }
+    fn update_chain_tip(&mut self, tip: BlockHeight) -> R<()> {
+        self.store.chain_tip = Some(u32::from(tip));
+        Ok(())
+    }
+    fn prune_scan_queue_below(&mut self, _: BlockHeight, _: Option<ScanPriority>) -> R<u64> {
+        Ok(0)
+    }
+    fn put_blocks(
+        &mut self,
+        _: &ChainState,
+        _: Vec<zcash_client_backend::data_api::ScannedBlock<LeanAccountId>>,
+    ) -> R<()> {
+        Err(LeanError::Unsupported("the SDK scanner (zipherd scans the node store itself)"))
+    }
+    fn put_received_transparent_utxo(&mut self, _: &WalletTransparentOutput<LeanAccountId>) -> R<u32> {
+        Err(LeanError::Unsupported("transparent funds"))
+    }
+    fn store_decrypted_tx(&mut self, _: DecryptedTransaction<'_, Transaction, LeanAccountId>) -> R<()> {
+        Err(LeanError::Unsupported("memos and history"))
+    }
+    fn set_tx_trust(&mut self, _: TxId, _: bool) -> R<()> {
+        Ok(())
+    }
+    fn store_transactions_to_be_sent(&mut self, txs: &[SentTransaction<'_, LeanAccountId>]) -> R<()> {
+        for sent in txs {
+            let tx = sent.tx();
+            let mut raw = vec![];
+            tx.write(&mut raw)?;
+            let mut nfs: Vec<(Pool, Bytes32)> = vec![];
+            if let Some(b) = tx.sapling_bundle() {
+                nfs.extend(b.shielded_spends().iter().map(|s| (Pool::Sapling, s.nullifier().0)));
+            }
+            if let Some(b) = tx.orchard_bundle() {
+                nfs.extend(b.actions().iter().map(|a| (Pool::Orchard, a.nullifier().to_bytes())));
+            }
+            if let Some(b) = tx.ironwood_bundle() {
+                nfs.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
+            }
+            let prevouts: Vec<(Bytes32, u32)> = tx
+                .transparent_bundle()
+                .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
+                .unwrap_or_default();
+            self.store.mark_utxos_pending(*tx.txid().as_ref(), u32::from(tx.expiry_height()), &prevouts)?;
+            // Send rows with the exact addresses that were requested.
+            let sent_rows: Vec<lean_h::OutRow> = sent
+                .outputs()
+                .iter()
+                .filter_map(|o| match o.recipient() {
+                    // The hop of a TEX payment is our own one-time address: an
+                    // internal step, recorded like change (see `apply_tx`).
+                    zcash_client_backend::wallet::Recipient::External { recipient_address, .. }
+                        if recipient_address
+                            .clone()
+                            .convert_if_network::<zcash_keys::address::Address>(self.network.network_type())
+                            .ok()
+                            .and_then(|a| match a {
+                                zcash_keys::address::Address::Transparent(t) => Some(t),
+                                _ => None,
+                            })
+                            .and_then(|t| self.store.taddr_by_script(&crate::wallet::script_bytes(&t)))
+                            .is_some_and(|a| a.scope == lean_t::EPHEMERAL) =>
+                    {
+                        None
+                    }
+                    zcash_client_backend::wallet::Recipient::External { recipient_address, output_pool } => {
+                        Some(lean_h::OutRow {
+                            pool: match output_pool {
+                                PoolType::Transparent => lean_h::P_TRANSPARENT,
+                                PoolType::Shielded(ShieldedPool::Sapling) => 2,
+                                PoolType::Shielded(ShieldedPool::Orchard) => 3,
+                                PoolType::Shielded(ShieldedPool::Ironwood) => 4,
+                            },
+                            index: o.output_index() as u32,
+                            account: sent.funding_account().0,
+                            kind: lean_h::SEND,
+                            address: Some(recipient_address.encode()),
+                            value_zat: u64::from(o.value()),
+                            memo: o.memo().and_then(|m| lean_h::meaningful_memo(m.as_array())),
+                        })
+                    }
+                    zcash_client_backend::wallet::Recipient::InternalTransparent { recipient_address, .. } => {
+                        Some(lean_h::OutRow {
+                            pool: lean_h::P_TRANSPARENT,
+                            index: o.output_index() as u32,
+                            account: sent.funding_account().0,
+                            kind: lean_h::SEND,
+                            address: Some(crate::wallet::encode_taddr(recipient_address, self.network)),
+                            value_zat: u64::from(o.value()),
+                            memo: None,
+                        })
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.store.record_sent(
+                *tx.txid().as_ref(),
+                &raw,
+                u32::from(sent.target_height()),
+                u32::from(tx.expiry_height()),
+                u64::from(sent.fee_amount()),
+                sent.funding_account().0,
+                &nfs,
+            )?;
+            self.store.apply_tx(&self.network, tx, &raw, &lean_h::Mined::default(), &sent_rows)?;
+        }
+        Ok(())
+    }
+    fn truncate_to_height(&mut self, h: BlockHeight) -> R<BlockHeight> {
+        self.store.rewind(u32::from(h))?;
+        Ok(h)
+    }
+    fn truncate_to_chain_state(&mut self, _: ChainState) -> R<()> {
+        Err(LeanError::Unsupported("truncating to a chain state"))
+    }
+    fn rewind_to_chain_state(
+        &mut self,
+        _: ChainState,
+        _: HashSet<LeanAccountId>,
+    ) -> Result<(), zcash_client_backend::data_api::error::RewindError<LeanAccountId, LeanError>> {
+        Err(zcash_client_backend::data_api::error::RewindError::DataSource(LeanError::Unsupported(
+            "rewinding to a chain state",
+        )))
+    }
+    fn set_transaction_status(&mut self, _: TxId, _: TransactionStatus) -> R<()> {
+        Ok(())
+    }
+    fn notify_transaction_enhancement_not_found(&mut self, _: TxId) -> R<()> {
+        Ok(())
+    }
+}
+
+impl WalletCommitmentTrees for LeanDb<'_> {
+    type Error = Infallible;
+    type SaplingShardStore<'a> = MemoryShardStore<sapling::Node, BlockHeight>;
+    type OrchardShardStore<'a> = MemoryShardStore<orchard::tree::MerkleHashOrchard, BlockHeight>;
+
+    fn with_sapling_tree_mut<F, A, E>(&mut self, mut callback: F) -> Result<A, E>
+    where
+        for<'a> F: FnMut(&'a mut ShardTree<Self::SaplingShardStore<'a>, 32, 16>) -> Result<A, E>,
+        E: From<ShardTreeError<Infallible>>,
+    {
+        self.with_tree(Pool::Sapling, |t| callback(t)).map_err(tree_err)?
+    }
+    fn put_sapling_subtree_roots(
+        &mut self,
+        start: u64,
+        roots: &[CommitmentTreeRoot<sapling::Node>],
+    ) -> Result<(), ShardTreeError<Infallible>> {
+        put_roots(&mut self.store.node_roots[0], start, roots);
+        Ok(())
+    }
+    fn get_sapling_subtree_root(&mut self, i: u64) -> Result<Option<sapling::Node>, ShardTreeError<Infallible>> {
+        Ok(self.store.node_roots[0].get(i as usize).and_then(|b| sapling::Node::read(&b[..]).ok()))
+    }
+    fn with_orchard_tree_mut<F, A, E>(&mut self, mut callback: F) -> Result<A, E>
+    where
+        for<'a> F: FnMut(&'a mut ShardTree<Self::OrchardShardStore<'a>, 32, 16>) -> Result<A, E>,
+        E: From<ShardTreeError<Infallible>>,
+    {
+        self.with_tree(Pool::Orchard, |t| callback(t)).map_err(tree_err)?
+    }
+    fn put_orchard_subtree_roots(
+        &mut self,
+        start: u64,
+        roots: &[CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>],
+    ) -> Result<(), ShardTreeError<Infallible>> {
+        put_roots(&mut self.store.node_roots[1], start, roots);
+        Ok(())
+    }
+    fn get_orchard_subtree_root(
+        &mut self,
+        i: u64,
+    ) -> Result<Option<orchard::tree::MerkleHashOrchard>, ShardTreeError<Infallible>> {
+        Ok(self.store.node_roots[1].get(i as usize).and_then(|b| orchard::tree::MerkleHashOrchard::read(&b[..]).ok()))
+    }
+    fn with_ironwood_tree_mut<F, A, E>(&mut self, mut callback: F) -> Result<Option<A>, E>
+    where
+        for<'a> F: FnMut(&'a mut ShardTree<Self::OrchardShardStore<'a>, 32, 16>) -> Result<A, E>,
+        E: From<ShardTreeError<Infallible>>,
+    {
+        self.with_tree(Pool::Ironwood, |t| callback(t)).map_err(tree_err)?.map(Some)
+    }
+    fn put_ironwood_subtree_roots(
+        &mut self,
+        start: u64,
+        roots: &[CommitmentTreeRoot<orchard::tree::MerkleHashOrchard>],
+    ) -> Result<(), ShardTreeError<Infallible>> {
+        put_roots(&mut self.store.node_roots[2], start, roots);
+        Ok(())
+    }
+    fn get_ironwood_subtree_root(
+        &mut self,
+        i: u64,
+    ) -> Result<Option<orchard::tree::MerkleHashOrchard>, ShardTreeError<Infallible>> {
+        Ok(self.store.node_roots[2].get(i as usize).and_then(|b| orchard::tree::MerkleHashOrchard::read(&b[..]).ok()))
+    }
+}
+
+fn put_roots<H: HashSer>(dst: &mut Vec<Bytes32>, start: u64, roots: &[CommitmentTreeRoot<H>]) {
+    for (i, r) in roots.iter().enumerate() {
+        let idx = start as usize + i;
+        let mut b = vec![];
+        r.root_hash().write(&mut b).expect("write to vec");
+        let Ok(b) = <[u8; 32]>::try_from(b) else { continue };
+        if dst.len() <= idx {
+            dst.resize(idx + 1, [0; 32]);
+        }
+        dst[idx] = b;
+    }
+}
+
+/// Tree construction failures surface as an incomplete tree to the SDK; the
+/// cause is logged (and [`LeanDb::check_anchor`] reports it before a send).
+fn tree_err<E: From<ShardTreeError<Infallible>>>(e: LeanError) -> E {
+    tracing::error!("building the witness tree failed: {e}");
+    E::from(ShardTreeError::Query(shardtree::error::QueryError::TreeIncomplete(vec![Address::from_parts(
+        Level::from(32),
+        0,
+    )])))
+}
+
+/// Build, prove and sign a transaction for `job` from `account` in the lean
+/// store. Proposals, change, fees and PCZT creation are the SDK's (the same
+/// rules as `send::build_signed`); this store supplies notes, UTXOs, witnesses
+/// and addresses.
+pub fn build_signed(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+    sapling_params: &std::path::Path,
+    job: crate::send::Job,
+) -> Result<crate::send::Signed, crate::send::SendError> {
+    use crate::rpc::code;
+    use crate::send::{Job, SendError, Source, classify, wallet_err};
+    use zcash_client_backend::data_api::MaxSpendMode;
+    use zcash_client_backend::data_api::wallet::input_selection::{
+        GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
+    };
+    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
+    use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
+    use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
+
+    let row =
+        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
+    let index =
+        zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
+    let usk = UnifiedSpendingKey::from_seed(&db.network, seed.expose_secret(), index)
+        .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
+    if usk.to_unified_full_viewing_key().encode(&db.network) != row.ufvk {
+        return Err(wallet_err("the unlocked seed does not match this account"));
+    }
+    let network = db.network;
+    let id = LeanAccountId(account);
+    let started = std::time::Instant::now();
+    let change = SingleOutputChangeStrategy::new(
+        StandardFeeRule::Zip317,
+        None,
+        ShieldedPool::Ironwood,
+        DustOutputPolicy::default(),
+    );
+    let pczt = match job {
+        Job::PayTex { tex, amount, policy } => {
+            return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
+        }
+        Job::Pay { request, policy, source } => {
+            let (spend_policy, change) = match source {
+                Source::Shielded => {
+                    (SpendPolicy::shielded_pools([ShieldedPool::Orchard, ShieldedPool::Ironwood]), change)
+                }
+                Source::Transparent(from) => {
+                    let t = match from.map(nonempty::NonEmpty::from_vec) {
+                        None => TransparentSpendPolicy::any_account_addr(),
+                        Some(Some(addrs)) => TransparentSpendPolicy::from_addresses(addrs),
+                        Some(None) => return Err(SendError::new(code::INVALID_PARAMETER, "No source addresses")),
+                    };
+                    (
+                        SpendPolicy::shielded_pools([]).with_transparent(t),
+                        change.with_transparent_change_policy(TransparentChangePolicy::TransparentChangeAllowed),
+                    )
+                }
+            };
+            propose_transfer::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                id,
+                &GreedyInputSelector::new(),
+                &change,
+                request,
+                policy,
+                &spend_policy,
+                None,
+                None,
+            )
+            .map_err(|e| classify(e.to_string()))
+            .and_then(|p| lean_pczt(db, id, &p))?
+        }
+        Job::SendMax { to, pools, memo, policy } => propose_send_max_transfer::<_, _, _, Infallible>(
+            db,
+            &network,
+            id,
+            &pools,
+            &StandardFeeRule::Zip317,
+            to.to_zcash_address(&network),
+            memo,
+            MaxSpendMode::MaxSpendable,
+            policy,
+            &LockedInputPolicy::Exclude,
+            None,
+        )
+        .map_err(|e| classify(e.to_string()))
+        .and_then(|p| lean_pczt(db, id, &p))?,
+        Job::Shield { from, filter, threshold } => {
+            let from = match from {
+                Some(addrs) => addrs,
+                None => db.store.taddrs.iter().filter(|a| a.account == account).map(|a| a.address).collect(),
+            };
+            propose_shielding::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                &GreedyInputSelector::new(),
+                &change,
+                threshold,
+                &from,
+                id,
+                crate::wallet::default_policy(),
+                filter,
+                None,
+            )
+            .map_err(|e| {
+                let text = e.to_string();
+                if text.contains("but only 0 zatoshis were available") {
+                    SendError::new(
+                        code::INSUFFICIENT_FUNDS,
+                        "No transparent funds are deep enough to shield yet (ZIP 315: 10 confirmations)",
+                    )
+                } else {
+                    classify(text)
+                }
+            })
+            .and_then(|p| lean_pczt(db, id, &p))?
+        }
+    };
+    let pczt_ms = started.elapsed().as_secs_f64() * 1e3;
+    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
+    let proving = std::time::Instant::now();
+    let signed = sign(db, account, &usk, pczt, sapling_params);
+    tracing::info!(
+        target: "zipherd::timing",
+        "build: propose + witnesses + pczt {pczt_ms:.0} ms ({leaves} current-shard leaves), prove + sign + extract {:.0} ms",
+        proving.elapsed().as_secs_f64() * 1e3
+    );
+    signed
+}
+
+/// Prove and sign `pczt`. Each transparent input is signed with the key of the
+/// store address its script pays, so a PCZT cannot make the signer use an
+/// unrelated key.
+fn sign(
+    db: &LeanDb<'_>,
+    account: u32,
+    usk: &UnifiedSpendingKey,
+    pczt: pczt::Pczt,
+    sapling_params: &std::path::Path,
+) -> Result<crate::send::Signed, crate::send::SendError> {
+    use crate::send::{SendError, finish, wallet_err};
+    let keys = pczt
+        .transparent()
+        .inputs()
+        .iter()
+        .enumerate()
+        .map(|(i, input)| {
+            let a = db
+                .store
+                .taddr_by_script(input.script_pubkey())
+                .filter(|a| a.account == account)
+                .ok_or_else(|| wallet_err(format!("transparent input {i} does not belong to this account")))?;
+            let child = NonHardenedChildIndex::from_index(a.index).ok_or_else(|| wallet_err("bad address index"))?;
+            let sk = usk
+                .transparent()
+                .derive_secret_key(lean_t::key_scope(a.scope), child)
+                .map_err(|e| wallet_err(format!("transparent key derivation failed: {e:?}")))?;
+            Ok((i, sk))
+        })
+        .collect::<Result<Vec<_>, SendError>>()?;
+    finish(pczt, usk, &keys, sapling_params)
+}
+
+/// ZIP 317 fee of the TEX hop: one P2PKH input, one P2PKH output.
+pub const TEX_HOP_FEE: u64 = 10_000;
+
+/// Pay a TEX address (ZIP 320). A TEX recipient may only be paid from
+/// transparent inputs, so this builds two transactions: the first pays
+/// `amount` plus the hop's fee from shielded funds to a fresh one-time
+/// address of the account, the second spends exactly that output to the TEX
+/// address. Both are signed before either is stored; the second is returned
+/// with the first as its `parent`.
+fn pay_tex(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+    sapling_params: &std::path::Path,
+    tex: [u8; 20],
+    amount: zcash_protocol::value::Zatoshis,
+    policy: ConfirmationsPolicy,
+) -> Result<crate::send::Signed, crate::send::SendError> {
+    use crate::send::{Job, Recipient, SendError, Source, wallet_err};
+    use zcash_client_backend::fees::{StandardFeeRule, TransactionBalance};
+    use zcash_client_backend::proposal::Proposal;
+    use zcash_protocol::value::Zatoshis;
+    let network = db.network;
+    let hop_fee = Zatoshis::const_from_u64(TEX_HOP_FEE);
+    let funded = (amount + hop_fee).ok_or_else(|| wallet_err("amount out of range"))?;
+    let hop = db.store.next_taddr(&network, account, lean_t::EPHEMERAL).map_err(|e| wallet_err(format!("{e:#}")))?;
+    let request =
+        crate::send::build_request(network, &[Recipient { address: hop.encoded.clone(), amount: funded, memo: None }])?;
+    let first =
+        build_signed(db, account, seed, sapling_params, Job::Pay { request, policy, source: Source::Shielded })?;
+
+    // The hop output of the first transaction.
+    let tip = db.store.chain_tip.or(db.store.scanned_height()).unwrap_or(0);
+    let target = BlockHeight::from_u32(tip + 1);
+    let tx1 = Transaction::read(&first.raw[..], BranchId::for_height(&network, target))
+        .map_err(|e| wallet_err(format!("reading the first transaction: {e}")))?;
+    let (vout, txout) = tx1
+        .transparent_bundle()
+        .and_then(|b| {
+            b.vout.iter().enumerate().find(|(_, o)| o.script_pubkey().0.0 == hop.script && o.value() == funded)
+        })
+        .map(|(i, o)| (i as u32, o.clone()))
+        .ok_or_else(|| wallet_err("the first transaction has no output to the one-time address"))?;
+    let input = WalletTransparentOutput::from_parts(
+        zcash_transparent::bundle::OutPoint::new(*first.txid.as_ref(), vout),
+        txout,
+        None,
+        None,
+        None,
+        None,
+    )
+    .ok_or_else(|| wallet_err("the one-time output has no address"))?;
+
+    // The second: exactly that output to the TEX address, no change.
+    let to = zcash_keys::address::Address::Tex(tex).to_zcash_address(&network);
+    let payment = zip321::Payment::without_memo(to, amount);
+    let request = zip321::TransactionRequest::new(vec![payment])
+        .map_err(|e| SendError::new(crate::rpc::code::INVALID_PARAMETER, format!("Invalid request: {e}")))?;
+    let balance = TransactionBalance::new(vec![], hop_fee).map_err(|e| wallet_err(format!("{e:?}")))?;
+    let proposal = Proposal::single_step(
+        request,
+        [(0usize, PoolType::Transparent)].into_iter().collect(),
+        vec![input],
+        None::<zcash_client_backend::proposal::ShieldedInputs<LeanNoteRef>>,
+        BlockHeight::from_u32(tip),
+        balance,
+        StandardFeeRule::Zip317,
+        TargetHeight::from(target),
+        policy,
+        false,
+        network.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, target),
+    )
+    .map_err(|e| wallet_err(format!("the TEX hop is not a valid transaction: {e}")))?;
+    let pczt = lean_pczt(db, LeanAccountId(account), &proposal)?;
+    let row =
+        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
+    let index =
+        zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
+    let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
+        .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
+    let mut second = sign(db, account, &usk, pczt, sapling_params)?;
+    second.parent = Some(Box::new(first));
+    Ok(second)
+}
+
+pub(crate) fn lean_pczt<FeeRuleT, N>(
+    db: &mut LeanDb<'_>,
+    id: LeanAccountId,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+) -> Result<pczt::Pczt, crate::send::SendError>
+where
+    FeeRuleT: zcash_primitives::transaction::fees::FeeRule,
+    FeeRuleT::Error: std::fmt::Display,
+    N: std::fmt::Display,
+{
+    use crate::rpc::code;
+    use crate::send::SendError;
+    if proposal.steps().len() != 1 {
+        return Err(SendError::new(code::WALLET_ERROR, "This payment needs a multi-step transaction"));
+    }
+    let network = db.network;
+    zcash_client_backend::data_api::wallet::create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
+        db,
+        &network,
+        id,
+        zcash_client_backend::wallet::OvkPolicy::Sender,
+        proposal,
+        None,
+        zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
+    )
+    .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
+}
