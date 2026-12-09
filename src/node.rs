@@ -14,8 +14,7 @@ use zcash_protocol::consensus::BlockHeight;
 
 pub type Client = CompactTxStreamerClient<Channel>;
 
-/// Connect, through the SOCKS5 `proxy` unless the server is on this machine.
-pub async fn connect(url: &str, proxy: Option<&str>) -> Result<Client> {
+fn endpoint(url: &str) -> Result<(Endpoint, bool)> {
     let mut endpoint = Endpoint::from_shared(url.to_string())
         .with_context(|| format!("invalid lightwalletd URL {url}"))?
         .connect_timeout(Duration::from_secs(15))
@@ -26,11 +25,28 @@ pub async fn connect(url: &str, proxy: Option<&str>) -> Result<Client> {
         endpoint = endpoint.tls_config(ClientTlsConfig::new().with_webpki_roots())?;
     }
     let local = endpoint.uri().host().is_some_and(crate::proxy::is_loopback);
+    Ok((endpoint, local))
+}
+
+/// Connect, through the SOCKS5 `proxy` unless the server is on this machine.
+pub async fn connect(url: &str, proxy: Option<&str>) -> Result<Client> {
+    let (endpoint, local) = endpoint(url)?;
     let channel = match proxy {
         Some(p) if !local => endpoint.connect_with_connector(crate::proxy::grpc_connector(p.to_string())).await,
         _ => endpoint.connect().await,
     }
     .with_context(|| format!("connecting to {url}"))?;
+    Ok(CompactTxStreamerClient::new(channel))
+}
+
+/// As [`connect`], but the connection is made on first use (and remade after
+/// a failure), so a client can be built where no runtime is running yet.
+pub fn connect_lazy(url: &str, proxy: Option<&str>) -> Result<Client> {
+    let (endpoint, local) = endpoint(url)?;
+    let channel = match proxy {
+        Some(p) if !local => endpoint.connect_with_connector_lazy(crate::proxy::grpc_connector(p.to_string())),
+        _ => endpoint.connect_lazy(),
+    };
     Ok(CompactTxStreamerClient::new(channel))
 }
 

@@ -53,6 +53,14 @@ pub struct FileConfig {
     /// Optional fallback: a lightwalletd-compatible gRPC endpoint instead of
     /// the node. Set either this or `node_rpc`, not both.
     pub lightwalletd: Option<String>,
+    /// Optional, next to `node_rpc`: read compact blocks from this
+    /// lightwalletd-compatible gRPC server (lightwalletd, Zaino, ztreamer)
+    /// instead of parsing full blocks from the node. Much faster first syncs.
+    /// Everything else still comes from the node, and each range is checked
+    /// against it (hashes at both ends, links, note commitment counts). Use a
+    /// server you run in front of your own node: compact blocks carry no
+    /// proofs, so a dishonest server could still hide a payment.
+    pub compact_blocks: Option<String>,
     pub rpcbind: Option<IpAddr>,
     pub rpcport: Option<u16>,
     pub rpcuser: Option<String>,
@@ -83,6 +91,14 @@ pub struct FileConfig {
     pub pq_profile: Option<String>,
     /// Unfunded Bonsai addresses in a row a restore checks (default 20).
     pub pq_gap_limit: Option<u32>,
+    /// Ready-note pool: keep up to this many spendable shielded notes by
+    /// splitting change (1 to 100; default 1, no splitting). Back-to-back
+    /// withdrawals then each spend their own note instead of waiting for the
+    /// previous one's change to confirm.
+    pub note_pool_target: Option<u32>,
+    /// Smallest note the pool splits change into, in zatoshis (default
+    /// 500,000 = 0.005 ZEC). Set it near a typical withdrawal.
+    pub note_pool_min_zat: Option<u64>,
     /// HTTPS endpoint that receives signed event POSTs.
     pub webhook_url: Option<String>,
     /// HMAC-SHA256 key for webhook signatures (32+ characters).
@@ -138,10 +154,14 @@ pub struct Config {
     pub nu8_height: Option<u32>,
     pub pq_profile: zakura_pq_keys::PqProfile,
     pub pq_gap_limit: u32,
+    /// Ready-note pool target and minimum note value (zatoshis).
+    pub note_pool: (usize, u64),
     pub notify: crate::notify::NotifyConfig,
     pub sapling_params_dir: Option<PathBuf>,
     /// Normalized `host:port` of the SOCKS5 proxy, if any.
     pub proxy: Option<String>,
+    /// Compact block source used next to the node (`compact_blocks`).
+    pub compact_blocks: Option<String>,
     /// Keep the SDK store next to a node (`wallet_store = "sdk"`); the default
     /// there is the lean store.
     pub wallet_store_sdk: bool,
@@ -289,7 +309,14 @@ impl Config {
         };
         let sapling_params_dir = file.sapling_params_dir.clone();
         let proxy = file.proxy.as_deref().map(crate::proxy::parse).transpose()?;
+        let compact_blocks = match (&backend, file.compact_blocks) {
+            (BackendConfig::Lightwalletd(_), Some(_)) => {
+                bail!("compact_blocks goes with node_rpc; with lightwalletd every block already comes from it")
+            }
+            (_, c) => c,
+        };
         Ok(Self {
+            compact_blocks,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
             shared_node_store: file.shared_node_store.unwrap_or(true),
             auth,
@@ -317,6 +344,17 @@ impl Config {
                 None => zakura_pq_keys::PqProfile::HighVolume,
                 Some(s) => crate::lean_pq::parse_profile(s)
                     .ok_or_else(|| anyhow::anyhow!("pq_profile must be \"custody\" or \"regular\", not {s:?}"))?,
+            },
+            note_pool: match (file.note_pool_target.unwrap_or(1), file.note_pool_min_zat) {
+                (t @ 1..=100, m) => (
+                    t as usize,
+                    match m {
+                        None => crate::tune::DEFAULT_NOTE_POOL_MIN_ZAT,
+                        Some(m) if (10_000..=21_000_000 * 100_000_000).contains(&m) => m,
+                        Some(m) => bail!("note_pool_min_zat {m} is out of range (10,000 to 21,000,000 ZEC)"),
+                    },
+                ),
+                (t, _) => bail!("note_pool_target {t} is out of range (1 to 100)"),
             },
             deposit_gap_limit: file
                 .deposit_gap_limit
@@ -509,6 +547,23 @@ mod tests {
         assert_eq!(c.rpc_addr, "127.0.0.1:8282".parse().unwrap());
         assert!(c.rpc_credentials.is_none());
         assert_eq!(c.datadir, Path::new("/d/main"));
+    }
+
+    #[test]
+    fn note_pool_and_compact_blocks_settings() {
+        let load = |t: &str| Config::load_from(Path::new("/d"), file(t), None, None);
+        let c = load("").unwrap();
+        assert_eq!(c.note_pool, (1, crate::tune::DEFAULT_NOTE_POOL_MIN_ZAT));
+        assert!(c.compact_blocks.is_none());
+        let c = load("note_pool_target = 20\nnote_pool_min_zat = 1000000\ncompact_blocks = \"http://127.0.0.1:9067\"")
+            .unwrap();
+        assert_eq!(c.note_pool, (20, 1_000_000));
+        assert_eq!(c.compact_blocks.as_deref(), Some("http://127.0.0.1:9067"));
+        for bad in ["note_pool_target = 0", "note_pool_target = 101", "note_pool_min_zat = 5"] {
+            assert!(load(bad).is_err(), "{bad} should be refused");
+        }
+        // With lightwalletd every block already comes from it.
+        assert!(load("lightwalletd = \"https://x:443\"\ncompact_blocks = \"http://127.0.0.1:9067\"").is_err());
     }
 
     #[test]

@@ -488,6 +488,98 @@ fn recipient_note(output: &orchard::pczt::Output, spend: &orchard::pczt::Spend) 
     .into_option()
 }
 
+/// A transparent input for a [`PcztSigner`] to sign. Shared code has already
+/// checked that `pubkey` is the key at `path` under the owner's account and
+/// the key the input's script pays, and that it asks for SIGHASH_ALL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransparentSignRequest {
+    /// Index of the input in the transparent bundle.
+    pub input_index: usize,
+    /// BIP 44 (scope, child index) of the key under the owner's account.
+    pub path: TPath,
+    /// The compressed public key the signature must verify against.
+    pub pubkey: [u8; 33],
+    /// ZIP 244 signature digest of this input.
+    pub sighash: [u8; 32],
+}
+
+/// An Orchard or Ironwood spend for a [`PcztSigner`] to authorize. Shared code
+/// has already checked that it spends a note of the owner's account shown in
+/// the summary, and that the owner's key randomized by `alpha` is `rk`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShieldedSignRequest {
+    pub pool: ShieldedPool,
+    /// Index of the action in its pool's bundle.
+    pub action_index: usize,
+    /// The transaction's shielded signature digest (ZIP 244).
+    pub sighash: [u8; 32],
+    /// The spend authorization randomizer: sign with `ask + alpha`.
+    pub alpha: orchard::primitives::redpallas::SpendAuthRandomizer,
+    /// The randomized verification key the signature must verify against.
+    pub rk: [u8; 32],
+}
+
+/// Who holds the keys. Everything that decides *whether* to sign (the strict
+/// [`analyze`], the "only listed shielded actions" guard, checking every
+/// returned signature) is shared code in [`sign_with`]; a backend only turns
+/// digests into signatures. A backend is never asked to sign anything the
+/// checks did not accept, and a wrong signature is rejected, never stored.
+pub trait PcztSigner {
+    /// The account the PCZT is read against: its viewing key, seed
+    /// fingerprint and account index (needed to recognise transparent paths).
+    fn owner(&self) -> &Owner;
+
+    /// A DER-encoded secp256k1 ECDSA signature of `req.sighash` by the key at
+    /// `req.path` (without the sighash-type byte).
+    fn sign_transparent(&mut self, req: &TransparentSignRequest) -> Result<Vec<u8>, String>;
+
+    /// A 64-byte RedPallas spend authorization signature of `req.sighash` by
+    /// the account's spend authorizing key randomized by `req.alpha`.
+    fn sign_shielded(&mut self, req: &ShieldedSignRequest) -> Result<[u8; 64], String>;
+}
+
+/// The signer backed by a seed held in memory (the offline machine's).
+pub struct SeedSigner {
+    usk: UnifiedSpendingKey,
+    owner: Owner,
+}
+
+impl SeedSigner {
+    pub fn new(network: &Network, seed: &SecretVec<u8>, account: zip32::AccountId) -> Result<Self, String> {
+        let usk = UnifiedSpendingKey::from_seed(network, seed.expose_secret(), account)
+            .map_err(|e| err(format!("key derivation failed: {e:?}")))?;
+        let fp =
+            SeedFingerprint::from_seed(seed.expose_secret()).ok_or_else(|| err("seed too short for a fingerprint"))?;
+        let owner = Owner { ufvk: usk.to_unified_full_viewing_key(), derivation: Some((fp, account)) };
+        Ok(Self { usk, owner })
+    }
+}
+
+impl PcztSigner for SeedSigner {
+    fn owner(&self) -> &Owner {
+        &self.owner
+    }
+
+    fn sign_transparent(&mut self, req: &TransparentSignRequest) -> Result<Vec<u8>, String> {
+        let (scope, index) = req.path;
+        let sk = self
+            .usk
+            .transparent()
+            .derive_secret_key(scope, index)
+            .map_err(|e| err(format!("transparent key derivation failed: {e:?}")))?;
+        let sig = secp256k1::ecdsa::sign(secp256k1::Message::from_digest(req.sighash), &sk);
+        Ok(sig.serialize_der().to_vec())
+    }
+
+    fn sign_shielded(&mut self, req: &ShieldedSignRequest) -> Result<[u8; 64], String> {
+        use rand::rand_core::UnwrapErr;
+        use rand::rngs::SysRng;
+        let ask = orchard::keys::SpendAuthorizingKey::from(self.usk.orchard());
+        let sig = ask.randomize(&req.alpha).sign(UnwrapErr(SysRng), &req.sighash);
+        Ok(<[u8; 64]>::from(&sig))
+    }
+}
+
 /// Check `pczt` strictly against the seed's `account`, then sign every input
 /// that is ours. Returns the signed PCZT and what it pays.
 pub fn sign(
@@ -496,58 +588,172 @@ pub fn sign(
     seed: &SecretVec<u8>,
     account: zip32::AccountId,
 ) -> Result<(pczt::Pczt, Summary), String> {
-    use pczt::roles::signer::Signer;
-    let usk = UnifiedSpendingKey::from_seed(network, seed.expose_secret(), account)
-        .map_err(|e| err(format!("key derivation failed: {e:?}")))?;
-    let fp = SeedFingerprint::from_seed(seed.expose_secret()).ok_or_else(|| err("seed too short for a fingerprint"))?;
-    let owner = Owner { ufvk: usk.to_unified_full_viewing_key(), derivation: Some((fp, account)) };
-    let Analysis { summary, paths, ours } = analyze(&pczt, network, Some(&owner), true)?;
-
-    let mut signer = Signer::new(pczt).map_err(|e| err(format!("cannot sign this PCZT: {e:?}")))?;
-    for (i, path) in paths.into_iter().enumerate() {
-        let (scope, index) = path.ok_or_else(|| err(format!("transparent input {i} is not this wallet's")))?;
-        let sk = usk
-            .transparent()
-            .derive_secret_key(scope, index)
-            .map_err(|e| err(format!("transparent key derivation failed: {e:?}")))?;
-        signer.sign_transparent(i, &sk).map_err(|e| err(format!("signing transparent input {i} failed: {e:?}")))?;
-    }
-    sign_shielded(&mut signer, &orchard::keys::SpendAuthorizingKey::from(usk.orchard()), &ours)?;
-    Ok((signer.finish(), summary))
+    sign_with(pczt, network, &mut SeedSigner::new(network, seed, account)?)
 }
 
-/// Sign exactly the shielded spends listed in `ours` (by pool: Orchard,
-/// Ironwood). Our key must not authorize any other action: one claiming no
-/// value could still spend a real note of ours, so the whole signature is
-/// refused if it would.
-fn sign_shielded(
-    signer: &mut pczt::roles::signer::Signer,
-    ask: &orchard::keys::SpendAuthorizingKey,
+/// Check `pczt` strictly against `signer`'s account, then have `signer` sign
+/// every input that is ours. Returns the signed PCZT and what it pays.
+pub fn sign_with(
+    pczt: pczt::Pczt,
+    network: &Network,
+    signer: &mut dyn PcztSigner,
+) -> Result<(pczt::Pczt, Summary), String> {
+    let Analysis { summary, paths, ours } = analyze(&pczt, network, Some(signer.owner()), true)?;
+    let pczt = sign_listed(pczt, signer, paths, &ours)?;
+    Ok((pczt, summary))
+}
+
+/// Sign the transparent inputs at `paths` and exactly the shielded spends in
+/// `ours`. Every check runs before the backend is asked for anything.
+fn sign_listed(
+    pczt: pczt::Pczt,
+    backend: &mut dyn PcztSigner,
+    paths: Vec<Option<TPath>>,
     ours: &[Vec<usize>; 2],
-) -> Result<(), String> {
-    use pczt::roles::signer::Error as SignerError;
-    for (p, pool) in [ShieldedPool::Orchard, ShieldedPool::Ironwood].into_iter().enumerate() {
-        let name = if pool == ShieldedPool::Orchard { "orchard" } else { "ironwood" };
-        let mut i = 0;
-        loop {
-            let r =
-                if pool == ShieldedPool::Orchard { signer.sign_orchard(i, ask) } else { signer.sign_ironwood(i, ask) };
-            let listed = ours[p].contains(&i);
-            match r {
-                Err(SignerError::InvalidIndex) => break,
-                Ok(()) if listed => {}
-                Ok(()) => {
+) -> Result<pczt::Pczt, String> {
+    use pczt::roles::signer::Signer;
+    // Checks: the key of every transparent input, and the shielded plan.
+    let tkeys = transparent_keys(backend.owner(), paths)?;
+    let ak = backend.owner().ufvk.orchard().map(|f| orchard::keys::SpendValidatingKey::from(f.clone()));
+    let plan = shielded_plan(&pczt, ak.as_ref(), ours)?;
+    let pczt = with_pubkey_preimages(pczt, &tkeys)?;
+
+    let mut signer = Signer::new(pczt).map_err(|e| err(format!("cannot sign this PCZT: {e:?}")))?;
+    for (i, (path, pubkey)) in tkeys.into_iter().enumerate() {
+        let sighash = signer.transparent_sighash(i).map_err(|e| err(format!("transparent input {i}: {e:?}")))?;
+        let req = TransparentSignRequest { input_index: i, path, pubkey: pubkey.serialize(), sighash };
+        let der = backend.sign_transparent(&req)?;
+        let mut sig = secp256k1::ecdsa::Signature::from_der(&der)
+            .map_err(|e| err(format!("signing transparent input {i} failed: not a DER signature ({e})")))?;
+        sig.normalize_s();
+        // `append_transparent_signature` checks it too; checking against the
+        // expected key first gives a clear error.
+        secp256k1::ecdsa::verify(&sig, secp256k1::Message::from_digest(sighash), &pubkey)
+            .map_err(|_| err(format!("signing transparent input {i} failed: the signature does not verify")))?;
+        signer
+            .append_transparent_signature(i, sig)
+            .map_err(|e| err(format!("signing transparent input {i} failed: {e:?}")))?;
+    }
+    let sighash = signer.shielded_sighash();
+    for (pool, actions) in [ShieldedPool::Orchard, ShieldedPool::Ironwood].into_iter().zip(plan) {
+        let name = pool_name(pool);
+        for (i, alpha, rk) in actions {
+            let req = ShieldedSignRequest { pool, action_index: i, sighash, alpha, rk };
+            let sig = orchard::primitives::redpallas::Signature::from(backend.sign_shielded(&req)?);
+            // Stored only if it verifies against the action's `rk`.
+            let r = if pool == ShieldedPool::Orchard {
+                signer.apply_orchard_signature(i, sig)
+            } else {
+                signer.apply_ironwood_signature(i, sig)
+            };
+            r.map_err(|e| err(format!("signing {name} spend {i} failed: {e:?}")))?;
+        }
+    }
+    Ok(signer.finish())
+}
+
+fn pool_name(pool: ShieldedPool) -> &'static str {
+    if pool == ShieldedPool::Orchard { "orchard" } else { "ironwood" }
+}
+
+/// The path and public key of every transparent input; all must be ours.
+fn transparent_keys(owner: &Owner, paths: Vec<Option<TPath>>) -> Result<Vec<(TPath, secp256k1::PublicKey)>, String> {
+    paths
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| {
+            let (scope, index) = path.ok_or_else(|| err(format!("transparent input {i} is not this wallet's")))?;
+            let pubkey = owner
+                .ufvk
+                .p2pkh()
+                .ok_or_else(|| err("this account has no transparent key"))?
+                .derive_address_pubkey(scope, index)
+                .map_err(|e| err(format!("transparent key derivation failed: {e:?}")))?;
+            Ok(((scope, index), pubkey))
+        })
+        .collect()
+}
+
+/// Record each input's public key as the preimage of its P2PKH hash, which
+/// the PCZT signer needs to check an external signature. `analyze` already
+/// checked that each key is the one its input's script pays. (The spend
+/// finalizer drops these preimages; they never reach the transaction.)
+fn with_pubkey_preimages(pczt: pczt::Pczt, keys: &[(TPath, secp256k1::PublicKey)]) -> Result<pczt::Pczt, String> {
+    if keys.is_empty() {
+        return Ok(pczt);
+    }
+    pczt::roles::updater::Updater::new(pczt)
+        .update_transparent_with(|mut u| {
+            for (i, (_, pubkey)) in keys.iter().enumerate() {
+                u.update_input_with(i, |mut input| {
+                    input.set_hash160_preimage(pubkey.serialize().to_vec());
+                    Ok(())
+                })?;
+            }
+            Ok(())
+        })
+        .map(|u| u.finish())
+        .map_err(|e| err(format!("cannot prepare the transparent inputs for signing: {e:?}")))
+}
+
+/// Per pool, the (action index, randomizer, rk) of each spend to sign:
+/// exactly the ones listed in `ours`. Our key (`ak`) must not authorize any
+/// other action: one claiming no value could still spend a real note of
+/// ours, so nothing is signed if it would. (`ak` randomized by the action's
+/// `alpha` equal to its `rk` is precisely when `ask` could sign it.)
+type ShieldedPlan = [Vec<(usize, orchard::primitives::redpallas::SpendAuthRandomizer, [u8; 32])>; 2];
+
+fn shielded_plan(
+    pczt: &pczt::Pczt,
+    ak: Option<&orchard::keys::SpendValidatingKey>,
+    ours: &[Vec<usize>; 2],
+) -> Result<ShieldedPlan, String> {
+    use pczt::roles::verifier::{OrchardError, Verifier};
+    let mut plan: ShieldedPlan = [vec![], vec![]];
+    let check = |bundle: &orchard::pczt::Bundle,
+                 pool: ShieldedPool,
+                 listed: &[usize],
+                 out: &mut Vec<(usize, orchard::primitives::redpallas::SpendAuthRandomizer, [u8; 32])>|
+     -> Result<(), String> {
+        let name = pool_name(pool);
+        for (i, action) in bundle.actions().iter().enumerate() {
+            let spend = action.spend();
+            let rk = spend.rk();
+            let authorizes = |alpha| ak.is_some_and(|ak| ak.randomize(alpha) == *rk);
+            match (*spend.alpha(), listed.contains(&i)) {
+                (Some(alpha), true) if authorizes(&alpha) => out.push((i, alpha, <[u8; 32]>::from(rk))),
+                (_, true) => {
+                    return Err(err(format!(
+                        "signing {name} spend {i} failed: this wallet's key does not authorize it"
+                    )));
+                }
+                (Some(alpha), false) if authorizes(&alpha) => {
                     return Err(err(format!(
                         "{name} action {i} spends a note of this wallet that the summary does not show; refusing to sign"
                     )));
                 }
-                Err(e) if listed => return Err(err(format!("signing {name} spend {i} failed: {e:?}"))),
-                Err(_) => {}
+                (_, false) => {}
             }
-            i += 1;
         }
-    }
-    Ok(())
+        if let Some(i) = listed.iter().find(|&&i| i >= bundle.actions().len()) {
+            return Err(err(format!("{name} spend {i} does not exist")));
+        }
+        Ok(())
+    };
+    let [p_orchard, p_ironwood] = &mut plan;
+    let v = Verifier::new(pczt.clone())
+        .with_orchard(|b| check(b, ShieldedPool::Orchard, &ours[0], p_orchard).map_err(OrchardError::Custom))
+        .map_err(|e| match e {
+            OrchardError::Custom(m) => m,
+            e => format!("orchard part: {e:?}"),
+        })?;
+    v.with_ironwood(|b| check(b, ShieldedPool::Ironwood, &ours[1], p_ironwood).map_err(OrchardError::Custom)).map_err(
+        |e| match e {
+            OrchardError::Custom(m) => m,
+            e => format!("ironwood part: {e:?}"),
+        },
+    )?;
+    Ok(plan)
 }
 
 /// Addresses a signer may pay (a withdrawal allowlist): one per line, `#`
@@ -569,13 +775,35 @@ pub fn check_allowlist(summary: &Summary, allowed: &std::collections::HashSet<St
 
 #[cfg(test)]
 pub(crate) mod testing {
-    /// [`super::sign_shielded`] with a chosen list of "ours" (for attack tests).
+    use super::*;
+
+    /// The shielded guard and signing with a chosen list of "ours" (for attack
+    /// tests), signing with `ask` directly.
     pub fn sign_shielded_listing(
         pczt: pczt::Pczt,
         ask: &orchard::keys::SpendAuthorizingKey,
         ours: [Vec<usize>; 2],
     ) -> Result<(), String> {
+        let plan = shielded_plan(&pczt, Some(&orchard::keys::SpendValidatingKey::from(ask)), &ours)?;
         let mut signer = pczt::roles::signer::Signer::new(pczt).map_err(|e| format!("{e:?}"))?;
-        super::sign_shielded(&mut signer, ask, &ours)
+        for (i, _, _) in &plan[0] {
+            signer.sign_orchard(*i, ask).map_err(|e| format!("{e:?}"))?;
+        }
+        for (i, _, _) in &plan[1] {
+            signer.sign_ironwood(*i, ask).map_err(|e| format!("{e:?}"))?;
+        }
+        Ok(())
+    }
+
+    /// [`sign_with`] with a chosen list of shielded "ours" (for attack tests):
+    /// the transparent part is analyzed as usual.
+    pub fn sign_with_listing(
+        pczt: pczt::Pczt,
+        network: &Network,
+        backend: &mut dyn PcztSigner,
+        ours: [Vec<usize>; 2],
+    ) -> Result<pczt::Pczt, String> {
+        let a = analyze(&pczt, network, Some(backend.owner()), true)?;
+        sign_listed(pczt, backend, a.paths, &ours)
     }
 }

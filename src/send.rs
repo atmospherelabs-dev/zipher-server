@@ -24,8 +24,8 @@ use zcash_client_backend::data_api::wallet::{
     propose_shielding, propose_transfer,
 };
 use zcash_client_backend::data_api::{Account, MaxSpendMode, WalletRead};
-use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
-use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
+use zcash_client_backend::fees::zip317::MultiOutputChangeStrategy;
+use zcash_client_backend::fees::{DustOutputPolicy, SplitPolicy, StandardFeeRule, TransparentChangePolicy};
 use zcash_client_backend::proto::service::RawTransaction;
 use zcash_client_backend::wallet::OvkPolicy;
 use zcash_keys::address::Address;
@@ -162,12 +162,7 @@ pub fn build_signed(
         return Err(wallet_err("the unlocked seed does not match this wallet"));
     }
 
-    let change = SingleOutputChangeStrategy::new(
-        StandardFeeRule::Zip317,
-        None,
-        ShieldedPool::Ironwood,
-        DustOutputPolicy::default(),
-    );
+    let change = change_strategy();
     let pczt = match job {
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
@@ -556,6 +551,26 @@ pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> B
             }
         }
     }
+}
+
+/// The change strategy for every proposal: ZIP 317 fees, change to Ironwood,
+/// split per the ready-note pool setting ([`crate::tune::note_pool`]). With
+/// the default target of one note this is a single change output, exactly as
+/// the single-output strategy makes it (both run the same balance code with a
+/// single-output split policy).
+pub fn change_strategy<I>() -> MultiOutputChangeStrategy<StandardFeeRule, I> {
+    let (target, min_zat) = crate::tune::note_pool();
+    let split = match (std::num::NonZeroUsize::new(target), Zatoshis::from_u64(min_zat)) {
+        (Some(t), Ok(min)) if target > 1 => SplitPolicy::with_min_output_value(t, min),
+        _ => SplitPolicy::single_output(),
+    };
+    MultiOutputChangeStrategy::new(
+        StandardFeeRule::Zip317,
+        None,
+        ShieldedPool::Ironwood,
+        DustOutputPolicy::default(),
+        split,
+    )
 }
 
 #[cfg(test)]

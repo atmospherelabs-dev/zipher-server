@@ -38,6 +38,8 @@ pub struct NodeClient {
     network: Network,
     /// Cleared the first time the node rejects a batch request.
     batching: Arc<AtomicBool>,
+    /// Where compact blocks come from instead of `getblock` (`compact_blocks`).
+    compact: Option<crate::node::Client>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,7 +128,15 @@ impl NodeClient {
             auth: auth.map(|a| format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(a))),
             network,
             batching: Arc::new(AtomicBool::new(true)),
+            compact: None,
         })
+    }
+
+    /// Read compact blocks from a lightwalletd-compatible server (see
+    /// `compact_blocks` in the config) and check each range against the node.
+    pub fn with_compact_source(mut self, url: &str, proxy: Option<&str>) -> Result<Self> {
+        self.compact = Some(crate::node::connect_lazy(url, proxy)?);
+        Ok(self)
     }
 
     /// Read a Zebra/Zakura `.cookie` file (`__cookie__:<secret>`).
@@ -300,8 +310,71 @@ impl NodeClient {
     /// Commitment tree sizes at the end of `height`: (sapling, orchard, ironwood).
     async fn tree_sizes(&self, height: u32) -> Result<(u32, u32, u32)> {
         let v = self.call("getblock", json!([height.to_string(), 1])).await?;
-        let size = |pool: &str| v["trees"][pool]["size"].as_u64().unwrap_or(0) as u32;
-        Ok((size("sapling"), size("orchard"), size("ironwood")))
+        Ok(sizes_of(&v))
+    }
+
+    /// A block's hash (internal byte order) and the note commitment tree
+    /// sizes at its end, from one verbose `getblock`.
+    async fn block_anchor(&self, height: u32) -> Result<Anchor> {
+        let v = self.call("getblock", json!([height.to_string(), 1])).await?;
+        let mut hash = hex::decode(v["hash"].as_str().ok_or_else(|| anyhow!("getblock {height} without hash"))?)?;
+        hash.reverse();
+        Ok((hash, sizes_of(&v)))
+    }
+
+    /// Compact blocks `[start, end)` from the compact block source, in
+    /// `GetBlockRange` streams fetched concurrently, then checked against the
+    /// node: see [`check_range`].
+    async fn compact_blocks_from(
+        &self,
+        source: &crate::node::Client,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<pb::CompactBlock>> {
+        use futures_util::StreamExt;
+        use zcash_client_backend::proto::service::{BlockId, BlockRange};
+        let t = std::time::Instant::now();
+        let node = self.clone();
+        let anchors = tokio::spawn(async move {
+            let before =
+                async { if start == 0 { Ok((vec![0; 32], (0, 0, 0))) } else { node.block_anchor(start - 1).await } };
+            tokio::try_join!(before, node.block_anchor(end - 1))
+        });
+        let span = crate::tune::compact_range() as u32;
+        let chunks: Vec<(u32, u32)> = (start..end).step_by(span as usize).map(|a| (a, (a + span).min(end))).collect();
+        let mut parts = futures_util::stream::iter(chunks)
+            .map(|(a, b)| {
+                let mut source = source.clone();
+                tokio::spawn(async move {
+                    let id = |h: u32| Some(BlockId { height: u64::from(h), hash: vec![] });
+                    // Transparent too: which transactions have transparent
+                    // inputs tells the scanner where change keys are needed.
+                    use zcash_client_backend::proto::service::PoolType;
+                    let pool_types = [PoolType::Transparent, PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood]
+                        .map(|p| p as i32)
+                        .to_vec();
+                    let range = BlockRange { start: id(a), end: id(b - 1), pool_types };
+                    let mut stream = source
+                        .get_block_range(range)
+                        .await
+                        .with_context(|| format!("GetBlockRange {a}..{b} from the compact block source"))?
+                        .into_inner();
+                    let mut blocks = Vec::with_capacity((b - a) as usize);
+                    while let Some(block) = stream.message().await.with_context(|| format!("GetBlockRange {a}..{b}"))? {
+                        blocks.push(block);
+                    }
+                    anyhow::Ok(blocks)
+                })
+            })
+            .buffered(crate::tune::compact_inflight());
+        let mut blocks = Vec::with_capacity((end - start) as usize);
+        while let Some(part) = parts.next().await {
+            blocks.extend(part??);
+        }
+        let (before, last) = anchors.await??;
+        STAGE.download_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        check_range(&blocks, start, end, &before, &last)?;
+        Ok(blocks)
     }
 
     /// Compact blocks for `[start, end)`, in height order.
@@ -311,6 +384,31 @@ impl NodeClient {
     /// worker threads. Tree sizes come from one verbose `getblock` at
     /// `start - 1` and are advanced by counting each block's commitments.
     pub async fn compact_blocks(&self, start: u32, end: u32) -> Result<Vec<pb::CompactBlock>> {
+        if start >= end {
+            return Ok(vec![]);
+        }
+        if let Some(source) = &self.compact {
+            return self.compact_blocks_from(source, start, end).await;
+        }
+        self.node_compact_blocks(start, end).await
+    }
+
+    /// Whether every compact block this client returns lists each
+    /// transaction's transparent inputs. Blocks built from the node always do;
+    /// for a compact block source it depends on the server, so the scanner
+    /// checks the blocks themselves.
+    pub fn always_lists_transparent_inputs(&self) -> bool {
+        self.compact.is_none()
+    }
+
+    /// Whether compact blocks come from a compact block source.
+    pub fn has_compact_source(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    /// Compact blocks for `[start, end)` built from the node's own raw blocks,
+    /// whatever the compact block source.
+    pub async fn node_compact_blocks(&self, start: u32, end: u32) -> Result<Vec<pb::CompactBlock>> {
         use futures_util::StreamExt;
         if start >= end {
             return Ok(vec![]);
@@ -429,6 +527,53 @@ fn parse_chunk(hexes: Vec<String>, network: Network, start: u32) -> Result<Vec<p
         .collect()
 }
 
+/// Note commitment tree sizes from a verbose `getblock` reply.
+fn sizes_of(v: &Value) -> (u32, u32, u32) {
+    let size = |pool: &str| v["trees"][pool]["size"].as_u64().unwrap_or(0) as u32;
+    (size("sapling"), size("orchard"), size("ironwood"))
+}
+
+/// A block hash (internal byte order) and the tree sizes at its end.
+type Anchor = (Vec<u8>, (u32, u32, u32));
+
+/// Check compact blocks `[start, end)` from a compact block source against the
+/// node: one block per height in order, each linked to the one before by
+/// hash, the first to the node's block `start - 1` and the last equal to the
+/// node's block `end - 1`, and every block's tree sizes advanced by exactly
+/// its own note commitments, ending at the node's sizes. A source that drops
+/// an output, a transaction or a pool it does not know fails here.
+fn check_range(blocks: &[pb::CompactBlock], start: u32, end: u32, before: &Anchor, last: &Anchor) -> Result<()> {
+    if blocks.len() != (end - start) as usize {
+        bail!("compact block source sent {} blocks for {start}..{end}", blocks.len());
+    }
+    let (mut hash, mut sizes) = (before.0.as_slice(), before.1);
+    for (i, b) in blocks.iter().enumerate() {
+        let height = start + i as u32;
+        if b.height != u64::from(height) {
+            bail!("compact block source sent block {} for height {height}", b.height);
+        }
+        if start + (i as u32) > 0 && b.prev_hash != hash {
+            bail!("compact block {height} does not follow the node's chain");
+        }
+        let (mut s, mut o, mut w) = sizes;
+        for tx in &b.vtx {
+            s += tx.outputs.len() as u32;
+            o += tx.actions.len() as u32;
+            w += tx.ironwood_actions.len() as u32;
+        }
+        let m = b.chain_metadata.as_ref().ok_or_else(|| anyhow!("compact block {height} without tree sizes"))?;
+        let got = (m.sapling_commitment_tree_size, m.orchard_commitment_tree_size, m.ironwood_commitment_tree_size);
+        if got != (s, o, w) {
+            bail!("compact block {height}: tree sizes {got:?} do not match its note commitments {:?}", (s, o, w));
+        }
+        (hash, sizes) = (b.hash.as_slice(), got);
+    }
+    if hash != last.0.as_slice() || sizes != last.1 {
+        bail!("compact blocks {start}..{end} end at a different block or tree size than the node's");
+    }
+    Ok(())
+}
+
 /// Turn per-block commitment counts into running tree sizes from `sizes`.
 fn thread_sizes(blocks: &mut [pb::CompactBlock], sizes: (u32, u32, u32)) {
     let (mut sapling, mut orchard, mut ironwood) = sizes;
@@ -479,7 +624,23 @@ pub fn compact_from_raw(
             outputs,
             actions,
             ironwood_actions,
-            vin: vec![],
+            // Transparent inputs (prevouts only), so the scanner knows which
+            // transactions could carry change from shielding our coins.
+            vin: if index == 0 {
+                vec![]
+            } else {
+                tx.transparent_bundle()
+                    .map(|b| {
+                        b.vin
+                            .iter()
+                            .map(|i| pb::CompactTxIn {
+                                prevout_txid: i.prevout().hash().to_vec(),
+                                prevout_index: i.prevout().n(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
             vout: vec![],
         });
     }
@@ -507,6 +668,106 @@ mod tests {
     use axum::{Json, Router, routing::post};
 
     const BLOCK_415000: &str = include_str!("../testdata/block_mainnet_415000.hex");
+
+    /// Profile block conversion on real blocks: `ZB_BLOCKS=<file of "height hex" lines>
+    /// cargo test --release parse_profile -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn parse_profile() {
+        let text = std::fs::read_to_string(std::env::var("ZB_BLOCKS").unwrap()).unwrap();
+        let lines: Vec<(u32, &str)> =
+            text.lines().map(|l| l.split_once(' ').unwrap()).map(|(h, x)| (h.parse().unwrap(), x)).collect();
+        let t = std::time::Instant::now();
+        let raws: Vec<Vec<u8>> = lines.iter().map(|(_, x)| hex::decode(x.trim()).unwrap()).collect();
+        let hex_t = t.elapsed();
+        let bytes: usize = raws.iter().map(|r| r.len()).sum();
+        let t = std::time::Instant::now();
+        for (r, (h, _)) in raws.iter().zip(&lines) {
+            Block::read(&r[..], &Network::MainNetwork).unwrap_or_else(|e| panic!("{h}: {e}"));
+        }
+        let read_t = t.elapsed();
+        let t = std::time::Instant::now();
+        for (r, (h, _)) in raws.iter().zip(&lines) {
+            compact_from_raw(r, &Network::MainNetwork, *h, (0, 0, 0)).unwrap();
+        }
+        let compact_t = t.elapsed();
+        // The JSON side, as the node sends it: batches of 50 `getblock` replies.
+        let bodies: Vec<String> = lines
+            .chunks(50)
+            .map(|c| {
+                let items: Vec<String> =
+                    c.iter().map(|(h, x)| format!(r#"{{"jsonrpc":"2.0","id":{h},"result":"{}"}}"#, x.trim())).collect();
+                format!("[{}]", items.join(","))
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        for b in &bodies {
+            let v: Value = serde_json::from_str(b).unwrap();
+            let Value::Array(items) = v else { panic!() };
+            for item in items {
+                let r: RpcReply = serde_json::from_value(item).unwrap();
+                std::hint::black_box(r);
+            }
+        }
+        let json_t = t.elapsed();
+        println!("json_to_value={json_t:?}");
+        println!(
+            "blocks={} raw_mb={:.1} hex_decode={:?} block_read={:?} compact_from_raw={:?}",
+            raws.len(),
+            bytes as f64 / 1e6,
+            hex_t,
+            read_t,
+            compact_t
+        );
+    }
+
+    fn cb(height: u32, prev: u8, hash: u8, outs: usize, sizes: (u32, u32, u32)) -> pb::CompactBlock {
+        pb::CompactBlock {
+            height: u64::from(height),
+            hash: vec![hash; 32],
+            prev_hash: vec![prev; 32],
+            vtx: vec![pb::CompactTx { outputs: vec![Default::default(); outs], ..Default::default() }],
+            chain_metadata: Some(pb::ChainMetadata {
+                sapling_commitment_tree_size: sizes.0,
+                orchard_commitment_tree_size: sizes.1,
+                ironwood_commitment_tree_size: sizes.2,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn compact_source_ranges_are_checked_against_the_node() {
+        let before: Anchor = (vec![1; 32], (10, 5, 0));
+        let last: Anchor = (vec![3; 32], (13, 5, 0));
+        let good = vec![cb(100, 1, 2, 1, (11, 5, 0)), cb(101, 2, 3, 2, (13, 5, 0))];
+        check_range(&good, 100, 102, &before, &last).unwrap();
+
+        let mut missing = good.clone();
+        missing.pop();
+        assert!(check_range(&missing, 100, 102, &before, &last).is_err());
+
+        let mut forked = good.clone();
+        forked[1].prev_hash = vec![9; 32];
+        assert!(check_range(&forked, 100, 102, &before, &last).is_err());
+
+        let mut other_end = good.clone();
+        other_end[1].hash = vec![4; 32];
+        assert!(check_range(&other_end, 100, 102, &before, &last).is_err());
+
+        // An output left out, with the sizes the node reports kept as they are.
+        let mut dropped = good.clone();
+        dropped[1].vtx[0].outputs.pop();
+        assert!(check_range(&dropped, 100, 102, &before, &last).is_err());
+
+        // A pool the source does not know: sizes and actions both missing.
+        let ironwood_last: Anchor = (vec![3; 32], (13, 5, 2));
+        assert!(check_range(&good, 100, 102, &before, &ironwood_last).is_err());
+
+        let mut no_sizes = good.clone();
+        no_sizes[0].chain_metadata = None;
+        assert!(check_range(&no_sizes, 100, 102, &before, &last).is_err());
+    }
 
     #[test]
     fn real_block_converts_and_height_is_checked() {

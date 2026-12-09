@@ -239,8 +239,9 @@ curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
 `deposit_gap_limit` (issued-but-unfunded deposit addresses, default 1000; use
 the same value or larger when restoring), `deposit_confirmations`,
 `max_tx_bytes`, `shared_node_store`, `webhook_url`, `webhook_secret`, `webhook_include_memos`,
-`notify_mempool`, `walletnotify`, `sapling_params_dir` and `proxy`. A config
-holding a password or secret must be mode 600.
+`notify_mempool`, `walletnotify`, `sapling_params_dir`, `proxy`,
+`compact_blocks`, `note_pool_target` and `note_pool_min_zat` (see below). A
+config holding a password or secret must be mode 600.
 
 ## Security notes
 
@@ -259,6 +260,57 @@ The default backend is a Zakura or Zebra node's JSON-RPC (`node_rpc`): compact
 blocks, tree states, shard roots, UTXOs and the mempool come from it, and
 transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
 (`lightwalletd`) remains as a fallback with the SDK store.
+
+**Optional compact block source** (`compact_blocks = "http://127.0.0.1:9067"`,
+next to `node_rpc`): read compact blocks from a lightwalletd, Zaino, ztreamer
+or Zinder you run in front of your own node, instead of parsing full blocks
+from the node. First syncs and restores get much faster (200,000 mainnet
+blocks: about 27 s from the node alone, about 10 s with a local compact block
+server, 16 cores). Everything else still comes from the node, and every range
+is checked against it: the hashes at both ends, the links between blocks, and
+each block's note commitment counts against the node's tree sizes. Every block
+that holds one of the wallet's notes is rebuilt from the node's own copy and
+must match exactly. Compact blocks carry no proofs, so a dishonest server could
+still hide that a note was spent: use one you run, next to your node. Off by
+default.
+
+## Sending: withdrawal bursts
+
+After a send, its change needs 3 confirmations before it can be spent again.
+A wallet holding one large note therefore sends one withdrawal per few blocks.
+Two ways around it:
+
+- **Batch withdrawals** with `sendmany` (one transaction, many recipients):
+  20 withdrawals go out in about a second.
+- **Keep a ready-note pool** (`note_pool_target`, 1 to 100, default 1 = off):
+  change is split so the wallet keeps up to that many spendable notes of at
+  least `note_pool_min_zat` zatoshis each (default 500,000; set it near a
+  typical withdrawal). Back-to-back withdrawals then each spend their own note.
+  On testnet, 20 withdrawals from one funded note took about 19 minutes one by
+  one, and about 2 minutes with a pool of 20 (one wait while the first change
+  fills the pool, then about 0.35 s each); afterwards each withdrawal keeps the
+  pool topped up. A transaction that splits change has more outputs, so a
+  slightly higher fee.
+
+## Sync tuning
+
+Defaults suit a node on the same machine; these environment variables override
+them without a rebuild: `ZIPHERD_NODE_BATCH` (blocks per JSON-RPC batch, 50),
+`ZIPHERD_NODE_INFLIGHT` (batches in flight, 8), `ZIPHERD_SCAN_BATCH` (blocks
+per scan batch, 5,000), `ZIPHERD_PREFETCH` (scan batches fetched ahead, 1),
+`ZIPHERD_COMPACT_RANGE` and `ZIPHERD_COMPACT_INFLIGHT` (compact block source:
+blocks per stream, 1,000, and streams at once, 8), `ZIPHERD_DECRYPT_CHUNK`
+(outputs per batched trial decryption, 64).
+
+Trial decryption tries the wallet's keys on all outputs of a scan batch at
+once, spread over every core; only blocks with a match get the full scan, so
+the notes found are the same. `ZIPHERD_PREFILTER=0` turns that off.
+`ZIPHERD_DEFER_CHANGE=1` (off by default) tries change keys only on
+transactions that can hold this seed's change (ones spending the wallet's
+notes, with transparent inputs, or coinbase): about 1.7 times less decryption
+on a restore, but a payment sent from outside straight to one of the wallet's
+change addresses (which wallets never hand out) would be missed until a rescan
+without it.
 
 ## Roadmap
 
