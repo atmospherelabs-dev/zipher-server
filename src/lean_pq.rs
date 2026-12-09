@@ -41,8 +41,37 @@ pub(crate) const TABLES: &str = "
       PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
 
 /// Keys in a row without funds that a restore checks before it stops (and the
-/// most unfunded addresses that may be handed out past the last funded one).
-pub const GAP: u32 = 20;
+/// most unfunded addresses that may be handed out past the last funded one):
+/// `pq_gap_limit`. Smaller than the transparent deposit gap because each
+/// custody key costs ~3.5 CPU-seconds to derive (~0.2 s on 16 cores).
+pub const DEFAULT_GAP: u32 = 20;
+static GAP_LIMIT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(DEFAULT_GAP);
+
+pub fn set_gap_limit(n: u32) {
+    GAP_LIMIT.store(n.max(1), Ordering::SeqCst);
+}
+
+fn gap() -> u32 {
+    GAP_LIMIT.load(Ordering::SeqCst)
+}
+
+/// Where an account's background key discovery stands (see [`spawn_discovery`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Discovery {
+    Running,
+    Done,
+    Failed(String),
+}
+
+impl Discovery {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Discovery::Running => "running",
+            Discovery::Done => "done",
+            Discovery::Failed(_) => "failed",
+        }
+    }
+}
 
 /// Profile of new accounts' keys (`pq_profile`); custody by default.
 static DEFAULT_PROFILE: AtomicU8 = AtomicU8::new(1);
@@ -405,11 +434,12 @@ pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, ac
         return Ok(address);
     }
     let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
-    let horizon = last_used(store, account).map_or(GAP, |u| u + 1 + GAP);
+    let horizon = last_used(store, account).map_or(gap(), |u| u + 1 + gap());
     if next >= horizon {
         bail!(
-            "post-quantum key {next} is beyond what a restore from the seed would find ({GAP} unfunded addresses \
-             past the last funded one); wait for deposits to earlier addresses"
+            "post-quantum key {next} is beyond what a restore from the seed would find ({} unfunded addresses \
+             past the last funded one); wait for deposits to earlier addresses",
+            gap()
         );
     }
     let profile = store.pq_profile(account)?;
@@ -427,7 +457,7 @@ fn last_used(store: &Store, account: u32) -> Option<u32> {
 
 /// Find the account's Bonsai keys after a restore from the seed: derive keys
 /// in order and ask the node whether each address ever received funds, until
-/// [`GAP`] keys in a row have not (the window a deposit wallet needs, as for
+/// `pq_gap_limit` keys in a row have not (the window a deposit wallet needs, as for
 /// t-addresses). Keys found unfunded are kept for the next addresses to hand
 /// out. Returns how many keys were added.
 pub async fn discover(
@@ -446,11 +476,11 @@ pub async fn discover(
     // Microseconds deriving keys and waiting on the node, and node batches.
     let (derive_cell, node_cell, batch_cell) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0));
     let (derive_ms, node_ms, batches) = (&derive_cell, &node_cell, &batch_cell);
+    // One key after another: building a custody key already uses every core.
     let derive = |ctx: &KeyCtx, range: std::ops::Range<u32>, profile: PqProfile| -> Result<Vec<PqKey>> {
-        use rayon::prelude::*;
         let t = std::time::Instant::now();
         let keys = tokio::task::block_in_place(|| {
-            range.into_par_iter().map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
+            range.map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
         });
         derive_ms.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         keys
@@ -497,7 +527,7 @@ pub async fn discover(
         let other = if configured == PqProfile::HighVolume { PqProfile::Regular } else { PqProfile::HighVolume };
         let mut found = None;
         for p in [configured, other] {
-            let probe = funded(derive(&ctx, 0..GAP, p)?).await?;
+            let probe = funded(derive(&ctx, 0..gap(), p)?).await?;
             if probe.iter().any(|k| k.used) {
                 found = Some((p, probe));
                 break;
@@ -507,6 +537,10 @@ pub async fn discover(
         let mut store = shared.lock().await;
         store.fix_pq_profile(account, p)?;
         for k in probe {
+            // An address handed out meanwhile already holds this key.
+            if store.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
+                continue;
+            }
             store.insert_pq_key(k)?;
             added += 1;
         }
@@ -515,13 +549,13 @@ pub async fn discover(
         configured
     };
     shared.lock().await.fix_pq_profile(account, profile)?;
-    // Up to GAP keys past the last funded one; a batch that finds a funded key
+    // Up to `pq_gap_limit` keys past the last funded one; a batch that finds a funded key
     // moves that horizon and another batch follows.
     loop {
         let (next, horizon, ctx) = {
             let store = shared.lock().await;
             let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
-            let horizon = last_used(&store, account).map_or(GAP, |u| u + 1 + GAP);
+            let horizon = last_used(&store, account).map_or(gap(), |u| u + 1 + gap());
             if next >= horizon {
                 tracing::info!(
                     target: "zipherd::timing",
@@ -559,6 +593,44 @@ fn scopeguard_node(acc: &std::sync::atomic::AtomicU64, t: std::time::Instant) ->
         }
     }
     Guard(acc, t)
+}
+
+/// Run [`discover`] for `account` in the background (one at a time), so
+/// unlocking returns as soon as the seed is decrypted. Its state is kept in the
+/// store for `getbalances`.
+pub async fn spawn_discovery(
+    client: NodeClient,
+    network: Network,
+    shared: crate::lean::SharedStore,
+    seed: SecretVec<u8>,
+    account: u32,
+) {
+    {
+        let mut store = shared.lock().await;
+        if store.pq_discovery.get(&account) == Some(&Discovery::Running) {
+            return;
+        }
+        store.pq_discovery.insert(account, Discovery::Running);
+    }
+    tokio::spawn(async move {
+        let result = discover(&client, network, &shared, &seed, account).await;
+        drop(seed);
+        let state = match result {
+            Ok(n) => {
+                if n > 0 {
+                    tracing::info!("post-quantum discovery: {n} key(s) added");
+                }
+                Discovery::Done
+            }
+            Err(e) => {
+                // Never silent: a restored wallet would otherwise show no
+                // post-quantum funds without saying why. Unlock again to retry.
+                tracing::warn!("post-quantum discovery failed (unlock again to retry): {e:#}");
+                Discovery::Failed(format!("{e:#}"))
+            }
+        };
+        shared.lock().await.pq_discovery.insert(account, state);
+    });
 }
 
 /// Refresh PQ coins from the node's address index.
@@ -794,8 +866,8 @@ pub fn pay(
             .map_err(|e| anyhow!("signing transparent inputs: {e:?}"))?;
     }
     if source == PqSource::Bonsai {
-        // Fails early if post-quantum keys are not available at this height.
-        let _ = SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
+        let mut signer =
+            SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
         // Each input's key, by public key: its stored key and its origin (no
         // need to derive the key again just to find it).
         let mut origins = std::collections::HashMap::new();
@@ -816,41 +888,16 @@ pub fn pay(
                 origins.insert(k.public_key.clone(), origin);
             }
         }
-        // Each signature rebuilds its key from the seed (~0.4 s for a custody
-        // key), so the inputs are signed in parallel: first collect what each
-        // asks to sign, then sign them on all cores, then attach the signatures.
-        let mut requests: Vec<zakura_pq_keys::PqSignRequest> = vec![];
+        // A signature rebuilds its key from the seed, a custody key on every core.
         pczt.sign_bonsai(&funding, |req| {
-            if let Some(origin) = origins.get(req.public_key()) {
-                requests.push(zakura_pq_keys::PqSignRequest {
+            let Some(origin) = origins.get(req.public_key()) else { return Ok(None) };
+            signer
+                .sign(&[zakura_pq_keys::PqSignRequest {
                     origin: *origin,
                     message: req.digest().to_vec(),
                     ctx: req.signing_context().to_vec(),
-                });
-            }
-            Ok::<_, zakura_pq_keys::PqSignerError>(None)
-        })
-        .map_err(|e| anyhow!("reading post-quantum signing requests: {e:?}"))?;
-        let signatures: Vec<Vec<u8>> = {
-            use rayon::prelude::*;
-            requests
-                .par_iter()
-                .map(|r| {
-                    let mut s =
-                        SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
-                    let mut sig =
-                        s.sign(std::slice::from_ref(r)).map_err(|e| anyhow!("post-quantum signature: {e:?}"))?;
-                    Ok(sig.remove(0).0)
-                })
-                .collect::<Result<_>>()?
-        };
-        pczt.sign_bonsai(&funding, |req| {
-            let found = requests
-                .iter()
-                .zip(&signatures)
-                .find(|(r, _)| origins.get(req.public_key()) == Some(&r.origin) && r.message == req.digest())
-                .map(|(_, sig)| sig.clone());
-            Ok::<_, zakura_pq_keys::PqSignerError>(found)
+                }])
+                .map(|mut s| Some(s.remove(0).0))
         })
         .map_err(|e| anyhow!("signing post-quantum inputs: {e:?}"))?;
     }
@@ -935,7 +982,7 @@ mod tests {
         assert_eq!(new_address(&mut s, net, &seed, 0).unwrap(), "tutest-key-4");
         // Every key handed out up to the gap past the last funded one (2): a
         // restore would not look further, so no new key is issued.
-        for i in 5..=(2 + GAP) {
+        for i in 5..=(2 + DEFAULT_GAP) {
             s.insert_pq_key(key(i, false, true)).unwrap();
         }
         let e = new_address(&mut s, net, &seed, 0).unwrap_err().to_string();

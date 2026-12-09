@@ -296,6 +296,8 @@ pub struct Balances {
     pub pq_pending: Zatoshis,
     /// Bonsai key profile of the account ("custody" or "regular"), if known.
     pub pq_profile: Option<&'static str>,
+    /// Background Bonsai key discovery: "running", "done" or "failed".
+    pub pq_discovery: Option<&'static str>,
 }
 
 impl Default for Balances {
@@ -309,6 +311,7 @@ impl Default for Balances {
             pq_spendable: Zatoshis::ZERO,
             pq_pending: Zatoshis::ZERO,
             pq_profile: None,
+            pq_discovery: None,
         }
     }
 }
@@ -335,6 +338,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         pq_spendable: Zatoshis::ZERO,
         pq_pending: Zatoshis::ZERO,
         pq_profile: None,
+        pq_discovery: None,
     })
 }
 

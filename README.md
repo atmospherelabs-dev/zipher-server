@@ -66,23 +66,38 @@ work with few changes, and it is built directly on the
   payment to the `tex` address with the hop's fee, and the hop as a fee-only
   send. If the payment never confirms, the hop's output stays in the wallet as
   transparent funds. Needs the node store.
-- Post-quantum transparent (Bonsai, NU8; **test networks only, alpha**): zipherd
-  reads the NU8 activation height from the node at startup and on every sync
-  pass, so it follows a test network that moves its fork (`nu8_height` pins
-  it instead; a node that disagrees is then an error). `getnewaddress ""
-  "bonsai"` issues a Bonsai key from the unlocked seed and returns its `tu…`
-  address (`tutest…` on Testnet). Coins are found through the node's address
-  index, reported under `post_quantum` in `getbalances`, and listed in
-  history (pool `post_quantum`). `sendtoaddress`, `sendmany` and `z_sendmany`
-  pay a Bonsai address from Ironwood notes (it must be the only recipient,
-  with no memo). `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"`
-  pays from transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins
-  into the wallet's Ironwood pool. `walletpassphrase` finds the Bonsai keys of a
-  restored wallet (until 20 keys in a row have never received funds), and no
-  more than 20 unfunded addresses are handed out past the last funded one. A
-  Bonsai input is about 8 KB and costs 53 ZIP 317 actions (0.00265 ZEC at the
-  standard rate). Mainnet is refused: the key derivation is not final, and
-  funds sent to keys derived today could become unrecoverable from the seed.
+- Post-quantum transparent (Bonsai, NU8; **test networks only, alpha**):
+  - Addresses: `getnewaddress "" "bonsai"` issues a key from the unlocked seed
+    and returns its `tu…` address (`tutest…` on Testnet); `validateaddress`
+    reports it as `post_quantum`, `ismine`. Coins are found through the node's
+    address index, reported under `post_quantum` in `getbalances`, and listed
+    in history.
+  - Paying: `sendtoaddress`, `sendmany` and `z_sendmany` pay a Bonsai address
+    from Ironwood notes (it must be the only recipient, with no memo).
+    `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"` pays from
+    transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
+    wallet's Ironwood pool. A Bonsai input is about 8 KB and costs 53 ZIP 317
+    actions (0.00265 ZEC at the standard rate).
+  - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
+    `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
+    2^21, which is what a server that signs often needs. Building one takes
+    about 3.5 CPU-seconds, spread over every core (~0.2 s on 16 cores), and
+    every signature rebuilds it; a regular key takes ~30 ms. One seed gives
+    different keys and addresses under each profile, so an account keeps the
+    profile of its first key, and a restore detects which one was used.
+  - Restore: after `walletpassphrase` returns, the wallet derives keys in the
+    background and asks the node which received funds, until `pq_gap_limit`
+    keys in a row have not (default 20); `getbalances` shows
+    `post_quantum.discovery` as `running`, `done` or `failed` (a failure is
+    also logged as a warning; unlock again to retry). No more than
+    `pq_gap_limit` unfunded addresses are handed out past the last funded one.
+    The gap is separate from `deposit_gap_limit` because each custody key is
+    costly to derive: 20 keys take ~5 s on 16 cores.
+  - NU8 height: read from the node at startup and on every sync pass, so the
+    wallet follows a test network that moves its fork (`nu8_height` pins it;
+    a node that disagrees is then an error).
+  - Mainnet is refused: the key derivation is not final, and funds sent to
+    keys derived today could become unrecoverable from the seed.
 - Withdrawal idempotency: send an `Idempotency-Key` HTTP header. A retry with
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key

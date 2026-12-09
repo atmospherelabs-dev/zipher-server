@@ -262,6 +262,7 @@ fn main() -> Result<()> {
         net::set_nu8_height(h);
     }
     lean_pq::set_default_profile(config.pq_profile);
+    lean_pq::set_gap_limit(config.pq_gap_limit);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     let rt = tokio::runtime::Runtime::new()?;
     // Test networks: take NU8 from the node before anything parses blocks or

@@ -567,6 +567,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                 "trusted": wallet::zec_amount(b.pq_spendable),
                 "untrusted_pending": wallet::zec_amount(b.pq_pending),
                 "key_profile": b.pq_profile,
+                "discovery": b.pq_discovery,
             }}))
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),

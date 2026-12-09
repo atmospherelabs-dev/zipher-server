@@ -81,6 +81,8 @@ pub struct FileConfig {
     /// Bonsai key profile of new accounts: "custody" (unpruned, default) or
     /// "regular" (pruned).
     pub pq_profile: Option<String>,
+    /// Unfunded Bonsai addresses in a row a restore checks (default 20).
+    pub pq_gap_limit: Option<u32>,
     /// HTTPS endpoint that receives signed event POSTs.
     pub webhook_url: Option<String>,
     /// HMAC-SHA256 key for webhook signatures (32+ characters).
@@ -135,6 +137,7 @@ pub struct Config {
     pub deposit_gap_limit: u32,
     pub nu8_height: Option<u32>,
     pub pq_profile: zakura_pq_keys::PqProfile,
+    pub pq_gap_limit: u32,
     pub notify: crate::notify::NotifyConfig,
     pub sapling_params_dir: Option<PathBuf>,
     /// Normalized `host:port` of the SOCKS5 proxy, if any.
@@ -305,6 +308,11 @@ impl Config {
             rpc_credentials,
             sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
             nu8_height: file.nu8_height,
+            pq_gap_limit: match file.pq_gap_limit {
+                None => crate::lean_pq::DEFAULT_GAP,
+                Some(n) if (1..=1_000).contains(&n) => n,
+                Some(n) => bail!("pq_gap_limit must be from 1 to 1000, not {n}"),
+            },
             pq_profile: match file.pq_profile.as_deref() {
                 None => zakura_pq_keys::PqProfile::HighVolume,
                 Some(s) => crate::lean_pq::parse_profile(s)
@@ -520,6 +528,26 @@ mod tests {
             let f = file(&format!("lightwalletd = \"https://x:443\"\n{t}"));
             assert!(Config::load_from(Path::new("/d"), f, None, None).is_err(), "{t}");
         }
+    }
+
+    #[test]
+    fn post_quantum_defaults_and_bounds() {
+        let load = |extra: &str| {
+            Config::load_from(
+                Path::new("/d"),
+                file(&format!("node_rpc = \"http://127.0.0.1:1\"\n{extra}")),
+                Some(Chain::Test),
+                None,
+            )
+        };
+        let c = load("").unwrap();
+        assert_eq!(c.pq_profile, zakura_pq_keys::PqProfile::HighVolume, "custody (unpruned) by default");
+        assert_eq!(c.pq_gap_limit, 20);
+        assert_eq!(load("pq_profile = \"regular\"").unwrap().pq_profile, zakura_pq_keys::PqProfile::Regular);
+        assert_eq!(load("pq_gap_limit = 5").unwrap().pq_gap_limit, 5);
+        assert!(load("pq_gap_limit = 0").is_err());
+        assert!(load("pq_gap_limit = 1001").is_err());
+        assert!(load("pq_profile = \"fast\"").is_err());
     }
 
     #[test]

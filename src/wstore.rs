@@ -651,6 +651,7 @@ impl WalletOps for LeanOps<'_> {
             pq_spendable: z(pq.0)?,
             pq_pending: z(pq.1)?,
             pq_profile: Some(crate::lean_pq::profile_name(self.store.pq_profile(self.id()?)?)),
+            pq_discovery: self.store.pq_discovery.get(&self.id()?).map(|d| d.name()),
         })
     }
     fn new_address(&mut self) -> Result<String> {

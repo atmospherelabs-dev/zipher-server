@@ -65,21 +65,15 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
         },
     )?;
     tracing::info!(target: "zipherd::timing", "walletpassphrase: seed decrypted in {:.0} ms", t_unlock.elapsed().as_secs_f64() * 1e3);
-    // With the seed at hand, find post-quantum keys a restore does not know yet.
+    // With the seed at hand, find post-quantum keys a restore does not know
+    // yet, in the background: custody keys take seconds to derive.
     if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
         && crate::lean_pq::allowed(&state.config.chain.network()).is_ok()
         && let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config)
     {
         let account = h.store.lock().await.account_of(&h.owner);
         if let Some(account) = account {
-            match crate::lean_pq::discover(&client, state.config.chain.network(), &h.store, &seed, account).await {
-                Ok(0) => {}
-                Ok(n) => tracing::info!("post-quantum discovery: {n} key(s) added"),
-                // The wallet is unlocked either way; addresses not found yet are
-                // found by the next unlock. Never silent: a restored wallet would
-                // otherwise show no post-quantum funds without saying why.
-                Err(e) => tracing::warn!("post-quantum discovery failed (unlock again to retry): {e:#}"),
-            }
+            crate::lean_pq::spawn_discovery(client, state.config.chain.network(), h.store.clone(), seed, account).await;
         }
     }
     Ok(Value::Null)

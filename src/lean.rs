@@ -461,6 +461,8 @@ pub struct Store {
     /// Post-quantum (Bonsai) keys issued and their coins.
     pub pq_keys: Vec<crate::lean_pq::PqKey>,
     pub pq_utxos: Vec<crate::lean_pq::PqUtxo>,
+    /// Background post-quantum key discovery, by account (not stored).
+    pub pq_discovery: HashMap<u32, crate::lean_pq::Discovery>,
     /// After a scan, refresh UTXOs, history and the mempool (off for the
     /// throwaway store of an account catch-up).
     pub post_scan: bool,
@@ -551,6 +553,7 @@ impl Store {
             utxos: vec![],
             pq_keys: vec![],
             pq_utxos: vec![],
+            pq_discovery: HashMap::new(),
             mempool_seen: Default::default(),
             allow_beyond_restore: false,
             post_scan: true,
