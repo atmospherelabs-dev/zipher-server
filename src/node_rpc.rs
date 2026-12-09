@@ -335,7 +335,13 @@ impl NodeClient {
                 let mut source = source.clone();
                 tokio::spawn(async move {
                     let id = |h: u32| Some(BlockId { height: u64::from(h), hash: vec![] });
-                    let range = BlockRange { start: id(a), end: id(b - 1), ..Default::default() };
+                    // Transparent too: which transactions have transparent
+                    // inputs tells the scanner where change keys are needed.
+                    use zcash_client_backend::proto::service::PoolType;
+                    let pool_types = [PoolType::Transparent, PoolType::Sapling, PoolType::Orchard, PoolType::Ironwood]
+                        .map(|p| p as i32)
+                        .to_vec();
+                    let range = BlockRange { start: id(a), end: id(b - 1), pool_types };
                     let mut stream = source
                         .get_block_range(range)
                         .await
@@ -366,12 +372,34 @@ impl NodeClient {
     /// worker threads. Tree sizes come from one verbose `getblock` at
     /// `start - 1` and are advanced by counting each block's commitments.
     pub async fn compact_blocks(&self, start: u32, end: u32) -> Result<Vec<pb::CompactBlock>> {
-        use futures_util::StreamExt;
         if start >= end {
             return Ok(vec![]);
         }
         if let Some(source) = &self.compact {
             return self.compact_blocks_from(source, start, end).await;
+        }
+        self.node_compact_blocks(start, end).await
+    }
+
+    /// Whether every compact block this client returns lists each
+    /// transaction's transparent inputs. Blocks built from the node always do;
+    /// for a compact block source it depends on the server, so the scanner
+    /// checks the blocks themselves.
+    pub fn always_lists_transparent_inputs(&self) -> bool {
+        self.compact.is_none()
+    }
+
+    /// Whether compact blocks come from a compact block source.
+    pub fn has_compact_source(&self) -> bool {
+        self.compact.is_some()
+    }
+
+    /// Compact blocks for `[start, end)` built from the node's own raw blocks,
+    /// whatever the compact block source.
+    pub async fn node_compact_blocks(&self, start: u32, end: u32) -> Result<Vec<pb::CompactBlock>> {
+        use futures_util::StreamExt;
+        if start >= end {
+            return Ok(vec![]);
         }
         let sizes = if start == 0 { (0, 0, 0) } else { self.tree_sizes(start - 1).await? };
         let batch = crate::tune::node_batch();
@@ -584,7 +612,23 @@ pub fn compact_from_raw(
             outputs,
             actions,
             ironwood_actions,
-            vin: vec![],
+            // Transparent inputs (prevouts only), so the scanner knows which
+            // transactions could carry change from shielding our coins.
+            vin: if index == 0 {
+                vec![]
+            } else {
+                tx.transparent_bundle()
+                    .map(|b| {
+                        b.vin
+                            .iter()
+                            .map(|i| pb::CompactTxIn {
+                                prevout_txid: i.prevout().hash().to_vec(),
+                                prevout_index: i.prevout().n(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            },
             vout: vec![],
         });
     }

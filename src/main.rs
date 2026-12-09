@@ -402,6 +402,30 @@ async fn lean_bench(
         Some(t) => t,
         None => client.tip().await?,
     };
+    if std::env::var("ZIPHERD_BENCH_FETCH_ONLY").is_ok_and(|v| v == "1") {
+        // Download only, like a block server benchmark: ranges of
+        // `ZIPHERD_COMPACT_RANGE` blocks, `ZIPHERD_COMPACT_INFLIGHT` at once,
+        // decoded and checked against the node but not decrypted or stored.
+        use futures_util::StreamExt;
+        let span = crate::tune::compact_range() as u32;
+        let t = std::time::Instant::now();
+        let mut parts = futures_util::stream::iter((from..=to).step_by(span as usize))
+            .map(|a| {
+                let c = client.clone();
+                async move { c.compact_blocks(a, (a + span).min(to + 1)).await }
+            })
+            .buffered(crate::tune::compact_inflight());
+        let mut blocks = 0usize;
+        while let Some(part) = parts.next().await {
+            blocks += part?.len();
+        }
+        println!(
+            "LEAN fetchonly from={from} to={to} blocks={blocks} secs={:.2} source={}",
+            t.elapsed().as_secs_f64(),
+            if config.compact_blocks.is_some() { "compact" } else { "node" }
+        );
+        return Ok(());
+    }
     let path = config.datadir.join("lean.sqlite");
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));

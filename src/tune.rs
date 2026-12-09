@@ -62,3 +62,11 @@ pub fn prefilter() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("ZIPHERD_PREFILTER").map_or(true, |v| v.trim() != "0"))
 }
+
+/// Try change (internal) keys only on transactions that can hold our change:
+/// ones that spend our notes, have transparent inputs, or are coinbase.
+/// `ZIPHERD_DEFER_CHANGE=0` tries them on every output (for comparison).
+pub fn defer_change() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("ZIPHERD_DEFER_CHANGE").map_or(true, |v| v.trim() != "0"))
+}

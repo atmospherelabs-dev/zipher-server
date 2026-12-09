@@ -124,6 +124,7 @@ impl Note {
 }
 
 /// What one block contributed.
+#[derive(Debug, PartialEq)]
 pub struct BlockOut {
     pub height: u32,
     pub hash: Vec<u8>,
@@ -158,10 +159,16 @@ pub fn arr(b: &[u8]) -> Result<Bytes32> {
 /// scanner decrypts one transaction at a time, usually two outputs). Blocks
 /// with no hit then skip the full scan; blocks with one, or with an output
 /// that does not parse, get the full scan, which decides as before.
-fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock]) -> Vec<bool> {
+///
+/// With `defer_change`, change (internal) keys are tried only on coinbase
+/// transactions and ones with transparent inputs; [`scan_batch`] covers the
+/// rest (transactions spending our notes) after the first scan.
+fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock], defer_change: bool) -> Vec<bool> {
     use orchard::note_encryption::{CompactAction, IronwoodDomain, OrchardDomain};
+    use pb::CompactTx;
     use sapling::note_encryption::{CompactOutputDescription, SaplingDomain};
     use std::sync::atomic::{AtomicBool, Ordering};
+    use zcash_client_backend::proto::compact_formats as pb;
     use zcash_note_encryption::{BatchDomain, ShieldedOutput, batch};
     use zcash_primitives::transaction::components::sapling::zip212_enforcement;
     use zcash_protocol::consensus::BlockHeight;
@@ -187,13 +194,16 @@ fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock]) -> 
         });
     }
     let bad = |b: usize| hit[b].store(true, Ordering::Relaxed);
+    // Transactions where change keys are tried in this pass.
+    let change_here = |t: &CompactTx| !defer_change || t.index == 0 || !t.vin.is_empty();
+    let all = |_: &CompactTx| true;
+    let split = |scope: &zip32::Scope| -> bool { matches!(scope, zip32::Scope::Internal) };
 
-    let ivks: Vec<_> = keys.sapling().values().map(|k| k.prepare()).collect();
-    if !ivks.is_empty() {
+    let sapling = |want: &dyn Fn(&CompactTx) -> bool| {
         let mut outs = (vec![], vec![]);
         for (b, block) in blocks.iter().enumerate() {
             let z = zip212_enforcement(network, BlockHeight::from_u32(block.height as u32));
-            for o in block.vtx.iter().flat_map(|t| &t.outputs) {
+            for o in block.vtx.iter().filter(|t| want(t)).flat_map(|t| &t.outputs) {
                 match CompactOutputDescription::try_from(o) {
                     Ok(d) => {
                         outs.0.push(b);
@@ -203,41 +213,114 @@ fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock]) -> 
                 }
             }
         }
-        run(&ivks, outs, chunk, &hit);
+        outs
+    };
+    let (ext, int): (Vec<_>, Vec<_>) = keys.sapling().iter().partition(|(tag, _)| !split(&tag.1));
+    let ext: Vec<_> = ext.into_iter().map(|(_, k)| k.prepare()).collect();
+    let int: Vec<_> = int.into_iter().map(|(_, k)| k.prepare()).collect();
+    if !ext.is_empty() {
+        run(&ext, sapling(&all), chunk, &hit);
     }
-    let ivks: Vec<_> = keys.orchard().values().map(|k| k.prepare()).collect();
-    if !ivks.is_empty() {
-        let mut outs = (vec![], vec![]);
-        for (b, block) in blocks.iter().enumerate() {
-            for a in block.vtx.iter().flat_map(|t| &t.actions) {
-                match CompactAction::try_from(a) {
-                    Ok(a) => {
-                        outs.0.push(b);
-                        outs.1.push((OrchardDomain::for_compact_action(&a), a));
+    if !int.is_empty() {
+        run(&int, sapling(&change_here), chunk, &hit);
+    }
+
+    macro_rules! actions {
+        ($keys:expr, $field:ident, $domain:ident) => {{
+            let collect = |want: &dyn Fn(&CompactTx) -> bool| {
+                let mut outs = (vec![], vec![]);
+                for (b, block) in blocks.iter().enumerate() {
+                    for a in block.vtx.iter().filter(|t| want(t)).flat_map(|t| &t.$field) {
+                        match CompactAction::try_from(a) {
+                            Ok(a) => {
+                                outs.0.push(b);
+                                outs.1.push(($domain::for_compact_action(&a), a));
+                            }
+                            Err(_) => bad(b),
+                        }
                     }
-                    Err(_) => bad(b),
                 }
+                outs
+            };
+            let (ext, int): (Vec<_>, Vec<_>) = $keys.iter().partition(|(tag, _)| !split(&tag.1));
+            let ext: Vec<_> = ext.into_iter().map(|(_, k)| k.prepare()).collect();
+            let int: Vec<_> = int.into_iter().map(|(_, k)| k.prepare()).collect();
+            if !ext.is_empty() {
+                run(&ext, collect(&all), chunk, &hit);
             }
-        }
-        run(&ivks, outs, chunk, &hit);
-    }
-    let ivks: Vec<_> = keys.ironwood().values().map(|k| k.prepare()).collect();
-    if !ivks.is_empty() {
-        let mut outs = (vec![], vec![]);
-        for (b, block) in blocks.iter().enumerate() {
-            for a in block.vtx.iter().flat_map(|t| &t.ironwood_actions) {
-                match CompactAction::try_from(a) {
-                    Ok(a) => {
-                        outs.0.push(b);
-                        outs.1.push((IronwoodDomain::for_compact_action(&a), a));
-                    }
-                    Err(_) => bad(b),
-                }
+            if !int.is_empty() {
+                run(&int, collect(&change_here), chunk, &hit);
             }
-        }
-        run(&ivks, outs, chunk, &hit);
+        }};
     }
+    actions!(keys.orchard(), actions, OrchardDomain);
+    actions!(keys.ironwood(), ironwood_actions, IronwoodDomain);
     hit.into_iter().map(AtomicBool::into_inner).collect()
+}
+
+/// Trial-decrypt one scan batch.
+///
+/// Every block gets its spends and note commitments; blocks that may hold one
+/// of our notes also get the full scan (all keys). Those are the blocks
+/// [`blocks_with_hits`] finds and, when change keys were deferred there, any
+/// block with a transaction spending one of our notes: our unspent notes
+/// (`ours`, their nullifiers) and the notes found in this batch, repeated
+/// until no new block qualifies. Our change can only be in such a
+/// transaction, a coinbase, or one with transparent inputs, so the result is
+/// the same as trying every key on every output.
+fn scan_batch(
+    network: &Network,
+    keys: &Keys,
+    blocks: Vec<CompactBlock>,
+    ours: &std::collections::HashSet<Bytes32>,
+    transparent_listed: bool,
+) -> Result<Vec<BlockOut>> {
+    if !crate::tune::prefilter() {
+        return blocks.into_par_iter().map(|b| scan_one(network, keys, b, true)).collect();
+    }
+    // Change keys can wait only if transparent inputs are listed; a server
+    // that leaves them out lists none in a whole batch.
+    let defer = crate::tune::defer_change()
+        && (transparent_listed || blocks.iter().flat_map(|b| &b.vtx).any(|t| !t.vin.is_empty() || !t.vout.is_empty()));
+    let hits = blocks_with_hits(network, keys, &blocks, defer);
+    let n = blocks.len();
+    let mut blocks: Vec<Option<CompactBlock>> = blocks.into_iter().map(Some).collect();
+    let mut outs: Vec<Option<BlockOut>> = (0..n).map(|_| None).collect();
+    let mut nfs = ours.clone();
+    let mut todo: Vec<usize> = (0..n).filter(|&i| hits[i]).collect();
+    while !todo.is_empty() {
+        let jobs: Vec<(usize, CompactBlock)> =
+            todo.iter().map(|&i| (i, blocks[i].take().expect("scanned once"))).collect();
+        let done: Vec<(usize, BlockOut)> =
+            jobs.into_par_iter().map(|(i, b)| Ok((i, scan_one(network, keys, b, true)?))).collect::<Result<_>>()?;
+        for (i, o) in done {
+            nfs.extend(o.notes.iter().map(|n| n.nf));
+            outs[i] = Some(o);
+        }
+        if !defer {
+            break;
+        }
+        todo = (0..n)
+            .filter(|&i| {
+                blocks[i].as_ref().is_some_and(|b| {
+                    b.vtx.iter().any(|t| {
+                        let nf = |x: &[u8]| <&Bytes32>::try_from(x).is_ok_and(|x| nfs.contains(x));
+                        t.spends.iter().any(|s| nf(&s.nf))
+                            || t.actions.iter().any(|a| nf(&a.nullifier))
+                            || t.ironwood_actions.iter().any(|a| nf(&a.nullifier))
+                    })
+                })
+            })
+            .collect();
+    }
+    let rest: Vec<(usize, CompactBlock)> =
+        blocks.iter_mut().enumerate().filter_map(|(i, b)| b.take().map(|b| (i, b))).collect();
+    let rest: Vec<(usize, BlockOut)> =
+        rest.into_par_iter().map(|(i, b)| Ok((i, scan_one(network, keys, b, false)?))).collect::<Result<_>>()?;
+    for (i, o) in rest {
+        outs[i] = Some(o);
+    }
+    Ok(outs.into_iter().map(|o| o.expect("every block scanned")).collect())
 }
 
 fn scan_one(network: &Network, keys: &Keys, block: CompactBlock, hit: bool) -> Result<BlockOut> {
@@ -1357,18 +1440,28 @@ pub async fn scan_shared(
         let blocks = handle.await?.with_context(|| format!("fetching {a}..{b}"))?;
         stats.fetch_wait_ms += t.elapsed().as_millis();
 
+        let keys_for_check = keys.clone();
         let keys = keys.clone();
         // Trial-decrypt without the lock; take it only to apply and save.
         let t = Instant::now();
-        let outs = tokio::task::spawn_blocking(move || -> Result<Vec<BlockOut>> {
-            let hits = if crate::tune::prefilter() {
-                blocks_with_hits(&network, &keys, &blocks)
-            } else {
-                vec![true; blocks.len()]
-            };
-            blocks.into_par_iter().zip(hits).map(|(b, hit)| scan_one(&network, &keys, b, hit)).collect()
-        })
-        .await??;
+        let ours: std::collections::HashSet<Bytes32> =
+            shared.lock().await.notes.iter().filter(|n| n.spent.is_none()).map(|n| n.nf).collect();
+        let listed = client.always_lists_transparent_inputs();
+        let outs = tokio::task::spawn_blocking(move || scan_batch(&network, &keys, blocks, &ours, listed)).await??;
+        if client.has_compact_source() {
+            // A block with one of our notes is redone from the node's own copy
+            // and must give the same result, so a compact block source cannot
+            // slip in a note (or alter one) that is not on the node's chain.
+            for o in outs.iter().filter(|o| !o.notes.is_empty()) {
+                let h = o.height;
+                let block = client.node_compact_blocks(h, h + 1).await?.pop().context("node returned no block")?;
+                let keys = keys_for_check.clone();
+                let mine = tokio::task::spawn_blocking(move || scan_one(&network, &keys, block, true)).await??;
+                if mine != *o {
+                    bail!("block {h} from the compact block source differs from the node's: refusing it");
+                }
+            }
+        }
         stats.scan_ms += t.elapsed().as_millis();
         let guard = shared.clone().lock_owned().await;
         if guard.accounts.iter().map(|a| a.id).ne(keyed.iter().copied()) {
