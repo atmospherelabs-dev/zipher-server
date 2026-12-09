@@ -53,7 +53,16 @@ pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Valu
             .map(|peers| connection_count(&peers))
             .map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")));
     }
-    result.map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")))
+    result.map_err(node_error)
+}
+
+/// The node's own error code and message when it answered with one (for
+/// example -5 for an unknown transaction); -1 when it could not be reached.
+fn node_error(e: anyhow::Error) -> RpcError {
+    match e.downcast_ref::<crate::node_rpc::NodeError>() {
+        Some(n) => RpcError::new(n.code, n.message.clone()),
+        None => RpcError::new(code::MISC_ERROR, format!("node: {e:#}")),
+    }
 }
 
 fn connection_count(peers: &Value) -> Value {
@@ -279,6 +288,20 @@ mod tests {
     fn connection_count_is_the_number_of_peers() {
         assert_eq!(connection_count(&json!([{"addr": "a"}, {"addr": "b"}])), json!(2));
         assert_eq!(connection_count(&json!(null)), json!(0));
+    }
+
+    #[test]
+    fn forwarded_node_errors_keep_their_code() {
+        let e: anyhow::Error = crate::node_rpc::NodeError {
+            method: "getrawtransaction".into(),
+            code: -5,
+            message: "No such mempool or main chain transaction".into(),
+        }
+        .into();
+        let r = node_error(e.context("asking the node"));
+        assert_eq!((r.code, r.message.as_str()), (-5, "No such mempool or main chain transaction"));
+        let r = node_error(anyhow::anyhow!("connection refused"));
+        assert_eq!(r.code, code::MISC_ERROR);
     }
 
     #[test]

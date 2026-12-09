@@ -656,29 +656,50 @@ pub struct EnhanceStats {
 
 /// Fetch and store the full transactions behind our notes, spends and
 /// transparent addresses up to the scanned height.
-pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -> Result<EnhanceStats> {
-    let Some(scanned) = store.scanned_height() else { return Ok(EnhanceStats::default()) };
-    let mut want = store.txids_to_fetch()?;
+/// What a history pass fetches, decided under the store's lock.
+pub struct EnhancePlan {
+    scanned: u32,
+    want: HashSet<Bytes32>,
+    /// Transparent addresses and the first height to ask the node about.
+    query: Option<(Vec<String>, u32)>,
+    /// Transactions already stored as mined (not fetched again).
+    mined: HashSet<Vec<u8>>,
+}
+
+pub fn enhance_plan(store: &Store) -> Result<Option<EnhancePlan>> {
+    let Some(scanned) = store.scanned_height() else { return Ok(None) };
+    let want = store.txids_to_fetch()?;
     // Transparent activity since the last pass, including spent deposits.
     let start =
         store.hist_height().map_or_else(|| store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1), |h| h + 1);
-    if start <= scanned && !store.taddrs.is_empty() {
+    let (query, mined) = if start <= scanned && !store.taddrs.is_empty() {
         let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
-        let v = client.call("getaddresstxids", json!([{"addresses": addrs, "start": start, "end": scanned}])).await?;
-        for t in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
-            let b = crate::history::internal_bytes(t.as_str().unwrap_or_default())
-                .ok_or_else(|| anyhow!("getaddresstxids returned a bad txid"))?;
-            want.insert(arr(&b)?);
-        }
         let mined: HashSet<Vec<u8>> = store
             .conn
             .prepare("SELECT txid FROM txs WHERE height IS NOT NULL")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .collect::<rusqlite::Result<_>>()?;
-        want.retain(|t| !mined.contains(&t[..]));
+        (Some((addrs, start)), mined)
+    } else {
+        (None, HashSet::new())
+    };
+    Ok(Some(EnhancePlan { scanned, want, query, mined }))
+}
+
+/// The node calls of a history pass; needs no lock.
+pub async fn enhance_fetch(client: &NodeClient, plan: &mut EnhancePlan) -> Result<Vec<Result<Option<Fetched>>>> {
+    if let Some((addrs, start)) = &plan.query {
+        let v =
+            client.call("getaddresstxids", json!([{"addresses": addrs, "start": start, "end": plan.scanned}])).await?;
+        for t in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+            let b = crate::history::internal_bytes(t.as_str().unwrap_or_default())
+                .ok_or_else(|| anyhow!("getaddresstxids returned a bad txid"))?;
+            plan.want.insert(arr(&b)?);
+        }
+        let mined = &plan.mined;
+        plan.want.retain(|t| !mined.contains(&t[..]));
     }
-    let mut stats = EnhanceStats { fetched: want.len(), ..Default::default() };
-    let fetched: Vec<Result<Option<Fetched>>> = futures_util::stream::iter(want)
+    Ok(futures_util::stream::iter(plan.want.clone())
         .map(|txid| async move {
             let v = client.call("getrawtransaction", json!([crate::history::display_hex(&txid), 1])).await?;
             let Some(hex) = v["hex"].as_str() else { return Ok(None) };
@@ -695,7 +716,17 @@ pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -
         })
         .buffer_unordered(16)
         .collect()
-        .await;
+        .await)
+}
+
+pub fn enhance_apply(
+    store: &mut Store,
+    network: Network,
+    plan: &EnhancePlan,
+    fetched: Vec<Result<Option<Fetched>>>,
+) -> Result<EnhanceStats> {
+    let scanned = plan.scanned;
+    let mut stats = EnhanceStats { fetched: plan.want.len(), ..Default::default() };
     let mut txs = vec![];
     for f in fetched {
         if let Some((raw, mined)) = f? {
@@ -719,6 +750,24 @@ pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -
         [scanned],
     )?;
     Ok(stats)
+}
+
+/// A history pass on a store the caller holds.
+pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -> Result<EnhanceStats> {
+    let Some(mut plan) = enhance_plan(store)? else { return Ok(EnhanceStats::default()) };
+    let fetched = enhance_fetch(client, &mut plan).await?;
+    enhance_apply(store, network, &plan, fetched)
+}
+
+/// A history pass on a shared store: the lock is not held while the node is asked.
+pub async fn enhance_shared(
+    client: &NodeClient,
+    network: Network,
+    shared: &crate::lean::SharedStore,
+) -> Result<EnhanceStats> {
+    let Some(mut plan) = enhance_plan(&*shared.lock().await)? else { return Ok(EnhanceStats::default()) };
+    let fetched = enhance_fetch(client, &mut plan).await?;
+    enhance_apply(&mut *shared.lock().await, network, &plan, fetched)
 }
 
 #[cfg(test)]

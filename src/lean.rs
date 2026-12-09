@@ -707,6 +707,11 @@ impl Store {
         self.load_transparent()
     }
 
+    /// Height and hash (internal byte order) of the last scanned block.
+    pub fn tip_block(&self) -> Option<(u32, Vec<u8>)> {
+        self.blocks.back().map(|b| (b.0, b.1.clone()))
+    }
+
     pub fn scanned_height(&self) -> Option<u32> {
         self.blocks.back().map(|b| b.0)
     }
@@ -1334,14 +1339,18 @@ pub async fn scan_shared(
     let t = Instant::now();
     crate::lean_t::refresh(client, network, &mut store).await?;
     stats.utxo_ms = t.elapsed().as_millis();
+    let rebroadcast = store.rebroadcast;
+    // History and mempool fetch many transactions: RPCs must not wait on
+    // them, so each step takes the lock only to plan and to apply.
+    drop(store);
     let t = Instant::now();
-    stats.hist_fetched = crate::lean_h::enhance(client, network, &mut store).await?.fetched;
+    stats.hist_fetched = crate::lean_h::enhance_shared(client, network, shared).await?.fetched;
     stats.hist_ms = t.elapsed().as_millis();
     let t = Instant::now();
-    let m = crate::lean_m::refresh_mempool(client, network, &mut store).await?;
+    let m = crate::lean_m::refresh_mempool(client, network, shared).await?;
     stats.mempool = (m.in_mempool, m.fetched);
-    if store.rebroadcast {
-        stats.rebroadcast = crate::lean_m::rebroadcast(client, &mut store).await?;
+    if rebroadcast {
+        stats.rebroadcast = crate::lean_m::rebroadcast(client, &mut *shared.lock().await).await?;
     }
     stats.mempool_ms = t.elapsed().as_millis();
     Ok(stats)

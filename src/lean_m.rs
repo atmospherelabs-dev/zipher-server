@@ -288,11 +288,21 @@ pub(crate) async fn mempool_ids(client: &NodeClient) -> Result<HashSet<Bytes32>>
         .collect()
 }
 
-pub async fn refresh_mempool(client: &NodeClient, network: Network, store: &mut Store) -> Result<MempoolStats> {
+/// Bring the store's view of the mempool up to date. The store's lock is
+/// taken only to read and to apply, never while the node is asked.
+pub async fn refresh_mempool(
+    client: &NodeClient,
+    network: Network,
+    shared: &crate::lean::SharedStore,
+) -> Result<MempoolStats> {
     let ids = mempool_ids(client).await?;
-    let sent = store.sent_txids()?;
-    let new: Vec<Bytes32> =
-        ids.iter().filter(|t| !store.mempool_seen.contains(*t) && !sent.contains(*t)).copied().collect();
+    let (sent, new) = {
+        let store = shared.lock().await;
+        let sent = store.sent_txids()?;
+        let new: Vec<Bytes32> =
+            ids.iter().filter(|t| !store.mempool_seen.contains(*t) && !sent.contains(*t)).copied().collect();
+        (sent, new)
+    };
     let mut stats = MempoolStats { in_mempool: ids.len(), fetched: new.len(), ..Default::default() };
     let fetched: Vec<(Bytes32, Result<Option<String>>)> = futures_util::stream::iter(new)
         .map(|txid| async move {
@@ -305,34 +315,37 @@ pub async fn refresh_mempool(client: &NodeClient, network: Network, store: &mut 
         .buffer_unordered(16)
         .collect()
         .await;
-    let target = BlockHeight::from_u32(store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1);
-    for (txid, r) in fetched {
-        // A transaction mined or evicted between the two calls is skipped.
-        let Ok(Some(hex)) = r else { continue };
-        let raw = hex::decode(hex)?;
-        let tx = Transaction::read(&raw[..], BranchId::for_height(&network, target))?;
-        if *tx.txid().as_ref() != txid {
-            continue;
+    let candidates: Vec<Bytes32> = {
+        let mut store = shared.lock().await;
+        let target = BlockHeight::from_u32(store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1);
+        for (txid, r) in fetched {
+            // A transaction mined or evicted between the two calls is skipped.
+            let Ok(Some(hex)) = r else { continue };
+            let raw = hex::decode(hex)?;
+            let tx = Transaction::read(&raw[..], BranchId::for_height(&network, target))?;
+            if *tx.txid().as_ref() != txid {
+                continue;
+            }
+            if !store.apply_tx(&network, &tx, &raw, &Mined::default(), &[])?.is_empty() {
+                stats.ours += 1;
+            }
+            stats.held += store.hold_spent_by(&tx)?;
         }
-        if !store.apply_tx(&network, &tx, &raw, &Mined::default(), &[])?.is_empty() {
-            stats.ours += 1;
-        }
-        stats.held += store.hold_spent_by(&tx)?;
-    }
-    // Gone from the mempool: forget unless mined (the next scan stores those).
-    let candidates: Vec<Bytes32> = store
-        .conn
-        .prepare("SELECT txid FROM txs WHERE height IS NULL")?
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        .map(|r| arr(&r?))
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .chain(store.notes.iter().filter_map(|n| n.pending.map(|p| p.0)))
-        .chain(store.utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
-        .filter(|t| !ids.contains(t) && !sent.contains(t))
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
+        // Gone from the mempool: forget unless mined (the next scan stores those).
+        store
+            .conn
+            .prepare("SELECT txid FROM txs WHERE height IS NULL")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter()
+            .chain(store.notes.iter().filter_map(|n| n.pending.map(|p| p.0)))
+            .chain(store.utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
+            .filter(|t| !ids.contains(t) && !sent.contains(t))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    };
     let mut mined = HashSet::new();
     for t in candidates {
         let v = client.call("getrawtransaction", json!([crate::history::display_hex(&t), 1])).await;
@@ -340,6 +353,7 @@ pub async fn refresh_mempool(client: &NodeClient, network: Network, store: &mut 
             mined.insert(t);
         }
     }
+    let mut store = shared.lock().await;
     stats.dropped = store.drop_gone(&ids, &mined)?.len();
     store.mempool_seen = ids;
     Ok(stats)

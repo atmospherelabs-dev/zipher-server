@@ -282,11 +282,41 @@ async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
     loop {
         tokio::time::sleep(WATCH).await;
         let (Ok(tip), Ok(ids)) = (client.tip().await, crate::lean_m::mempool_ids(&client).await) else { continue };
-        let store = h.store.lock().await;
-        if store.scanned_height().is_some_and(|s| tip > s) || ids != store.mempool_seen {
+        let (ours, seen) = {
+            let store = h.store.lock().await;
+            (store.tip_block(), ids == store.mempool_seen)
+        };
+        match ours {
+            Some((s, _)) if tip > s => return,
+            // Same height: the node may have replaced our last block.
+            Some((s, hash)) if tip == s && client.block_hash(s).await.is_ok_and(|theirs| theirs != hash) => return,
+            _ => {}
+        }
+        if !seen {
             return;
         }
     }
+}
+
+/// If the node replaced our last scanned block (a reorg that kept the height),
+/// step back one block so the scan fetches the node's block there; a deeper
+/// fork is then found and rewound by the scan itself.
+async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean::SharedStore, tip: u32) -> Result<()> {
+    let Some((h, ours)) = shared.lock().await.tip_block() else { return Ok(()) };
+    if tip < h || h == 0 {
+        return Ok(());
+    }
+    if client.block_hash(h).await? == ours {
+        return Ok(());
+    }
+    let mut store = shared.lock().await;
+    // The store may have moved on while the node was asked.
+    if store.tip_block().is_some_and(|(now, hash)| now == h && hash == ours) {
+        tracing::warn!("the node replaced block {h}; rescanning from it");
+        store.rewind(h - 1)?;
+        store.persist()?;
+    }
+    Ok(())
 }
 
 /// The scanner of a shared store finished a pass (never, without one).
@@ -324,6 +354,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             let shared = backend.lean().expect("checked");
             let tip = client.tip().await?;
             status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
+            replaced_tip(&client, shared, tip).await?;
             let from = {
                 let s = shared.lock().await;
                 match s.scanned_height() {
@@ -540,5 +571,49 @@ mod scanned_tests {
         assert_eq!(status.read().await.scanned, None);
         record_scanned(&status, &handle.store).await;
         assert_eq!(status.read().await.scanned, Some(3_652_383));
+    }
+
+    /// A fake node whose block at every height has hash `hash` (internal order).
+    async fn node_with_hash(hash: [u8; 32]) -> crate::node_rpc::NodeClient {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let mut display = hash;
+        display.reverse();
+        let display = hex::encode(display);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let display = display.clone();
+                async move { Json(json!({"jsonrpc":"2.0","id":v["id"],"result":display})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        crate::node_rpc::NodeClient::new(
+            &format!("http://{addr}/"),
+            None,
+            zcash_protocol::consensus::Network::TestNetwork,
+        )
+        .unwrap()
+    }
+
+    /// A reorg that keeps the height: the node's block at our tip differs from
+    /// ours, so the store steps back one block and the next scan takes the
+    /// node's block. A matching tip is left alone.
+    #[tokio::test]
+    async fn a_tip_block_replaced_at_the_same_height_is_rescanned() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        store.blocks.push_back((99, vec![1; 32], [0, 0, 0]));
+        store.blocks.push_back((100, vec![2; 32], [0, 0, 0]));
+        let handle = crate::wstore::LeanHandle::own(store);
+
+        replaced_tip(&node_with_hash([2; 32]).await, &handle.store, 100).await.unwrap();
+        assert_eq!(handle.store.lock().await.tip_block(), Some((100, vec![2; 32])), "same block: unchanged");
+        replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 99).await.unwrap();
+        assert_eq!(handle.store.lock().await.scanned_height(), Some(100), "node behind us: wait for it");
+        replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 100).await.unwrap();
+        assert_eq!(handle.store.lock().await.tip_block(), Some((99, vec![1; 32])), "replaced: one block back");
     }
 }

@@ -194,9 +194,22 @@ impl Config {
             (Some(_), Some(_)) => bail!("set either node_rpc or lightwalletd, not both"),
             (None, Some(url)) => BackendConfig::Lightwalletd(url),
             (node, None) => {
-                let user_password = match (file.node_rpc_user, file.node_rpc_password) {
-                    (None, None) => None,
-                    (Some(u), Some(p)) => Some(format!("{u}:{p}")),
+                // Credentials written into the URL move to the password
+                // setting, so the URL (logged, and shown in errors and on
+                // `/status`) never carries them.
+                let (node, in_url) = match node {
+                    Some(u) => {
+                        let (u, c) = split_url_credentials(&u)?;
+                        (Some(u), c)
+                    }
+                    None => (None, None),
+                };
+                let user_password = match (file.node_rpc_user, file.node_rpc_password, in_url) {
+                    (None, None, c) => c,
+                    (Some(u), Some(p), None) => Some(format!("{u}:{p}")),
+                    (Some(_), Some(_), Some(_)) => {
+                        bail!("node_rpc carries credentials and node_rpc_user/node_rpc_password are set: use one")
+                    }
                     _ => bail!("set both node_rpc_user and node_rpc_password, or neither"),
                 };
                 if user_password.is_some() && file.node_rpc_cookie.is_some() {
@@ -342,6 +355,37 @@ impl Config {
     pub fn cookie_path(&self) -> PathBuf {
         self.datadir.join(".cookie")
     }
+}
+
+/// Split `user:password@` out of a URL: the URL without them, and
+/// `user:password` (percent-decoded) if present.
+fn split_url_credentials(url: &str) -> Result<(String, Option<String>)> {
+    let mut parsed = reqwest::Url::parse(url).with_context(|| "node_rpc is not a valid URL".to_string())?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return Ok((url.to_string(), None));
+    }
+    let decode = |s: &str| -> Result<String> {
+        let b = s.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' && i + 2 < b.len() {
+                let h = std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                if let Some(v) = h {
+                    out.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(b[i]);
+            i += 1;
+        }
+        String::from_utf8(out).map_err(|_| anyhow::anyhow!("node_rpc credentials are not valid UTF-8"))
+    };
+    let creds = format!("{}:{}", decode(parsed.username())?, decode(parsed.password().unwrap_or_default())?);
+    let _ = parsed.set_username("");
+    let _ = parsed.set_password(None);
+    Ok((parsed.to_string(), Some(creds)))
 }
 
 /// A file holding a secret must be readable by its owner only.
@@ -498,6 +542,27 @@ mod tests {
         assert!(Config::load(dir.path(), None, None, None).is_err());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Config::load(dir.path(), None, None, None).is_ok());
+    }
+
+    #[test]
+    fn credentials_in_the_node_url_never_stay_in_it() {
+        let t = "node_rpc = \"http://alice:p%40ss@10.0.0.5:8232/\"";
+        let c = Config::load_from(Path::new("/d"), file(t), None, None).unwrap();
+        assert_eq!(
+            c.backend,
+            BackendConfig::Node {
+                url: "http://10.0.0.5:8232/".into(),
+                cookie: None,
+                user_password: Some("alice:p@ss".into())
+            }
+        );
+        let both = format!("{t}\nnode_rpc_user = \"a\"\nnode_rpc_password = \"b\"");
+        assert!(Config::load_from(Path::new("/d"), file(&both), None, None).is_err());
+        let plain = "node_rpc = \"http://10.0.0.5:8232\"";
+        let c = Config::load_from(Path::new("/d"), file(plain), None, None).unwrap();
+        assert!(
+            matches!(c.backend, BackendConfig::Node { ref url, user_password: None, .. } if url == "http://10.0.0.5:8232")
+        );
     }
 
     #[test]

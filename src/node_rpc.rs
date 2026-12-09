@@ -83,6 +83,22 @@ pub(crate) fn host_is_local(url: &reqwest::Url) -> bool {
     }
 }
 
+/// An error the node answered with (as opposed to not answering).
+#[derive(Debug)]
+pub struct NodeError {
+    pub method: String,
+    pub code: i64,
+    pub message: String,
+}
+
+impl std::fmt::Display for NodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: node error {}: {}", self.method, self.code, self.message)
+    }
+}
+
+impl std::error::Error for NodeError {}
+
 impl NodeClient {
     /// `auth` is `user:password`, or `None`. Credentials are only sent over
     /// HTTPS or to a loopback/private host.
@@ -141,7 +157,7 @@ impl NodeClient {
             self.post(json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})).await?,
         )?;
         match (reply.result, reply.error) {
-            (_, Some(e)) => bail!("{method}: node error {}: {}", e.code, e.message),
+            (_, Some(e)) => Err(NodeError { method: method.to_string(), code: e.code, message: e.message }.into()),
             (Some(v), None) => Ok(v),
             (None, None) => bail!("{method}: node returned neither result nor error"),
         }
@@ -202,6 +218,16 @@ impl NodeClient {
         let info = self.call("getblockchaininfo", json!([])).await?;
         let blocks = info["blocks"].as_u64().ok_or_else(|| anyhow!("getblockchaininfo without blocks"))?;
         Ok(u32::try_from(blocks)?)
+    }
+
+    /// The hash of the node's block at `height`, in internal byte order (as
+    /// the store keeps it).
+    pub async fn block_hash(&self, height: u32) -> Result<Vec<u8>> {
+        let v = self.call("getblockhash", json!([height])).await?;
+        let display = v.as_str().ok_or_else(|| anyhow!("getblockhash returned no hash"))?;
+        let mut h = hex::decode(display)?;
+        h.reverse();
+        Ok(h)
     }
 
     pub async fn chain_name(&self) -> Result<String> {
