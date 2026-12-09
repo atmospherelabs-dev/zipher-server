@@ -24,7 +24,11 @@ mod node;
 mod node_rpc;
 mod node_sync;
 mod notify;
+mod offline;
+mod offline_cli;
 mod parity_rpc;
+mod pczt_rpc;
+mod pczt_wallet;
 #[cfg(test)]
 mod proptests;
 mod proxy;
@@ -92,8 +96,49 @@ enum Command {
         #[arg(long, required_if_eq("restore", "true"), required_if_eq("viewing_key", "true"))]
         birthday: Option<u32>,
         /// Create a watch-only wallet: read a Unified Full Viewing Key from standard input
-        #[arg(long, conflicts_with = "restore")]
+        #[arg(long, conflicts_with_all = ["restore", "offline"])]
         viewing_key: bool,
+        /// With --viewing-key: the seed fingerprint (hex) and account the key
+        /// derives from, as `zipherd export-watch` prints them, so an offline
+        /// signer can find its keys (offline signing needs this)
+        #[arg(long, requires = "viewing_key")]
+        seed_fingerprint: Option<String>,
+        #[arg(long, requires = "seed_fingerprint", default_value_t = 0)]
+        account: u32,
+        /// Offline signer: keep only the encrypted seed (no node, no wallet
+        /// database). Sign with `zipherd signpczt`.
+        #[arg(long)]
+        offline: bool,
+    },
+    /// Offline signer: print the viewing key, seed fingerprint and account
+    /// for the online watch-only wallet (`zipherd init --viewing-key`)
+    ExportWatch {
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+    },
+    /// Offline signer: check a PCZT from `walletcreatefundedpczt`, show what it
+    /// pays, and sign it with this machine's seed
+    Signpczt {
+        /// The unsigned PCZT (base64 text, as the RPC returns it)
+        #[arg(long = "in")]
+        input: PathBuf,
+        /// Where to write the signed PCZT (must not exist)
+        #[arg(long = "out")]
+        output: PathBuf,
+        /// Sign without asking for confirmation
+        #[arg(long)]
+        yes: bool,
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+        /// Only sign payments to addresses in this file (one per line, `#`
+        /// comments): a withdrawal allowlist
+        #[arg(long)]
+        allowlist: Option<PathBuf>,
+    },
+    /// Show what a PCZT pays (no keys needed)
+    Decodepczt {
+        #[arg(long = "in")]
+        input: PathBuf,
     },
     /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
     FetchParams,
@@ -306,10 +351,30 @@ fn main() -> Result<()> {
                 rt.block_on(lean_bench(config, from, to, witness, busy, rewind, act))
             }
         }
-        Command::Init { viewing_key: true, birthday, .. } => {
-            rt.block_on(init_watch_only(config, birthday.expect("required by clap")))
+        Command::Init { viewing_key: true, birthday, seed_fingerprint, account, .. } => {
+            let derivation = match seed_fingerprint {
+                None => None,
+                Some(h) => {
+                    let fp: [u8; 32] = hex::decode(h.trim())
+                        .ok()
+                        .and_then(|b| b.try_into().ok())
+                        .context("--seed-fingerprint must be 64 hex characters")?;
+                    let account = zip32::AccountId::try_from(account).map_err(|_| anyhow::anyhow!("bad --account"))?;
+                    Some(zcash_client_backend::data_api::Zip32Derivation::new(
+                        zip32::fingerprint::SeedFingerprint::from_bytes(fp),
+                        account,
+                    ))
+                }
+            };
+            rt.block_on(init_watch_only(config, birthday.expect("required by clap"), derivation))
         }
+        Command::Init { offline: true, restore, .. } => offline_cli::init(&config, restore),
         Command::Init { restore, birthday, .. } => rt.block_on(init(config, restore, birthday)),
+        Command::ExportWatch { account } => offline_cli::export_watch(&config, account),
+        Command::Signpczt { input, output, yes, account, allowlist } => {
+            offline_cli::sign(&config, &input, &output, yes, account, allowlist.as_deref())
+        }
+        Command::Decodepczt { input } => offline_cli::decode(&config, &input),
     }
 }
 
@@ -786,7 +851,7 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
+pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     let p = match std::env::var("ZIPHERD_PASSPHRASE") {
         Ok(p) => Zeroizing::new(p),
         Err(_) => {
@@ -868,7 +933,11 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
     Ok(())
 }
 
-async fn init_watch_only(config: Config, birthday: u32) -> Result<()> {
+async fn init_watch_only(
+    config: Config,
+    birthday: u32,
+    derivation: Option<zcash_client_backend::data_api::Zip32Derivation>,
+) -> Result<()> {
     let db_path = config.wallet_db_path();
     if db_path.exists() || config.seed_path().exists() {
         bail!("a wallet already exists in {}", config.datadir.display());
@@ -884,7 +953,7 @@ async fn init_watch_only(config: Config, birthday: u32) -> Result<()> {
     let result = (|| -> Result<()> {
         let mut db = wallet::open(&db_path, network)?;
         wallet::init_or_migrate(&mut db, None)?;
-        wallet::import_viewing_key(&mut db, &ufvk, &account_birthday)?;
+        wallet::import_viewing_key(&mut db, &ufvk, &account_birthday, derivation.clone())?;
         Ok(())
     })();
     if let Err(e) = result {

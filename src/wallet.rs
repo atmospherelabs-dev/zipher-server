@@ -151,13 +151,20 @@ pub fn import_viewing_key(
     db: &mut Db,
     ufvk: &zcash_keys::keys::UnifiedFullViewingKey,
     birthday: &AccountBirthday,
+    derivation: Option<zcash_client_backend::data_api::Zip32Derivation>,
 ) -> Result<AccountUuid> {
     use zcash_client_backend::data_api::{Account, AccountPurpose};
     if !db.get_account_ids()?.is_empty() {
         bail!("wallet already has an account");
     }
+    // With its seed fingerprint and account the key is a "spending" account
+    // whose keys live elsewhere (an offline signer); PCZTs then name them.
+    let purpose = match derivation {
+        Some(d) => AccountPurpose::Spending { derivation: Some(d) },
+        None => AccountPurpose::ViewOnly,
+    };
     let account = db
-        .import_account_ufvk(DEFAULT_ACCOUNT, ufvk, birthday, AccountPurpose::ViewOnly, None)
+        .import_account_ufvk(DEFAULT_ACCOUNT, ufvk, birthday, purpose, None)
         .map_err(|e| anyhow!("importing viewing key: {e}"))?;
     Ok(account.id())
 }

@@ -83,7 +83,8 @@ fn send_profile() {
         .map_err(|e| e.to_string())
         .unwrap();
         mark("propose (note selection, fee)", &mut lap);
-        let pczt = crate::lean_db::lean_pczt(&mut db, LeanAccountId(0), &proposal).map_err(|e| e.message).unwrap();
+        let pczt =
+            crate::lean_db::lean_pczt(&mut db, LeanAccountId(0), &proposal, None).map_err(|e| e.message).unwrap();
         mark("pczt (witnesses, build)", &mut lap);
         let (pczt, _) =
             crate::send::prove_pczt(pczt, std::path::Path::new("/nonexistent")).map_err(|e| e.message).unwrap();

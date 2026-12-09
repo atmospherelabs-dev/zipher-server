@@ -194,7 +194,7 @@ pub async fn z_importviewingkey(state: &Arc<AppState>, params: &[Value]) -> Resu
             |e: &anyhow::Error| format!("{e:#}"),
             || {
                 let mut db = crate::wallet::open(&path, network)?;
-                crate::wallet::import_viewing_key(&mut db, &ufvk, &birthday)
+                crate::wallet::import_viewing_key(&mut db, &ufvk, &birthday, None)
             },
         )
     })

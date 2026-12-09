@@ -17,6 +17,7 @@ zcash_address = { package = "zakura-address", version = "5.4.0" }
 zcash_primitives = { package = "zakura-primitives", version = "5.4.0" }
 zip321 = { package = "zakura-zip321", version = "5.4.0" }
 pczt = { package = "zakura-pczt", version = "=0.1.0-rc9.1", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "5.4.0" }
 orchard = { package = "zakura-orchard", version = "5.4.0", default-features = false, features = ["circuit", "backend-halo2"] }
 zip32 = "0.2"
 zcash_script = { package = "zakura-zcash-script", version = "0.0.1", default-features = false }

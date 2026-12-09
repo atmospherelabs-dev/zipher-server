@@ -24,6 +24,9 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OptionalExtension, params};
 
+/// A PCZT this wallet created: (txid, expiry height, fee, state, created at).
+pub type PcztRow = (String, u32, u64, String, i64);
+
 /// Blocks past expiry (or below the tip, for mined) before an outcome is final.
 pub const FINALITY_MARGIN: u32 = 10;
 
@@ -120,6 +123,15 @@ impl Store {
                 idempotency_key TEXT,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS pczts (
+                txid TEXT PRIMARY KEY,
+                pczt BLOB NOT NULL,
+                expiry_height INTEGER NOT NULL,
+                fee_zat INTEGER NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('open','sending','sent','abandoned')),
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
              );",
         )?;
         // A key still `building` was claimed by a process that stopped before
@@ -128,12 +140,100 @@ impl Store {
         if freed > 0 {
             tracing::warn!("released {freed} idempotency key(s) whose send was interrupted before signing");
         }
+        // Tables made before the 'sending' state existed: rebuild with the
+        // current states (same rows).
+        let pczt_sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'pczts'", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !pczt_sql.contains("'sending'") {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE pczts RENAME TO pczts_old;
+                 CREATE TABLE pczts (
+                    txid TEXT PRIMARY KEY,
+                    pczt BLOB NOT NULL,
+                    expiry_height INTEGER NOT NULL,
+                    fee_zat INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('open','sending','sent','abandoned')),
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO pczts SELECT txid, pczt, expiry_height, fee_zat, state, created_at, updated_at FROM pczts_old;
+                 DROP TABLE pczts_old;
+                 COMMIT;",
+            )?;
+        }
+        // A PCZT whose send was interrupted: sent if the wallet recorded it,
+        // otherwise still open.
+        conn.execute(
+            "UPDATE pczts SET state = CASE WHEN txid IN (SELECT txid FROM sends) THEN 'sent' ELSE 'open' END
+             WHERE state = 'sending'",
+            [],
+        )?;
         let interrupted = {
             let mut stmt = conn.prepare("SELECT txid FROM sends WHERE state = 'prepared'")?;
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
         Ok(Self { conn, interrupted })
+    }
+
+    /// Keep the wallet's copy of an unsigned PCZT handed to a signer.
+    pub fn save_pczt(&self, txid: &str, pczt: &[u8], expiry_height: u32, fee_zat: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO pczts(txid, pczt, expiry_height, fee_zat, state, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 'open', unixepoch(), unixepoch())",
+            params![txid, pczt, expiry_height, i64::try_from(fee_zat)?],
+        )?;
+        Ok(())
+    }
+
+    /// A PCZT this wallet created: its bytes, expiry height and state.
+    pub fn pczt(&self, txid: &str) -> Result<Option<(Vec<u8>, u32, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT pczt, expiry_height, state FROM pczts WHERE txid = ?1", [txid], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?)
+    }
+
+    /// Claim an open PCZT for sending. `None` if it is not open (the caller
+    /// reads its state); so a send and an abandon never both proceed.
+    pub fn claim_pczt(&self, txid: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE pczts SET state = 'sending', updated_at = unixepoch() WHERE txid = ?1 AND state = 'open'",
+            [txid],
+        )? == 1)
+    }
+
+    /// Open PCZTs that have not expired at `tip`.
+    pub fn open_pczts(&self, tip: u32) -> Result<u32> {
+        Ok(self.conn.query_row(
+            "SELECT count(*) FROM pczts WHERE state IN ('open','sending') AND expiry_height > ?1",
+            [tip],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Whether the wallet recorded `txid` as one of its sends.
+    pub fn is_send(&self, txid: &str) -> Result<bool> {
+        Ok(self.conn.query_row("SELECT count(*) FROM sends WHERE txid = ?1", [txid], |r| r.get::<_, i64>(0))? > 0)
+    }
+
+    pub fn set_pczt_state(&self, txid: &str, state: &str) -> Result<()> {
+        self.conn
+            .execute("UPDATE pczts SET state = ?2, updated_at = unixepoch() WHERE txid = ?1", params![txid, state])?;
+        Ok(())
+    }
+
+    /// Every PCZT created, newest first.
+    pub fn list_pczts(&self) -> Result<Vec<PcztRow>> {
+        let mut q = self.conn.prepare(
+            "SELECT txid, expiry_height, fee_zat, state, created_at FROM pczts ORDER BY created_at DESC, txid",
+        )?;
+        let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Claim `key` for a request. Atomic: two claims cannot both see `New`.
@@ -572,5 +672,33 @@ mod tests {
         assert!(!due_for_broadcast(&u("accepted", 300, 1)));
         assert!(due_for_broadcast(&u("accepted", 601, 1)));
         assert!(!due_for_broadcast(&u("mined", 9999, 1)));
+    }
+}
+
+#[cfg(test)]
+mod pczt_table_tests {
+    use super::*;
+
+    #[test]
+    fn a_pczt_table_from_before_the_sending_state_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE pczts (txid TEXT PRIMARY KEY, pczt BLOB NOT NULL, expiry_height INTEGER NOT NULL,
+                   fee_zat INTEGER NOT NULL, state TEXT NOT NULL CHECK (state IN ('open','sent','abandoned')),
+                   created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO pczts VALUES ('aa', x'00', 100, 10000, 'open', 1, 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert!(s.claim_pczt("aa").unwrap(), "the old row is kept and can be claimed");
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "sending");
+        drop(s);
+        // Reopening resets an interrupted send that was never recorded.
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open");
     }
 }

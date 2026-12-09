@@ -520,6 +520,8 @@ impl Store {
                expiry_height INTEGER NOT NULL, fee_zat INTEGER NOT NULL, account INTEGER NOT NULL,
                created_unix INTEGER NOT NULL, mined_height INTEGER) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS pczt_holds(
+               txid BLOB PRIMARY KEY, expiry_height INTEGER NOT NULL) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS shards(
                pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
                completed_at INTEGER, ommers BLOB NOT NULL, leaves BLOB NOT NULL,
