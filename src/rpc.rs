@@ -43,6 +43,8 @@ pub mod code {
     pub const UNLOCK_NEEDED: i64 = -13;
     pub const PASSPHRASE_INCORRECT: i64 = -14;
     pub const VERIFY_REJECTED: i64 = -26;
+    /// Bitcoin Core's RPC_DESERIALIZATION_ERROR (a PSBT/PCZT that does not parse).
+    pub const DESERIALIZATION_ERROR: i64 = -22;
 }
 
 #[derive(Debug)]
@@ -360,6 +362,14 @@ const METHODS: &[(&str, &str)] = &[
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
     (
+        "walletcreatefundedpczt",
+        "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks )  (unsigned, for an offline signer)",
+    ),
+    ("decodepczt", "decodepczt \"pczt\""),
+    ("sendpczt", "sendpczt \"signed-pczt\""),
+    ("listpczts", "listpczts"),
+    ("abandonpczt", "abandonpczt \"txid\""),
+    (
         "createwallet",
         "createwallet \"wallet_name\" ( disable_private_keys blank \"passphrase\" avoid_reuse descriptors load_on_startup )",
     ),
@@ -441,6 +451,11 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             Err(RpcError::new(-15, "Error: running with an encrypted wallet, but encryptwallet was called."))
         }
         "sendtoaddress" => send_rpc::sendtoaddress(state, ctx, params).await,
+        "walletcreatefundedpczt" => crate::pczt_rpc::walletcreatefundedpczt(state, params).await,
+        "decodepczt" => crate::pczt_rpc::decodepczt(state, params).await,
+        "sendpczt" => crate::pczt_rpc::sendpczt(state, ctx, params).await,
+        "listpczts" => crate::pczt_rpc::listpczts(state).await,
+        "abandonpczt" => crate::pczt_rpc::abandonpczt(state, params).await,
         "sendmany" => send_rpc::sendmany(state, ctx, params).await,
         "z_sendmany" => send_rpc::z_sendmany(state, ctx, params).await,
         "z_getoperationstatus" => send_rpc::z_getoperationstatus(state, params).await,
@@ -1818,10 +1833,10 @@ mod tests {
                 ChainState::empty(BlockHeight::from_u32(279_999), BlockHash([0; 32])),
                 None,
             );
-            wallet::import_viewing_key(&mut db, &key, &birthday).unwrap();
+            wallet::import_viewing_key(&mut db, &key, &birthday, None).unwrap();
             use zcash_client_backend::data_api::WalletWrite;
             db.update_chain_tip(BlockHeight::from_u32(280_100)).unwrap();
-            assert!(wallet::import_viewing_key(&mut db, &key, &birthday).is_err());
+            assert!(wallet::import_viewing_key(&mut db, &key, &birthday, None).is_err());
         }
         let v = rpc("/wallet/watch", body).await;
         assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "second import refused: {v}");

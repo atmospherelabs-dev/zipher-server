@@ -1,0 +1,268 @@
+//! Offline-signing RPCs (PCZT, the Zcash counterpart of Bitcoin's PSBT):
+//!
+//! - `walletcreatefundedpczt` builds and proves an unsigned transaction from
+//!   the wallet's viewing key (a watch-only wallet is enough), holds its
+//!   inputs, keeps the wallet's copy and returns the copy for the signer.
+//! - `decodepczt` says what a PCZT pays.
+//! - `sendpczt` takes the signed PCZT back, combines it into the wallet's copy,
+//!   then stores and broadcasts it like any send (idempotent, rebroadcast,
+//!   `zipherd_sendstatus`).
+//! - `listpczts`, `abandonpczt`.
+//!
+//! The PCZT is signed with `zipherd signpczt` on an offline machine (or any
+//! PCZT signer).
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use crate::amount::parse_zec;
+use crate::pczt_wallet::{self, DEFAULT_EXPIRY_BLOCKS, MAX_EXPIRY_BLOCKS};
+use crate::rpc::{AppState, RpcError, code};
+use crate::send::{self, Recipient};
+use crate::send_rpc::{
+    Ctx, Privacy, Work, is_transparent, needs_sapling, opt_minconf, param_err, parse_source, poisoned,
+};
+
+/// Most unsigned PCZTs (each holding coins) open at once.
+const MAX_OPEN: u32 = 100;
+
+fn zec(z: u64) -> Value {
+    // Exact: zatoshis to an 8-decimal JSON number, as the other RPCs report amounts.
+    serde_json::from_str(&format!("{}.{:08}", z / 100_000_000, z % 100_000_000)).unwrap_or(Value::Null)
+}
+
+fn summary_json(s: &crate::offline::Summary) -> Value {
+    json!({
+        "txid": s.txid,
+        "expiry_height": s.expiry_height,
+        "fee": zec(s.fee_zat),
+        "inputs": s.inputs.iter().map(|i| json!({
+            "pool": i.pool,
+            "outpoint": i.outpoint,
+            "address": i.address,
+            "amount": zec(i.value_zat),
+            "ours": i.ours,
+        })).collect::<Vec<_>>(),
+        "outputs": s.outputs.iter().map(|o| json!({
+            "pool": o.pool,
+            "address": o.address,
+            "amount": zec(o.value_zat),
+            "role": o.role,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+/// `walletcreatefundedpczt "fromaddress" [{"address":..,"amount":..,"memo":"hex"},..] ( minconf "privacyPolicy" expiryblocks )`
+/// → `{"pczt": base64, "txid", "fee", "expiry_height", "inputs", "outputs"}`.
+///
+/// `fromaddress` and the policy work as in `z_sendmany` (`ANY_TADDR` spends
+/// transparent coins). The inputs stay held until the PCZT is sent, abandoned
+/// or expires (`expiryblocks`, default 1152, about a day).
+pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    let from = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "fromaddress must be a string"))?;
+    let source = parse_source(state, from).await?;
+    let Some(Value::Array(entries)) = params.get(1) else {
+        return Err(RpcError::new(code::TYPE_ERROR, "amounts must be an array"));
+    };
+    let minconf = opt_minconf(params.get(2))?;
+    let policy = Privacy::parse(params.get(3))?;
+    let expiry_blocks = match params.get(4) {
+        None | Some(Value::Null) => DEFAULT_EXPIRY_BLOCKS,
+        Some(v) => v
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (20..=MAX_EXPIRY_BLOCKS).contains(n))
+            .ok_or_else(|| param_err(format!("expiryblocks must be from 20 to {MAX_EXPIRY_BLOCKS}")))?,
+    };
+    let network = state.config.chain.network();
+    let mut recipients = Vec::with_capacity(entries.len());
+    for e in entries {
+        let obj = e.as_object().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "each amount must be an object"))?;
+        let address = obj.get("address").and_then(Value::as_str).ok_or_else(|| param_err("missing address"))?;
+        let amount =
+            parse_zec(obj.get("amount").unwrap_or(&Value::Null)).map_err(|m| RpcError::new(code::TYPE_ERROR, m))?;
+        let memo = match obj.get("memo") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(h)) => Some(hex::decode(h).map_err(|_| param_err("memo must be hexadecimal"))?),
+            Some(_) => return Err(param_err("memo must be a hex string")),
+        };
+        if needs_sapling(network, address) {
+            return Err(param_err("Sapling recipients are not supported for offline signing yet"));
+        }
+        recipients.push(Recipient { address: address.to_string(), amount, memo });
+    }
+    let transparent = recipients.iter().filter(|r| is_transparent(network, &r.address)).count();
+    policy.check(source != send::Source::Shielded, transparent, recipients.len())?;
+    let job = Work::Pay { recipients, minconf, source }.into_job(network)?;
+    if matches!(job, send::Job::PayTex { .. }) {
+        return Err(param_err("TEX recipients are not supported for offline signing yet"));
+    }
+
+    // Serialized with sends, so two transactions never pick the same coins.
+    let _guard = Arc::clone(&state.send_lock).lock_owned().await;
+    let tip = state.status.read().await.node_tip.map(u32::from).unwrap_or(0);
+    if state.store.lock().map_err(poisoned)?.open_pczts(tip).map_err(RpcError::from)? >= MAX_OPEN {
+        return Err(RpcError::new(
+            code::WALLET_ERROR,
+            format!("{MAX_OPEN} PCZTs are waiting for a signature; send or abandon some first (listpczts)"),
+        ));
+    }
+    let sapling_params = crate::sapling_params::dir(state.config.sapling_params_dir.as_deref()).unwrap_or_default();
+    let store = Arc::clone(&state.store);
+    let created = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+        let u = w.build_unsigned(&sapling_params, job, expiry_blocks).map_err(|e| anyhow::anyhow!("{}", e.message))?;
+        let txid = u.txid.to_string();
+        let saved = pczt_wallet::encode(u.pczt.clone()).map_err(|e| anyhow::anyhow!(e)).and_then(|b64| {
+            use base64::Engine;
+            let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+            let s = store.lock().map_err(|_| anyhow::anyhow!("internal state lock poisoned"))?;
+            s.save_pczt(&txid, &bytes, u.expiry, u.summary.fee_zat)
+        });
+        if let Err(e) = saved {
+            // Nothing handed out: free the coins again.
+            let _ = w.release_unsigned(&u.txid);
+            return Err(e.context("keeping the wallet's copy of the PCZT"));
+        }
+        Ok(u)
+    })
+    .await
+    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("{e:#}")))?;
+
+    let view = pczt_wallet::encode(pczt_wallet::signer_view(&created.pczt))
+        .map_err(|e| RpcError::new(code::WALLET_ERROR, e))?;
+    let mut out = summary_json(&created.summary);
+    out["pczt"] = json!(view);
+    tracing::info!(
+        "walletcreatefundedpczt: created {} (expires at height {}), waiting for its signature",
+        created.txid,
+        created.expiry
+    );
+    Ok(out)
+}
+
+/// `decodepczt "pczt"` → what it pays, read against this wallet's keys.
+pub async fn decodepczt(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    let text = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "pczt must be a string"))?;
+    let p = pczt_wallet::decode(text).map_err(|e| RpcError::new(code::DESERIALIZATION_ERROR, e))?;
+    let network = state.config.chain.network();
+    let owner = crate::rpc::with_w(state, |w| w.pczt_owner()).await.ok();
+    let s = crate::offline::summarize(&p, &network, owner.as_ref(), false)
+        .map_err(|e| RpcError::new(code::DESERIALIZATION_ERROR, e))?;
+    let mut out = summary_json(&s);
+    let stored = state.store.lock().map_err(poisoned)?.pczt(&s.txid).map_err(RpcError::from)?;
+    out["created_here"] = json!(stored.is_some());
+    out["state"] = json!(stored.map(|(_, _, st)| st));
+    Ok(out)
+}
+
+/// `sendpczt "signed-pczt"` → txid. The PCZT must be one this wallet created;
+/// the signer's copy only contributes signatures.
+pub async fn sendpczt(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+    let text = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "pczt must be a string"))?;
+    let signed = pczt_wallet::decode(text).map_err(|e| RpcError::new(code::DESERIALIZATION_ERROR, e))?;
+    let txid = crate::offline::txid(&signed).map_err(|e| RpcError::new(code::DESERIALIZATION_ERROR, e))?.to_string();
+    let stored = state.store.lock().map_err(poisoned)?.pczt(&txid).map_err(RpcError::from)?;
+    let Some((bytes, expiry, _)) = stored else {
+        return Err(param_err(format!("PCZT {txid} was not created by this wallet (walletcreatefundedpczt)")));
+    };
+    let tip = state.status.read().await.node_tip.map(u32::from);
+    if tip.is_some_and(|t| t + 1 >= expiry) {
+        return Err(RpcError::new(
+            code::WALLET_ERROR,
+            format!("PCZT {txid} expired at height {expiry}; create a new one"),
+        ));
+    }
+    let ours = pczt::Pczt::parse(&bytes)
+        .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("the wallet's copy: {e:?}")))?;
+    let combined = pczt_wallet::combine(ours, signed)?;
+    // Claim it: an abandon racing with this send then finds it taken.
+    let claimed = state.store.lock().map_err(poisoned)?.claim_pczt(&txid).map_err(RpcError::from)?;
+    if !claimed {
+        let st = state.store.lock().map_err(poisoned)?.pczt(&txid).map_err(RpcError::from)?.map(|p| p.2);
+        return match st.as_deref() {
+            // Already sent: report it, as a retried send with the same key would.
+            Some("sent") => Ok(json!(txid)),
+            Some("sending") => Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} is being sent"))),
+            _ => Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} was abandoned"))),
+        };
+    }
+    let work = Work::Presigned { txid: txid.clone(), pczt: Box::new(combined) };
+    let result = crate::send_rpc::execute(state, ctx, "sendpczt", params, work).await;
+    let store = state.store.lock().map_err(poisoned)?;
+    match result {
+        Ok(sent) => {
+            store.set_pczt_state(&txid, "sent").map_err(RpcError::from)?;
+            Ok(json!(sent))
+        }
+        Err(e) => {
+            // Not committed (execute fails only before the wallet stores it).
+            let st = if store.is_send(&txid).unwrap_or(true) { "sent" } else { "open" };
+            let _ = store.set_pczt_state(&txid, st);
+            Err(e)
+        }
+    }
+}
+
+/// `listpczts` → the PCZTs this wallet created, newest first.
+pub async fn listpczts(state: &Arc<AppState>) -> Result<Value, RpcError> {
+    let rows = state.store.lock().map_err(poisoned)?.list_pczts().map_err(RpcError::from)?;
+    Ok(Value::Array(
+        rows.into_iter()
+            .map(|(txid, expiry, fee, st, created)| {
+                json!({"txid": txid, "expiry_height": expiry, "fee": zec(fee), "state": st, "created": created})
+            })
+            .collect(),
+    ))
+}
+
+/// `abandonpczt "txid"` → release the inputs of a PCZT that will not be sent.
+/// A signature made for it stays valid until it expires: destroy that signed
+/// copy, or the transaction could still be broadcast by whoever holds it.
+pub async fn abandonpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    let txid = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid must be a string"))?
+        .to_string();
+    let stored = state.store.lock().map_err(poisoned)?.pczt(&txid).map_err(RpcError::from)?;
+    match stored.map(|(_, _, st)| st).as_deref() {
+        None => return Err(param_err(format!("no PCZT {txid} in this wallet"))),
+        Some("sent") | Some("sending") => {
+            return Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} was already sent")));
+        }
+        Some("abandoned") => return Ok(json!({"txid": txid, "released": 0})),
+        _ => {}
+    }
+    let mut bytes: [u8; 32] = hex::decode(&txid)
+        .ok()
+        .and_then(|b| b.try_into().ok())
+        .ok_or_else(|| param_err("txid is not a transaction id"))?;
+    bytes.reverse();
+    let id = zcash_primitives::transaction::TxId::from_bytes(bytes);
+    let _guard = Arc::clone(&state.send_lock).lock_owned().await;
+    {
+        // Under the send lock, and atomically against a send's claim.
+        let s = state.store.lock().map_err(poisoned)?;
+        if s.is_send(&txid).map_err(RpcError::from)? {
+            return Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} was already sent")));
+        }
+        if !s.claim_pczt(&txid).map_err(RpcError::from)? {
+            return Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} is being sent or was sent")));
+        }
+    }
+    let released = crate::wstore::with_once(&state.config, &state.backend, move |w| w.release_unsigned(&id))
+        .await
+        .map_err(RpcError::from)?;
+    state.store.lock().map_err(poisoned)?.set_pczt_state(&txid, "abandoned").map_err(RpcError::from)?;
+    Ok(json!({"txid": txid, "released": released}))
+}

@@ -1416,16 +1416,13 @@ pub fn build_signed(
     sapling_params: &std::path::Path,
     job: crate::send::Job,
 ) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::rpc::code;
-    use crate::send::{Job, SendError, Source, classify, wallet_err};
-    use zcash_client_backend::data_api::MaxSpendMode;
-    use zcash_client_backend::data_api::wallet::input_selection::{
-        GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
-    };
-    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
-    use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
-    use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
+    use crate::send::{Job, wallet_err};
 
+    // Signed elsewhere: only finalized here; the seed is not used.
+    let job = match job {
+        Job::Presigned(p) => return crate::send::finish_presigned(*p, sapling_params),
+        job => job,
+    };
     let row =
         db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
     let index =
@@ -1435,19 +1432,55 @@ pub fn build_signed(
     if usk.to_unified_full_viewing_key().encode(&db.network) != row.ufvk {
         return Err(wallet_err("the unlocked seed does not match this account"));
     }
+    let started = std::time::Instant::now();
+    let pczt = match job {
+        Job::PayTex { tex, amount, policy } => {
+            return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
+        }
+        job => propose_pczt(db, account, job, None)?,
+    };
+    let pczt_ms = started.elapsed().as_secs_f64() * 1e3;
+    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
+    let proving = std::time::Instant::now();
+    let signed = sign(db, account, &usk, pczt, sapling_params);
+    tracing::info!(
+        target: "zipherd::timing",
+        "build: propose + witnesses + pczt {pczt_ms:.0} ms ({leaves} current-shard leaves), prove + sign + extract {:.0} ms",
+        proving.elapsed().as_secs_f64() * 1e3
+    );
+    signed
+}
+
+/// Propose `job` and turn it into an unproved, unsigned PCZT (`expiry`:
+/// the transaction's expiry height, default the builder's).
+pub(crate) fn propose_pczt(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    job: crate::send::Job,
+    expiry: Option<BlockHeight>,
+) -> Result<pczt::Pczt, crate::send::SendError> {
+    use crate::rpc::code;
+    use crate::send::{Job, SendError, Source, classify, wallet_err};
+    use zcash_client_backend::data_api::MaxSpendMode;
+    use zcash_client_backend::data_api::wallet::input_selection::{
+        GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
+    };
+    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
+    use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
+    use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
     let network = db.network;
     let id = LeanAccountId(account);
-    let started = std::time::Instant::now();
     let change = SingleOutputChangeStrategy::new(
         StandardFeeRule::Zip317,
         None,
         ShieldedPool::Ironwood,
         DustOutputPolicy::default(),
     );
-    let pczt = match job {
-        Job::PayTex { tex, amount, policy } => {
-            return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
+    Ok(match job {
+        Job::PayTex { .. } => {
+            return Err(SendError::new(code::INVALID_ADDRESS, "A TEX payment cannot be built as one transaction"));
         }
+        Job::Presigned(_) => return Err(wallet_err("a signed transaction is not built again")),
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
                 Source::Shielded => {
@@ -1478,7 +1511,7 @@ pub fn build_signed(
                 None,
             )
             .map_err(|e| classify(e.to_string()))
-            .and_then(|p| lean_pczt(db, id, &p))?
+            .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
         Job::SendMax { to, pools, memo, policy } => propose_send_max_transfer::<_, _, _, Infallible>(
             db,
@@ -1494,7 +1527,7 @@ pub fn build_signed(
             None,
         )
         .map_err(|e| classify(e.to_string()))
-        .and_then(|p| lean_pczt(db, id, &p))?,
+        .and_then(|p| lean_pczt(db, id, &p, expiry))?,
         Job::Shield { from, filter, threshold } => {
             let from = match from {
                 Some(addrs) => addrs,
@@ -1523,19 +1556,9 @@ pub fn build_signed(
                     classify(text)
                 }
             })
-            .and_then(|p| lean_pczt(db, id, &p))?
+            .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
-    };
-    let pczt_ms = started.elapsed().as_secs_f64() * 1e3;
-    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
-    let proving = std::time::Instant::now();
-    let signed = sign(db, account, &usk, pczt, sapling_params);
-    tracing::info!(
-        target: "zipherd::timing",
-        "build: propose + witnesses + pczt {pczt_ms:.0} ms ({leaves} current-shard leaves), prove + sign + extract {:.0} ms",
-        proving.elapsed().as_secs_f64() * 1e3
-    );
-    signed
+    })
 }
 
 /// Prove and sign `pczt`. Each transparent input is signed with the key of the
@@ -1644,7 +1667,7 @@ fn pay_tex(
         network.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, target),
     )
     .map_err(|e| wallet_err(format!("the TEX hop is not a valid transaction: {e}")))?;
-    let pczt = lean_pczt(db, LeanAccountId(account), &proposal)?;
+    let pczt = lean_pczt(db, LeanAccountId(account), &proposal, None)?;
     let row =
         db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
     let index =
@@ -1660,6 +1683,7 @@ pub(crate) fn lean_pczt<FeeRuleT, N>(
     db: &mut LeanDb<'_>,
     id: LeanAccountId,
     proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+    expiry: Option<BlockHeight>,
 ) -> Result<pczt::Pczt, crate::send::SendError>
 where
     FeeRuleT: zcash_primitives::transaction::fees::FeeRule,
@@ -1678,7 +1702,7 @@ where
         id,
         zcash_client_backend::wallet::OvkPolicy::Sender,
         proposal,
-        None,
+        expiry,
         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
     )
     .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
