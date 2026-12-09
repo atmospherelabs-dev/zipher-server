@@ -529,6 +529,23 @@ mod tests {
     }
 
     #[test]
+    fn note_pool_and_compact_blocks_settings() {
+        let load = |t: &str| Config::load_from(Path::new("/d"), file(t), None, None);
+        let c = load("").unwrap();
+        assert_eq!(c.note_pool, (1, crate::tune::DEFAULT_NOTE_POOL_MIN_ZAT));
+        assert!(c.compact_blocks.is_none());
+        let c = load("note_pool_target = 20\nnote_pool_min_zat = 1000000\ncompact_blocks = \"http://127.0.0.1:9067\"")
+            .unwrap();
+        assert_eq!(c.note_pool, (20, 1_000_000));
+        assert_eq!(c.compact_blocks.as_deref(), Some("http://127.0.0.1:9067"));
+        for bad in ["note_pool_target = 0", "note_pool_target = 101", "note_pool_min_zat = 5"] {
+            assert!(load(bad).is_err(), "{bad} should be refused");
+        }
+        // With lightwalletd every block already comes from it.
+        assert!(load("lightwalletd = \"https://x:443\"\ncompact_blocks = \"http://127.0.0.1:9067\"").is_err());
+    }
+
+    #[test]
     fn rejects_remote_bind_without_opt_in() {
         let f = file("lightwalletd = \"https://x:443\"\nrpcbind = \"0.0.0.0\"");
         assert!(Config::load_from(Path::new("/d"), f, None, None).is_err());
