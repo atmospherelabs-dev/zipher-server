@@ -297,17 +297,17 @@ impl NodeClient {
 
     /// Commitment tree sizes at the end of `height`: (sapling, orchard, ironwood).
     async fn tree_sizes(&self, height: u32) -> Result<(u32, u32, u32)> {
-        Ok(self.block_anchor(height).await?.1)
+        let v = self.call("getblock", json!([height.to_string(), 1])).await?;
+        Ok(sizes_of(&v))
     }
 
     /// A block's hash (internal byte order) and the note commitment tree
     /// sizes at its end, from one verbose `getblock`.
     async fn block_anchor(&self, height: u32) -> Result<Anchor> {
         let v = self.call("getblock", json!([height.to_string(), 1])).await?;
-        let size = |pool: &str| v["trees"][pool]["size"].as_u64().unwrap_or(0) as u32;
         let mut hash = hex::decode(v["hash"].as_str().ok_or_else(|| anyhow!("getblock {height} without hash"))?)?;
         hash.reverse();
-        Ok((hash, (size("sapling"), size("orchard"), size("ironwood"))))
+        Ok((hash, sizes_of(&v)))
     }
 
     /// Compact blocks `[start, end)` from the compact block source, in
@@ -485,6 +485,12 @@ fn parse_chunk(hexes: Vec<String>, network: Network, start: u32) -> Result<Vec<p
             compact_from_raw(&raw, &network, height, (0, 0, 0)).map(|(b, _)| b)
         })
         .collect()
+}
+
+/// Note commitment tree sizes from a verbose `getblock` reply.
+fn sizes_of(v: &Value) -> (u32, u32, u32) {
+    let size = |pool: &str| v["trees"][pool]["size"].as_u64().unwrap_or(0) as u32;
+    (size("sapling"), size("orchard"), size("ironwood"))
 }
 
 /// A block hash (internal byte order) and the tree sizes at its end.
