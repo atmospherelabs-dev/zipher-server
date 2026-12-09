@@ -61,25 +61,42 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store"))?;
         (account, crate::lean_pq::select(&s, account, source, min_conf).map_err(err)?)
     };
-    let mut funding = vec![];
-    for id in crate::lean_pq::funding_txids(&coins) {
-        let (raw, _) = client
-            .fetch_tx(&id)
-            .await
-            .map_err(err)?
-            .ok_or_else(|| err(format!("funding transaction {id} not found")))?;
-        funding.push(raw);
-    }
+    let t0 = std::time::Instant::now();
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    // The funding transactions, fetched concurrently.
+    let funding = futures_util::future::try_join_all(crate::lean_pq::funding_txids(&coins).into_iter().map(|id| {
+        let client = &client;
+        async move {
+            client
+                .fetch_tx(&id)
+                .await
+                .map_err(err)?
+                .map(|(raw, _)| raw)
+                .ok_or_else(|| err(format!("funding transaction {id} not found")))
+        }
+    }))
+    .await?;
+    let fetch_ms = ms(t0);
+    let t1 = std::time::Instant::now();
     let payment = {
         let mut s = h.store.lock().await;
         crate::lean_pq::pay(&mut s, network, &seed, account, source, &coins, &funding, &to, amount).map_err(err)?
     };
+    let build_ms = ms(t1);
+    let t2 = std::time::Instant::now();
     let outcome = crate::chain::Backend::Node(client).broadcast(&payment.raw).await;
     tracing::info!(
         "zipherd_pqsend {}: fee {} zat, expires at {} ({outcome:?})",
         payment.txid,
         payment.fee_zat,
         payment.expiry
+    );
+    tracing::info!(
+        target: "zipherd::timing",
+        "zipherd_pqsend {}: {} inputs, fetch funding {fetch_ms:.0} ms, build + prove + sign + store {build_ms:.0} ms, broadcast {:.0} ms",
+        payment.txid,
+        coins.len(),
+        ms(t2)
     );
     match outcome {
         BroadcastOutcome::Rejected(r) => {

@@ -447,16 +447,32 @@ pub async fn discover(
             range.into_par_iter().map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
         })
     };
+    // One JSON-RPC batch per batch of keys (a burst of separate requests is
+    // refused by some public nodes), retried on transient errors.
     let funded = |keys: Vec<PqKey>| async move {
-        let checks = keys.iter().map(|k| {
-            let address = k.address.clone();
-            async move {
-                let v = client.call("getaddressbalance", serde_json::json!([{ "addresses": [address] }])).await?;
-                anyhow::Ok(v["received"].as_u64().unwrap_or(0) > 0)
+        let calls: Vec<(&str, serde_json::Value)> =
+            keys.iter().map(|k| ("getaddressbalance", serde_json::json!([{ "addresses": [k.address] }]))).collect();
+        let mut last = None;
+        for attempt in 0..4u32 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(500 << attempt)).await;
             }
-        });
-        let used = futures_util::future::try_join_all(checks).await?;
-        anyhow::Ok(keys.into_iter().zip(used).map(|(k, used)| PqKey { used, ..k }).collect::<Vec<_>>())
+            match client.call_many(&calls).await {
+                Ok(replies) => match replies.into_iter().collect::<Result<Vec<_>>>() {
+                    Ok(values) => {
+                        let used = values.iter().map(|v| v["received"].as_u64().unwrap_or(0) > 0);
+                        return anyhow::Ok(
+                            keys.into_iter().zip(used).map(|(k, used)| PqKey { used, ..k }).collect::<Vec<_>>(),
+                        );
+                    }
+                    Err(e) => last = Some(e),
+                },
+                Err(e) => last = Some(e),
+            }
+        }
+        Err(last
+            .unwrap_or_else(|| anyhow!("no reply"))
+            .context("asking the node which post-quantum addresses were used"))
     };
     let (ctx, fresh, configured) = {
         let store = shared.lock().await;

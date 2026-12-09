@@ -167,7 +167,7 @@ impl NodeClient {
     /// Many calls in one round trip when the node supports batches. A batch
     /// whose response would exceed the node's size limit (Zakura: 50 MB, which
     /// 50 large testnet blocks reach) is split in half and retried.
-    fn call_many<'a>(&'a self, calls: &'a [(&'a str, Value)]) -> BoxedCalls<'a> {
+    pub(crate) fn call_many<'a>(&'a self, calls: &'a [(&'a str, Value)]) -> BoxedCalls<'a> {
         Box::pin(self.call_many_inner(calls))
     }
 

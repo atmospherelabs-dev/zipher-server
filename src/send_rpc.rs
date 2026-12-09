@@ -73,7 +73,10 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
             match crate::lean_pq::discover(&client, state.config.chain.network(), &h.store, &seed, account).await {
                 Ok(0) => {}
                 Ok(n) => tracing::info!("post-quantum discovery: {n} key(s) added"),
-                Err(e) => tracing::debug!("post-quantum discovery skipped: {e:#}"),
+                // The wallet is unlocked either way; addresses not found yet are
+                // found by the next unlock. Never silent: a restored wallet would
+                // otherwise show no post-quantum funds without saying why.
+                Err(e) => tracing::warn!("post-quantum discovery failed (unlock again to retry): {e:#}"),
             }
         }
     }
