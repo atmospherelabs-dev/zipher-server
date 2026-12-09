@@ -217,7 +217,7 @@ impl Store {
         Ok(())
     }
 
-    fn insert_pq_key(&mut self, k: PqKey) -> Result<()> {
+    pub(crate) fn insert_pq_key(&mut self, k: PqKey) -> Result<()> {
         self.conn.execute(
             "INSERT INTO pq_keys(account, idx, public_key, commitment, address, exposed_at, used)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -311,14 +311,15 @@ impl Store {
     /// account with keys and no record has regular keys (issued before
     /// profiles were recorded); otherwise the configured default.
     pub fn pq_profile(&self, account: u32) -> Result<PqProfile> {
-        let code: Option<u8> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [format!("pq_profile_{account}")], |r| r.get(0))
-            .ok();
-        Ok(match code {
-            Some(c) => PqProfile::from_code(c).ok_or_else(|| anyhow!("unknown post-quantum key profile {c}"))?,
+        self.pq_profile_or(account, default_profile())
+    }
+
+    /// [`Store::pq_profile`] with the configured default given.
+    pub(crate) fn pq_profile_or(&self, account: u32, default: PqProfile) -> Result<PqProfile> {
+        Ok(match self.pq_profile_recorded(account)? {
+            Some(p) => p,
             None if self.pq_keys.iter().any(|k| k.account == account) => PqProfile::Regular,
-            None => default_profile(),
+            None => default,
         })
     }
 
@@ -328,6 +329,15 @@ impl Store {
             rusqlite::params![format!("pq_profile_{account}"), p.code()],
         )?;
         Ok(())
+    }
+
+    /// The profile recorded for `account`, if any.
+    pub(crate) fn pq_profile_recorded(&self, account: u32) -> Result<Option<PqProfile>> {
+        let code: Option<u8> = self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [format!("pq_profile_{account}")], |r| r.get(0))
+            .ok();
+        code.map(|c| PqProfile::from_code(c).ok_or_else(|| anyhow!("unknown post-quantum key profile {c}"))).transpose()
     }
 
     fn pq_profile_fixed(&self, account: u32) -> bool {
@@ -345,7 +355,7 @@ impl Store {
 /// What deriving a key of `account` needs from the store (read under its
 /// lock; deriving a custody key takes ~0.4 s, done without it).
 #[derive(Clone)]
-struct KeyCtx {
+pub(crate) struct KeyCtx {
     row: crate::lean::AccountRow,
     tip: u32,
 }
@@ -414,45 +424,108 @@ fn derive_key(
     })
 }
 
+// Discovery and hand-out rules, apart from key derivation and the node (both
+// slow), so they can be checked over many scenarios with stand-ins.
+
+/// The profile other than `p`.
+pub(crate) fn other_profile(p: PqProfile) -> PqProfile {
+    match p {
+        PqProfile::HighVolume => PqProfile::Regular,
+        PqProfile::Regular => PqProfile::HighVolume,
+    }
+}
+
+/// Where `account`'s stored keys stand: the next index to derive, and the
+/// horizon (`gap` keys past the last funded one, or `gap` when none is). A
+/// restore from the seed finds every key below the horizon.
+pub(crate) fn frontier(keys: &[PqKey], account: u32, gap: u32) -> (u32, u32) {
+    let mine = || keys.iter().filter(|k| k.account == account);
+    let next = mine().map(|k| k.index + 1).max().unwrap_or(0);
+    let horizon = mine().filter(|k| k.used).map(|k| k.index).max().map_or(gap, |u| u + 1 + gap);
+    (next, horizon)
+}
+
+/// What [`new_address`] hands out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HandOut {
+    /// The lowest stored key not handed out and not funded.
+    Stored(u32),
+    /// A key derived at this index.
+    New(u32),
+    /// Nothing: the next index is past the horizon.
+    Beyond(u32),
+}
+
+pub(crate) fn hand_out(keys: &[PqKey], account: u32, gap: u32) -> HandOut {
+    let stored = keys.iter().filter(|k| k.account == account && k.exposed_at.is_none() && !k.used);
+    if let Some(k) = stored.min_by_key(|k| k.index) {
+        return HandOut::Stored(k.index);
+    }
+    match frontier(keys, account, gap) {
+        (next, horizon) if next >= horizon => HandOut::Beyond(next),
+        (next, _) => HandOut::New(next),
+    }
+}
+
 /// Hand out the next Bonsai address of `account`: a key found by discovery and
 /// not handed out yet, or a new one issued from the seed.
 pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, account: u32) -> Result<String> {
     allowed(&network)?;
-    let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
-    if let Some(k) = store
-        .pq_keys
-        .iter_mut()
-        .filter(|k| k.account == account && k.exposed_at.is_none() && !k.used)
-        .min_by_key(|k| k.index)
-    {
-        k.exposed_at = Some(tip);
-        let (index, address) = (k.index, k.address.clone());
-        store.conn.execute(
-            "UPDATE pq_keys SET exposed_at = ?1 WHERE account = ?2 AND idx = ?3",
-            rusqlite::params![tip, account, index],
-        )?;
-        return Ok(address);
-    }
-    let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
-    let horizon = last_used(store, account).map_or(gap(), |u| u + 1 + gap());
-    if next >= horizon {
-        bail!(
-            "post-quantum key {next} is beyond what a restore from the seed would find ({} unfunded addresses \
-             past the last funded one); wait for deposits to earlier addresses",
-            gap()
-        );
-    }
-    let profile = store.pq_profile(account)?;
-    let mut key = derive_key(&key_ctx(store, account)?, network, seed, account, next, profile)?;
-    store.fix_pq_profile(account, profile)?;
-    key.exposed_at = Some(tip);
-    let address = key.address.clone();
-    store.insert_pq_key(key)?;
-    Ok(address)
+    new_address_with(store, account, default_profile(), gap(), |ctx, profile, index| {
+        derive_key(ctx, network, seed, account, index, profile)
+    })
 }
 
-fn last_used(store: &Store, account: u32) -> Option<u32> {
-    store.pq_keys.iter().filter(|k| k.account == account && k.used).map(|k| k.index).max()
+/// [`new_address`] with the default profile, the gap and key derivation given.
+pub(crate) fn new_address_with(
+    store: &mut Store,
+    account: u32,
+    default: PqProfile,
+    gap: u32,
+    derive: impl FnOnce(&KeyCtx, PqProfile, u32) -> Result<PqKey>,
+) -> Result<String> {
+    let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
+    match hand_out(&store.pq_keys, account, gap) {
+        HandOut::Stored(index) => {
+            let k = store.pq_keys.iter_mut().find(|k| k.account == account && k.index == index).expect("stored key");
+            k.exposed_at = Some(tip);
+            let address = k.address.clone();
+            store.conn.execute(
+                "UPDATE pq_keys SET exposed_at = ?1 WHERE account = ?2 AND idx = ?3",
+                rusqlite::params![tip, account, index],
+            )?;
+            Ok(address)
+        }
+        HandOut::Beyond(next) => bail!(
+            "post-quantum key {next} is beyond what a restore from the seed would find ({gap} unfunded addresses \
+             past the last funded one); wait for deposits to earlier addresses"
+        ),
+        HandOut::New(next) => {
+            let profile = store.pq_profile_or(account, default)?;
+            let mut key = derive(&key_ctx(store, account)?, profile, next)?;
+            store.fix_pq_profile(account, profile)?;
+            key.exposed_at = Some(tip);
+            let address = key.address.clone();
+            store.insert_pq_key(key)?;
+            Ok(address)
+        }
+    }
+}
+
+impl Store {
+    /// Store keys discovery found for `account`, skipping indices it already
+    /// holds (an address handed out meanwhile). Returns how many were added.
+    fn store_found_keys(&mut self, account: u32, keys: Vec<PqKey>) -> Result<usize> {
+        let mut added = 0;
+        for k in keys {
+            if self.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
+                continue;
+            }
+            self.insert_pq_key(k)?;
+            added += 1;
+        }
+        Ok(added)
+    }
 }
 
 /// Find the account's Bonsai keys after a restore from the seed: derive keys
@@ -468,16 +541,15 @@ pub async fn discover(
     account: u32,
 ) -> Result<usize> {
     allowed(&network)?;
-    // Keys are derived without holding the store, a batch at a time in
-    // parallel (a custody key takes ~0.4 s of one core), and the node is asked
-    // about a batch's addresses concurrently.
+    // Keys are derived without holding the store, a batch at a time, and the
+    // node is asked about a batch's addresses in one request.
     let started = std::time::Instant::now();
     use std::sync::atomic::{AtomicU32, AtomicU64};
     // Microseconds deriving keys and waiting on the node, and node batches.
     let (derive_cell, node_cell, batch_cell) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0));
     let (derive_ms, node_ms, batches) = (&derive_cell, &node_cell, &batch_cell);
     // One key after another: building a custody key already uses every core.
-    let derive = |ctx: &KeyCtx, range: std::ops::Range<u32>, profile: PqProfile| -> Result<Vec<PqKey>> {
+    let derive = |ctx: &KeyCtx, profile: PqProfile, range: std::ops::Range<u32>| -> Result<Vec<PqKey>> {
         let t = std::time::Instant::now();
         let keys = tokio::task::block_in_place(|| {
             range.map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
@@ -515,19 +587,47 @@ pub async fn discover(
             .unwrap_or_else(|| anyhow!("no reply"))
             .context("asking the node which post-quantum addresses were used"))
     };
+    let (added, profile) = discover_with(shared, account, default_profile(), gap(), derive, funded).await?;
+    tracing::info!(
+        target: "zipherd::timing",
+        "post-quantum discovery: {added} keys in {:.0} ms (deriving {:.0} ms, node {:.0} ms in {} batches, {})",
+        started.elapsed().as_secs_f64() * 1e3,
+        derive_ms.load(Ordering::Relaxed) as f64 / 1e3,
+        node_ms.load(Ordering::Relaxed) as f64 / 1e3,
+        batches.load(Ordering::Relaxed),
+        profile_name(profile)
+    );
+    Ok(added)
+}
+
+/// [`discover`] with the default profile, the gap, key derivation and the
+/// node's answer given. The store is never held while deriving or asking.
+/// Returns how many keys were added and the account's profile.
+pub(crate) async fn discover_with<D, F, Fut>(
+    shared: &crate::lean::SharedStore,
+    account: u32,
+    default: PqProfile,
+    gap: u32,
+    derive: D,
+    funded: F,
+) -> Result<(usize, PqProfile)>
+where
+    D: Fn(&KeyCtx, PqProfile, std::ops::Range<u32>) -> Result<Vec<PqKey>>,
+    F: Fn(Vec<PqKey>) -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<PqKey>>>,
+{
     let (ctx, fresh, configured) = {
         let store = shared.lock().await;
         let fresh = !store.pq_keys.iter().any(|k| k.account == account) && !store.pq_profile_fixed(account);
-        (key_ctx(&store, account)?, fresh, store.pq_profile(account)?)
+        (key_ctx(&store, account)?, fresh, store.pq_profile_or(account, default)?)
     };
     let mut added = 0;
     let profile = if fresh {
         // A restore: the seed's first keys under each profile show which one
         // the wallet used (the configured one first; it wins if neither was).
-        let other = if configured == PqProfile::HighVolume { PqProfile::Regular } else { PqProfile::HighVolume };
         let mut found = None;
-        for p in [configured, other] {
-            let probe = funded(derive(&ctx, 0..gap(), p)?).await?;
+        for p in [configured, other_profile(configured)] {
+            let probe = funded(derive(&ctx, p, 0..gap)?).await?;
             if probe.iter().any(|k| k.used) {
                 found = Some((p, probe));
                 break;
@@ -536,50 +636,25 @@ pub async fn discover(
         let (p, probe) = found.unwrap_or((configured, vec![]));
         let mut store = shared.lock().await;
         store.fix_pq_profile(account, p)?;
-        for k in probe {
-            // An address handed out meanwhile already holds this key.
-            if store.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
-                continue;
-            }
-            store.insert_pq_key(k)?;
-            added += 1;
-        }
+        added += store.store_found_keys(account, probe)?;
         p
     } else {
         configured
     };
     shared.lock().await.fix_pq_profile(account, profile)?;
-    // Up to `pq_gap_limit` keys past the last funded one; a batch that finds a funded key
-    // moves that horizon and another batch follows.
+    // Up to `gap` keys past the last funded one; a batch that finds a funded
+    // key moves that horizon and another batch follows.
     loop {
-        let (next, horizon, ctx) = {
+        let (range, ctx) = {
             let store = shared.lock().await;
-            let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
-            let horizon = last_used(&store, account).map_or(gap(), |u| u + 1 + gap());
+            let (next, horizon) = frontier(&store.pq_keys, account, gap);
             if next >= horizon {
-                tracing::info!(
-                    target: "zipherd::timing",
-                    "post-quantum discovery: {added} keys in {:.0} ms (deriving {:.0} ms, node {:.0} ms in {} batches, {})",
-                    started.elapsed().as_secs_f64() * 1e3,
-                    derive_ms.load(Ordering::Relaxed) as f64 / 1e3,
-                    node_ms.load(Ordering::Relaxed) as f64 / 1e3,
-                    batches.load(Ordering::Relaxed),
-                    profile_name(profile)
-                );
-                return Ok(added);
+                return Ok((added, profile));
             }
-            (next, horizon, key_ctx(&store, account)?)
+            (next..horizon, key_ctx(&store, account)?)
         };
-        let batch = funded(derive(&ctx, next..horizon, profile)?).await?;
-        let mut store = shared.lock().await;
-        for k in batch {
-            // Another task (an address handed out meanwhile) may have added it.
-            if store.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
-                continue;
-            }
-            store.insert_pq_key(k)?;
-            added += 1;
-        }
+        let batch = funded(derive(&ctx, profile, range)?).await?;
+        added += shared.lock().await.store_found_keys(account, batch)?;
     }
 }
 
