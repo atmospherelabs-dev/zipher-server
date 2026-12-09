@@ -75,7 +75,26 @@ impl Speculos {
         done.store(true, Ordering::SeqCst);
         let seen = walker.join().expect("screen walker");
         eprintln!("screens: {seen:?}");
+        self.dismiss_status();
         r
+    }
+
+    /// Wait for the status screen that follows a review ("Address verified",
+    /// "Transaction signed") to give way to the home screen, dismissing it if
+    /// it stays: while it is up the app answers other commands with 0x6901.
+    fn dismiss_status(&self) {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(20) {
+            let texts = self.screen();
+            if is_home(&texts) {
+                return;
+            }
+            if start.elapsed() > Duration::from_secs(3) && !texts.is_empty() {
+                self.press("both");
+            }
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        eprintln!("the device did not return to its home screen: {:?}", self.screen());
     }
 
     fn walk(&self, done: &AtomicBool) -> Vec<String> {
