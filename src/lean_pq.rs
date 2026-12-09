@@ -51,7 +51,7 @@ pub fn set_default_profile(p: PqProfile) {
     DEFAULT_PROFILE.store(p.code(), Ordering::SeqCst);
 }
 
-fn default_profile() -> PqProfile {
+pub(crate) fn default_profile() -> PqProfile {
     PqProfile::from_code(DEFAULT_PROFILE.load(Ordering::SeqCst)).unwrap_or(PqProfile::HighVolume)
 }
 
@@ -293,7 +293,7 @@ impl Store {
         })
     }
 
-    fn fix_pq_profile(&self, account: u32, p: PqProfile) -> Result<()> {
+    pub(crate) fn fix_pq_profile(&self, account: u32, p: PqProfile) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
             rusqlite::params![format!("pq_profile_{account}"), p.code()],
@@ -441,17 +441,28 @@ pub async fn discover(
     // Keys are derived without holding the store, a batch at a time in
     // parallel (a custody key takes ~0.4 s of one core), and the node is asked
     // about a batch's addresses concurrently.
+    let started = std::time::Instant::now();
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    // Microseconds deriving keys and waiting on the node, and node batches.
+    let (derive_cell, node_cell, batch_cell) = (AtomicU64::new(0), AtomicU64::new(0), AtomicU32::new(0));
+    let (derive_ms, node_ms, batches) = (&derive_cell, &node_cell, &batch_cell);
     let derive = |ctx: &KeyCtx, range: std::ops::Range<u32>, profile: PqProfile| -> Result<Vec<PqKey>> {
         use rayon::prelude::*;
-        tokio::task::block_in_place(|| {
+        let t = std::time::Instant::now();
+        let keys = tokio::task::block_in_place(|| {
             range.into_par_iter().map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
-        })
+        });
+        derive_ms.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+        keys
     };
     // One JSON-RPC batch per batch of keys (a burst of separate requests is
     // refused by some public nodes), retried on transient errors.
     let funded = |keys: Vec<PqKey>| async move {
         let calls: Vec<(&str, serde_json::Value)> =
             keys.iter().map(|k| ("getaddressbalance", serde_json::json!([{ "addresses": [k.address] }]))).collect();
+        let t = std::time::Instant::now();
+        batches.fetch_add(1, Ordering::Relaxed);
+        let _timer = scopeguard_node(node_ms, t);
         let mut last = None;
         for attempt in 0..4u32 {
             if attempt > 0 {
@@ -512,6 +523,15 @@ pub async fn discover(
             let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
             let horizon = last_used(&store, account).map_or(GAP, |u| u + 1 + GAP);
             if next >= horizon {
+                tracing::info!(
+                    target: "zipherd::timing",
+                    "post-quantum discovery: {added} keys in {:.0} ms (deriving {:.0} ms, node {:.0} ms in {} batches, {})",
+                    started.elapsed().as_secs_f64() * 1e3,
+                    derive_ms.load(Ordering::Relaxed) as f64 / 1e3,
+                    node_ms.load(Ordering::Relaxed) as f64 / 1e3,
+                    batches.load(Ordering::Relaxed),
+                    profile_name(profile)
+                );
                 return Ok(added);
             }
             (next, horizon, key_ctx(&store, account)?)
@@ -527,6 +547,18 @@ pub async fn discover(
             added += 1;
         }
     }
+}
+
+/// Adds the time since `t` to `acc` when dropped (whichever way the node
+/// query returns).
+fn scopeguard_node(acc: &std::sync::atomic::AtomicU64, t: std::time::Instant) -> impl Drop + '_ {
+    struct Guard<'a>(&'a std::sync::atomic::AtomicU64, std::time::Instant);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(self.1.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+    }
+    Guard(acc, t)
 }
 
 /// Refresh PQ coins from the node's address index.

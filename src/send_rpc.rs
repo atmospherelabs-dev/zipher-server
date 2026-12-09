@@ -57,12 +57,14 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
     let Ok(_one_at_a_time) = state.unlock_lock.try_lock() else {
         return Err(RpcError::new(code::WALLET_ERROR, "Another walletpassphrase call is in progress"));
     };
+    let t_unlock = std::time::Instant::now();
     state.keystore.unlock(&state.config, pass.to_string(), Duration::from_secs(timeout)).await.map_err(
         |e| match e {
             UnlockError::WrongPassphrase => RpcError::new(code::PASSPHRASE_INCORRECT, e.to_string()),
             UnlockError::Other(m) => RpcError::new(code::WALLET_ERROR, m),
         },
     )?;
+    tracing::info!(target: "zipherd::timing", "walletpassphrase: seed decrypted in {:.0} ms", t_unlock.elapsed().as_secs_f64() * 1e3);
     // With the seed at hand, find post-quantum keys a restore does not know yet.
     if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
         && crate::lean_pq::allowed(&state.config.chain.network()).is_ok()

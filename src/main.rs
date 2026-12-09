@@ -946,6 +946,12 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
     secrets::read_sealed(&seed_path, passphrase.as_str(), config.chain.bitcoind_name())?;
 
     if !restore {
+        // A new seed has no post-quantum history: its key profile is the
+        // configured one, so the first unlock need not probe both.
+        if wstore::uses_lean(&config) {
+            lean::Store::open(&wstore::lean_db_path(&config))?
+                .fix_pq_profile(wstore::LEAN_ACCOUNT, lean_pq::default_profile())?;
+        }
         let mut out = std::io::stdout().lock();
         writeln!(out, "Recovery phrase (shown once; write it down and store it offline):\n\n{}\n", phrase.as_str())?;
     }
