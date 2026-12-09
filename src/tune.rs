@@ -53,7 +53,7 @@ knob!(
 );
 knob!(
     /// Outputs per batched trial decryption call (`ZIPHERD_DECRYPT_CHUNK`).
-    decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 256, 65_536
+    decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 64, 65_536
 );
 
 /// Batched trial decryption over a whole scan batch before the per-block
@@ -63,10 +63,13 @@ pub fn prefilter() -> bool {
     *V.get_or_init(|| std::env::var("ZIPHERD_PREFILTER").map_or(true, |v| v.trim() != "0"))
 }
 
-/// Try change (internal) keys only on transactions that can hold our change:
-/// ones that spend our notes, have transparent inputs, or are coinbase.
-/// `ZIPHERD_DEFER_CHANGE=0` tries them on every output (for comparison).
+/// Opt-in (`ZIPHERD_DEFER_CHANGE=1`): try change (internal) keys only on
+/// transactions that can hold change from this seed: ones that spend our
+/// notes, have transparent inputs, or are coinbase. About 1.7x less trial
+/// decryption on a first sync or restore. Off by default because a payment
+/// someone sends straight to one of our change addresses (which wallets never
+/// hand out) would then be missed until a rescan without it.
 pub fn defer_change() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("ZIPHERD_DEFER_CHANGE").map_or(true, |v| v.trim() != "0"))
+    *V.get_or_init(|| std::env::var("ZIPHERD_DEFER_CHANGE").is_ok_and(|v| v.trim() == "1"))
 }

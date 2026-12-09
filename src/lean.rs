@@ -154,7 +154,8 @@ pub fn arr(b: &[u8]) -> Result<Bytes32> {
 /// Which blocks of a scan batch hold an output that one of `keys` decrypts.
 ///
 /// One batched trial decryption per pool over every output of the batch, in
-/// chunks of [`crate::tune::decrypt_chunk`] spread over all cores. Batches
+/// chunks of [`crate::tune::decrypt_chunk`] spread over all cores (64 measured
+/// best on mainnet: big enough to batch, small enough to keep every core busy). Batches
 /// this large let the curve arithmetic share its inversions (the per-block
 /// scanner decrypts one transaction at a time, usually two outputs). Blocks
 /// with no hit then skip the full scan; blocks with one, or with an output
@@ -265,9 +266,10 @@ fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock], def
 /// [`blocks_with_hits`] finds and, when change keys were deferred there, any
 /// block with a transaction spending one of our notes: our unspent notes
 /// (`ours`, their nullifiers) and the notes found in this batch, repeated
-/// until no new block qualifies. Our change can only be in such a
-/// transaction, a coinbase, or one with transparent inputs, so the result is
-/// the same as trying every key on every output.
+/// until no new block qualifies. Change this seed creates can only be in such
+/// a transaction, a coinbase, or one with transparent inputs; a payment sent
+/// from outside straight to a change address is the one thing this skips,
+/// which is why deferring is opt-in ([`crate::tune::defer_change`]).
 fn scan_batch(
     network: &Network,
     keys: &Keys,
