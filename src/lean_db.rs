@@ -1466,16 +1466,10 @@ pub(crate) fn propose_pczt(
         GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
     };
     use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
-    use zcash_client_backend::fees::zip317::SingleOutputChangeStrategy;
-    use zcash_client_backend::fees::{DustOutputPolicy, StandardFeeRule, TransparentChangePolicy};
+    use zcash_client_backend::fees::{StandardFeeRule, TransparentChangePolicy};
     let network = db.network;
     let id = LeanAccountId(account);
-    let change = SingleOutputChangeStrategy::new(
-        StandardFeeRule::Zip317,
-        None,
-        ShieldedPool::Ironwood,
-        DustOutputPolicy::default(),
-    );
+    let change = crate::send::change_strategy();
     Ok(match job {
         Job::PayTex { .. } => {
             return Err(SendError::new(code::INVALID_ADDRESS, "A TEX payment cannot be built as one transaction"));

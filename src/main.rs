@@ -254,6 +254,7 @@ fn main() -> Result<()> {
     };
     let chain = cli.testnet.then_some(Chain::Test);
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
+    crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     if !config.backend_is_local() {
@@ -402,6 +403,30 @@ async fn lean_bench(
         Some(t) => t,
         None => client.tip().await?,
     };
+    if std::env::var("ZIPHERD_BENCH_FETCH_ONLY").is_ok_and(|v| v == "1") {
+        // Download only, like a block server benchmark: ranges of
+        // `ZIPHERD_COMPACT_RANGE` blocks, `ZIPHERD_COMPACT_INFLIGHT` at once,
+        // decoded and checked against the node but not decrypted or stored.
+        use futures_util::StreamExt;
+        let span = crate::tune::compact_range() as u32;
+        let t = std::time::Instant::now();
+        let mut parts = futures_util::stream::iter((from..=to).step_by(span as usize))
+            .map(|a| {
+                let c = client.clone();
+                async move { c.compact_blocks(a, (a + span).min(to + 1)).await }
+            })
+            .buffered(crate::tune::compact_inflight());
+        let mut blocks = 0usize;
+        while let Some(part) = parts.next().await {
+            blocks += part?.len();
+        }
+        println!(
+            "LEAN fetchonly from={from} to={to} blocks={blocks} secs={:.2} source={}",
+            t.elapsed().as_secs_f64(),
+            if config.compact_blocks.is_some() { "compact" } else { "node" }
+        );
+        return Ok(());
+    }
     let path = config.datadir.join("lean.sqlite");
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -433,7 +458,8 @@ async fn lean_bench(
         "LEAN scan from={from} to={to} busy={busy} blocks={} secs={secs:.1} fetch_wait_ms={} scan_ms={} store_ms={} \
          shards_completed={} shards_hashed={} hash_ms={} notes={} notes_with_stored_path={with_path} \
          unspent_zat sapling={sapling} orchard={orchard} ironwood={ironwood} transparent={} utxo_ms={} hist_ms={} hist_txs={} mempool_ms={} mempool={:?} \
-         taddrs={} utxos={} restorable={} accounts={} peak_rss_kb={:?} db_bytes={}",
+         taddrs={} utxos={} restorable={} accounts={} peak_rss_kb={:?} db_bytes={} \
+         download_ms_sum={} parse_ms_sum={} source={}",
         stats.blocks,
         stats.fetch_wait_ms,
         stats.scan_ms,
@@ -454,6 +480,9 @@ async fn lean_bench(
         store.accounts.len(),
         lean::peak_rss_kb(),
         std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        crate::node_rpc::STAGE.download_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        crate::node_rpc::STAGE.parse_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        if config.compact_blocks.is_some() { "compact" } else { "node" },
     );
     if witness {
         for pool in lean::POOLS {

@@ -26,7 +26,11 @@ impl Backend {
                     (Some(path), _) => Some(NodeClient::read_cookie(path)?),
                     (None, up) => up.clone(),
                 };
-                Backend::Node(NodeClient::with_proxy(url, auth, config.chain.network(), config.proxy.as_deref())?)
+                let client = NodeClient::with_proxy(url, auth, config.chain.network(), config.proxy.as_deref())?;
+                Backend::Node(match &config.compact_blocks {
+                    Some(c) => client.with_compact_source(c, config.proxy.as_deref())?,
+                    None => client,
+                })
             }
             BackendConfig::Lightwalletd(url) => Backend::Lightwalletd(url.clone(), config.proxy.clone()),
         })
