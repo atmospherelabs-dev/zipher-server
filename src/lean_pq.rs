@@ -438,16 +438,25 @@ pub async fn discover(
     account: u32,
 ) -> Result<usize> {
     allowed(&network)?;
-    // Keys are derived without holding the store (a custody key takes ~0.4 s).
-    let derive = |ctx: &KeyCtx, index: u32, profile: PqProfile| {
-        tokio::task::block_in_place(|| derive_key(ctx, network, seed, account, index, profile))
+    // Keys are derived without holding the store, a batch at a time in
+    // parallel (a custody key takes ~0.4 s of one core), and the node is asked
+    // about a batch's addresses concurrently.
+    let derive = |ctx: &KeyCtx, range: std::ops::Range<u32>, profile: PqProfile| -> Result<Vec<PqKey>> {
+        use rayon::prelude::*;
+        tokio::task::block_in_place(|| {
+            range.into_par_iter().map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
+        })
     };
-    let funded = |key: &PqKey| {
-        let address = key.address.clone();
-        async move {
-            let v = client.call("getaddressbalance", serde_json::json!([{ "addresses": [address] }])).await?;
-            anyhow::Ok(v["received"].as_u64().unwrap_or(0) > 0)
-        }
+    let funded = |keys: Vec<PqKey>| async move {
+        let checks = keys.iter().map(|k| {
+            let address = k.address.clone();
+            async move {
+                let v = client.call("getaddressbalance", serde_json::json!([{ "addresses": [address] }])).await?;
+                anyhow::Ok(v["received"].as_u64().unwrap_or(0) > 0)
+            }
+        });
+        let used = futures_util::future::try_join_all(checks).await?;
+        anyhow::Ok(keys.into_iter().zip(used).map(|(k, used)| PqKey { used, ..k }).collect::<Vec<_>>())
     };
     let (ctx, fresh, configured) = {
         let store = shared.lock().await;
@@ -461,12 +470,7 @@ pub async fn discover(
         let other = if configured == PqProfile::HighVolume { PqProfile::Regular } else { PqProfile::HighVolume };
         let mut found = None;
         for p in [configured, other] {
-            let mut probe = vec![];
-            for i in 0..GAP {
-                let key = derive(&ctx, i, p)?;
-                let used = funded(&key).await?;
-                probe.push(PqKey { used, ..key });
-            }
+            let probe = funded(derive(&ctx, 0..GAP, p)?).await?;
             if probe.iter().any(|k| k.used) {
                 found = Some((p, probe));
                 break;
@@ -484,24 +488,28 @@ pub async fn discover(
         configured
     };
     shared.lock().await.fix_pq_profile(account, profile)?;
+    // Up to GAP keys past the last funded one; a batch that finds a funded key
+    // moves that horizon and another batch follows.
     loop {
-        let (next, ctx) = {
+        let (next, horizon, ctx) = {
             let store = shared.lock().await;
             let next = store.pq_keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
-            if next >= last_used(&store, account).map_or(GAP, |u| u + 1 + GAP) {
+            let horizon = last_used(&store, account).map_or(GAP, |u| u + 1 + GAP);
+            if next >= horizon {
                 return Ok(added);
             }
-            (next, key_ctx(&store, account)?)
+            (next, horizon, key_ctx(&store, account)?)
         };
-        let key = derive(&ctx, next, profile)?;
-        let used = funded(&key).await?;
+        let batch = funded(derive(&ctx, next..horizon, profile)?).await?;
         let mut store = shared.lock().await;
-        // Another task (an address handed out meanwhile) may have added it.
-        if store.pq_keys.iter().any(|k| k.account == account && k.index == next) {
-            continue;
+        for k in batch {
+            // Another task (an address handed out meanwhile) may have added it.
+            if store.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
+                continue;
+            }
+            store.insert_pq_key(k)?;
+            added += 1;
         }
-        store.insert_pq_key(PqKey { used, ..key })?;
-        added += 1;
     }
 }
 
@@ -738,8 +746,8 @@ pub fn pay(
             .map_err(|e| anyhow!("signing transparent inputs: {e:?}"))?;
     }
     if source == PqSource::Bonsai {
-        let mut signer =
-            SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
+        // Fails early if post-quantum keys are not available at this height.
+        let _ = SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
         // Each input's key, by public key: its stored key and its origin (no
         // need to derive the key again just to find it).
         let mut origins = std::collections::HashMap::new();
@@ -760,15 +768,41 @@ pub fn pay(
                 origins.insert(k.public_key.clone(), origin);
             }
         }
+        // Each signature rebuilds its key from the seed (~0.4 s for a custody
+        // key), so the inputs are signed in parallel: first collect what each
+        // asks to sign, then sign them on all cores, then attach the signatures.
+        let mut requests: Vec<zakura_pq_keys::PqSignRequest> = vec![];
         pczt.sign_bonsai(&funding, |req| {
-            let Some(origin) = origins.get(req.public_key()) else { return Ok(None) };
-            signer
-                .sign(&[zakura_pq_keys::PqSignRequest {
+            if let Some(origin) = origins.get(req.public_key()) {
+                requests.push(zakura_pq_keys::PqSignRequest {
                     origin: *origin,
                     message: req.digest().to_vec(),
                     ctx: req.signing_context().to_vec(),
-                }])
-                .map(|mut s| Some(s.remove(0).0))
+                });
+            }
+            Ok::<_, zakura_pq_keys::PqSignerError>(None)
+        })
+        .map_err(|e| anyhow!("reading post-quantum signing requests: {e:?}"))?;
+        let signatures: Vec<Vec<u8>> = {
+            use rayon::prelude::*;
+            requests
+                .par_iter()
+                .map(|r| {
+                    let mut s =
+                        SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
+                    let mut sig =
+                        s.sign(std::slice::from_ref(r)).map_err(|e| anyhow!("post-quantum signature: {e:?}"))?;
+                    Ok(sig.remove(0).0)
+                })
+                .collect::<Result<_>>()?
+        };
+        pczt.sign_bonsai(&funding, |req| {
+            let found = requests
+                .iter()
+                .zip(&signatures)
+                .find(|(r, _)| origins.get(req.public_key()) == Some(&r.origin) && r.message == req.digest())
+                .map(|(_, sig)| sig.clone());
+            Ok::<_, zakura_pq_keys::PqSignerError>(found)
         })
         .map_err(|e| anyhow!("signing post-quantum inputs: {e:?}"))?;
     }
