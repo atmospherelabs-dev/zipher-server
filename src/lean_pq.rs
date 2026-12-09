@@ -685,7 +685,14 @@ pub fn pay(
                     outpoint: zcash_transparent::bundle::OutPoint::new(*txid, *index),
                     coin,
                     public_key,
-                    origin: KeyOrigin::new(fingerprint, zip32_raw, zakura_pq_keys::PqKeyScope::External.code(), *key, profile.code(), 1),
+                    origin: KeyOrigin::new(
+                        fingerprint,
+                        zip32_raw,
+                        zakura_pq_keys::PqKeyScope::External.code(),
+                        *key,
+                        profile.code(),
+                        1,
+                    ),
                 });
             }
         }
