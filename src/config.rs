@@ -84,6 +84,14 @@ pub struct FileConfig {
     /// How many issued-but-unfunded deposit addresses may exist (default 1000).
     /// Use the same value or larger when restoring from the seed.
     pub deposit_gap_limit: Option<u32>,
+    /// Ready-note pool: keep up to this many spendable shielded notes by
+    /// splitting change (1 to 100; default 1, no splitting). Back-to-back
+    /// withdrawals then each spend their own note instead of waiting for the
+    /// previous one's change to confirm.
+    pub note_pool_target: Option<u32>,
+    /// Smallest note the pool splits change into, in zatoshis (default
+    /// 500,000 = 0.005 ZEC). Set it near a typical withdrawal.
+    pub note_pool_min_zat: Option<u64>,
     /// HTTPS endpoint that receives signed event POSTs.
     pub webhook_url: Option<String>,
     /// HMAC-SHA256 key for webhook signatures (32+ characters).
@@ -136,6 +144,8 @@ pub struct Config {
     pub auth: crate::auth::AuthConfig,
     pub sync_interval_secs: u64,
     pub deposit_gap_limit: u32,
+    /// Ready-note pool target and minimum note value (zatoshis).
+    pub note_pool: (usize, u64),
     pub notify: crate::notify::NotifyConfig,
     pub sapling_params_dir: Option<PathBuf>,
     /// Normalized `host:port` of the SOCKS5 proxy, if any.
@@ -314,6 +324,17 @@ impl Config {
             rpc_addr: SocketAddr::new(bind, file.rpcport.unwrap_or(chain.default_rpc_port())),
             rpc_credentials,
             sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
+            note_pool: match (file.note_pool_target.unwrap_or(1), file.note_pool_min_zat) {
+                (t @ 1..=100, m) => (
+                    t as usize,
+                    match m {
+                        None => crate::tune::DEFAULT_NOTE_POOL_MIN_ZAT,
+                        Some(m) if (10_000..=21_000_000 * 100_000_000).contains(&m) => m,
+                        Some(m) => bail!("note_pool_min_zat {m} is out of range (10,000 to 21,000,000 ZEC)"),
+                    },
+                ),
+                (t, _) => bail!("note_pool_target {t} is out of range (1 to 100)"),
+            },
             deposit_gap_limit: file
                 .deposit_gap_limit
                 .unwrap_or(crate::wallet::DEFAULT_DEPOSIT_GAP_LIMIT)

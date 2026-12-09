@@ -657,6 +657,58 @@ mod tests {
 
     const BLOCK_415000: &str = include_str!("../testdata/block_mainnet_415000.hex");
 
+    /// Profile block conversion on real blocks: `ZB_BLOCKS=<file of "height hex" lines>
+    /// cargo test --release parse_profile -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn parse_profile() {
+        let text = std::fs::read_to_string(std::env::var("ZB_BLOCKS").unwrap()).unwrap();
+        let lines: Vec<(u32, &str)> =
+            text.lines().map(|l| l.split_once(' ').unwrap()).map(|(h, x)| (h.parse().unwrap(), x)).collect();
+        let t = std::time::Instant::now();
+        let raws: Vec<Vec<u8>> = lines.iter().map(|(_, x)| hex::decode(x.trim()).unwrap()).collect();
+        let hex_t = t.elapsed();
+        let bytes: usize = raws.iter().map(|r| r.len()).sum();
+        let t = std::time::Instant::now();
+        for (r, (h, _)) in raws.iter().zip(&lines) {
+            Block::read(&r[..], &Network::MainNetwork).unwrap_or_else(|e| panic!("{h}: {e}"));
+        }
+        let read_t = t.elapsed();
+        let t = std::time::Instant::now();
+        for (r, (h, _)) in raws.iter().zip(&lines) {
+            compact_from_raw(r, &Network::MainNetwork, *h, (0, 0, 0)).unwrap();
+        }
+        let compact_t = t.elapsed();
+        // The JSON side, as the node sends it: batches of 50 `getblock` replies.
+        let bodies: Vec<String> = lines
+            .chunks(50)
+            .map(|c| {
+                let items: Vec<String> =
+                    c.iter().map(|(h, x)| format!(r#"{{"jsonrpc":"2.0","id":{h},"result":"{}"}}"#, x.trim())).collect();
+                format!("[{}]", items.join(","))
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        for b in &bodies {
+            let v: Value = serde_json::from_str(b).unwrap();
+            let Value::Array(items) = v else { panic!() };
+            for item in items {
+                let r: RpcReply = serde_json::from_value(item).unwrap();
+                std::hint::black_box(r);
+            }
+        }
+        let json_t = t.elapsed();
+        println!("json_to_value={json_t:?}");
+        println!(
+            "blocks={} raw_mb={:.1} hex_decode={:?} block_read={:?} compact_from_raw={:?}",
+            raws.len(),
+            bytes as f64 / 1e6,
+            hex_t,
+            read_t,
+            compact_t
+        );
+    }
+
     fn cb(height: u32, prev: u8, hash: u8, outs: usize, sizes: (u32, u32, u32)) -> pb::CompactBlock {
         pb::CompactBlock {
             height: u64::from(height),

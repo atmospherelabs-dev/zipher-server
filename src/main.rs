@@ -254,6 +254,7 @@ fn main() -> Result<()> {
     };
     let chain = cli.testnet.then_some(Chain::Test);
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
+    crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     if !config.backend_is_local() {

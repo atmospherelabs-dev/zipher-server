@@ -73,3 +73,22 @@ pub fn defer_change() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("ZIPHERD_DEFER_CHANGE").is_ok_and(|v| v.trim() == "1"))
 }
+
+/// Ready-note pool (`note_pool_target`, `note_pool_min_zat`): change is split
+/// so the wallet keeps up to `target` spendable shielded notes of at least
+/// `min_zat` each, letting back-to-back withdrawals each spend their own note
+/// instead of waiting for the previous one's change. `target` 1 (the default)
+/// keeps a single change output, as before.
+static NOTE_POOL: OnceLock<(usize, u64)> = OnceLock::new();
+
+/// Set once at startup from the config.
+pub fn set_note_pool(target: usize, min_zat: u64) {
+    let _ = NOTE_POOL.set((target.max(1), min_zat));
+}
+
+pub fn note_pool() -> (usize, u64) {
+    *NOTE_POOL.get_or_init(|| (1, DEFAULT_NOTE_POOL_MIN_ZAT))
+}
+
+/// The library's own default minimum for a split note (0.005 ZEC).
+pub const DEFAULT_NOTE_POOL_MIN_ZAT: u64 = 500_000;
