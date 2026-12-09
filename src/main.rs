@@ -34,6 +34,8 @@ mod pczt_wallet;
 mod pq_rpc;
 #[cfg(test)]
 mod proptests;
+#[cfg(test)]
+mod proptests_pq;
 mod proxy;
 mod rpc;
 mod sapling_params;

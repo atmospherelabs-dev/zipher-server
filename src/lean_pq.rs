@@ -323,25 +323,83 @@ impl Store {
         })
     }
 
+    /// Record `p` as `account`'s profile. The first record stands; recording
+    /// another is an error (one account never holds keys of both profiles).
     pub(crate) fn fix_pq_profile(&self, account: u32, p: PqProfile) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES (?1, ?2)",
             rusqlite::params![format!("pq_profile_{account}"), p.code()],
         )?;
-        Ok(())
+        match self.pq_profile_recorded(account)? {
+            Some(q) if q != p => {
+                bail!("account {account} has {} post-quantum keys, not {}", profile_name(q), profile_name(p))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// A post-quantum `meta` value; `None` when there is no row (any other
+    /// database error is returned).
+    fn pq_meta(&self, key: &str) -> Result<Option<u32>> {
+        use rusqlite::OptionalExtension;
+        Ok(self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
     }
 
     /// The profile recorded for `account`, if any.
     pub(crate) fn pq_profile_recorded(&self, account: u32) -> Result<Option<PqProfile>> {
-        let code: Option<u8> = self
-            .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", [format!("pq_profile_{account}")], |r| r.get(0))
-            .ok();
-        code.map(|c| PqProfile::from_code(c).ok_or_else(|| anyhow!("unknown post-quantum key profile {c}"))).transpose()
+        self.pq_meta(&format!("pq_profile_{account}"))?
+            .map(|c| {
+                u8::try_from(c)
+                    .ok()
+                    .and_then(PqProfile::from_code)
+                    .ok_or_else(|| anyhow!("unknown post-quantum key profile {c}"))
+            })
+            .transpose()
     }
 
-    fn pq_profile_fixed(&self, account: u32) -> bool {
-        self.conn.query_row("SELECT 1 FROM meta WHERE key = ?1", [format!("pq_profile_{account}")], |_| Ok(())).is_ok()
+    fn pq_profile_fixed(&self, account: u32) -> Result<bool> {
+        Ok(self.pq_meta(&format!("pq_profile_{account}"))?.is_some())
+    }
+
+    /// A restore found funds under both key profiles of `account` and adopted
+    /// the configured one: the other profile's funds are not tracked.
+    #[allow(dead_code)] // To be surfaced as `post_quantum.other_profile_funded`.
+    pub fn pq_other_profile_funded(&self, account: u32) -> Result<bool> {
+        Ok(self.pq_meta(&format!("pq_other_profile_funded_{account}"))?.is_some_and(|v| v != 0))
+    }
+
+    fn set_pq_other_profile_funded(&self, account: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)",
+            [format!("pq_other_profile_funded_{account}")],
+        )?;
+        Ok(())
+    }
+
+    /// The gap `account`'s horizon uses: the configured one, or the largest
+    /// this store has handed out addresses with, if larger (lowering
+    /// `pq_gap_limit` never puts a handed-out key past the horizon).
+    pub(crate) fn pq_gap(&self, account: u32, configured: u32) -> Result<u32> {
+        Ok(self.pq_meta(&format!("pq_gap_used_{account}"))?.map_or(configured, |g| g.max(configured)))
+    }
+
+    fn note_pq_gap_used(&self, account: u32, gap: u32) -> Result<()> {
+        let key = format!("pq_gap_used_{account}");
+        if self.pq_meta(&key)?.is_none_or(|g| g < gap) {
+            self.conn
+                .execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, ?2)", rusqlite::params![key, gap])?;
+        }
+        Ok(())
+    }
+
+    /// Cancel `account`'s running key discovery (`walletlock`); its state
+    /// becomes failed. Returns whether one was running.
+    #[allow(dead_code)] // To be called by `walletlock`.
+    pub fn abort_pq_discovery(&mut self, account: u32) -> bool {
+        let Some(task) = self.pq_discovery_tasks.remove(&account) else { return false };
+        task.abort();
+        self.pq_discovery.insert(account, Discovery::Failed(CANCELLED.into()));
+        true
     }
 
     /// PQ coins of `account` at `target`: (spendable, not deep enough or held).
@@ -439,10 +497,13 @@ pub(crate) fn other_profile(p: PqProfile) -> PqProfile {
 /// horizon (`gap` keys past the last funded one, or `gap` when none is). A
 /// restore from the seed finds every key below the horizon.
 pub(crate) fn frontier(keys: &[PqKey], account: u32, gap: u32) -> (u32, u32) {
-    let mine = || keys.iter().filter(|k| k.account == account);
-    let next = mine().map(|k| k.index + 1).max().unwrap_or(0);
-    let horizon = mine().filter(|k| k.used).map(|k| k.index).max().map_or(gap, |u| u + 1 + gap);
-    (next, horizon)
+    let next = keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
+    (next, last_funded(keys, account).map_or(gap, |u| u + 1 + gap))
+}
+
+/// The index of `account`'s last funded key.
+fn last_funded(keys: &[PqKey], account: u32) -> Option<u32> {
+    keys.iter().filter(|k| k.account == account && k.used).map(|k| k.index).max()
 }
 
 /// What [`new_address`] hands out.
@@ -467,6 +528,23 @@ pub(crate) fn hand_out(keys: &[PqKey], account: u32, gap: u32) -> HandOut {
     }
 }
 
+/// The profile a restore adopts, given whether the seed's first keys under
+/// the configured and under the other profile received funds: the configured
+/// one when its keys did, else the other when its keys did, else none.
+pub(crate) fn adopt(configured: PqProfile, configured_funded: bool, other_funded: bool) -> Option<PqProfile> {
+    match (configured_funded, other_funded) {
+        (true, _) => Some(configured),
+        (false, true) => Some(other_profile(configured)),
+        (false, false) => None,
+    }
+}
+
+/// The gap a restore needs to find key `index` of `account`: how far it is
+/// past the last funded key.
+fn gap_needed(keys: &[PqKey], account: u32, index: u32) -> u32 {
+    last_funded(keys, account).map_or(index + 1, |u| index.saturating_sub(u))
+}
+
 /// Hand out the next Bonsai address of `account`: a key found by discovery and
 /// not handed out yet, or a new one issued from the seed.
 pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, account: u32) -> Result<String> {
@@ -484,8 +562,14 @@ pub(crate) fn new_address_with(
     gap: u32,
     derive: impl FnOnce(&KeyCtx, PqProfile, u32) -> Result<PqKey>,
 ) -> Result<String> {
+    // A restore is still finding which profile the account used: a key
+    // issued now could be of the wrong one.
+    if store.pq_discovery.get(&account) == Some(&Discovery::Running) && !store.pq_profile_fixed(account)? {
+        bail!("post-quantum discovery is still running; retry shortly");
+    }
     let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
-    match hand_out(&store.pq_keys, account, gap) {
+    let gap = store.pq_gap(account, gap)?;
+    let (index, address) = match hand_out(&store.pq_keys, account, gap) {
         HandOut::Stored(index) => {
             let k = store.pq_keys.iter_mut().find(|k| k.account == account && k.index == index).expect("stored key");
             k.exposed_at = Some(tip);
@@ -494,7 +578,7 @@ pub(crate) fn new_address_with(
                 "UPDATE pq_keys SET exposed_at = ?1 WHERE account = ?2 AND idx = ?3",
                 rusqlite::params![tip, account, index],
             )?;
-            Ok(address)
+            (index, address)
         }
         HandOut::Beyond(next) => bail!(
             "post-quantum key {next} is beyond what a restore from the seed would find ({gap} unfunded addresses \
@@ -507,22 +591,39 @@ pub(crate) fn new_address_with(
             key.exposed_at = Some(tip);
             let address = key.address.clone();
             store.insert_pq_key(key)?;
-            Ok(address)
+            (next, address)
         }
-    }
+    };
+    store.note_pq_gap_used(account, gap_needed(&store.pq_keys, account, index))?;
+    Ok(address)
 }
 
 impl Store {
-    /// Store keys discovery found for `account`, skipping indices it already
-    /// holds (an address handed out meanwhile). Returns how many were added.
-    fn store_found_keys(&mut self, account: u32, keys: Vec<PqKey>) -> Result<usize> {
+    /// Store keys of `profile` discovery found for `account`. An index the
+    /// account already holds (an address handed out meanwhile) keeps its key,
+    /// marked funded if the node says so. Returns how many keys were added.
+    fn store_found_keys(&mut self, account: u32, profile: PqProfile, keys: Vec<PqKey>) -> Result<usize> {
+        self.fix_pq_profile(account, profile)?;
         let mut added = 0;
         for k in keys {
-            if self.pq_keys.iter().any(|x| x.account == account && x.index == k.index) {
-                continue;
+            match self.pq_keys.iter().find(|x| x.account == account && x.index == k.index) {
+                Some(x) if x.commitment != k.commitment => {
+                    bail!(
+                        "post-quantum key {} of account {account} is not the seed's {} key",
+                        k.index,
+                        profile_name(profile)
+                    )
+                }
+                Some(x) => {
+                    if k.used && !x.used {
+                        self.mark_pq_used(&k.commitment)?;
+                    }
+                }
+                None => {
+                    self.insert_pq_key(k)?;
+                    added += 1;
+                }
             }
-            self.insert_pq_key(k)?;
-            added += 1;
         }
         Ok(added)
     }
@@ -573,10 +674,8 @@ pub async fn discover(
             match client.call_many(&calls).await {
                 Ok(replies) => match replies.into_iter().collect::<Result<Vec<_>>>() {
                     Ok(values) => {
-                        let used = values.iter().map(|v| v["received"].as_u64().unwrap_or(0) > 0);
-                        return anyhow::Ok(
-                            keys.into_iter().zip(used).map(|(k, used)| PqKey { used, ..k }).collect::<Vec<_>>(),
-                        );
+                        let used = values.iter().map(received).collect::<Result<Vec<_>>>()?;
+                        return Ok(keys.into_iter().zip(used).map(|(k, used)| PqKey { used, ..k }).collect::<Vec<_>>());
                     }
                     Err(e) => last = Some(e),
                 },
@@ -595,14 +694,22 @@ pub async fn discover(
         derive_ms.load(Ordering::Relaxed) as f64 / 1e3,
         node_ms.load(Ordering::Relaxed) as f64 / 1e3,
         batches.load(Ordering::Relaxed),
-        profile_name(profile)
+        profile.map_or("no funded keys yet", profile_name)
     );
     Ok(added)
 }
 
+/// Whether a `getaddressbalance` reply shows funds received; a reply without
+/// `received` is an error (not "never funded", which would end a restore early).
+fn received(reply: &serde_json::Value) -> Result<bool> {
+    let n = reply["received"].as_u64().ok_or_else(|| anyhow!("getaddressbalance gave no `received`: {reply}"))?;
+    Ok(n > 0)
+}
+
 /// [`discover`] with the default profile, the gap, key derivation and the
 /// node's answer given. The store is never held while deriving or asking.
-/// Returns how many keys were added and the account's profile.
+/// Returns how many keys were added and the account's profile (none when a
+/// restore found no funded key: nothing is recorded, a later run probes again).
 pub(crate) async fn discover_with<D, F, Fut>(
     shared: &crate::lean::SharedStore,
     account: u32,
@@ -610,7 +717,7 @@ pub(crate) async fn discover_with<D, F, Fut>(
     gap: u32,
     derive: D,
     funded: F,
-) -> Result<(usize, PqProfile)>
+) -> Result<(usize, Option<PqProfile>)>
 where
     D: Fn(&KeyCtx, PqProfile, std::ops::Range<u32>) -> Result<Vec<PqKey>>,
     F: Fn(Vec<PqKey>) -> Fut,
@@ -618,43 +725,62 @@ where
 {
     let (ctx, fresh, configured) = {
         let store = shared.lock().await;
-        let fresh = !store.pq_keys.iter().any(|k| k.account == account) && !store.pq_profile_fixed(account);
+        let fresh = !store.pq_keys.iter().any(|k| k.account == account) && !store.pq_profile_fixed(account)?;
         (key_ctx(&store, account)?, fresh, store.pq_profile_or(account, default)?)
     };
     let mut added = 0;
     let profile = if fresh {
         // A restore: the seed's first keys under each profile show which one
-        // the wallet used (the configured one first; it wins if neither was).
-        let mut found = None;
-        for p in [configured, other_profile(configured)] {
-            let probe = funded(derive(&ctx, p, 0..gap)?).await?;
-            if probe.iter().any(|k| k.used) {
-                found = Some((p, probe));
-                break;
-            }
-        }
-        let (p, probe) = found.unwrap_or((configured, vec![]));
+        // the wallet used.
+        let mine = funded(derive(&ctx, configured, 0..gap)?).await?;
+        let theirs = funded(derive(&ctx, other_profile(configured), 0..gap)?).await?;
+        let any = |keys: &[PqKey]| keys.iter().any(|k| k.used);
+        let Some(p) = adopt(configured, any(&mine), any(&theirs)) else {
+            // Nothing funded yet: record nothing, so the next unlock probes
+            // again (the node's index may catch up, or the gap be raised).
+            return Ok((0, None));
+        };
         let mut store = shared.lock().await;
-        store.fix_pq_profile(account, p)?;
-        added += store.store_found_keys(account, probe)?;
+        if any(&mine) && any(&theirs) {
+            tracing::warn!(
+                "post-quantum discovery: account {account} has funds under both key profiles; using {} keys, \
+                 the {} keys' funds are not tracked",
+                profile_name(p),
+                profile_name(other_profile(p))
+            );
+            store.set_pq_other_profile_funded(account)?;
+        }
+        added += store.store_found_keys(account, p, if p == configured { mine } else { theirs })?;
         p
     } else {
         configured
     };
     shared.lock().await.fix_pq_profile(account, profile)?;
     // Up to `gap` keys past the last funded one; a batch that finds a funded
-    // key moves that horizon and another batch follows.
+    // key moves that horizon and another batch follows. Stored keys past the
+    // last funded one are asked about too, once per run: one handed out
+    // meanwhile (or after a failed batch) may have been paid.
+    let mut asked: std::collections::HashSet<u32> = if fresh { (0..gap).collect() } else { Default::default() };
     loop {
-        let (range, ctx) = {
+        let (unsure, range, ctx) = {
             let store = shared.lock().await;
-            let (next, horizon) = frontier(&store.pq_keys, account, gap);
-            if next >= horizon {
-                return Ok((added, profile));
+            let (next, horizon) = frontier(&store.pq_keys, account, store.pq_gap(account, gap)?);
+            let last = last_funded(&store.pq_keys, account);
+            let unsure: Vec<PqKey> = (store.pq_keys.iter())
+                .filter(|k| k.account == account && !k.used && last.is_none_or(|u| k.index > u))
+                .filter(|k| !asked.contains(&k.index))
+                .cloned()
+                .collect();
+            if unsure.is_empty() && next >= horizon {
+                return Ok((added, Some(profile)));
             }
-            (next..horizon, key_ctx(&store, account)?)
+            (unsure, next..horizon.max(next), key_ctx(&store, account)?)
         };
-        let batch = funded(derive(&ctx, profile, range)?).await?;
-        added += shared.lock().await.store_found_keys(account, batch)?;
+        let mut batch = unsure;
+        batch.extend(derive(&ctx, profile, range)?);
+        asked.extend(batch.iter().map(|k| k.index));
+        let batch = funded(batch).await?;
+        added += shared.lock().await.store_found_keys(account, profile, batch)?;
     }
 }
 
@@ -670,6 +796,9 @@ fn scopeguard_node(acc: &std::sync::atomic::AtomicU64, t: std::time::Instant) ->
     Guard(acc, t)
 }
 
+/// The discovery state after `walletlock` cancelled it.
+pub const CANCELLED: &str = "cancelled by walletlock";
+
 /// Run [`discover`] for `account` in the background (one at a time), so
 /// unlocking returns as soon as the seed is decrypted. Its state is kept in the
 /// store for `getbalances`.
@@ -680,31 +809,61 @@ pub async fn spawn_discovery(
     seed: SecretVec<u8>,
     account: u32,
 ) {
-    {
+    let store = shared.clone();
+    let task = async move {
+        let result = discover(&client, network, &store, &seed, account).await;
+        drop(seed);
+        result
+    };
+    supervise_discovery(shared, account, task).await;
+}
+
+/// Run `task`, a key discovery of `account`, unless one is running. Whatever
+/// ends it (done, an error, a panic, or `walletlock` through
+/// [`Store::abort_pq_discovery`]) becomes the account's discovery state.
+pub(crate) async fn supervise_discovery(
+    shared: crate::lean::SharedStore,
+    account: u32,
+    task: impl std::future::Future<Output = Result<usize>> + Send + 'static,
+) {
+    let inner = {
         let mut store = shared.lock().await;
         if store.pq_discovery.get(&account) == Some(&Discovery::Running) {
             return;
         }
         store.pq_discovery.insert(account, Discovery::Running);
-    }
+        // Spawned under the lock, so a walletlock always finds its handle.
+        let inner = tokio::spawn(task);
+        store.pq_discovery_tasks.insert(account, inner.abort_handle());
+        inner
+    };
     tokio::spawn(async move {
-        let result = discover(&client, network, &shared, &seed, account).await;
-        drop(seed);
-        let state = match result {
-            Ok(n) => {
+        let id = inner.id();
+        let state = match inner.await {
+            Ok(Ok(n)) => {
                 if n > 0 {
                     tracing::info!("post-quantum discovery: {n} key(s) added");
                 }
                 Discovery::Done
             }
-            Err(e) => {
-                // Never silent: a restored wallet would otherwise show no
-                // post-quantum funds without saying why. Unlock again to retry.
+            // Never silent: a restored wallet would otherwise show no
+            // post-quantum funds without saying why. Unlock again to retry.
+            Ok(Err(e)) => {
                 tracing::warn!("post-quantum discovery failed (unlock again to retry): {e:#}");
                 Discovery::Failed(format!("{e:#}"))
             }
+            Err(e) if e.is_cancelled() => Discovery::Failed(CANCELLED.into()),
+            Err(e) => {
+                tracing::warn!("post-quantum discovery panicked (unlock again to retry): {e}");
+                Discovery::Failed(format!("post-quantum discovery panicked: {e}"))
+            }
         };
-        shared.lock().await.pq_discovery.insert(account, state);
+        let mut store = shared.lock().await;
+        // Unless walletlock (or a later run) has taken over the state.
+        if store.pq_discovery_tasks.get(&account).map(|h| h.id()) == Some(id) {
+            store.pq_discovery_tasks.remove(&account);
+            store.pq_discovery.insert(account, state);
+        }
     });
 }
 
@@ -1072,19 +1231,21 @@ mod tests {
         let mut s = store(&dir);
         // No keys and nothing recorded: new accounts get custody (unpruned) keys.
         assert_eq!(s.pq_profile(0).unwrap(), PqProfile::HighVolume);
-        assert!(!s.pq_profile_fixed(0));
+        assert!(!s.pq_profile_fixed(0).unwrap());
         // Keys issued before profiles were recorded are regular (pruned) ones.
         s.insert_pq_key(key(0, false, true)).unwrap();
         assert_eq!(s.pq_profile(0).unwrap(), PqProfile::Regular);
-        // Recorded with the first key; the first record wins and survives a reload.
+        // Recorded with the first key; the first record stands (another is
+        // refused) and survives a reload.
         s.fix_pq_profile(0, s.pq_profile(0).unwrap()).unwrap();
-        s.fix_pq_profile(0, PqProfile::HighVolume).unwrap();
+        s.fix_pq_profile(0, PqProfile::Regular).unwrap();
+        assert!(s.fix_pq_profile(0, PqProfile::HighVolume).is_err());
         s.fix_pq_profile(1, PqProfile::HighVolume).unwrap();
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_profile(0).unwrap(), PqProfile::Regular);
         assert_eq!(s.pq_profile(1).unwrap(), PqProfile::HighVolume);
-        assert!(s.pq_profile_fixed(1));
+        assert!(s.pq_profile_fixed(1).unwrap());
         // The configuration names.
         assert_eq!(parse_profile("custody"), Some(PqProfile::HighVolume));
         assert_eq!(parse_profile("unpruned"), Some(PqProfile::HighVolume));
@@ -1092,6 +1253,13 @@ mod tests {
         assert_eq!(parse_profile("pruned"), Some(PqProfile::Regular));
         assert_eq!(parse_profile("fast"), None);
         assert_eq!(profile_name(PqProfile::HighVolume), "custody");
+    }
+
+    #[test]
+    fn a_balance_reply_without_received_is_an_error() {
+        assert!(received(&serde_json::json!({ "received": 5, "balance": 0 })).unwrap());
+        assert!(!received(&serde_json::json!({ "received": 0, "balance": 0 })).unwrap());
+        assert!(received(&serde_json::json!({ "balance": 0 })).is_err(), "not 'never funded'");
     }
 
     #[test]
