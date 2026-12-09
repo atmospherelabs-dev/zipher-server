@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use crate::net::Network;
 use serde_json::{Value, json};
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_keys::address::Address;
-use zcash_protocol::consensus::Network;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::rpc::{AppState, RpcError, code};
@@ -23,6 +23,12 @@ pub fn address_type(a: &Address) -> &'static str {
         Address::Transparent(TransparentAddress::PublicKeyHash(_)) => "p2pkh",
         Address::Transparent(TransparentAddress::ScriptHash(_)) => "p2sh",
         Address::Sapling(_) => "sapling",
+        // A unified address whose only receiver is post-quantum transparent.
+        Address::Unified(ua)
+            if ua.pq_transparent().is_some() && !ua.has_orchard() && !ua.has_sapling() && !ua.has_transparent() =>
+        {
+            "post_quantum"
+        }
         Address::Unified(_) => "unified",
         Address::Tex(_) => "tex",
     }

@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::net::Network;
 use bip0039::{English, Mnemonic};
 use zcash_client_backend::data_api::chain::{BlockCache, CommitmentTreeRoot, scan_cached_blocks};
 use zcash_client_backend::data_api::{AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletWrite};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 
 use crate::fixture::Fixture;
 use crate::lean::{AccountRow, Pool, Store};
@@ -51,7 +52,7 @@ pub(crate) fn lean_store(f: &Fixture, keys: &[UnifiedFullViewingKey], path: &std
             .add_account(AccountRow {
                 id: i as u32,
                 name: None,
-                ufvk: k.encode(&NET),
+                ufvk: k.encode(&NET).unwrap(),
                 birthday: from,
                 seed_fingerprint: None,
                 zip32_index: Some(i as u32),
@@ -220,7 +221,7 @@ fn cached_witness_trees_match_trees_built_from_scratch() {
             .add_account(AccountRow {
                 id: i as u32,
                 name: None,
-                ufvk: k.encode(&NET),
+                ufvk: k.encode(&NET).unwrap(),
                 birthday: from,
                 seed_fingerprint: None,
                 zip32_index: Some(i as u32),
@@ -329,7 +330,7 @@ fn a_wallet_joining_a_scanned_store_matches_one_scanned_with_it_from_the_start()
     let row = |id: u32, k: &UnifiedFullViewingKey| AccountRow {
         id,
         name: Some(crate::wstore::owner_name(if id == 0 { "default" } else { "hot" })),
-        ufvk: k.encode(&NET),
+        ufvk: k.encode(&NET).unwrap(),
         birthday: from,
         seed_fingerprint: None,
         zip32_index: Some(id),

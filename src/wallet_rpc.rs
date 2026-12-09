@@ -188,7 +188,8 @@ pub async fn z_importviewingkey(state: &Arc<AppState>, params: &[Value]) -> Resu
         BlockHeight::from_u32(h)
     };
     let birthday = backend.birthday(start).await.map_err(RpcError::from)?;
-    let ufvk_text = ufvk.encode(&network);
+    let ufvk_text = crate::wallet::UfvkText::text(&ufvk, &network)
+        .map_err(|e| RpcError::new(code::INVALID_ADDRESS, format!("{e:#}")))?;
     tokio::task::spawn_blocking(move || {
         crate::wallet::retry_busy(
             |e: &anyhow::Error| format!("{e:#}"),
@@ -236,7 +237,7 @@ pub async fn z_exportviewingkey(state: &Arc<AppState>, params: &[Value]) -> Resu
     let network = state.config.chain.network();
     crate::rpc::with_w(state, move |w| {
         let ufvk = w.ufvk()?.ok_or_else(|| anyhow::anyhow!("this wallet has no full viewing key"))?;
-        Ok(Value::from(ufvk.encode(&network)))
+        Ok(Value::from(crate::wallet::UfvkText::text(&ufvk, &network)?))
     })
     .await
 }

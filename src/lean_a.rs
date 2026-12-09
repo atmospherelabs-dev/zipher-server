@@ -14,15 +14,17 @@
 
 use std::path::Path;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use secrecy::{ExposeSecret, SecretVec};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{AccountRow, ShardState, Store};
 use crate::lean_h::Mined;
 use crate::node_rpc::NodeClient;
+use crate::wallet::UfvkText as _;
 
 /// A stored transaction: raw bytes, height, block hash, block time.
 type StoredTx = (Vec<u8>, Option<u32>, Option<Vec<u8>>, Option<i64>);
@@ -81,7 +83,7 @@ impl Store {
         Ok(AccountRow {
             id: self.next_account_id(),
             name,
-            ufvk: usk.to_unified_full_viewing_key().encode(network),
+            ufvk: usk.to_unified_full_viewing_key().text(network)?,
             birthday,
             seed_fingerprint: Some(fp.to_bytes()),
             zip32_index: Some(index),
@@ -100,7 +102,7 @@ impl Store {
         Ok(AccountRow {
             id: self.next_account_id(),
             name,
-            ufvk: k.encode(network),
+            ufvk: k.text(network)?,
             birthday,
             seed_fingerprint: None,
             zip32_index: None,

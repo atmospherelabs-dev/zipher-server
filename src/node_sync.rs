@@ -6,6 +6,7 @@
 //! the wallet suggests, rewinding on a reorg. While one batch is being scanned
 //! the next one is already being fetched from the node.
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow};
 use zcash_client_backend::data_api::chain::{
     BlockDecryption, ChainState, CommitmentTreeRoot, decrypt_cached_blocks, error::Error as ChainError,
@@ -18,7 +19,7 @@ use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::wallet::WalletTransparentOutput;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint, TxOut};

@@ -16,10 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
-use zcash_protocol::consensus::Network;
 
 use crate::events::{DepositChange, DepositKey, EventDb, diff_deposits_with};
 use crate::history::Entry;
@@ -33,7 +33,7 @@ fn account_row(id: u32, seed: u8) -> AccountRow {
     AccountRow {
         id,
         name: None,
-        ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+        ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
         birthday: 1,
         seed_fingerprint: None,
         zip32_index: Some(0),

@@ -18,13 +18,16 @@ mod lean_a;
 mod lean_db;
 mod lean_h;
 mod lean_m;
+mod lean_pq;
 mod lean_t;
 mod message_rpc;
+mod net;
 mod node;
 mod node_rpc;
 mod node_sync;
 mod notify;
 mod parity_rpc;
+mod pq_rpc;
 #[cfg(test)]
 mod proptests;
 mod proxy;
@@ -210,7 +213,25 @@ fn main() -> Result<()> {
     let chain = cli.testnet.then_some(Chain::Test);
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
+    if let Some(h) = config.nu8_height {
+        net::set_nu8_height(h);
+    }
+    lean_pq::set_default_profile(config.pq_profile);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
+    let rt = tokio::runtime::Runtime::new()?;
+    // Test networks: take NU8 from the node before anything parses blocks or
+    // derives post-quantum keys. Sync passes keep following it.
+    if let Ok(chain::Backend::Node(client)) = chain::Backend::from_config(&config) {
+        let network = config.chain.network();
+        match rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), net::follow_node_client(network, &client)).await
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if config.nu8_height.is_some() => return Err(e),
+            Ok(Err(e)) => tracing::warn!("reading NU8 from the node failed: {e:#}"),
+            Err(_) => tracing::warn!("reading NU8 from the node timed out"),
+        }
+    }
     if !config.backend_is_local() {
         tracing::warn!(
             "backend {} is not on this host or a private network. zipherd trusts its backend for deposits and \
@@ -219,7 +240,6 @@ fn main() -> Result<()> {
         );
     }
     create_private_dir(&config.datadir)?;
-    let rt = tokio::runtime::Runtime::new()?;
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => rt.block_on(run(config)),
         Command::FetchParams => rt.block_on(async {
@@ -346,7 +366,7 @@ async fn lean_bench(
     store.add_account(lean::AccountRow {
         id: 0,
         name: None,
-        ufvk: ufvk.encode(&network),
+        ufvk: wallet::UfvkText::text(&ufvk, &network)?,
         birthday: from,
         seed_fingerprint: None,
         zip32_index: None,
@@ -355,7 +375,12 @@ async fn lean_bench(
         // Throwaway keys: trial decryption costs the same whoever owns them.
         let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[i as u8; 32], zip32::AccountId::ZERO)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let row = store.ufvk_account_row(&network, &usk.to_unified_full_viewing_key().encode(&network), None, from)?;
+        let row = store.ufvk_account_row(
+            &network,
+            &wallet::UfvkText::text(&usk.to_unified_full_viewing_key(), &network)?,
+            None,
+            from,
+        )?;
         store.add_account(row)?;
     }
     let t = Instant::now();
@@ -508,7 +533,7 @@ fn print_lean_history(store: &lean::Store, account: u32) -> Result<()> {
 async fn lean_act(
     config: &Config,
     client: &node_rpc::NodeClient,
-    network: zcash_protocol::consensus::Network,
+    network: crate::net::Network,
     path: &Path,
     act: LeanAct,
 ) -> Result<()> {

@@ -31,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use incrementalmerkletree::frontier::NonEmptyFrontier;
 use incrementalmerkletree::{Hashable, Level};
@@ -41,7 +42,6 @@ use zcash_client_backend::scanning::{Nullifiers, ScanningKeys, scan_block};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::Network;
 
 use crate::node_rpc::NodeClient;
 
@@ -458,6 +458,9 @@ pub struct Store {
     pub taddrs: Vec<crate::lean_t::TAddr>,
     pub(crate) taddr_index: HashMap<Vec<u8>, usize>,
     pub utxos: Vec<crate::lean_t::TUtxo>,
+    /// Post-quantum (Bonsai) keys issued and their coins.
+    pub pq_keys: Vec<crate::lean_pq::PqKey>,
+    pub pq_utxos: Vec<crate::lean_pq::PqUtxo>,
     /// After a scan, refresh UTXOs, history and the mempool (off for the
     /// throwaway store of an account catch-up).
     pub post_scan: bool,
@@ -532,6 +535,7 @@ impl Store {
             conn.execute_batch("ALTER TABLE notes ADD COLUMN coinbase INTEGER NOT NULL DEFAULT 0")?;
         }
         conn.execute_batch(crate::lean_t::TABLES)?;
+        conn.execute_batch(crate::lean_pq::TABLES)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
             conn,
@@ -543,6 +547,8 @@ impl Store {
             taddrs: vec![],
             taddr_index: HashMap::new(),
             utxos: vec![],
+            pq_keys: vec![],
+            pq_utxos: vec![],
             mempool_seen: Default::default(),
             allow_beyond_restore: false,
             post_scan: true,
@@ -704,7 +710,8 @@ impl Store {
         }
         drop(q);
         self.new_from = self.notes.len();
-        self.load_transparent()
+        self.load_transparent()?;
+        self.load_pq()
     }
 
     /// Height and hash (internal byte order) of the last scanned block.
@@ -1338,6 +1345,7 @@ pub async fn scan_shared(
     }
     let t = Instant::now();
     crate::lean_t::refresh(client, network, &mut store).await?;
+    crate::lean_pq::refresh(client, &mut store).await?;
     stats.utxo_ms = t.elapsed().as_millis();
     let rebroadcast = store.rebroadcast;
     // History and mempool fetch many transactions: RPCs must not wait on

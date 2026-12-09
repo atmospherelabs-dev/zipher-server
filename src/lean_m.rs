@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 
+use crate::net::Network;
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -28,7 +29,7 @@ use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::PoolType;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{Bytes32, Pool, Store, arr};
 use crate::lean_h::{CHANGE, Mined, P_TRANSPARENT, RECEIVE};
@@ -374,7 +375,7 @@ mod tests {
         s.add_account(AccountRow {
             id: 0,
             name: None,
-            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork),
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork).unwrap(),
             birthday: 1,
             seed_fingerprint: None,
             zip32_index: Some(0),

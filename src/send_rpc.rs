@@ -63,6 +63,20 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
             UnlockError::Other(m) => RpcError::new(code::WALLET_ERROR, m),
         },
     )?;
+    // With the seed at hand, find post-quantum keys a restore does not know yet.
+    if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
+        && crate::lean_pq::allowed(&state.config.chain.network()).is_ok()
+        && let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config)
+    {
+        let account = h.store.lock().await.account_of(&h.owner);
+        if let Some(account) = account {
+            match crate::lean_pq::discover(&client, state.config.chain.network(), &h.store, &seed, account).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("post-quantum discovery: {n} key(s) added"),
+                Err(e) => tracing::debug!("post-quantum discovery skipped: {e:#}"),
+            }
+        }
+    }
     Ok(Value::Null)
 }
 
@@ -308,7 +322,7 @@ async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source,
 
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
 /// Unified Address whose only shielded receiver is Sapling.
-fn needs_sapling(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
     use zcash_keys::address::Address;
     match Address::decode(&network, address) {
         Some(Address::Sapling(_)) => true,
@@ -317,7 +331,19 @@ fn needs_sapling(network: zcash_protocol::consensus::Network, address: &str) -> 
     }
 }
 
-fn is_transparent(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+/// A unified address whose only payable receiver is post-quantum transparent.
+pub(crate) fn is_pq_only(network: crate::net::Network, address: &str) -> bool {
+    matches!(
+        zcash_keys::address::Address::decode(&network, address),
+        Some(zcash_keys::address::Address::Unified(ua))
+            if ua.pq_transparent().is_some() && !ua.has_orchard() && !ua.has_sapling()
+    )
+}
+
+fn is_transparent(network: crate::net::Network, address: &str) -> bool {
+    if is_pq_only(network, address) {
+        return true;
+    }
     zcash_keys::address::Address::decode(&network, address).is_some_and(|a| {
         matches!(a, zcash_keys::address::Address::Transparent(_) | zcash_keys::address::Address::Tex(_))
     })
@@ -550,7 +576,7 @@ impl Work {
         hex::encode(h.finalize())
     }
 
-    fn into_job(self, network: zcash_protocol::consensus::Network) -> Result<send::Job, RpcError> {
+    fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
@@ -559,6 +585,20 @@ impl Work {
                         Some(zcash_keys::address::Address::Tex(h)) => Some(h),
                         _ => None,
                     });
+                if let Some(r) = recipients.iter().find(|r| is_pq_only(network, &r.address)) {
+                    if recipients.len() > 1 {
+                        return Err(param_err("A post-quantum address must be the only recipient of a send"));
+                    }
+                    if source != send::Source::Shielded {
+                        return Err(param_err(
+                            "Payments to a post-quantum address from transparent funds use zipherd_pqsend",
+                        ));
+                    }
+                    if r.memo.is_some() {
+                        return Err(param_err("A memo cannot be sent to a post-quantum address"));
+                    }
+                    return Ok(send::Job::PayPq { to: r.address.clone(), amount: r.amount, policy });
+                }
                 match tex {
                     None => send::Job::Pay { request: send::build_request(network, &recipients)?, policy, source },
                     Some(_) if recipients.len() > 1 => {

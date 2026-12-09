@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -27,7 +28,7 @@ use zcash_client_backend::proto::compact_formats as pb;
 use zcash_client_backend::proto::service::TreeState;
 use zcash_primitives::block::Block;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -228,6 +229,17 @@ impl NodeClient {
         let mut h = hex::decode(display)?;
         h.reverse();
         Ok(h)
+    }
+
+    /// The activation height the node reports for upgrade `name` (e.g. "NU8").
+    pub async fn activation_height(&self, name: &str) -> Result<Option<u32>> {
+        let info = self.call("getblockchaininfo", json!([])).await?;
+        Ok(info["upgrades"].as_object().and_then(|u| {
+            u.values()
+                .find(|v| v["name"].as_str() == Some(name))
+                .and_then(|v| v["activationheight"].as_u64())
+                .and_then(|h| u32::try_from(h).ok())
+        }))
     }
 
     pub async fn chain_name(&self) -> Result<String> {

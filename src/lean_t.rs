@@ -21,12 +21,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde_json::json;
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::consensus::Network;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
 
@@ -88,7 +88,7 @@ pub(crate) const TABLES: &str = "
       PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
 
 fn derive(ufvk: &UnifiedFullViewingKey, scope: u8, from: u32, to: u32) -> Result<Vec<TransparentAddress>> {
-    let Some(apk) = ufvk.transparent() else { return Ok(vec![]) };
+    let Some(apk) = ufvk.p2pkh() else { return Ok(vec![]) };
     let addr = |i: u32| -> Result<TransparentAddress> {
         let i = NonHardenedChildIndex::from_index(i).ok_or_else(|| anyhow!("address index {i} out of range"))?;
         match scope {
@@ -584,7 +584,7 @@ mod tests {
         s.add_account(AccountRow {
             id: 0,
             name: None,
-            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
             birthday: 1,
             seed_fingerprint: None,
             zip32_index: Some(0),

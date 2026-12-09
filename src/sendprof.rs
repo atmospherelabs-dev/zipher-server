@@ -101,7 +101,8 @@ fn send_profile() {
         assert!(bound >= raw.len() && bound < raw.len() + raw.len() / 10, "bound {bound} vs real {}", raw.len());
         if round == 3 {
             let signed = crate::send::Signed {
-                pczt,
+                pczt: Some(pczt),
+                pq: None,
                 txid: tx.txid(),
                 raw: raw.clone(),
                 expiry_height: u32::from(tx.expiry_height()),
@@ -147,13 +148,8 @@ fn a_tex_payment_is_a_hop_then_a_transparent_only_payment() {
     .unwrap()
     .to_seed("");
     let seed = SecretVec::new(seed.to_vec());
-    let TransparentAddress::PublicKeyHash(hash) = keys[1]
-        .transparent()
-        .unwrap()
-        .derive_external_ivk()
-        .unwrap()
-        .derive_address(NonHardenedChildIndex::ZERO)
-        .unwrap()
+    let TransparentAddress::PublicKeyHash(hash) =
+        keys[1].p2pkh().unwrap().derive_external_ivk().unwrap().derive_address(NonHardenedChildIndex::ZERO).unwrap()
     else {
         panic!("P2PKH expected")
     };

@@ -20,10 +20,11 @@ use zcash_client_sqlite::util::SystemClock;
 use zcash_client_sqlite::wallet::init::WalletMigrator;
 use zcash_client_sqlite::{AccountUuid, WalletDb, WalletHandleModes};
 
+use crate::net::Network;
 use zcash_client_backend::wallet::TransparentAddressSource;
 use zcash_keys::keys::transparent::gap_limits::GapLimits;
 use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
@@ -46,6 +47,18 @@ const HANDLE_MODES: WalletHandleModes = WalletHandleModes {
 };
 
 /// Name of the single account created by `zipherd init`.
+/// A viewing key's text form (encoding can fail since Common 7, for keys with
+/// receivers the encoding cannot carry).
+pub trait UfvkText {
+    fn text<P: zcash_protocol::consensus::Parameters>(&self, params: &P) -> Result<String>;
+}
+
+impl UfvkText for zcash_keys::keys::UnifiedFullViewingKey {
+    fn text<P: zcash_protocol::consensus::Parameters>(&self, params: &P) -> Result<String> {
+        self.encode(params).map_err(|e| anyhow!("encoding a viewing key: {e:?}"))
+    }
+}
+
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// A connection for the scanner: a large page cache (256 MiB), which speeds
@@ -271,6 +284,11 @@ pub struct Balances {
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
     pub transparent_pending: Zatoshis,
+    /// Post-quantum (Bonsai) transparent coins (node store, test networks).
+    pub pq_spendable: Zatoshis,
+    pub pq_pending: Zatoshis,
+    /// Bonsai key profile of the account ("custody" or "regular"), if known.
+    pub pq_profile: Option<&'static str>,
 }
 
 impl Default for Balances {
@@ -281,6 +299,9 @@ impl Default for Balances {
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
+            pq_spendable: Zatoshis::ZERO,
+            pq_pending: Zatoshis::ZERO,
+            pq_profile: None,
         }
     }
 }
@@ -304,6 +325,9 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,
+        pq_spendable: Zatoshis::ZERO,
+        pq_pending: Zatoshis::ZERO,
+        pq_profile: None,
     })
 }
 

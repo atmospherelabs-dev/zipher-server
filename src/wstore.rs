@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::net::Network;
 use anyhow::{Result, anyhow};
 use rusqlite::OptionalExtension;
 use secrecy::SecretVec;
@@ -22,7 +23,7 @@ use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
 use zcash_client_backend::data_api::{CoinbaseFilter, InputSource, WalletRead};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
@@ -66,6 +67,8 @@ pub trait WalletOps {
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
     fn new_address(&mut self) -> Result<String>;
     fn new_transparent_address(&mut self) -> Result<String>;
+    /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
+    fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String>;
     /// `z_getaddressforaccount`: an address of `kind` at `index` (or the next
     /// valid one), or the next unused one; with its index and receiver types.
     fn address_for_account(
@@ -203,7 +206,7 @@ pub fn open_lean(config: &Config) -> Result<Store> {
             store.add_account(crate::lean::AccountRow {
                 id: LEAN_ACCOUNT,
                 name: Some(wallet::DEFAULT_ACCOUNT.into()),
-                ufvk: ufvk.encode(&network),
+                ufvk: crate::wallet::UfvkText::text(ufvk, &network)?,
                 birthday,
                 seed_fingerprint: derivation.map(|d| d.seed_fingerprint().to_bytes()),
                 zip32_index: derivation.map(|d| u32::from(d.account_index())),
@@ -431,6 +434,9 @@ impl WalletOps for SdkOps {
     fn new_transparent_address(&mut self) -> Result<String> {
         wallet::new_transparent_address(&mut self.db, self.network)
     }
+    fn new_pq_address(&mut self, _: &SecretVec<u8>) -> Result<String> {
+        anyhow::bail!("post-quantum addresses need the node store")
+    }
     fn address_for_account(
         &mut self,
         kind: crate::parity_rpc::AddressKind,
@@ -615,6 +621,8 @@ impl WalletOps for LeanOps<'_> {
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
         self.ready()?;
         let b = self.store.balances(self.id()?, policy)?;
+        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let pq = self.store.pq_balance(self.id()?, target);
         let z = |v: u64| Zatoshis::from_u64(v).map_err(|_| anyhow!("balance out of range"));
         Ok(wallet::Balances {
             spendable: z(b.spendable)?,
@@ -622,10 +630,17 @@ impl WalletOps for LeanOps<'_> {
             total: z(b.spendable + b.pending)?,
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
+            pq_spendable: z(pq.0)?,
+            pq_pending: z(pq.1)?,
+            pq_profile: Some(crate::lean_pq::profile_name(self.store.pq_profile(self.id()?)?)),
         })
     }
     fn new_address(&mut self) -> Result<String> {
         self.store.new_shielded_ua(&self.network, self.id()?)
+    }
+    fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String> {
+        self.ready()?;
+        crate::lean_pq::new_address(self.store, self.network, seed, self.id()?)
     }
     fn address_for_account(
         &mut self,
@@ -675,6 +690,8 @@ impl WalletOps for LeanOps<'_> {
     fn handed_out_addresses(&self) -> Result<Vec<String>> {
         let mut out = self.store.handed_out_uas(self.id()?)?;
         out.extend(self.store.received_shielded_addresses(self.id()?)?);
+        let id = self.id()?;
+        out.extend(self.store.pq_keys.iter().filter(|k| k.account == id).map(|k| k.address.clone()));
         out.sort();
         out.dedup();
         Ok(out)
@@ -747,6 +764,10 @@ impl WalletOps for LeanOps<'_> {
     }
     fn commit(&mut self, signed: Signed) -> Result<(), SendError> {
         let network = self.network;
+        if let Some(record) = &signed.pq {
+            return crate::lean_pq::commit(self.store, network, record)
+                .map_err(|e| crate::send::wallet_err(format!("Storing the transaction failed: {e:#}")));
+        }
         crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
     }
 }

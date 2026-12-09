@@ -66,6 +66,23 @@ work with few changes, and it is built directly on the
   payment to the `tex` address with the hop's fee, and the hop as a fee-only
   send. If the payment never confirms, the hop's output stays in the wallet as
   transparent funds. Needs the node store.
+- Post-quantum transparent (Bonsai, NU8; **test networks only, alpha**): zipherd
+  reads the NU8 activation height from the node at startup and on every sync
+  pass, so it follows a test network that moves its fork (`nu8_height` pins
+  it instead; a node that disagrees is then an error). `getnewaddress ""
+  "bonsai"` issues a Bonsai key from the unlocked seed and returns its `tu…`
+  address (`tutest…` on Testnet). Coins are found through the node's address
+  index, reported under `post_quantum` in `getbalances`, and listed in
+  history (pool `post_quantum`). `sendtoaddress`, `sendmany` and `z_sendmany`
+  pay a Bonsai address from Ironwood notes (it must be the only recipient,
+  with no memo). `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"`
+  pays from transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins
+  into the wallet's Ironwood pool. `walletpassphrase` finds the Bonsai keys of a
+  restored wallet (until 20 keys in a row have never received funds), and no
+  more than 20 unfunded addresses are handed out past the last funded one. A
+  Bonsai input is about 8 KB and costs 53 ZIP 317 actions (0.00265 ZEC at the
+  standard rate). Mainnet is refused: the key derivation is not final, and
+  funds sent to keys derived today could become unrecoverable from the seed.
 - Withdrawal idempotency: send an `Idempotency-Key` HTTP header. A retry with
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key

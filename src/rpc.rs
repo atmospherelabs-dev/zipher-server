@@ -410,7 +410,7 @@ const METHODS: &[(&str, &str)] = &[
     ("getbestblockhash", "getbestblockhash"),
     ("getblockchaininfo", "getblockchaininfo"),
     ("getblockcount", "getblockcount"),
-    ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\" )"),
+    ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\"|\"bonsai\" )"),
     ("getwalletinfo", "getwalletinfo"),
     ("help", "help ( \"command\" )"),
     ("stop", "stop"),
@@ -474,6 +474,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
+        "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, params).await,
         "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
         "listtransactions" => history_rpc::listtransactions(state, params).await,
         "gettransaction" => history_rpc::gettransaction(state, params).await,
@@ -503,10 +504,19 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             let addr = match params.get(1).and_then(Value::as_str) {
                 None | Some("unified") => with_w(state, |w| w.new_address()).await?,
                 Some("transparent" | "legacy" | "p2pkh") => with_w(state, |w| w.new_transparent_address()).await?,
+                Some("bonsai" | "pq" | "post_quantum") => {
+                    let Some(seed) = state.keystore.seed().await else {
+                        return Err(RpcError::new(
+                            code::UNLOCK_NEEDED,
+                            "Error: Please enter the wallet passphrase with walletpassphrase first.",
+                        ));
+                    };
+                    with_w(state, move |w| w.new_pq_address(&seed)).await?
+                }
                 Some(t) => {
                     return Err(RpcError::new(
                         code::INVALID_PARAMETER,
-                        format!("Unknown address type '{t}'; supported: unified, transparent (legacy)"),
+                        format!("Unknown address type '{t}'; supported: unified, transparent (legacy), bonsai"),
                     ));
                 }
             };
@@ -537,6 +547,11 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             "transparent": {
                 "trusted": wallet::zec_amount(b.transparent_spendable),
                 "untrusted_pending": wallet::zec_amount(b.transparent_pending),
+            },
+            "post_quantum": {
+                "trusted": wallet::zec_amount(b.pq_spendable),
+                "untrusted_pending": wallet::zec_amount(b.pq_pending),
+                "key_profile": b.pq_profile,
             }}))
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
@@ -781,7 +796,7 @@ mod tests {
         lean.add_account(crate::lean::AccountRow {
             id: crate::wstore::LEAN_ACCOUNT,
             name: None,
-            ufvk: usk.to_unified_full_viewing_key().encode(&network),
+            ufvk: usk.to_unified_full_viewing_key().encode(&network).unwrap(),
             birthday: 900,
             seed_fingerprint: None,
             zip32_index: Some(0),
@@ -908,7 +923,7 @@ mod tests {
             lean.add_account(crate::lean::AccountRow {
                 id,
                 name: Some(crate::wstore::owner_name("hot")),
-                ufvk: usk.to_unified_full_viewing_key().encode(&network),
+                ufvk: usk.to_unified_full_viewing_key().encode(&network).unwrap(),
                 birthday: 900,
                 seed_fingerprint: None,
                 zip32_index: Some(0),
@@ -1369,9 +1384,43 @@ mod tests {
         )
         .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        // Post-quantum (Bonsai) recipients: alone, without a memo, from shielded funds.
+        let pq = zcash_keys::address::UnifiedAddress::from_pq_transparent_receiver(
+            zcash_address::unified::PqScheme::Bonsai,
+            [7; 32],
+            None,
+            None,
+        )
+        .encode(&crate::net::Network::TestNetwork);
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"sendmany","params":["",{{"{pq}":1,"{UA}":1}}],"id":1}}"#),
+        )
+        .await;
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("only recipient"), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{pq}","amount":1,"memo":"00"}}],1,null,"AllowRevealedRecipients"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert!(v["error"]["message"].as_str().unwrap_or_default().contains("memo"), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{pq}","amount":1}}]],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(
+            v["error"]["code"],
+            json!(code::INVALID_PARAMETER),
+            "a post-quantum payment reveals its recipient: {v}"
+        );
         // TEX (ZIP 320): alone, without a memo, and never as a merge destination.
-        let tex =
-            { zcash_keys::address::Address::Tex([7; 20]).encode(&zcash_protocol::consensus::Network::TestNetwork) };
+        let tex = { zcash_keys::address::Address::Tex([7; 20]).encode(&crate::net::Network::TestNetwork) };
         let (_, v) = post_with(
             s.clone(),
             None,
@@ -1510,7 +1559,7 @@ mod tests {
             zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &mnemonic.to_seed(""), zip32::AccountId::ZERO)
                 .unwrap();
         let (_, pa) = usk.to_unified_full_viewing_key().sapling().unwrap().default_address();
-        let zs = zcash_keys::address::Address::Sapling(pa).encode(&network);
+        let zs = zcash_keys::address::Address::Sapling(Box::new(pa)).encode(&network);
         let ua = call(s.clone(), "getnewaddress", "[]".into()).await["result"].as_str().unwrap().to_string();
         let pay = |to: &str, policy: &str| {
             format!(r#"["ANY_ORCHARD",[{{"address":"{to}","amount":0.1}}],1,null,"{policy}"]"#)

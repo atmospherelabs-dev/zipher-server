@@ -3,9 +3,9 @@
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
+use crate::net::Network;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use zcash_protocol::consensus::Network;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -76,6 +76,11 @@ pub struct FileConfig {
     /// How many issued-but-unfunded deposit addresses may exist (default 1000).
     /// Use the same value or larger when restoring from the seed.
     pub deposit_gap_limit: Option<u32>,
+    /// NU8 (post-quantum transparent) activation height, until Common has one.
+    pub nu8_height: Option<u32>,
+    /// Bonsai key profile of new accounts: "custody" (unpruned, default) or
+    /// "regular" (pruned).
+    pub pq_profile: Option<String>,
     /// HTTPS endpoint that receives signed event POSTs.
     pub webhook_url: Option<String>,
     /// HMAC-SHA256 key for webhook signatures (32+ characters).
@@ -128,6 +133,8 @@ pub struct Config {
     pub auth: crate::auth::AuthConfig,
     pub sync_interval_secs: u64,
     pub deposit_gap_limit: u32,
+    pub nu8_height: Option<u32>,
+    pub pq_profile: zakura_pq_keys::PqProfile,
     pub notify: crate::notify::NotifyConfig,
     pub sapling_params_dir: Option<PathBuf>,
     /// Normalized `host:port` of the SOCKS5 proxy, if any.
@@ -297,6 +304,12 @@ impl Config {
             rpc_addr: SocketAddr::new(bind, file.rpcport.unwrap_or(chain.default_rpc_port())),
             rpc_credentials,
             sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
+            nu8_height: file.nu8_height,
+            pq_profile: match file.pq_profile.as_deref() {
+                None => zakura_pq_keys::PqProfile::HighVolume,
+                Some(s) => crate::lean_pq::parse_profile(s)
+                    .ok_or_else(|| anyhow::anyhow!("pq_profile must be \"custody\" or \"regular\", not {s:?}"))?,
+            },
             deposit_gap_limit: file
                 .deposit_gap_limit
                 .unwrap_or(crate::wallet::DEFAULT_DEPOSIT_GAP_LIMIT)

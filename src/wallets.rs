@@ -407,7 +407,10 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         }
         let id = wallet::default_account(&db)?;
         let account = db.get_account(id)?.ok_or_else(|| anyhow!("account missing"))?;
-        let ufvk = account.ufvk().ok_or_else(|| anyhow!("account has no full viewing key"))?.encode(&network);
+        let ufvk = crate::wallet::UfvkText::text(
+            account.ufvk().ok_or_else(|| anyhow!("account has no full viewing key"))?,
+            &network,
+        )?;
         let birthday = u32::from(db.get_account_birthday(id)?);
         let derivation =
             account.source().key_derivation().map(|d| (d.seed_fingerprint().to_bytes(), u32::from(d.account_index())));

@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::num::NonZeroU32;
 
+use crate::net::Network;
 use incrementalmerkletree::{Address, Level, Position, Retention};
 use secrecy::{ExposeSecret, SecretVec};
 use shardtree::error::ShardTreeError;
@@ -36,7 +37,7 @@ use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedInco
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network, Parameters};
+use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 use zcash_protocol::memo::Memo;
 use zcash_protocol::{PoolType, ShieldedPool};
 use zip32::{DiversifierIndex, Scope};
@@ -49,6 +50,7 @@ use zcash_transparent::keys::NonHardenedChildIndex;
 use crate::lean::{self, Bytes32, Pool, SHARD_HEIGHT, Store};
 use crate::lean_h;
 use crate::lean_t;
+use crate::wallet::UfvkText as _;
 
 #[derive(Debug, Clone)]
 pub enum LeanError {
@@ -551,7 +553,7 @@ impl WalletRead for LeanDb<'_> {
             .map_err(|_| LeanError::Other("bad account index".into()))?;
         let usk = UnifiedSpendingKey::from_seed(&self.network, seed.expose_secret(), index)
             .map_err(|e| LeanError::Other(format!("{e:?}")))?;
-        Ok(usk.to_unified_full_viewing_key().encode(&self.network) == row.ufvk)
+        Ok(usk.to_unified_full_viewing_key().text(&self.network)? == row.ufvk)
     }
     fn seed_relevance_to_derived_accounts(&self, seed: &SecretVec<u8>) -> R<SeedRelevance<LeanAccountId>> {
         if self.store.accounts.is_empty() {
@@ -570,7 +572,7 @@ impl WalletRead for LeanDb<'_> {
         })
     }
     fn get_account_for_ufvk(&self, ufvk: &UnifiedFullViewingKey) -> R<Option<LeanAccount>> {
-        let enc = ufvk.encode(&self.network);
+        let enc = ufvk.text(&self.network)?;
         self.store.accounts.iter().find(|a| a.ufvk == enc).map(|r| self.to_account(r)).transpose()
     }
     fn list_addresses(&self, _: LeanAccountId) -> R<Vec<AddressInfo>> {
@@ -1120,7 +1122,8 @@ impl WalletWrite for LeanDb<'_> {
         request: UnifiedAddressRequest,
     ) -> R<Option<(UnifiedAddress, DiversifierIndex)>> {
         let row = self.account_row(account).cloned().ok_or_else(|| LeanError::Other("no such account".into()))?;
-        let ufvk = UnifiedFullViewingKey::decode(&self.network, &row.ufvk).map_err(LeanError::Other)?;
+        let ufvk =
+            UnifiedFullViewingKey::decode(&self.network, &row.ufvk).map_err(|e| LeanError::Other(e.to_string()))?;
         let a = self.store.next_taddr(&self.network, account.0, lean_t::EXTERNAL)?;
         let j = DiversifierIndex::from(a.index);
         let ua = ufvk.address(j, request).map_err(|e| LeanError::Other(format!("address generation: {e}")))?;
@@ -1432,7 +1435,7 @@ pub fn build_signed(
         zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
     let usk = UnifiedSpendingKey::from_seed(&db.network, seed.expose_secret(), index)
         .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
-    if usk.to_unified_full_viewing_key().encode(&db.network) != row.ufvk {
+    if usk.to_unified_full_viewing_key().text(&db.network).map_err(wallet_err)? != row.ufvk {
         return Err(wallet_err("the unlocked seed does not match this account"));
     }
     let network = db.network;
@@ -1447,6 +1450,9 @@ pub fn build_signed(
     let pczt = match job {
         Job::PayTex { tex, amount, policy } => {
             return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
+        }
+        Job::PayPq { to, amount, policy } => {
+            return pay_pq(db, account, seed, &to, amount, policy);
         }
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
@@ -1569,6 +1575,122 @@ fn sign(
         })
         .collect::<Result<Vec<_>, SendError>>()?;
     finish(pczt, usk, &keys, sapling_params)
+}
+
+/// Pay a post-quantum (Bonsai) address from Ironwood notes ("unshielding"),
+/// through the post-quantum payment builder: notes with their paths to the
+/// anchor at the scanned tip, change to the account's internal Ironwood
+/// address. The notes are added largest first until they cover the amount
+/// and the fee.
+fn pay_pq(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+    to: &str,
+    amount: zcash_protocol::value::Zatoshis,
+    policy: ConfirmationsPolicy,
+) -> Result<crate::send::Signed, crate::send::SendError> {
+    use crate::rpc::code;
+    use crate::send::{SendError, wallet_err};
+    use incrementalmerkletree::Position;
+    use orchard::tree::MerkleHashOrchard;
+    use zcash_client_backend::pq_transparent::payment::{
+        Change, Destination, PaymentAmount, PaymentError, SelectedCoin, propose,
+    };
+    use zcash_primitives::transaction::fees::zip317::FeeRule;
+
+    let network = db.network;
+    crate::lean_pq::allowed(&network).map_err(wallet_err)?;
+    let row =
+        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
+    let index =
+        zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
+    let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
+        .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
+    let ufvk = usk.to_unified_full_viewing_key();
+    if ufvk.text(&network).map_err(wallet_err)? != row.ufvk {
+        return Err(wallet_err("the unlocked seed does not match this account"));
+    }
+    let fvk = ufvk.orchard().cloned().ok_or_else(|| wallet_err("this account has no Orchard key"))?;
+    let anchor = db.store.scanned_height().ok_or_else(|| wallet_err("the wallet has not scanned yet"))?;
+    let target = BlockHeight::from_u32(db.store.chain_tip.unwrap_or(anchor).max(anchor) + 1);
+    let destination = Destination::from_payment_address(&network, target, to)
+        .map_err(|e| SendError::new(code::INVALID_ADDRESS, format!("{to}: {e:?}")))?
+        .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("{to} is not a post-quantum address")))?;
+    let change = Change::Ironwood {
+        network: network.network_type(),
+        address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
+        ovk: None,
+    };
+    let mut notes: Vec<lean::Note> = db
+        .eligible(LeanAccountId(account), &[ShieldedPool::Ironwood], TargetHeight::from(target), Some(policy), &[])
+        .into_iter()
+        .cloned()
+        .collect();
+    notes.sort_by_key(|n| std::cmp::Reverse(n.value_zat));
+    let mut selected = vec![];
+    let mut nullifiers = vec![];
+    let mut quoted = None;
+    for n in &notes {
+        let note = LeanDb::orchard_note(n).map_err(|e| wallet_err(format!("{e}")))?;
+        let path = db
+            .with_tree::<MerkleHashOrchard, _>(Pool::Ironwood, |t| {
+                t.witness_at_checkpoint_id(Position::from(n.position), &BlockHeight::from_u32(anchor))
+            })
+            .map_err(|e| wallet_err(format!("{e}")))?
+            .map_err(|e| wallet_err(format!("witness: {e:?}")))?
+            .ok_or_else(|| wallet_err(format!("no witness for the note at {}", n.position)))?;
+        selected.push(SelectedCoin::Ironwood { note, path: orchard::tree::MerklePath::from(path), fvk: fvk.clone() });
+        nullifiers.push((Pool::Ironwood, n.nf));
+        match propose(
+            &network,
+            target,
+            &selected,
+            &destination,
+            PaymentAmount::Exact(amount),
+            Some(&change),
+            &FeeRule::standard(),
+        ) {
+            Ok(q) => {
+                quoted = Some(q);
+                break;
+            }
+            Err(PaymentError::InsufficientFunds) => continue,
+            Err(e) => return Err(wallet_err(format!("post-quantum payment: {e:?}"))),
+        }
+    }
+    let quoted = quoted
+        .ok_or_else(|| SendError::new(code::INSUFFICIENT_FUNDS, "Insufficient funds for this post-quantum payment"))?;
+    let fee_zat = quoted.fee.into_u64();
+    let mut pczt = quoted.pczt;
+    pczt.finalize_io().map_err(|e| wallet_err(format!("finalizing the payment: {e:?}")))?;
+    let pk = zcash_primitives::transaction::builder::cached_orchard_proving_key(
+        orchard::circuit::OrchardCircuitVersion::PostNu6_3,
+    )
+    .map_err(|e| wallet_err(format!("Orchard circuit unavailable: {e:?}")))?;
+    pczt.prove(pk).map_err(|e| wallet_err(format!("proving: {e:?}")))?;
+    let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
+    pczt.sign_ironwood(&ask).map_err(|e| wallet_err(format!("signing Ironwood spends: {e:?}")))?;
+    let pczt = pczt.finalize().map_err(|e| wallet_err(format!("finalizing signatures: {e:?}")))?;
+    let tx = pczt.extract(&[]).map_err(|e| wallet_err(format!("extracting the transaction: {e:?}")))?;
+    let mut raw = vec![];
+    tx.write(&mut raw).map_err(|e| wallet_err(format!("serializing: {e}")))?;
+    Ok(crate::send::Signed {
+        pczt: None,
+        pq: Some(crate::lean_pq::PqRecord {
+            raw: raw.clone(),
+            target: u32::from(target),
+            fee_zat,
+            account,
+            nullifiers,
+            prevouts: vec![],
+        }),
+        txid: tx.txid(),
+        raw,
+        expiry_height: u32::from(tx.expiry_height()),
+        sapling: None,
+        parent: None,
+    })
 }
 
 /// ZIP 317 fee of the TEX hop: one P2PKH input, one P2PKH output.
