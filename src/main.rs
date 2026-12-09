@@ -19,6 +19,9 @@ mod lean_db;
 mod lean_h;
 mod lean_m;
 mod lean_t;
+// Not wired to a command yet: the Ledger signer is exercised by its tests.
+#[cfg_attr(not(test), allow(dead_code))]
+mod ledger;
 mod message_rpc;
 mod node;
 mod node_rpc;

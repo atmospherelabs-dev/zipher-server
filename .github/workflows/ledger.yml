@@ -1,0 +1,113 @@
+name: Ledger (Speculos)
+
+# zipherd's Ledger client against the official Ledger Zcash app
+# (LedgerHQ/app-zcash), built here from a pinned commit and run in Speculos,
+# Ledger's device emulator, on a Nano S Plus. Reviews on the device are
+# approved through the Speculos REST API by the tests themselves.
+
+on:
+  push:
+    branches: ['wip/ledger-*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # app-zcash 3.11.2 (main, merge of LedgerHQ/app-zcash#115).
+  APP_ZCASH_REF: 6ea9f7eba2eb07f2ab0f8e9fec4296f10d543485
+
+jobs:
+  app:
+    name: Build the Zcash app (${{ matrix.variant }})
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - variant: mainnet
+            features: ''
+          - variant: testnet
+            features: variant_testnet
+    steps:
+      - name: Cached ELF
+        id: cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: elf
+          key: app-zcash-${{ env.APP_ZCASH_REF }}-nanosplus-${{ matrix.variant }}
+      - name: Check out app-zcash
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: LedgerHQ/app-zcash
+          ref: ${{ env.APP_ZCASH_REF }}
+          path: app-zcash
+          persist-credentials: false
+      - name: Build with Ledger's app builder
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p elf
+          FEATURES=()
+          if [ -n "${{ matrix.features }}" ]; then FEATURES=(--features "${{ matrix.features }}"); fi
+          docker run --rm -v "$PWD/app-zcash:/app" -w /app \
+            ghcr.io/ledgerhq/ledger-app-builder/ledger-app-builder:latest \
+            bash -c "cargo ledger build nanosplus -- ${FEATURES[*]} && cp target/nanosplus/release/zcash /app/zcash.elf"
+          cp app-zcash/zcash.elf elf/zcash-${{ matrix.variant }}.elf
+          sha256sum elf/*.elf
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: zcash-nanosplus-${{ matrix.variant }}
+          path: elf/zcash-${{ matrix.variant }}.elf
+
+  speculos:
+    name: zipherd ↔ Ledger Zcash app in Speculos
+    needs: app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: zcash-nanosplus-*
+          path: elf
+          merge-multiple: true
+      - name: Start Speculos
+        run: |
+          ls -l elf
+          docker pull ghcr.io/ledgerhq/speculos:latest
+          # Speculos' default seed (a public test mnemonic) with the mainnet app.
+          docker run -d --name speculos-main -p 9999:9999 -p 5000:5000 -v "$PWD/elf:/apps:ro" \
+            ghcr.io/ledgerhq/speculos:latest \
+            --model nanosp --display headless --apdu-port 9999 --api-port 5000 /apps/zcash-mainnet.elf
+          # The testnet app with the public seed of zipherd's testnet fixture.
+          docker run -d --name speculos-fixture -p 9998:9998 -p 5001:5001 -v "$PWD/elf:/apps:ro" \
+            ghcr.io/ledgerhq/speculos:latest \
+            --model nanosp --display headless --apdu-port 9998 --api-port 5001 \
+            --seed "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art" \
+            /apps/zcash-testnet.elf
+          for port in 5000 5001; do
+            for i in $(seq 60); do
+              curl -sf "http://127.0.0.1:$port/events?currentscreenonly=true" && break
+              sleep 2
+            done
+            echo
+          done
+      - name: Install Rust 1.97
+        run: |
+          rustup toolchain install 1.97 --profile minimal
+          rustup default 1.97
+      - uses: Swatinem/rust-cache@9d47c6ad4b02e050fd481d890b2ea34778fd09d6 # v2.7.8
+      - name: Ledger tests against Speculos
+        env:
+          ZIPHERD_SPECULOS_APDU: 127.0.0.1:9999
+          ZIPHERD_SPECULOS_API: 127.0.0.1:5000
+          ZIPHERD_SPECULOS_FIXTURE_APDU: 127.0.0.1:9998
+          ZIPHERD_SPECULOS_FIXTURE_API: 127.0.0.1:5001
+        run: cargo test --locked ledger:: -- --nocapture --test-threads 1
+      - name: Speculos logs
+        if: always()
+        run: |
+          docker logs speculos-main 2>&1 | tail -150
+          echo ------------------------------------------------------------
+          docker logs speculos-fixture 2>&1 | tail -250
