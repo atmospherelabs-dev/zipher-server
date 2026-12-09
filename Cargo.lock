@@ -4065,6 +4065,7 @@ dependencies = [
  "zakura-client-backend",
  "zakura-client-sqlite",
  "zakura-keys",
+ "zakura-note-encryption",
  "zakura-orchard",
  "zakura-pczt",
  "zakura-pq-keys",

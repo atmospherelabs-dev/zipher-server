@@ -97,6 +97,24 @@ pub trait WalletOps {
     fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()>;
     /// Record a signed transaction as ours (before it is broadcast).
     fn commit(&mut self, signed: Signed) -> Result<(), SendError>;
+    /// Build a proved, unsigned PCZT for an external signer and hold its
+    /// inputs (node store).
+    fn build_unsigned(
+        &mut self,
+        _sapling_params: &std::path::Path,
+        _job: Job,
+        _expiry_blocks: u32,
+    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
+    }
+    /// Release the inputs an unsent PCZT held.
+    fn release_unsigned(&mut self, _txid: &TxId) -> Result<usize> {
+        Err(anyhow!("offline signing needs the node store"))
+    }
+    /// This wallet's keys, as a PCZT summary reads them.
+    fn pczt_owner(&self) -> Result<crate::offline::Owner> {
+        Err(anyhow!("offline signing needs the node store"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -769,5 +787,39 @@ impl WalletOps for LeanOps<'_> {
                 .map_err(|e| crate::send::wallet_err(format!("Storing the transaction failed: {e:#}")));
         }
         crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
+    }
+    fn build_unsigned(
+        &mut self,
+        sapling_params: &std::path::Path,
+        job: Job,
+        expiry_blocks: u32,
+    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
+        let network = self.network;
+        let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
+        crate::pczt_wallet::build_unsigned(
+            &mut LeanDb::new(self.store, network),
+            account,
+            sapling_params,
+            job,
+            expiry_blocks,
+        )
+    }
+    fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
+        crate::pczt_wallet::release(self.store, *txid.as_ref())
+    }
+    fn pczt_owner(&self) -> Result<crate::offline::Owner> {
+        let account = self.id()?;
+        let network = self.network;
+        // A read: the store is only borrowed for the lookup.
+        let row = self.store.accounts.iter().find(|a| a.id == account).ok_or_else(|| anyhow!("no such account"))?;
+        let ufvk = UnifiedFullViewingKey::decode(&network, &row.ufvk).map_err(|e| anyhow!("{e}"))?;
+        let derivation = match (row.seed_fingerprint, row.zip32_index) {
+            (Some(fp), Some(i)) => Some((
+                zip32::fingerprint::SeedFingerprint::from_bytes(fp),
+                zip32::AccountId::try_from(i).map_err(|_| anyhow!("bad account index"))?,
+            )),
+            _ => None,
+        };
+        Ok(crate::offline::Owner { ufvk, derivation })
     }
 }

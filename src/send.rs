@@ -123,6 +123,10 @@ pub enum Job {
     /// Move transparent funds into the wallet's own shielded pool.
     /// `from = None` means every transparent address of the account.
     Shield { from: Option<Vec<TransparentAddress>>, filter: CoinbaseFilter, threshold: Zatoshis },
+    /// A transaction this wallet created unsigned (`walletcreatefundedpczt`)
+    /// and an external signer signed: finalize, store and broadcast it. The
+    /// PCZT is the wallet's own copy with the signatures combined in.
+    Presigned(Box<pczt::Pczt>),
 }
 
 pub(crate) fn classify(text: String) -> SendError {
@@ -226,6 +230,9 @@ pub fn build_signed(
                 "TEX addresses need the node store (wallet_store = \"node\")",
             ));
         }
+        Job::Presigned(_) => {
+            return Err(SendError::new(code::WALLET_ERROR, "Offline signing needs the node store"));
+        }
         Job::Shield { from, filter, threshold } => {
             let from = match from {
                 Some(addrs) => addrs,
@@ -280,9 +287,28 @@ pub(crate) fn finish(
     let est = crate::tx_size::check(&pczt)?;
     let (pczt, sapling) = prove_pczt(pczt, sapling_params)?;
     let pczt = sign_pczt(pczt, usk, keys)?;
+    extract_signed(pczt, sapling, Some(est))
+}
 
-    // Extract the final transaction from a finalized copy now, so its txid and
-    // bytes can be recorded before the wallet commits it.
+/// A proved and signed PCZT (signed here or by an external signer) as a
+/// [`Signed`] transaction.
+pub(crate) fn finish_presigned(pczt: pczt::Pczt, sapling_params: &std::path::Path) -> Result<Signed, SendError> {
+    let sapling = if pczt.has_data_in_pool(zcash_protocol::PoolType::SAPLING) {
+        Some(crate::sapling_params::prover(sapling_params).map_err(|e| {
+            SendError::new(
+                code::WALLET_ERROR,
+                format!("This transaction has Sapling parts: {e:#}; run `zipherd fetch-params`"),
+            )
+        })?)
+    } else {
+        None
+    };
+    extract_signed(pczt, sapling, None)
+}
+
+/// Extract the final transaction from a finalized copy of `pczt`, so its txid
+/// and bytes can be recorded before the wallet commits it.
+fn extract_signed(pczt: pczt::Pczt, sapling: SaplingProver, est: Option<usize>) -> Result<Signed, SendError> {
     let vk = orchard_vk()?;
     let finalized = pczt::roles::spend_finalizer::SpendFinalizer::new(pczt.clone())
         .finalize_spends()
@@ -295,7 +321,9 @@ pub(crate) fn finish(
     let tx = extractor.extract().map_err(|e| wallet_err(format!("extracting the transaction failed: {e:?}")))?;
     let mut raw = Vec::new();
     tx.write(&mut raw).map_err(|e| wallet_err(format!("serializing the transaction: {e}")))?;
-    crate::tx_size::audit(est, raw.len());
+    if let Some(est) = est {
+        crate::tx_size::audit(est, raw.len());
+    }
     Ok(Signed {
         pczt: Some(pczt),
         pq: None,

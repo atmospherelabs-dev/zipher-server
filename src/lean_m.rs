@@ -74,6 +74,18 @@ impl Store {
             .collect()
     }
 
+    /// Unsigned PCZTs of ours, not expired, whose inputs stay held although
+    /// the transaction is in no mempool yet.
+    fn pczt_holds(&self) -> Result<HashSet<Bytes32>> {
+        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        self.conn.execute("DELETE FROM pczt_holds WHERE expiry_height < ?1", [tip])?;
+        self.conn
+            .prepare("SELECT txid FROM pczt_holds")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect()
+    }
+
     /// Balances of `account` for a transaction landing at the next block.
     pub fn balances(&self, account: u32, policy: ConfirmationsPolicy) -> Result<LeanBalances> {
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
@@ -197,9 +209,10 @@ impl Store {
 
     /// Release what transactions no longer in `mempool` (and not ours) held,
     /// and forget their history rows. Returns the txids forgotten.
-    fn drop_gone(&mut self, mempool: &HashSet<Bytes32>, mined: &HashSet<Bytes32>) -> Result<Vec<Bytes32>> {
+    pub(crate) fn drop_gone(&mut self, mempool: &HashSet<Bytes32>, mined: &HashSet<Bytes32>) -> Result<Vec<Bytes32>> {
         let sent = self.sent_txids()?;
-        let keep = |t: &Bytes32| mempool.contains(t) || sent.contains(t) || mined.contains(t);
+        let pczts = self.pczt_holds()?;
+        let keep = |t: &Bytes32| mempool.contains(t) || sent.contains(t) || mined.contains(t) || pczts.contains(t);
         for i in 0..self.notes.len() {
             if let Some((t, _)) = self.notes[i].pending
                 && !keep(&t)

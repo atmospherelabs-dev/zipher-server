@@ -146,6 +146,53 @@ Current send limits: shielded inputs are Orchard/Ironwood notes only;
 Sapling-only and TEX recipients and fee overrides are refused with clear errors.
 Sends never spend transparent funds directly; shield them first.
 
+## Cold storage: offline signing
+
+The spending key can live on a machine that never touches a network. The
+online wallet only has the viewing key: it watches deposits and balances and
+builds transactions, which the offline machine checks and signs. Transactions
+travel as PCZTs (partially created Zcash transactions, the Zcash counterpart of
+Bitcoin's PSBT), as base64 text on a USB stick or QR codes.
+
+Offline machine (no network needed for any of these):
+
+```bash
+zipherd init --offline            # new seed (or --restore), encrypted with a passphrase
+zipherd export-watch              # viewing key + seed fingerprint for the online wallet
+```
+
+Online machine:
+
+```bash
+zipherd init --viewing-key --birthday <height> --seed-fingerprint <hex> --account 0
+zipherd run
+```
+
+Paying from cold storage:
+
+1. Online: `walletcreatefundedpczt "ANY_TADDR" [{"address":"t1…","amount":12.5}] ( minconf "privacyPolicy" expiryblocks )`
+   (`fromaddress` and the policy work as in `z_sendmany`; `ANY_ORCHARD` spends
+   shielded notes). It returns the PCZT, the txid and what it pays. Its coins
+   are held until it is sent, abandoned or expires (default 1,152 blocks,
+   about a day; at most 8,064).
+2. Offline: `zipherd signpczt --in unsigned.pczt --out signed.pczt` shows the
+   inputs, each recipient and amount, the change and the fee, and signs after
+   you type `yes`.
+3. Online: `sendpczt "<signed>"` broadcasts it and returns the txid. It is a
+   send like any other: idempotent, rebroadcast until mined,
+   `zipherd_sendstatus`. `decodepczt`, `listpczts` and `abandonpczt` complete
+   the set.
+
+The offline signer trusts nothing the online machine says. It signs only
+inputs whose keys derive from its own seed (BIP 44 paths under its seed
+fingerprint for transparent coins, its own viewing key for shielded notes),
+checks that each shielded output's address and amount open the note
+commitment, and computes the fee from the transaction's own value balances.
+`sendpczt` takes only signatures from the returned PCZT: it is combined into
+the wallet's own copy and must be the same transaction. Transparent and
+Orchard/Ironwood inputs and outputs are supported; Sapling and TEX recipients
+are not yet.
+
 ## Quick start (testnet)
 
 ```sh
@@ -195,7 +242,7 @@ transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
    event scanning that scales to very large histories.
 3. Mining pools: batched payouts across action limits,
    coinbase maturity, node passthrough (`getblocktemplate`, `submitblock`).
-4. Offline signing, then FROST multisig.
+4. FROST multisig signers for PCZTs (offline signing is done).
 5. Metrics, reproducible builds, audit.
 
 Method names and response shapes follow Bitcoin Core and zcashd, plus the

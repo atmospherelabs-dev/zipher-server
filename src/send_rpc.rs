@@ -33,7 +33,7 @@ impl From<SendError> for RpcError {
     }
 }
 
-fn param_err(msg: impl Into<String>) -> RpcError {
+pub(crate) fn param_err(msg: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMETER, msg)
 }
 
@@ -187,7 +187,7 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
     Ok(json!(txid))
 }
 
-fn opt_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
+pub(crate) fn opt_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(v) => v
@@ -298,7 +298,7 @@ impl Privacy {
 /// Parse a `fromaddress`: `ANY_ORCHARD` or a wallet shielded/unified address
 /// spends shielded notes; `ANY_TADDR` or a wallet t-address spends
 /// transparent UTXOs.
-async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source, RpcError> {
+pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source, RpcError> {
     match from {
         "ANY_ORCHARD" | "ANY_IRONWOOD" | "ANY_ZADDR" => return Ok(send::Source::Shielded),
         "ANY_TADDR" => return Ok(send::Source::Transparent(None)),
@@ -325,7 +325,7 @@ async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source,
 
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
 /// Unified Address whose only shielded receiver is Sapling.
-fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
+pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
     use zcash_keys::address::Address;
     match Address::decode(&network, address) {
         Some(Address::Sapling(_)) => true,
@@ -343,7 +343,7 @@ pub(crate) fn is_pq_only(network: crate::net::Network, address: &str) -> bool {
     )
 }
 
-fn is_transparent(network: crate::net::Network, address: &str) -> bool {
+pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> bool {
     if is_pq_only(network, address) {
         return true;
     }
@@ -528,6 +528,12 @@ pub enum Work {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
     },
+    /// A PCZT this wallet created, signed elsewhere (`sendpczt`): the wallet's
+    /// copy with the signatures combined in.
+    Presigned {
+        txid: String,
+        pczt: Box<pczt::Pczt>,
+    },
 }
 
 impl Work {
@@ -575,11 +581,13 @@ impl Work {
                 addrs.sort();
                 h.update(format!("shield|{filter:?}|{}", addrs.join(";")).as_bytes());
             }
+            // The transaction itself identifies the request.
+            Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
         }
         hex::encode(h.finalize())
     }
 
-    fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
+    pub(crate) fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
@@ -630,6 +638,7 @@ impl Work {
             Work::Shield { from, filter } => {
                 send::Job::Shield { from, filter, threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000) }
             }
+            Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
         })
     }
 }
@@ -699,12 +708,18 @@ async fn execute_inner(
         }
     };
 
-    let Some(seed) = state.keystore.seed().await else {
-        release(state);
-        return Err(RpcError::new(
-            code::UNLOCK_NEEDED,
-            "Error: Please enter the wallet passphrase with walletpassphrase first.",
-        ));
+    // A transaction signed elsewhere needs no seed here (a watch-only wallet has none).
+    let seed = if matches!(job, send::Job::Presigned(_)) {
+        secrecy::SecretVec::new(vec![])
+    } else {
+        let Some(seed) = state.keystore.seed().await else {
+            release(state);
+            return Err(RpcError::new(
+                code::UNLOCK_NEEDED,
+                "Error: Please enter the wallet passphrase with walletpassphrase first.",
+            ));
+        };
+        seed
     };
 
     // Unresolvable (no home directory): the prover reports the files missing.
@@ -896,7 +911,7 @@ async fn execute_inner(
     }
 }
 
-fn poisoned<T>(_: T) -> RpcError {
+pub(crate) fn poisoned<T>(_: T) -> RpcError {
     RpcError::new(code::MISC_ERROR, "internal state lock poisoned")
 }
 
