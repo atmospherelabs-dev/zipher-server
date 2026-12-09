@@ -500,4 +500,200 @@ mod tests {
             assert!(e.contains("never expires"), "{e}");
         }
     }
+
+    /// A signer backend that wraps the seed signer, records every request and
+    /// can return wrong signatures.
+    struct Recording {
+        inner: offline::SeedSigner,
+        transparent: Vec<usize>,
+        shielded: Vec<(zcash_protocol::ShieldedPool, usize)>,
+        wrong: bool,
+    }
+
+    impl Recording {
+        fn new(phrase: &str) -> Self {
+            Recording {
+                inner: offline::SeedSigner::new(&NET, &seed(phrase), zip32::AccountId::ZERO).unwrap(),
+                transparent: vec![],
+                shielded: vec![],
+                wrong: false,
+            }
+        }
+        fn calls(&self) -> usize {
+            self.transparent.len() + self.shielded.len()
+        }
+    }
+
+    impl offline::PcztSigner for Recording {
+        fn owner(&self) -> &Owner {
+            self.inner.owner()
+        }
+        fn sign_transparent(&mut self, req: &offline::TransparentSignRequest) -> Result<Vec<u8>, String> {
+            self.transparent.push(req.input_index);
+            let mut req = req.clone();
+            if self.wrong {
+                req.sighash[0] ^= 1;
+            }
+            self.inner.sign_transparent(&req)
+        }
+        fn sign_shielded(&mut self, req: &offline::ShieldedSignRequest) -> Result<[u8; 64], String> {
+            self.shielded.push((req.pool, req.action_index));
+            let mut req = req.clone();
+            if self.wrong {
+                req.sighash[0] ^= 1;
+            }
+            self.inner.sign_shielded(&req)
+        }
+    }
+
+    /// The (pool, action) of every shielded spend with a value: the ones the
+    /// summary lists.
+    fn valued_spends(p: &pczt::Pczt) -> Vec<(zcash_protocol::ShieldedPool, usize)> {
+        let mut out = vec![];
+        let grab = |b: &orchard::pczt::Bundle, pool, out: &mut Vec<_>| {
+            for (i, a) in b.actions().iter().enumerate() {
+                if a.spend().value().is_some_and(|v| v.inner() > 0) {
+                    out.push((pool, i));
+                }
+            }
+        };
+        let v = Verifier::new(p.clone())
+            .with_orchard::<(), _>(|b| {
+                grab(b, zcash_protocol::ShieldedPool::Orchard, &mut out);
+                Ok(())
+            })
+            .unwrap();
+        let _ = v.with_ironwood::<(), _>(|b| {
+            grab(b, zcash_protocol::ShieldedPool::Ironwood, &mut out);
+            Ok(())
+        });
+        out
+    }
+
+    #[test]
+    fn a_signer_backend_is_asked_for_exactly_the_listed_spends() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let mut db = LeanDb::new(&mut store, NET);
+        let u = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        let mut backend = Recording::new(PHRASE);
+        let (signed, summary) = offline::sign_with(signer_view(&u.pczt), &NET, &mut backend).unwrap();
+        let expected = valued_spends(&u.pczt);
+        assert!(!expected.is_empty());
+        assert_eq!(backend.shielded, expected, "only (and all) the summary's spends are signed");
+        assert!(backend.transparent.is_empty());
+        let (_, seed_summary) =
+            offline::sign(signer_view(&u.pczt), &NET, &seed(PHRASE), zip32::AccountId::ZERO).unwrap();
+        assert_eq!(summary, seed_summary);
+        let combined = combine(u.pczt.clone(), signed).unwrap();
+        let tx = crate::send::finish_presigned(combined, params).unwrap();
+        assert_eq!(tx.txid, u.txid);
+    }
+
+    #[test]
+    fn the_shared_checks_run_before_any_backend_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let mut db = LeanDb::new(&mut store, NET);
+        let u = build_unsigned(&mut db, 0, std::path::Path::new("/nonexistent"), pay(&keys, 50_000), 100).unwrap();
+        // Another seed: its account owns none of these notes.
+        let other = "zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo zoo vote";
+        let mut backend = Recording::new(other);
+        let e = offline::sign_with(signer_view(&u.pczt), &NET, &mut backend).unwrap_err();
+        assert!(e.contains("not a note of this wallet"), "{e}");
+        assert_eq!(backend.calls(), 0);
+        // A never-expiring variant.
+        let bytes = view_bytes(&u);
+        let forged: Vec<_> = variants(&bytes, &varint(u64::from(u.expiry)), &[0])
+            .into_iter()
+            .filter(|p| *p.global().expiry_height() == 0)
+            .collect();
+        assert!(!forged.is_empty());
+        let mut backend = Recording::new(PHRASE);
+        for p in forged {
+            let e = offline::sign_with(p, &NET, &mut backend).unwrap_err();
+            assert!(e.contains("never expires"), "{e}");
+        }
+        assert_eq!(backend.calls(), 0);
+        // An unlisted spend of our note: the guard refuses before signing anything.
+        let listed = valued_spends(&u.pczt);
+        let mut backend = Recording::new(PHRASE);
+        let e = offline::testing::sign_with_listing(signer_view(&u.pczt), &NET, &mut backend, [vec![], vec![]])
+            .unwrap_err();
+        assert!(e.contains("does not show"), "{e}");
+        assert_eq!(backend.calls(), 0);
+        // Listing all but the last spend: still nothing is signed.
+        let mut partial = [vec![], vec![]];
+        for (pool, i) in &listed[..listed.len() - 1] {
+            partial[usize::from(*pool == zcash_protocol::ShieldedPool::Ironwood)].push(*i);
+        }
+        let e = offline::testing::sign_with_listing(signer_view(&u.pczt), &NET, &mut backend, partial).unwrap_err();
+        assert!(e.contains("does not show"), "{e}");
+        assert_eq!(backend.calls(), 0);
+    }
+
+    #[test]
+    fn a_wrong_shielded_signature_from_the_backend_fails_signing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let mut db = LeanDb::new(&mut store, NET);
+        let u = build_unsigned(&mut db, 0, std::path::Path::new("/nonexistent"), pay(&keys, 50_000), 100).unwrap();
+        let mut backend = Recording::new(PHRASE);
+        backend.wrong = true;
+        let e = offline::sign_with(signer_view(&u.pczt), &NET, &mut backend).unwrap_err();
+        assert!(e.contains("InvalidExternalSignature"), "{e}");
+        assert_eq!(backend.shielded.len(), 1, "stops at the first bad signature");
+    }
+
+    /// A watch-only store whose account 0 holds one transparent coin.
+    fn store_with_utxo(dir: &std::path::Path) -> (Store, Vec<zcash_keys::keys::UnifiedFullViewingKey>) {
+        let (mut store, keys, tip) = watch_only_store(dir);
+        store.ensure_gap(&NET).unwrap();
+        let addr = store.taddrs.iter().position(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap();
+        store.utxos.push(crate::lean_t::TUtxo {
+            txid: [0x42; 32],
+            index: 0,
+            value_zat: 1_000_000,
+            height: tip - 100,
+            coinbase: false,
+            addr,
+            pending: None,
+        });
+        (store, keys)
+    }
+
+    fn pay_from_transparent(keys: &[zcash_keys::keys::UnifiedFullViewingKey], zat: u64) -> Job {
+        match pay(keys, zat) {
+            Job::Pay { request, policy, .. } => {
+                Job::Pay { request, policy, source: crate::send::Source::Transparent(None) }
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn transparent_inputs_are_signed_through_the_backend_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys) = store_with_utxo(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let mut db = LeanDb::new(&mut store, NET);
+        let u = build_unsigned(&mut db, 0, params, pay_from_transparent(&keys, 50_000), 100).unwrap();
+        assert!(u.summary.inputs.iter().any(|i| i.pool == "transparent" && i.ours));
+
+        // A wrong signature is refused, not stored.
+        let mut backend = Recording::new(PHRASE);
+        backend.wrong = true;
+        let e = offline::sign_with(signer_view(&u.pczt), &NET, &mut backend).unwrap_err();
+        assert!(e.contains("does not verify"), "{e}");
+        assert_eq!(backend.transparent, vec![0]);
+
+        // The seed signer (through the same path) produces a transaction.
+        let (signed, summary) =
+            offline::sign(signer_view(&u.pczt), &NET, &seed(PHRASE), zip32::AccountId::ZERO).unwrap();
+        assert_eq!(summary.external_zat(), 50_000);
+        let combined = combine(u.pczt.clone(), signed).unwrap();
+        let tx = crate::send::finish_presigned(combined, params).unwrap();
+        assert_eq!(tx.txid, u.txid);
+    }
 }
