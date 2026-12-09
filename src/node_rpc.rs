@@ -39,6 +39,27 @@ pub struct NodeClient {
     batching: Arc<AtomicBool>,
     /// Where compact blocks come from instead of `getblock` (`compact_blocks`).
     compact: Option<crate::node::Client>,
+    /// The node's indexer gRPC listener, for raw blocks (`node_indexer`).
+    indexer: Option<Box<tonic::transport::Channel>>,
+}
+
+/// Zakura indexer `GetBlockRange` request (`zebra.indexer.rpc`).
+#[derive(Clone, PartialEq, prost::Message)]
+struct IndexerBlockRange {
+    #[prost(uint32, tag = "1")]
+    start_height: u32,
+    /// Inclusive.
+    #[prost(uint32, tag = "2")]
+    end_height: u32,
+}
+
+/// One raw block from `GetBlockRange`: its consensus encoding.
+#[derive(Clone, PartialEq, prost::Message)]
+struct IndexerBlock {
+    #[prost(uint32, tag = "1")]
+    height: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    data: Vec<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -128,7 +149,99 @@ impl NodeClient {
             network,
             batching: Arc::new(AtomicBool::new(true)),
             compact: None,
+            indexer: None,
         })
+    }
+
+    /// Read raw blocks from the node's indexer gRPC listener (`node_indexer`,
+    /// loopback only) instead of hex `getblock` batches.
+    pub fn with_indexer(mut self, url: &str) -> Result<Self> {
+        let endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
+            .with_context(|| format!("invalid node_indexer URL {url}"))?
+            .connect_timeout(Duration::from_secs(10))
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .keep_alive_timeout(Duration::from_secs(20));
+        self.indexer = Some(Box::new(endpoint.connect_lazy()));
+        Ok(self)
+    }
+
+    /// Raw blocks `[a, b)` from the indexer listener, in height order. Stops
+    /// early, without error, where the node's finalized chain ends.
+    async fn indexer_raw_blocks(channel: tonic::transport::Channel, a: u32, b: u32) -> Result<Vec<Vec<u8>>> {
+        let mut grpc = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_INDEXER_MESSAGE);
+        grpc.ready().await.context("node indexer listener")?;
+        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/zebra.indexer.rpc.Indexer/GetBlockRange");
+        let request = tonic::Request::new(IndexerBlockRange { start_height: a, end_height: b - 1 });
+        let mut stream = grpc
+            .server_streaming(request, path, tonic_prost::ProstCodec::<IndexerBlockRange, IndexerBlock>::default())
+            .await
+            .with_context(|| format!("indexer GetBlockRange {a}..{b}"))?
+            .into_inner();
+        let mut raws = Vec::with_capacity((b - a) as usize);
+        while let Some(block) = stream.message().await.with_context(|| format!("indexer GetBlockRange {a}..{b}"))? {
+            let want = a + raws.len() as u32;
+            if block.height != want || want >= b {
+                bail!("node indexer sent block {} where {want} was due", block.height);
+            }
+            raws.push(block.data);
+        }
+        Ok(raws)
+    }
+
+    /// Compact blocks `[start, end)` from the node's indexer listener: raw
+    /// blocks parsed like `getblock` ones, any part past the node's finalized
+    /// chain from `getblock`, and the whole range checked against the node
+    /// (see [`check_range`]).
+    async fn indexer_compact_blocks(
+        &self,
+        channel: &tonic::transport::Channel,
+        start: u32,
+        end: u32,
+    ) -> Result<Vec<pb::CompactBlock>> {
+        use futures_util::StreamExt;
+        let node = self.clone();
+        let anchors = tokio::spawn(async move {
+            let before =
+                async { if start == 0 { Ok((vec![0; 32], (0, 0, 0))) } else { node.block_anchor(start - 1).await } };
+            tokio::try_join!(before, node.block_anchor(end - 1))
+        });
+        let span = crate::tune::indexer_range() as u32;
+        let chunks: Vec<(u32, u32)> = (start..end).step_by(span as usize).map(|a| (a, (a + span).min(end))).collect();
+        let network = self.network;
+        let mut parts = futures_util::stream::iter(chunks)
+            .map(|(a, b)| {
+                let channel = channel.clone();
+                let client = self.clone();
+                tokio::spawn(async move {
+                    let t = std::time::Instant::now();
+                    let raws = Self::indexer_raw_blocks(channel, a, b).await?;
+                    let got = a + raws.len() as u32;
+                    // Past the node's finalized chain: the usual `getblock` path.
+                    let rest = if got < b { client.raw_blocks(got, b).await? } else { vec![] };
+                    STAGE.download_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                    tokio::task::spawn_blocking(move || {
+                        let t = std::time::Instant::now();
+                        let mut blocks = raws
+                            .iter()
+                            .enumerate()
+                            .map(|(i, raw)| compact_from_raw(raw, &network, a + i as u32, (0, 0, 0)).map(|(b, _)| b))
+                            .collect::<Result<Vec<_>>>()?;
+                        blocks.extend(parse_chunk(rest, network, got)?);
+                        STAGE.parse_us.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
+                        anyhow::Ok(blocks)
+                    })
+                    .await?
+                })
+            })
+            .buffered(crate::tune::node_inflight());
+        let mut blocks = Vec::with_capacity((end - start) as usize);
+        while let Some(part) = parts.next().await {
+            blocks.extend(part??);
+        }
+        let (before, last) = anchors.await??;
+        thread_sizes(&mut blocks, before.1);
+        check_range(&blocks, start, end, &before, &last)?;
+        Ok(blocks)
     }
 
     /// Read compact blocks from a lightwalletd-compatible server (see
@@ -401,6 +514,9 @@ impl NodeClient {
         if start >= end {
             return Ok(vec![]);
         }
+        if let Some(channel) = &self.indexer {
+            return self.indexer_compact_blocks(channel, start, end).await;
+        }
         let sizes = if start == 0 { (0, 0, 0) } else { self.tree_sizes(start - 1).await? };
         let batch = crate::tune::node_batch();
         let chunks: Vec<(u32, u32)> = (start..end).step_by(batch).map(|a| (a, (a + batch as u32).min(end))).collect();
@@ -523,6 +639,9 @@ fn sizes_of(v: &Value) -> (u32, u32, u32) {
 
 /// A block hash (internal byte order) and the tree sizes at its end.
 type Anchor = (Vec<u8>, (u32, u32, u32));
+
+/// Largest indexer message accepted: a block is at most 2 MB.
+const MAX_INDEXER_MESSAGE: usize = 8 << 20;
 
 /// Check compact blocks `[start, end)` from a compact block source against the
 /// node: one block per height in order, each linked to the one before by
@@ -768,6 +887,33 @@ mod tests {
         assert_eq!(sizes, (7, 8, 9));
         assert!(compact_from_raw(&raw, &Network::MainNetwork, 415_001, (0, 0, 0)).is_err());
         assert!(compact_from_raw(&raw[..raw.len() / 2], &Network::MainNetwork, 415_000, (0, 0, 0)).is_err());
+    }
+
+    /// The indexer messages match Zakura's `indexer.proto` field numbers and
+    /// types (`BlockRangeRequest`, `BlockAndHeight`).
+    #[test]
+    fn indexer_messages_match_the_zakura_proto() {
+        use prost::Message;
+        let req = IndexerBlockRange { start_height: 3_000_000, end_height: 3_000_999 };
+        // field 1 varint, field 2 varint
+        assert_eq!(req.encode_to_vec(), [vec![0x08], varint(3_000_000), vec![0x10], varint(3_000_999)].concat());
+        // field 1 varint height, field 2 length-delimited bytes
+        let wire = [vec![0x08], varint(415_000), vec![0x12, 3], vec![1, 2, 3]].concat();
+        let b = IndexerBlock::decode(wire.as_slice()).unwrap();
+        assert_eq!((b.height, b.data), (415_000, vec![1, 2, 3]));
+    }
+
+    fn varint(mut v: u64) -> Vec<u8> {
+        let mut out = vec![];
+        loop {
+            let byte = (v & 0x7f) as u8;
+            v >>= 7;
+            if v == 0 {
+                out.push(byte);
+                return out;
+            }
+            out.push(byte | 0x80);
+        }
     }
 
     #[test]

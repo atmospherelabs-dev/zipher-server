@@ -61,6 +61,12 @@ pub struct FileConfig {
     /// server you run in front of your own node: compact blocks carry no
     /// proofs, so a dishonest server could still hide a payment.
     pub compact_blocks: Option<String>,
+    /// Optional, next to `node_rpc`: the node's own indexer gRPC listener
+    /// (Zakura `indexer_listen_addr`, loopback only). Raw blocks then come
+    /// as binary streams instead of hex inside JSON; they are parsed and
+    /// checked exactly like `getblock` blocks, plus hashes, links and tree
+    /// sizes against the node at both ends of each range.
+    pub node_indexer: Option<String>,
     pub rpcbind: Option<IpAddr>,
     pub rpcport: Option<u16>,
     pub rpcuser: Option<String>,
@@ -152,6 +158,8 @@ pub struct Config {
     pub proxy: Option<String>,
     /// Compact block source used next to the node (`compact_blocks`).
     pub compact_blocks: Option<String>,
+    /// The node's indexer gRPC listener (`node_indexer`).
+    pub node_indexer: Option<String>,
     /// Keep the SDK store next to a node (`wallet_store = "sdk"`); the default
     /// there is the lean store.
     pub wallet_store_sdk: bool,
@@ -305,8 +313,22 @@ impl Config {
             }
             (_, c) => c,
         };
+        let node_indexer = match (&backend, file.node_indexer) {
+            (BackendConfig::Lightwalletd(_), Some(_)) => bail!("node_indexer goes with node_rpc"),
+            (_, Some(url)) => {
+                let parsed = reqwest::Url::parse(&url).with_context(|| format!("invalid node_indexer URL {url}"))?;
+                if parsed.scheme() != "http" || !parsed.host_str().is_some_and(crate::proxy::is_loopback) {
+                    bail!(
+                        "node_indexer must be http:// on a loopback address (the node serves it without TLS only there)"
+                    );
+                }
+                Some(url)
+            }
+            (_, None) => None,
+        };
         Ok(Self {
             compact_blocks,
+            node_indexer,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
             shared_node_store: file.shared_node_store.unwrap_or(true),
             auth,
@@ -526,6 +548,21 @@ mod tests {
         assert_eq!(c.rpc_addr, "127.0.0.1:8282".parse().unwrap());
         assert!(c.rpc_credentials.is_none());
         assert_eq!(c.datadir, Path::new("/d/main"));
+    }
+
+    #[test]
+    fn node_indexer_is_loopback_http_next_to_a_node() {
+        let load = |t: &str| Config::load_from(Path::new("/d"), file(t), None, None);
+        assert!(load("").unwrap().node_indexer.is_none());
+        for ok in ["http://127.0.0.1:8230", "http://localhost:8230", "http://[::1]:8230"] {
+            let c = load(&format!("node_indexer = \"{ok}\"")).unwrap();
+            assert_eq!(c.node_indexer.as_deref(), Some(ok));
+        }
+        for bad in ["http://10.0.0.5:8230", "https://127.0.0.1:8230", "http://node.example:8230", "127.0.0.1:8230"] {
+            assert!(load(&format!("node_indexer = \"{bad}\"")).is_err(), "{bad}");
+        }
+        let lwd = "lightwalletd = \"https://x:443\"\nnode_indexer = \"http://127.0.0.1:8230\"";
+        assert!(load(lwd).is_err());
     }
 
     #[test]
