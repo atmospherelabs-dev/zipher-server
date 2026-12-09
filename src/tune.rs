@@ -42,3 +42,12 @@ knob!(
     /// Scan batches fetched ahead of the one being scanned (`ZIPHERD_PREFETCH`).
     prefetch, "ZIPHERD_PREFETCH", 1, 16
 );
+knob!(
+    /// Blocks per `GetBlockRange` stream from a compact block source
+    /// (`ZIPHERD_COMPACT_RANGE`).
+    compact_range, "ZIPHERD_COMPACT_RANGE", 1_000, 100_000
+);
+knob!(
+    /// `GetBlockRange` streams open at once (`ZIPHERD_COMPACT_INFLIGHT`).
+    compact_inflight, "ZIPHERD_COMPACT_INFLIGHT", 8, 64
+);

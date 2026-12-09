@@ -433,7 +433,8 @@ async fn lean_bench(
         "LEAN scan from={from} to={to} busy={busy} blocks={} secs={secs:.1} fetch_wait_ms={} scan_ms={} store_ms={} \
          shards_completed={} shards_hashed={} hash_ms={} notes={} notes_with_stored_path={with_path} \
          unspent_zat sapling={sapling} orchard={orchard} ironwood={ironwood} transparent={} utxo_ms={} hist_ms={} hist_txs={} mempool_ms={} mempool={:?} \
-         taddrs={} utxos={} restorable={} accounts={} peak_rss_kb={:?} db_bytes={}",
+         taddrs={} utxos={} restorable={} accounts={} peak_rss_kb={:?} db_bytes={} \
+         download_ms_sum={} parse_ms_sum={} source={}",
         stats.blocks,
         stats.fetch_wait_ms,
         stats.scan_ms,
@@ -454,6 +455,9 @@ async fn lean_bench(
         store.accounts.len(),
         lean::peak_rss_kb(),
         std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        crate::node_rpc::STAGE.download_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        crate::node_rpc::STAGE.parse_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+        if config.compact_blocks.is_some() { "compact" } else { "node" },
     );
     if witness {
         for pool in lean::POOLS {

@@ -53,6 +53,14 @@ pub struct FileConfig {
     /// Optional fallback: a lightwalletd-compatible gRPC endpoint instead of
     /// the node. Set either this or `node_rpc`, not both.
     pub lightwalletd: Option<String>,
+    /// Optional, next to `node_rpc`: read compact blocks from this
+    /// lightwalletd-compatible gRPC server (lightwalletd, Zaino, ztreamer)
+    /// instead of parsing full blocks from the node. Much faster first syncs.
+    /// Everything else still comes from the node, and each range is checked
+    /// against it (hashes at both ends, links, note commitment counts). Use a
+    /// server you run in front of your own node: compact blocks carry no
+    /// proofs, so a dishonest server could still hide a payment.
+    pub compact_blocks: Option<String>,
     pub rpcbind: Option<IpAddr>,
     pub rpcport: Option<u16>,
     pub rpcuser: Option<String>,
@@ -132,6 +140,8 @@ pub struct Config {
     pub sapling_params_dir: Option<PathBuf>,
     /// Normalized `host:port` of the SOCKS5 proxy, if any.
     pub proxy: Option<String>,
+    /// Compact block source used next to the node (`compact_blocks`).
+    pub compact_blocks: Option<String>,
     /// Keep the SDK store next to a node (`wallet_store = "sdk"`); the default
     /// there is the lean store.
     pub wallet_store_sdk: bool,
@@ -279,7 +289,14 @@ impl Config {
         };
         let sapling_params_dir = file.sapling_params_dir.clone();
         let proxy = file.proxy.as_deref().map(crate::proxy::parse).transpose()?;
+        let compact_blocks = match (&backend, file.compact_blocks) {
+            (BackendConfig::Lightwalletd(_), Some(_)) => {
+                bail!("compact_blocks goes with node_rpc; with lightwalletd every block already comes from it")
+            }
+            (_, c) => c,
+        };
         Ok(Self {
+            compact_blocks,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
             shared_node_store: file.shared_node_store.unwrap_or(true),
             auth,
