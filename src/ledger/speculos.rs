@@ -126,7 +126,11 @@ impl Speculos {
 
 /// The app's idle screen (nothing to review).
 fn is_home(texts: &[String]) -> bool {
-    texts
-        .iter()
-        .any(|t| t.contains("is ready") || t.contains("Coins have no value") || t == "Zcash" || t == "Zcash Test")
+    texts.iter().any(|t| {
+        t.contains("is ready")
+            || t.contains("have no value")
+            || t.starts_with("Testnet only")
+            || t == "Zcash"
+            || t == "Zcash Test"
+    })
 }
