@@ -150,7 +150,97 @@ pub fn arr(b: &[u8]) -> Result<Bytes32> {
     b.try_into().map_err(|_| anyhow!("expected 32 bytes, got {}", b.len()))
 }
 
-fn scan_one(network: &Network, keys: &Keys, block: CompactBlock) -> Result<BlockOut> {
+/// Which blocks of a scan batch hold an output that one of `keys` decrypts.
+///
+/// One batched trial decryption per pool over every output of the batch, in
+/// chunks of [`crate::tune::decrypt_chunk`] spread over all cores. Batches
+/// this large let the curve arithmetic share its inversions (the per-block
+/// scanner decrypts one transaction at a time, usually two outputs). Blocks
+/// with no hit then skip the full scan; blocks with one, or with an output
+/// that does not parse, get the full scan, which decides as before.
+fn blocks_with_hits(network: &Network, keys: &Keys, blocks: &[CompactBlock]) -> Vec<bool> {
+    use orchard::note_encryption::{CompactAction, IronwoodDomain, OrchardDomain};
+    use sapling::note_encryption::{CompactOutputDescription, SaplingDomain};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zcash_note_encryption::{BatchDomain, ShieldedOutput, batch};
+    use zcash_primitives::transaction::components::sapling::zip212_enforcement;
+    use zcash_protocol::consensus::BlockHeight;
+
+    let hit: Vec<AtomicBool> = blocks.iter().map(|_| AtomicBool::new(false)).collect();
+    let chunk = crate::tune::decrypt_chunk();
+    fn run<D, O>(ivks: &[D::IncomingViewingKey], outputs: (Vec<usize>, Vec<(D, O)>), chunk: usize, hit: &[AtomicBool])
+    where
+        D: BatchDomain + Sync,
+        D::IncomingViewingKey: Sync,
+        O: ShieldedOutput<D, { zcash_note_encryption::COMPACT_NOTE_SIZE }> + Sync,
+    {
+        let (owners, outputs) = outputs;
+        if ivks.is_empty() || outputs.is_empty() {
+            return;
+        }
+        outputs.par_chunks(chunk).zip(owners.par_chunks(chunk)).for_each(|(part, owner)| {
+            for (i, r) in batch::try_compact_note_decryption(ivks, part).into_iter().enumerate() {
+                if r.is_some() {
+                    hit[owner[i]].store(true, Ordering::Relaxed);
+                }
+            }
+        });
+    }
+    let bad = |b: usize| hit[b].store(true, Ordering::Relaxed);
+
+    let ivks: Vec<_> = keys.sapling().values().map(|k| k.prepare()).collect();
+    if !ivks.is_empty() {
+        let mut outs = (vec![], vec![]);
+        for (b, block) in blocks.iter().enumerate() {
+            let z = zip212_enforcement(network, BlockHeight::from_u32(block.height as u32));
+            for o in block.vtx.iter().flat_map(|t| &t.outputs) {
+                match CompactOutputDescription::try_from(o) {
+                    Ok(d) => {
+                        outs.0.push(b);
+                        outs.1.push((SaplingDomain::new(z), d));
+                    }
+                    Err(_) => bad(b),
+                }
+            }
+        }
+        run(&ivks, outs, chunk, &hit);
+    }
+    let ivks: Vec<_> = keys.orchard().values().map(|k| k.prepare()).collect();
+    if !ivks.is_empty() {
+        let mut outs = (vec![], vec![]);
+        for (b, block) in blocks.iter().enumerate() {
+            for a in block.vtx.iter().flat_map(|t| &t.actions) {
+                match CompactAction::try_from(a) {
+                    Ok(a) => {
+                        outs.0.push(b);
+                        outs.1.push((OrchardDomain::for_compact_action(&a), a));
+                    }
+                    Err(_) => bad(b),
+                }
+            }
+        }
+        run(&ivks, outs, chunk, &hit);
+    }
+    let ivks: Vec<_> = keys.ironwood().values().map(|k| k.prepare()).collect();
+    if !ivks.is_empty() {
+        let mut outs = (vec![], vec![]);
+        for (b, block) in blocks.iter().enumerate() {
+            for a in block.vtx.iter().flat_map(|t| &t.ironwood_actions) {
+                match CompactAction::try_from(a) {
+                    Ok(a) => {
+                        outs.0.push(b);
+                        outs.1.push((IronwoodDomain::for_compact_action(&a), a));
+                    }
+                    Err(_) => bad(b),
+                }
+            }
+        }
+        run(&ivks, outs, chunk, &hit);
+    }
+    hit.into_iter().map(AtomicBool::into_inner).collect()
+}
+
+fn scan_one(network: &Network, keys: &Keys, block: CompactBlock, hit: bool) -> Result<BlockOut> {
     let height = u32::try_from(block.height)?;
     let (hash, prev_hash) = (block.hash.clone(), block.prev_hash.clone());
     let m = block.chain_metadata.as_ref().ok_or_else(|| anyhow!("block {height} without tree sizes"))?;
@@ -178,8 +268,11 @@ fn scan_one(network: &Network, keys: &Keys, block: CompactBlock) -> Result<Block
             leaves[2].push(arr(&a.cmx)?);
         }
     }
-    let scanned = scan_block(network, block, keys, &Nullifiers::empty(), None).map_err(|e| anyhow!("{e}"))?;
     let mut notes = vec![];
+    if !hit {
+        return Ok(BlockOut { height, hash, prev_hash, notes, spends, leaves, sizes });
+    }
+    let scanned = scan_block(network, block, keys, &Nullifiers::empty(), None).map_err(|e| anyhow!("{e}"))?;
     for wtx in scanned.transactions() {
         let txid = *wtx.txid().as_ref();
         let coinbase = u32::from(wtx.block_index()) == 0;
@@ -1190,7 +1283,8 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn apply_compact(&mut self, network: &Network, blocks: Vec<CompactBlock>) -> Result<Option<u32>> {
         let keys = self.scanning_keys(network)?;
-        let outs: Vec<BlockOut> = blocks.into_par_iter().map(|b| scan_one(network, &keys, b)).collect::<Result<_>>()?;
+        let outs: Vec<BlockOut> =
+            blocks.into_par_iter().map(|b| scan_one(network, &keys, b, true)).collect::<Result<_>>()?;
         let r = self.apply(outs)?;
         self.persist()?;
         Ok(r)
@@ -1267,7 +1361,12 @@ pub async fn scan_shared(
         // Trial-decrypt without the lock; take it only to apply and save.
         let t = Instant::now();
         let outs = tokio::task::spawn_blocking(move || -> Result<Vec<BlockOut>> {
-            blocks.into_par_iter().map(|b| scan_one(&network, &keys, b)).collect()
+            let hits = if crate::tune::prefilter() {
+                blocks_with_hits(&network, &keys, &blocks)
+            } else {
+                vec![true; blocks.len()]
+            };
+            blocks.into_par_iter().zip(hits).map(|(b, hit)| scan_one(&network, &keys, b, hit)).collect()
         })
         .await??;
         stats.scan_ms += t.elapsed().as_millis();

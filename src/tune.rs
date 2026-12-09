@@ -51,3 +51,14 @@ knob!(
     /// `GetBlockRange` streams open at once (`ZIPHERD_COMPACT_INFLIGHT`).
     compact_inflight, "ZIPHERD_COMPACT_INFLIGHT", 8, 64
 );
+knob!(
+    /// Outputs per batched trial decryption call (`ZIPHERD_DECRYPT_CHUNK`).
+    decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 256, 65_536
+);
+
+/// Batched trial decryption over a whole scan batch before the per-block
+/// scan; `ZIPHERD_PREFILTER=0` turns it off (for comparison).
+pub fn prefilter() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("ZIPHERD_PREFILTER").map_or(true, |v| v.trim() != "0"))
+}
