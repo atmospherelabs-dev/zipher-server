@@ -363,7 +363,6 @@ impl Store {
 
     /// A restore found funds under both key profiles of `account` and adopted
     /// the configured one: the other profile's funds are not tracked.
-    #[allow(dead_code)] // To be surfaced as `post_quantum.other_profile_funded`.
     pub fn pq_other_profile_funded(&self, account: u32) -> Result<bool> {
         Ok(self.pq_meta(&format!("pq_other_profile_funded_{account}"))?.is_some_and(|v| v != 0))
     }
@@ -394,7 +393,6 @@ impl Store {
 
     /// Cancel `account`'s running key discovery (`walletlock`); its state
     /// becomes failed. Returns whether one was running.
-    #[allow(dead_code)] // To be called by `walletlock`.
     pub fn abort_pq_discovery(&mut self, account: u32) -> bool {
         let Some(task) = self.pq_discovery_tasks.remove(&account) else { return false };
         task.abort();
@@ -903,7 +901,16 @@ impl CoinRef {
 
 /// The coins a payment from `source` may spend: every mined, unheld coin of
 /// the account (at least `min_conf` confirmations), largest first.
-pub fn select(store: &Store, account: u32, source: PqSource, min_conf: u32) -> Result<Vec<CoinRef>> {
+/// Largest-first coins for a payment of `amount` (`None`: everything, as
+/// many as one transaction holds), enough to cover it and a fee estimate.
+/// `pay` computes the exact fee; the estimate only keeps the selection small.
+pub fn select(
+    store: &Store,
+    account: u32,
+    source: PqSource,
+    min_conf: u32,
+    amount: Option<u64>,
+) -> Result<Vec<CoinRef>> {
     let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
     let coins: Vec<(u64, CoinRef)> = match source {
         PqSource::Transparent => store
@@ -935,7 +942,35 @@ pub fn select(store: &Store, account: u32, source: PqSource, min_conf: u32) -> R
             }
         );
     }
-    Ok(coins.into_iter().map(|(_, c)| c).collect())
+    // ZIP 317: a Bonsai input is 53 logical actions, a P2PKH input one; two
+    // more for the payment and its change.
+    let per_input = match source {
+        PqSource::Transparent => (1, 150),
+        PqSource::Bonsai => (53, 8_000),
+    };
+    let fee = |n: usize| 5_000 * (per_input.0 * n as u64 + 2).max(2);
+    // Each Bonsai input is ~8 KB; keep room for the outputs and the shielded part.
+    let fits = (crate::tx_size::max_tx_bytes().saturating_sub(12_000) / per_input.1).max(1);
+    let Some(amount) = amount else {
+        return Ok(coins.into_iter().take(fits).map(|(_, c)| c).collect());
+    };
+    let mut total = 0u64;
+    let mut chosen = vec![];
+    for (value, coin) in coins {
+        if total >= amount + fee(chosen.len()) {
+            break;
+        }
+        total += value;
+        chosen.push(coin);
+    }
+    if chosen.len() > fits {
+        bail!(
+            "this payment needs {} coins, more than one transaction holds ({fits}); send less, or consolidate \
+             first with \"max\" to one of the wallet's own addresses",
+            chosen.len()
+        );
+    }
+    Ok(chosen)
 }
 
 /// The transactions (display txids) whose outputs `coins` spend.
@@ -1260,6 +1295,59 @@ mod tests {
         assert!(received(&serde_json::json!({ "received": 5, "balance": 0 })).unwrap());
         assert!(!received(&serde_json::json!({ "received": 0, "balance": 0 })).unwrap());
         assert!(received(&serde_json::json!({ "balance": 0 })).is_err(), "not 'never funded'");
+    }
+
+    #[test]
+    fn a_payment_selects_only_the_coins_it_needs_and_what_fits() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(&dir);
+        for i in 0..40u8 {
+            s.insert_pq_key(key(u32::from(i), false, true)).unwrap();
+        }
+        // 40 coins of 0.01 .. 0.40 ZEC, all deep enough.
+        let reported: Vec<Utxo> = (0..40u8)
+            .map(|i| Utxo {
+                address: format!("tutest-key-{i}"),
+                txid: [i; 32],
+                index: 0,
+                script: vec![],
+                value_zat: (u64::from(i) + 1) * 1_000_000,
+                height: 100,
+            })
+            .collect();
+        s.replace_pq_utxos(&reported).unwrap();
+        // Largest first, and only as many as the amount plus the fee estimate needs.
+        let one = select(&s, 0, PqSource::Bonsai, 1, Some(10_000_000)).unwrap();
+        assert_eq!(one.len(), 1, "the 0.40 coin covers 0.10 and its fee");
+        let two = select(&s, 0, PqSource::Bonsai, 1, Some(40_000_000)).unwrap();
+        assert_eq!(two.len(), 2, "0.40 alone does not cover 0.40 plus the fee");
+        // "max": never more inputs than one transaction holds (~8 KB each).
+        let fits = (crate::tx_size::max_tx_bytes() - 12_000) / 8_000;
+        assert_eq!(select(&s, 0, PqSource::Bonsai, 1, None).unwrap().len(), fits.min(40));
+        // A payment needing more than fits is refused with a way out.
+        let all: u64 = (1..=40).map(|v| v * 1_000_000).sum();
+        let e = select(&s, 0, PqSource::Bonsai, 1, Some(all - 1)).unwrap_err().to_string();
+        assert!(e.contains("more than one transaction holds"), "{e}");
+    }
+
+    #[test]
+    fn removing_an_account_forgets_its_post_quantum_records() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(&dir);
+        s.add_account(crate::lean::AccountRow {
+            id: 0,
+            name: None,
+            ufvk: "uviewtest-placeholder".into(),
+            birthday: 100,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.insert_pq_key(key(0, false, true)).unwrap();
+        s.fix_pq_profile(0, PqProfile::HighVolume).unwrap();
+        s.remove_account(0).unwrap();
+        assert!(s.pq_keys.is_empty());
+        assert!(!s.pq_profile_fixed(0).unwrap(), "a later account reusing id 0 starts clean");
     }
 
     #[test]

@@ -59,7 +59,7 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
     let (account, coins) = {
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store"))?;
-        (account, crate::lean_pq::select(&s, account, source, min_conf).map_err(err)?)
+        (account, crate::lean_pq::select(&s, account, source, min_conf, amount.map(|a| a.into_u64())).map_err(err)?)
     };
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;

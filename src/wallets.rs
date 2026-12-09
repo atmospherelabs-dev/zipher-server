@@ -349,6 +349,15 @@ impl Registry {
             return Err(e);
         }
         self.load_and_remember(name).await?;
+        // A new seed has no post-quantum history: record its key profile so
+        // the first unlock need not probe both.
+        let state = self.loaded.read().await.get(name).map(|l| Arc::clone(&l.state));
+        if let Some(h) = state.as_ref().and_then(|s| s.backend.handle()) {
+            let store = h.store.lock().await;
+            if let Some(account) = store.account_of(&h.owner) {
+                store.fix_pq_profile(account, crate::lean_pq::default_profile())?;
+            }
+        }
         Ok(dir)
     }
 

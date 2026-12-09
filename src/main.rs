@@ -905,7 +905,7 @@ pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()> {
     let db_path = config.wallet_db_path();
     let seed_path = config.seed_path();
-    if db_path.exists() || seed_path.exists() {
+    if db_path.exists() || seed_path.exists() || wstore::lean_db_path(&config).exists() {
         bail!("a wallet already exists in {}", config.datadir.display());
     }
 
@@ -973,7 +973,7 @@ async fn init_watch_only(
     derivation: Option<zcash_client_backend::data_api::Zip32Derivation>,
 ) -> Result<()> {
     let db_path = config.wallet_db_path();
-    if db_path.exists() || config.seed_path().exists() {
+    if db_path.exists() || config.seed_path().exists() || wstore::lean_db_path(&config).exists() {
         bail!("a wallet already exists in {}", config.datadir.display());
     }
     eprintln!("Enter the Unified Full Viewing Key (uview…), then press Enter:");

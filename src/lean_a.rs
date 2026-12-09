@@ -171,6 +171,9 @@ impl Store {
         if !self.accounts.iter().any(|a| a.id == id) {
             bail!("no account {id}");
         }
+        // A background post-quantum discovery for it stops first.
+        self.abort_pq_discovery(id);
+        self.pq_discovery.remove(&id);
         let t = self.conn.unchecked_transaction()?;
         for sql in [
             "DELETE FROM notes WHERE account = ?1",
@@ -178,9 +181,16 @@ impl Store {
             "DELETE FROM taddrs WHERE account = ?1",
             "DELETE FROM tx_outputs WHERE account = ?1",
             "DELETE FROM ua_addrs WHERE account = ?1",
+            "DELETE FROM pq_keys WHERE account = ?1",
+            "DELETE FROM pq_utxos WHERE account = ?1",
             "DELETE FROM accounts WHERE id = ?1",
         ] {
             t.execute(sql, [id])?;
+        }
+        // Its post-quantum records (profile, gap used, other-profile funds):
+        // a later account reusing the id must start clean.
+        for key in ["pq_profile", "pq_gap_used", "pq_other_profile_funded"] {
+            t.execute("DELETE FROM meta WHERE key = ?1", [format!("{key}_{id}")])?;
         }
         t.execute("DELETE FROM txs WHERE txid NOT IN (SELECT txid FROM tx_outputs) AND txid NOT IN (SELECT txid FROM sent_txs)", [])?;
         t.commit()?;

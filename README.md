@@ -92,7 +92,18 @@ work with few changes, and it is built directly on the
     also logged as a warning; unlock again to retry). No more than
     `pq_gap_limit` unfunded addresses are handed out past the last funded one.
     The gap is separate from `deposit_gap_limit` because each custody key is
-    costly to derive: 20 keys take ~5 s on 16 cores.
+    costly to derive: 20 keys take ~5 s on 16 cores. A restore checks both
+    profiles; if both hold funds it keeps the configured one and reports
+    `post_quantum.other_profile_funded`. While a restore has not yet found the
+    account's profile, `getnewaddress "" "bonsai"` asks you to retry shortly.
+    A restored wallet cannot know which addresses were handed out but never
+    paid, so it may hand them out again. Discovery here continues past unpaid
+    addresses (up to the gap); wallets following the libraries' rule stop at
+    the first unpaid one, so restore such a seed in zipherd, not elsewhere.
+    `walletlock` stops a running discovery.
+  - Payments spend the largest coins first, only as many as the amount and fee
+    need, and at most what fits in one transaction (~29 Bonsai inputs at the
+    default `max_tx_bytes`); `"max"` sends that many.
   - NU8 height: read from the node at startup and on every sync pass, so the
     wallet follows a test network that moves its fork (`nu8_height` pins it;
     a node that disagrees is then an error).

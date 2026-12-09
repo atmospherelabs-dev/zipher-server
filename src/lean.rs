@@ -1171,6 +1171,8 @@ impl Store {
         fresh.rebroadcast = self.rebroadcast;
         fresh.allow_beyond_restore = self.allow_beyond_restore;
         fresh.tree_gen = self.tree_gen.wrapping_add(1);
+        fresh.pq_discovery = std::mem::take(&mut self.pq_discovery);
+        fresh.pq_discovery_tasks = std::mem::take(&mut self.pq_discovery_tasks);
         *self = fresh;
         Ok(())
     }

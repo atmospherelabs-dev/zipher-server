@@ -25,6 +25,11 @@ pub fn set_max_tx_bytes(n: usize) {
     let _ = MAX_TX_BYTES.set(n);
 }
 
+/// The largest transaction nodes are asked to relay (`max_tx_bytes`).
+pub fn max_tx_bytes() -> usize {
+    MAX_TX_BYTES.get().copied().unwrap_or(DEFAULT_MAX_TX_BYTES)
+}
+
 fn compact(n: usize) -> usize {
     match n {
         0..=252 => 1,

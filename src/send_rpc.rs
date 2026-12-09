@@ -114,6 +114,13 @@ pub async fn walletpassphrasechange(state: &Arc<AppState>, params: &[Value]) -> 
 
 pub async fn walletlock(state: &Arc<AppState>) -> Result<Value, RpcError> {
     state.keystore.lock().await;
+    // A background post-quantum discovery holds its own copy of the seed.
+    if let Some(h) = state.backend.handle() {
+        let mut store = h.store.lock().await;
+        if let Some(account) = store.account_of(&h.owner) {
+            store.abort_pq_discovery(account);
+        }
+    }
     Ok(Value::Null)
 }
 

@@ -298,6 +298,8 @@ pub struct Balances {
     pub pq_profile: Option<&'static str>,
     /// Background Bonsai key discovery: "running", "done" or "failed".
     pub pq_discovery: Option<&'static str>,
+    /// A restore found funds under the other key profile too (not shown).
+    pub pq_other_profile_funded: bool,
 }
 
 impl Default for Balances {
@@ -312,6 +314,7 @@ impl Default for Balances {
             pq_pending: Zatoshis::ZERO,
             pq_profile: None,
             pq_discovery: None,
+            pq_other_profile_funded: false,
         }
     }
 }
@@ -339,6 +342,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         pq_pending: Zatoshis::ZERO,
         pq_profile: None,
         pq_discovery: None,
+        pq_other_profile_funded: false,
     })
 }
 
