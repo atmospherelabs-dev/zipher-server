@@ -190,16 +190,27 @@ impl NodeClient {
         let Some(outcome) = self.try_indexer(INDEXER_PROBE_TIMEOUT).await else { return Ok(()) };
         match outcome {
             Ok(()) => Ok(()),
-            Err(IndexerProbeError::Status(status)) if indexer_status_is_missing(&status) => bail!(
-                "node_indexer: the node at {url} does not offer the GetBlockRange stream ({}). The indexer stream \
-                 is Zakura only; Zebra's indexer listener does not have this method. Remove `node_indexer` from \
-                 the config to read blocks over the node's JSON-RPC.",
-                describe_status(&status)
-            ),
-            Err(IndexerProbeError::Status(status)) => {
-                tracing::warn!("node_indexer {url}: startup check failed: {}; continuing", describe_status(&status));
-                Ok(())
-            }
+            Err(IndexerProbeError::Status(status)) => match classify_indexer_status(&status) {
+                IndexerFailure::NoMethod => bail!(
+                    "node_indexer: the node at {url} does not offer the GetBlockRange stream ({}). The indexer \
+                     stream is Zakura only; Zebra's indexer listener does not have this method. Remove \
+                     `node_indexer` from the config to read blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::NotListening => bail!(
+                    "node_indexer: nothing is listening at {url} ({}). Check the address and that the node's \
+                     indexer listener is enabled (Zakura `indexer_listen_addr`), or remove `node_indexer` to read \
+                     blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::Transient => {
+                    tracing::warn!(
+                        "node_indexer {url}: startup check failed: {}; continuing",
+                        describe_status(&status)
+                    );
+                    Ok(())
+                }
+            },
             Err(IndexerProbeError::Other(e)) => {
                 tracing::warn!("node_indexer {url}: startup check failed: {e:#}; continuing");
                 Ok(())
@@ -751,23 +762,31 @@ impl From<anyhow::Error> for IndexerProbeError {
     }
 }
 
-/// Whether a `GetBlockRange` failure means the listener cannot serve the
-/// stream at all: the method is unimplemented (Zebra's indexer listener), or
-/// nothing listens at the address.
-fn indexer_status_is_missing(status: &tonic::Status) -> bool {
+/// What a failed `GetBlockRange` says about the listener.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexerFailure {
+    /// The method is unimplemented (Zebra's indexer listener).
+    NoMethod,
+    /// Nothing listens at the address (connection refused).
+    NotListening,
+    /// Anything else: timeouts, restarts, other statuses.
+    Transient,
+}
+
+fn classify_indexer_status(status: &tonic::Status) -> IndexerFailure {
     if status.code() == tonic::Code::Unimplemented {
-        return true;
+        return IndexerFailure::NoMethod;
     }
     let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
     while let Some(e) = source {
         if let Some(io) = e.downcast_ref::<std::io::Error>()
             && io.kind() == std::io::ErrorKind::ConnectionRefused
         {
-            return true;
+            return IndexerFailure::NotListening;
         }
         source = e.source();
     }
-    false
+    IndexerFailure::Transient
 }
 
 /// A gRPC status as `gRPC <code>: <message>`, with the transport cause when
@@ -1053,14 +1072,14 @@ mod tests {
     #[test]
     fn indexer_status_classification() {
         use tonic::{Code, Status};
-        assert!(indexer_status_is_missing(&Status::unimplemented("")));
+        assert_eq!(classify_indexer_status(&Status::unimplemented("")), IndexerFailure::NoMethod);
         for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal, Code::Unknown, Code::NotFound] {
-            assert!(!indexer_status_is_missing(&Status::new(code, "x")), "{code:?}");
+            assert_eq!(classify_indexer_status(&Status::new(code, "x")), IndexerFailure::Transient, "{code:?}");
         }
         let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-        assert!(indexer_status_is_missing(&Status::from_error(Box::new(refused))));
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(refused))), IndexerFailure::NotListening);
         let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
-        assert!(!indexer_status_is_missing(&Status::from_error(Box::new(reset))));
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(reset))), IndexerFailure::Transient);
         assert_eq!(describe_status(&Status::unimplemented("no such method")), "gRPC Unimplemented: no such method");
         assert_eq!(describe_status(&Status::unimplemented("")), "gRPC Unimplemented");
     }
@@ -1124,7 +1143,7 @@ mod tests {
     }
 
     /// A gRPC server without `GetBlockRange` (like Zebra's indexer listener)
-    /// fails the startup check; so does a closed port.
+    /// fails the startup check; so does a closed port, with its own message.
     #[tokio::test]
     async fn indexer_probe_refuses_a_listener_without_get_block_range() {
         let grpc = format!("http://{}", grpc_server(tonic::service::Routes::default()).await);
@@ -1144,7 +1163,9 @@ mod tests {
         };
         let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&closed).unwrap();
         let e = format!("{:#}", c.probe_indexer(&closed).await.unwrap_err());
-        assert!(e.contains("does not offer the GetBlockRange stream"), "{e}");
+        assert!(e.contains(&format!("nothing is listening at {closed}")) && e.contains("indexer_listen_addr"), "{e}");
+        assert!(e.contains("Remove `node_indexer`") || e.contains("remove `node_indexer`"), "{e}");
+        assert!(!e.contains("GetBlockRange stream") && !e.contains("Zebra"), "{e}");
     }
 
     /// A node that does not answer JSON-RPC is not a reason to refuse: the
