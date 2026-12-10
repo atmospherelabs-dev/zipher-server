@@ -266,7 +266,14 @@ fn main() -> Result<()> {
     }
     create_private_dir(&config.datadir)?;
     let rt = tokio::runtime::Runtime::new()?;
-    match cli.command.unwrap_or(Command::Run) {
+    let command = cli.command.unwrap_or(Command::Run);
+    if matches!(
+        command,
+        Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
+    ) {
+        rt.block_on(chain::Backend::check_node_indexer(&config))?;
+    }
+    match command {
         Command::Run => rt.block_on(run(config)),
         Command::FetchParams => rt.block_on(async {
             let dir = sapling_params::dir(config.sapling_params_dir.as_deref())?;

@@ -40,6 +40,15 @@ impl Backend {
         })
     }
 
+    /// Startup check of `node_indexer`: refuse to start when the listener
+    /// cannot serve `GetBlockRange` (see [`NodeClient::probe_indexer`]).
+    pub async fn check_node_indexer(config: &Config) -> Result<()> {
+        if let (Some(url), Backend::Node(client)) = (&config.node_indexer, Self::from_config(config)?) {
+            client.probe_indexer(url).await?;
+        }
+        Ok(())
+    }
+
     pub async fn tip(&self) -> Result<BlockHeight> {
         match self {
             Backend::Node(c) => Ok(BlockHeight::from_u32(c.tip().await?)),
