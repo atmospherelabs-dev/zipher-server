@@ -187,18 +187,7 @@ impl NodeClient {
     /// listener has no `GetBlockRange`); anything else is logged and left to
     /// the scan, so a slow or restarting node does not block startup.
     pub async fn probe_indexer(&self, url: &str) -> Result<()> {
-        let Some(channel) = self.indexer.as_deref().cloned() else { return Ok(()) };
-        let probe = async {
-            let tip = self.tip().await?;
-            let a = tip.saturating_sub(INDEXER_PROBE_DEPTH);
-            let mut stream = indexer_stream(channel, a, a + 1).await.map_err(IndexerProbeError::Status)?;
-            stream.message().await.map_err(IndexerProbeError::Status)?;
-            Ok::<_, IndexerProbeError>(())
-        };
-        let outcome = match tokio::time::timeout(INDEXER_PROBE_TIMEOUT, probe).await {
-            Ok(r) => r,
-            Err(_) => Err(IndexerProbeError::Other(anyhow!("no answer within {INDEXER_PROBE_TIMEOUT:?}"))),
-        };
+        let Some(outcome) = self.try_indexer(INDEXER_PROBE_TIMEOUT).await else { return Ok(()) };
         match outcome {
             Ok(()) => Ok(()),
             Err(IndexerProbeError::Status(status)) if indexer_status_is_missing(&status) => bail!(
@@ -216,6 +205,29 @@ impl NodeClient {
                 Ok(())
             }
         }
+    }
+
+    /// Whether the indexer listener (`with_indexer`) answers a one-block
+    /// `GetBlockRange` within `limit`. For the startup hint: never an error.
+    pub async fn indexer_serves_block_range(&self, limit: Duration) -> bool {
+        matches!(self.try_indexer(limit).await, Some(Ok(())))
+    }
+
+    /// Ask the indexer listener for the block [`INDEXER_PROBE_DEPTH`] below
+    /// the node's tip, within `limit` in all; `None` without a listener.
+    async fn try_indexer(&self, limit: Duration) -> Option<std::result::Result<(), IndexerProbeError>> {
+        let channel = self.indexer.as_deref().cloned()?;
+        let probe = async {
+            let tip = self.tip().await?;
+            let a = tip.saturating_sub(INDEXER_PROBE_DEPTH);
+            let mut stream = indexer_stream(channel, a, a + 1).await.map_err(IndexerProbeError::Status)?;
+            stream.message().await.map_err(IndexerProbeError::Status)?;
+            Ok::<_, IndexerProbeError>(())
+        };
+        Some(match tokio::time::timeout(limit, probe).await {
+            Ok(r) => r,
+            Err(_) => Err(IndexerProbeError::Other(anyhow!("no answer within {limit:?}"))),
+        })
     }
 
     /// Compact blocks `[start, end)` from the node's indexer listener: raw
@@ -1067,19 +1079,55 @@ mod tests {
         format!("http://{addr}/")
     }
 
-    /// A gRPC server without `GetBlockRange` (like Zebra's indexer listener)
-    /// fails the startup check; so does a closed port.
-    #[tokio::test]
-    async fn indexer_probe_refuses_a_listener_without_get_block_range() {
+    /// An in-process gRPC server with `routes`.
+    async fn grpc_server(routes: tonic::service::Routes) -> std::net::SocketAddr {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let grpc = format!("http://{}", listener.local_addr().unwrap());
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             tonic::transport::Server::builder()
-                .add_routes(tonic::service::Routes::default())
+                .add_routes(routes)
                 .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
                 .await
                 .unwrap()
         });
+        addr
+    }
+
+    /// A Zakura-like listener: `GetBlockRange` answers with an empty, OK
+    /// stream (the block is past its finalized chain).
+    fn zakura_like_routes() -> tonic::service::Routes {
+        let ok = || async { ([("content-type", "application/grpc"), ("grpc-status", "0")], axum::body::Body::empty()) };
+        tonic::service::Routes::from(Router::new().route(GET_BLOCK_RANGE, post(ok)))
+    }
+
+    /// The startup hint suggests `node_indexer` only where `GetBlockRange`
+    /// works, so it never suggests what the startup check would refuse.
+    #[tokio::test]
+    async fn indexer_hint_only_where_get_block_range_works() {
+        let node = NodeClient::new(&tip_only_node().await, None, Network::MainNetwork).unwrap();
+        let zakura = grpc_server(zakura_like_routes()).await;
+        let hint = crate::config_doc::indexer_hint(&node, zakura).await;
+        assert!(hint.contains(&format!("set node_indexer = \"http://{zakura}\"")), "{hint}");
+        // ... and the startup check passes for that listener.
+        let url = format!("http://{zakura}");
+        node.clone().with_indexer(&url).unwrap().probe_indexer(&url).await.unwrap();
+
+        let zebra = grpc_server(tonic::service::Routes::default()).await;
+        assert_eq!(crate::config_doc::indexer_hint(&node, zebra).await, "");
+        // Something that accepts TCP but never speaks gRPC.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(crate::config_doc::indexer_hint(&node, silent.local_addr().unwrap()).await, "");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(crate::config_doc::indexer_hint(&node, closed).await, "");
+    }
+
+    /// A gRPC server without `GetBlockRange` (like Zebra's indexer listener)
+    /// fails the startup check; so does a closed port.
+    #[tokio::test]
+    async fn indexer_probe_refuses_a_listener_without_get_block_range() {
+        let grpc = format!("http://{}", grpc_server(tonic::service::Routes::default()).await);
         let node = tip_only_node().await;
         let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&grpc).unwrap();
         let e = format!("{:#}", c.probe_indexer(&grpc).await.unwrap_err());

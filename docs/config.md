@@ -42,7 +42,7 @@ must be readable by its owner only (`chmod 600`).
 
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
-| `node_indexer` | unset | common | Set when the node on this host serves its indexer gRPC listener: the same blocks for far less node CPU (http on loopback only). |
+| `node_indexer` | unset | common | Zakura only: set when the Zakura node on this host serves its indexer gRPC listener, for the same blocks at far less node CPU (http on loopback only). Zebra's indexer listener lacks the GetBlockRange stream this uses; zipherd checks at startup and refuses to start if the stream is missing. |
 | `compact_blocks` | unset | expert | Set to a compact block server you run next to your node for much faster first syncs; every range is checked against the node. |
 
 ## Sync
@@ -174,7 +174,7 @@ node_rpc = "http://127.0.0.1:8232"
 # proxy = "127.0.0.1:9050"
 
 # ---- Block source ----
-# [common] Set when the node on this host serves its indexer gRPC listener: the same blocks for far less node CPU (http on loopback only). (Unset by default.)
+# [common] Zakura only: set when the Zakura node on this host serves its indexer gRPC listener, for the same blocks at far less node CPU (http on loopback only). Zebra's indexer listener lacks the GetBlockRange stream this uses; zipherd checks at startup and refuses to start if the stream is missing. (Unset by default.)
 # node_indexer = "http://127.0.0.1:8230"
 # [expert] Set to a compact block server you run next to your node for much faster first syncs; every range is checked against the node. (Unset by default.)
 # compact_blocks = "http://127.0.0.1:9067"

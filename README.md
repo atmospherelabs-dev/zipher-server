@@ -205,9 +205,10 @@ zipherd config
 At startup zipherd logs which block path it uses (`blocks: node getblock`,
 `blocks: node indexer stream ...`, `blocks: compact block source ...` or
 `blocks: lightwalletd`). On `getblock` next to a mainnet node on this host it
-also checks once whether the node's indexer listener answers on
-`127.0.0.1:8230`, and if so suggests setting `node_indexer`; it never switches
-by itself.
+also checks once, in the background, whether the node's indexer listener on
+`127.0.0.1:8230` serves the `GetBlockRange` stream (Zakura does; Zebra's
+indexer listener does not), and only then suggests setting `node_indexer`; it
+never switches by itself.
 
 ## Security notes
 

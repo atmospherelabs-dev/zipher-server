@@ -167,8 +167,9 @@ pub const KEYS: &[Key] = &[
         Common,
         None,
         "\"http://127.0.0.1:8230\"",
-        "Set when the node on this host serves its indexer gRPC listener: the same blocks for far less node \
-         CPU (http on loopback only).",
+        "Zakura only: set when the Zakura node on this host serves its indexer gRPC listener, for the same \
+         blocks at far less node CPU (http on loopback only). Zebra's indexer listener lacks the GetBlockRange \
+         stream this uses; zipherd checks at startup and refuses to start if the stream is missing.",
     ),
     key(
         "compact_blocks",
@@ -699,13 +700,17 @@ impl Config {
     }
 }
 
-/// The startup hint when something listens at `addr` within about a second;
-/// never an error.
-pub async fn indexer_hint(addr: std::net::SocketAddr) -> String {
-    let answered = tokio::time::timeout(std::time::Duration::from_millis(800), tokio::net::TcpStream::connect(addr))
-        .await
-        .is_ok_and(|r| r.is_ok());
-    if answered { format!(" (indexer stream available on {addr}; set node_indexer to use it)") } else { String::new() }
+/// The startup hint when the node's indexer listener at `addr` serves the
+/// `GetBlockRange` stream (the startup check of `node_indexer` would pass),
+/// within about two seconds; never an error.
+pub async fn indexer_hint(node: &crate::node_rpc::NodeClient, addr: std::net::SocketAddr) -> String {
+    let url = format!("http://{addr}");
+    let Ok(client) = node.clone().with_indexer(&url) else { return String::new() };
+    if client.indexer_serves_block_range(std::time::Duration::from_secs(2)).await {
+        format!(" (indexer stream available on {addr}; set node_indexer = \"{url}\" to use it)")
+    } else {
+        String::new()
+    }
 }
 
 #[cfg(test)]
@@ -891,17 +896,6 @@ mod tests {
         assert_eq!(load("node_indexer = \"http://127.0.0.1:8230\"").indexer_probe_addr(), None);
         assert_eq!(load("chain = \"test\"").indexer_probe_addr(), None);
         assert_eq!(load("lightwalletd = \"https://l.example:443\"").indexer_probe_addr(), None);
-    }
-
-    #[tokio::test]
-    async fn indexer_hint_only_when_something_answers() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        assert!(indexer_hint(addr).await.contains("set node_indexer"));
-        drop(listener);
-        let t = std::time::Instant::now();
-        assert_eq!(indexer_hint(addr).await, "");
-        assert!(t.elapsed() < std::time::Duration::from_secs(2));
     }
 
     /// `docs/config.md` is generated; regenerate it with
