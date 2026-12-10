@@ -240,7 +240,7 @@ curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
 the same value or larger when restoring), `deposit_confirmations`,
 `max_tx_bytes`, `shared_node_store`, `webhook_url`, `webhook_secret`, `webhook_include_memos`,
 `notify_mempool`, `walletnotify`, `sapling_params_dir`, `proxy`,
-`compact_blocks`, `note_pool_target` and `note_pool_min_zat` (see below). A
+`compact_blocks`, `node_indexer`, `note_pool_target` and `note_pool_min_zat` (see below). A
 config holding a password or secret must be mode 600.
 
 ## Security notes
@@ -260,6 +260,18 @@ The default backend is a Zakura or Zebra node's JSON-RPC (`node_rpc`): compact
 blocks, tree states, shard roots, UTXOs and the mempool come from it, and
 transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
 (`lightwalletd`) remains as a fallback with the SDK store.
+
+**Optional node indexer stream** (`node_indexer = "http://127.0.0.1:8230"`,
+next to `node_rpc`): read raw blocks from Zakura's indexer gRPC listener
+(`indexer_listen_addr` in the node's `[rpc]` section) instead of `getblock`
+hex inside JSON. Same node, same block bytes, same parser; the node reads them
+from disk without re-encoding, so it uses far less CPU. Each range is also
+checked against the node's JSON-RPC (hashes at both ends, links between
+blocks, tree sizes), and blocks past the node's finalized tip still come from
+`getblock`. Loopback only, since the node serves this listener without TLS
+only there. 200,000 mainnet blocks, full scan: about 23 s with `getblock`,
+about 16.5 s with the indexer stream (16 cores); the node itself spends about
+19 CPU-seconds instead of about 130 serving them.
 
 **Optional compact block source** (`compact_blocks = "http://127.0.0.1:9067"`,
 next to `node_rpc`): read compact blocks from a lightwalletd, Zaino, ztreamer
