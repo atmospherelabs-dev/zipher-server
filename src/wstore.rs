@@ -104,6 +104,24 @@ pub trait WalletOps {
     ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
         Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
     }
+    /// Drop a send the node refused as invalid (unknown anchor) and does not
+    /// hold, releasing its inputs (node store). `false` where the store cannot:
+    /// the SDK store keeps them held until the transaction expires.
+    fn drop_dead_send(&mut self, _txid: &TxId) -> Result<bool> {
+        Ok(false)
+    }
+    /// Build a replacement for the invalid send `original` (txid, raw bytes):
+    /// its inputs are released and spent first (node store). The caller must
+    /// still check that the result spends one of them.
+    fn build_replacement(
+        &mut self,
+        _seed: &SecretVec<u8>,
+        _sapling_params: &std::path::Path,
+        _job: Job,
+        _original: (&TxId, &[u8]),
+    ) -> Result<Signed, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Replacing an invalid send needs the node store"))
+    }
     /// Release the inputs an unsent PCZT held.
     fn release_unsigned(&mut self, _txid: &TxId) -> Result<usize> {
         Err(anyhow!("offline signing needs the node store"))
@@ -785,6 +803,27 @@ impl WalletOps for LeanOps<'_> {
     }
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
+    }
+    fn drop_dead_send(&mut self, txid: &TxId) -> Result<bool> {
+        let n = self.store.drop_dead_send(*txid.as_ref())?;
+        tracing::info!("released {n} input(s) of invalid send {txid}");
+        Ok(true)
+    }
+    fn build_replacement(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+        (txid, raw): (&TxId, &[u8]),
+    ) -> Result<Signed, SendError> {
+        let tip = self.store.scanned_height().unwrap_or(0);
+        let branch = zcash_protocol::consensus::BranchId::for_height(&self.network, BlockHeight::from_u32(tip + 1));
+        let spends = crate::send::spent_inputs(raw, branch)?;
+        self.store.drop_dead_send(*txid.as_ref()).map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
+        self.store.prefer_spends = spends.into_iter().collect();
+        let built = self.build_signed(seed, sapling_params, job);
+        self.store.prefer_spends.clear();
+        built
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

@@ -11,6 +11,7 @@
 //!     │                         ▲  │                       │                 │
 //!     └─crash/failure──▶ abandoned  └──────── reorg ◀───────┴─────────────────┘
 //! pending/accepted ──tip > expiry + margin, never mined──▶ expired
+//! pending/accepted ──node: unknown anchor, not in its mempool──▶ invalid
 //! ```
 //!
 //! A node rejection is never final: lightwalletd can report an error for a
@@ -18,6 +19,16 @@
 //! rebroadcast until it is mined or provably expired. Only then does its
 //! idempotency key resolve (`done` or `failed`), which is what tells a client
 //! it is safe to retry with a new key.
+//!
+//! One rejection is acted on: a node that does not know the transaction's
+//! anchor (its block was reorged away) and does not hold the transaction in
+//! its mempool. The send becomes `invalid`: it is no longer rebroadcast and its
+//! inputs are released, but it is still watched until it expires, because a
+//! reorg back could make it valid again. Its idempotency key stays in flight; a
+//! retry with the same key builds a replacement that must spend at least one of
+//! the same inputs, so at most one of the two can ever be mined. The key
+//! resolves with whichever is mined, or fails once every transaction of the key
+//! has expired.
 
 use std::path::Path;
 
@@ -47,6 +58,10 @@ pub enum KeyState {
     Failed { message: String, code: i64 },
     /// A transaction exists and is not settled yet.
     InFlight { txid: String, rejected: Option<String>, expiry_height: u32 },
+    /// The key's transaction `txid` is `invalid` (rejected for an unknown
+    /// anchor, in no mempool): the caller may build a replacement, which must
+    /// spend at least one of its inputs. The key stays in flight meanwhile.
+    Replace { txid: String },
     /// Another request with this key is building right now.
     Building,
     /// The key was used for a different request.
@@ -85,6 +100,8 @@ pub struct SendStatus {
     pub rejected_reason: Option<String>,
     pub last_error: Option<String>,
     pub idempotency_key: Option<String>,
+    /// The transaction that replaces this one (an `invalid` send's replacement).
+    pub replaced_by: Option<String>,
 }
 
 impl Store {
@@ -115,7 +132,7 @@ impl Store {
                 raw BLOB NOT NULL,
                 expiry_height INTEGER NOT NULL,
                 state TEXT NOT NULL
-                    CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned')),
+                    CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned','invalid')),
                 mined_height INTEGER,
                 attempts INTEGER NOT NULL DEFAULT 0,
                 rejected_reason TEXT,
@@ -162,6 +179,41 @@ impl Store {
                  DROP TABLE pczts_old;
                  COMMIT;",
             )?;
+        }
+        // Send tables made before the 'invalid' state existed: rebuild with the
+        // current states (same rows).
+        let sends_sql: String = conn
+            .query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'sends'", [], |r| r.get(0))
+            .unwrap_or_default();
+        if !sends_sql.contains("'invalid'") {
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE sends RENAME TO sends_old;
+                 CREATE TABLE sends (
+                    txid TEXT PRIMARY KEY,
+                    raw BLOB NOT NULL,
+                    expiry_height INTEGER NOT NULL,
+                    state TEXT NOT NULL
+                        CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned','invalid')),
+                    mined_height INTEGER,
+                    attempts INTEGER NOT NULL DEFAULT 0,
+                    rejected_reason TEXT,
+                    last_error TEXT,
+                    idempotency_key TEXT,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO sends SELECT txid, raw, expiry_height, state, mined_height, attempts, rejected_reason,
+                    last_error, idempotency_key, created_at, updated_at FROM sends_old;
+                 DROP TABLE sends_old;
+                 COMMIT;",
+            )?;
+        }
+        // The send an invalid one's replacement replaces.
+        let has_replaces: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'replaces'")?.exists([])?;
+        if !has_replaces {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN replaces TEXT")?;
         }
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
         // otherwise still open.
@@ -263,15 +315,19 @@ impl Store {
                 "failed" => KeyState::Failed { message: message.unwrap_or_default(), code: code.unwrap_or(-4) },
                 "inflight" => {
                     let txid = txid.unwrap_or_default();
-                    let (rejected, expiry): (Option<String>, u32) = tx
+                    let (rejected, expiry, send_state): (Option<String>, u32, String) = tx
                         .query_row(
-                            "SELECT rejected_reason, expiry_height FROM sends WHERE txid = ?1",
+                            "SELECT rejected_reason, expiry_height, state FROM sends WHERE txid = ?1",
                             params![txid],
-                            |r| Ok((r.get(0)?, r.get(1)?)),
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                         )
                         .optional()?
-                        .unwrap_or((None, 0));
-                    KeyState::InFlight { txid, rejected, expiry_height: expiry }
+                        .unwrap_or((None, 0, String::new()));
+                    if send_state == "invalid" {
+                        KeyState::Replace { txid }
+                    } else {
+                        KeyState::InFlight { txid, rejected, expiry_height: expiry }
+                    }
                 }
                 _ => KeyState::Building,
             },
@@ -289,11 +345,24 @@ impl Store {
 
     /// A signed transaction about to be committed to the wallet.
     pub fn record_prepared(&mut self, key: Option<&str>, txid: &str, raw: &[u8], expiry_height: u32) -> Result<()> {
+        self.record_replacement(key, txid, raw, expiry_height, None)
+    }
+
+    /// [`Self::record_prepared`] for a transaction that replaces the invalid
+    /// send `replaces` (and spends one of its inputs).
+    pub fn record_replacement(
+        &mut self,
+        key: Option<&str>,
+        txid: &str,
+        raw: &[u8],
+        expiry_height: u32,
+        replaces: Option<&str>,
+    ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO sends (txid, raw, expiry_height, state, idempotency_key, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'prepared', ?4, unixepoch(), unixepoch())",
-            params![txid, raw, expiry_height, key],
+            "INSERT INTO sends (txid, raw, expiry_height, state, idempotency_key, replaces, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, ?5, unixepoch(), unixepoch())",
+            params![txid, raw, expiry_height, key, replaces],
         )?;
         if let Some(k) = key {
             tx.execute(
@@ -315,7 +384,9 @@ impl Store {
     }
 
     /// The wallet never committed the transaction and it was never broadcast:
-    /// nothing was paid. The key is released so the same request can be retried.
+    /// nothing was paid. The key is released so the same request can be retried,
+    /// unless an earlier transaction of the key (one this one was to replace)
+    /// is still unresolved: the key then follows that one again.
     pub fn abandon(&mut self, txid: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         let key: Option<Option<String>> = tx
@@ -328,10 +399,48 @@ impl Store {
             params![txid],
         )?;
         if let Some(Some(k)) = key {
-            tx.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![k])?;
+            let earlier: Option<String> = tx
+                .query_row(
+                    "SELECT txid FROM sends WHERE idempotency_key = ?1 AND state NOT IN ('abandoned','expired')
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                    params![k],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match earlier {
+                Some(t) => {
+                    tx.execute(
+                        "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch()
+                         WHERE key = ?1",
+                        params![k, t],
+                    )?;
+                }
+                None => {
+                    tx.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![k])?;
+                }
+            }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// The node rejected `txid` for an anchor it does not know and does not
+    /// hold it: mark it `invalid` (no longer rebroadcast; still watched until
+    /// it expires). Only a pending or accepted send changes; returns whether it did.
+    pub fn mark_invalid(&self, txid: &str, reason: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sends SET state = 'invalid', rejected_reason = ?2, last_error = ?2, updated_at = unixepoch()
+             WHERE txid = ?1 AND state IN ('pending','accepted')",
+            params![txid, reason],
+        )? == 1)
+    }
+
+    /// The raw bytes and state of a recorded send.
+    pub fn send_raw(&self, txid: &str) -> Result<Option<(Vec<u8>, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT raw, state FROM sends WHERE txid = ?1", params![txid], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?)
     }
 
     /// Sends an earlier process left between signing and commit.
@@ -385,17 +494,22 @@ impl Store {
                      WHERE txid = ?1",
                     params![txid, h],
                 )?;
-                if tip.saturating_sub(h) + 1 >= FINALITY_MARGIN
-                    && let Some(k) = &key
-                {
+                // The key follows the transaction that was mined (an invalid
+                // send can be mined after all if a reorg brings its anchor back;
+                // its replacement then never can be).
+                if let Some(k) = &key {
+                    let done = tip.saturating_sub(h) + 1 >= FINALITY_MARGIN;
                     tx.execute(
-                        "UPDATE idempotency_keys SET state = 'done', updated_at = unixepoch() WHERE key = ?1",
-                        params![k],
+                        "UPDATE idempotency_keys SET txid = ?2,
+                            state = CASE WHEN ?3 THEN 'done' ELSE state END, updated_at = unixepoch()
+                         WHERE key = ?1 AND state != 'failed'",
+                        params![k, txid, done],
                     )?;
                 }
             }
             None if state == "mined" => {
-                // Reorged out: back to the broadcast queue.
+                // Reorged out: back to the broadcast queue (the node dropped
+                // it with the block; a rebroadcast puts it back in its mempool).
                 tx.execute(
                     "UPDATE sends SET state = 'pending', mined_height = NULL, updated_at = unixepoch() WHERE txid = ?1",
                     params![txid],
@@ -412,7 +526,18 @@ impl Store {
                     "UPDATE sends SET state = 'expired', updated_at = unixepoch() WHERE txid = ?1",
                     params![txid],
                 )?;
-                if let Some(k) = &key {
+                // The key fails only once none of its transactions (an invalid
+                // send and its replacement) can be mined any more.
+                let live: i64 = match &key {
+                    Some(k) => tx.query_row(
+                        "SELECT count(*) FROM sends WHERE idempotency_key = ?1
+                            AND state NOT IN ('expired','abandoned')",
+                        params![k],
+                        |r| r.get(0),
+                    )?,
+                    None => 0,
+                };
+                if let Some(k) = key.as_ref().filter(|_| live == 0) {
                     tx.execute(
                         "UPDATE idempotency_keys SET state = 'failed', error_code = -26,
                             error_message = ?2, updated_at = unixepoch() WHERE key = ?1",
@@ -436,7 +561,7 @@ impl Store {
     pub fn unsettled(&self, tip: u32) -> Result<Vec<Unsettled>> {
         let mut stmt = self.conn.prepare(
             "SELECT txid, raw, expiry_height, state, mined_height, unixepoch() - updated_at, attempts FROM sends
-             WHERE state IN ('pending','accepted')
+             WHERE state IN ('pending','accepted','invalid')
                 OR (state = 'mined' AND (mined_height + ?1 > ?2
                     -- keep watching until its key is resolved, even if the
                     -- scanner jumped past the finality depth between checks
@@ -484,9 +609,11 @@ impl Store {
         Ok(self
             .conn
             .query_row(
-                "SELECT txid, state, expiry_height, mined_height, attempts, rejected_reason, last_error, idempotency_key
-                 FROM sends WHERE txid = ?1 OR (idempotency_key = ?1 AND state != 'abandoned')
-                 ORDER BY created_at DESC LIMIT 1",
+                "SELECT txid, state, expiry_height, mined_height, attempts, rejected_reason, last_error, idempotency_key,
+                    (SELECT n.txid FROM sends n WHERE n.replaces = s.txid AND n.state != 'abandoned'
+                        ORDER BY n.rowid DESC LIMIT 1)
+                 FROM sends s WHERE txid = ?1 OR (idempotency_key = ?1 AND state != 'abandoned')
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 params![txid_or_key],
                 |r| {
                     Ok(SendStatus {
@@ -498,6 +625,7 @@ impl Store {
                         rejected_reason: r.get(5)?,
                         last_error: r.get(6)?,
                         idempotency_key: r.get(7)?,
+                        replaced_by: r.get(8)?,
                     })
                 },
             )
@@ -653,6 +781,102 @@ mod tests {
         assert_eq!(s.status("tx").unwrap().unwrap().state, "prepared");
         assert_eq!(s.status("k").unwrap().unwrap().txid, "tx");
         assert!(s.status("nope").unwrap().is_none());
+    }
+
+    /// A send the node found invalid (unknown anchor, in no mempool): the key
+    /// asks for a replacement, the replacement takes the key over, and the key
+    /// resolves with whichever of the two is mined.
+    #[test]
+    fn an_invalid_send_is_replaced_under_its_key() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "old", b"r1", 100).unwrap();
+        assert!(!s.mark_invalid("old", "unknown Ironwood anchor").unwrap(), "only a committed send");
+        s.mark_committed("old").unwrap();
+        s.record_broadcast("old", true, None, None).unwrap();
+        s.record_broadcast("old", false, Some("unknown Ironwood anchor"), None).unwrap();
+        assert!(s.mark_invalid("old", "unknown Ironwood anchor").unwrap());
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Replace { txid: "old".into() });
+        // Watched (a reorg back could still mine it) but not rebroadcast.
+        let u = s.unsettled(50).unwrap();
+        assert_eq!((u.len(), u[0].state.as_str()), (1, "invalid"));
+        assert!(!due_for_broadcast(&Unsettled { idle_secs: 99_999, ..u[0].clone() }));
+        let st = s.status("k").unwrap().unwrap();
+        assert_eq!((st.txid.as_str(), st.state.as_str()), ("old", "invalid"));
+
+        // The replacement takes the key over.
+        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.mark_committed("new").unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), inflight_until("new", 120));
+        assert_eq!(s.status("old").unwrap().unwrap().replaced_by.as_deref(), Some("new"));
+        assert_eq!(s.status("k").unwrap().unwrap().txid, "new");
+
+        // The invalid one expires; the replacement is still live, so the key is too.
+        s.observe("old", None, 100 + FINALITY_MARGIN + 1).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), inflight_until("new", 120));
+        s.observe("new", Some(112), 112 + FINALITY_MARGIN).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "new".into() });
+    }
+
+    #[test]
+    fn an_invalid_send_mined_after_all_resolves_its_key() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "old", b"r1", 100).unwrap();
+        s.mark_committed("old").unwrap();
+        assert!(s.mark_invalid("old", "unknown Orchard anchor").unwrap());
+        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.mark_committed("new").unwrap();
+        // A reorg back made the original valid and it was mined: it is the
+        // payment; the replacement (spending one of its inputs) never can be.
+        s.observe("old", Some(95), 95 + FINALITY_MARGIN).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "old".into() });
+        s.observe("new", None, 120 + FINALITY_MARGIN + 1).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "old".into() }, "stays paid");
+    }
+
+    #[test]
+    fn a_failed_replacement_hands_the_key_back_and_both_expired_fail_it() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "old", b"r1", 100).unwrap();
+        s.mark_committed("old").unwrap();
+        s.mark_invalid("old", "unknown Ironwood anchor").unwrap();
+        // A replacement recorded but never committed is abandoned: the key
+        // follows the invalid send again instead of being released.
+        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.abandon("new").unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Replace { txid: "old".into() });
+        s.record_replacement(Some("k"), "new2", b"r3", 130, Some("old")).unwrap();
+        s.mark_committed("new2").unwrap();
+        s.observe("old", None, 100 + FINALITY_MARGIN + 1).unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
+        s.observe("new2", None, 130 + FINALITY_MARGIN + 1).unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::Failed { code: -26, .. }));
+    }
+
+    #[test]
+    fn a_sends_table_from_before_the_invalid_state_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sends (txid TEXT PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned')),
+                    mined_height INTEGER, attempts INTEGER NOT NULL DEFAULT 0, rejected_reason TEXT, last_error TEXT,
+                    idempotency_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);
+                 INSERT INTO sends VALUES ('tx', x'00', 100, 'accepted', NULL, 1, NULL, NULL, NULL, 1, 1);",
+            )
+            .unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        assert!(s.mark_invalid("tx", "unknown Sapling anchor").unwrap(), "the old row is kept");
+        assert_eq!(s.status("tx").unwrap().unwrap().state, "invalid");
+    }
+
+    fn inflight_until(txid: &str, expiry_height: u32) -> KeyState {
+        KeyState::InFlight { txid: txid.into(), rejected: None, expiry_height }
     }
 
     #[test]

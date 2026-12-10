@@ -212,3 +212,119 @@ fn a_tex_payment_is_a_hop_then_a_transparent_only_payment() {
     let fee1 = -step[0].fee_zat.unwrap() as u64;
     assert_eq!(total(&before) - total(&after), 50_000 + 10_000 + fee1, "{before:?} -> {after:?}");
 }
+
+fn fixture_seed() -> SecretVec<u8> {
+    let seed = Mnemonic::<English>::from_phrase(
+        "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art",
+    )
+    .unwrap()
+    .to_seed("");
+    SecretVec::new(seed.to_vec())
+}
+
+/// A shielded payment of `zats` from account 0 to account 1.
+fn pay_job(keys: &[zcash_keys::keys::UnifiedFullViewingKey], zats: u64) -> crate::send::Job {
+    let to = keys[1].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&NET);
+    let request = crate::send::build_request(
+        NET,
+        &[crate::send::Recipient { address: to, amount: Zatoshis::from_u64(zats).unwrap(), memo: None }],
+    )
+    .unwrap();
+    crate::send::Job::Pay { request, policy: crate::wallet::default_policy(), source: crate::send::Source::Shielded }
+}
+
+/// The node store anchors a send where the SDK store does: the tip less the
+/// trusted confirmations (three by default), so a reorg of up to three blocks
+/// cannot invalidate it. Built offline from the fixture.
+#[test]
+fn a_send_is_anchored_three_blocks_below_the_tip() {
+    use orchard::tree::MerkleHashOrchard;
+    use zcash_client_backend::data_api::WalletRead;
+    use zcash_primitives::transaction::Transaction;
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = store.scanned_height().unwrap();
+    store.chain_tip = Some(tip);
+    let mut db = LeanDb::new(&mut store, NET);
+    for (trusted, depth) in [(1, 1), (3, 3), (10, 10)] {
+        let (target, anchor) =
+            db.get_target_and_anchor_heights(std::num::NonZeroU32::new(trusted).unwrap()).unwrap().unwrap();
+        assert_eq!(u32::from(target), tip + 1);
+        assert_eq!(u32::from(anchor), tip - depth, "trusted {trusted}");
+    }
+
+    let signed = crate::lean_db::build_signed(
+        &mut db,
+        0,
+        &fixture_seed(),
+        std::path::Path::new("/nonexistent"),
+        pay_job(&keys, 10_000),
+    )
+    .unwrap();
+    let tx = Transaction::read(&signed.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(tip + 1))).unwrap();
+    let at = BlockHeight::from_u32(tip - 3);
+    let mut anchors = 0;
+    if let Some(b) = tx.orchard_bundle() {
+        let root = db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Orchard, |t| t.root_at_checkpoint_id(&at));
+        assert_eq!(Some(*b.anchor()), root.unwrap().unwrap().map(orchard::Anchor::from), "orchard anchor");
+        anchors += 1;
+    }
+    if let Some(b) = tx.ironwood_bundle() {
+        let root = db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Ironwood, |t| t.root_at_checkpoint_id(&at));
+        assert_eq!(Some(*b.anchor()), root.unwrap().unwrap().map(orchard::Anchor::from), "ironwood anchor");
+        anchors += 1;
+    }
+    assert!(anchors > 0, "the payment has a shielded bundle");
+}
+
+/// A send the node refused for an unknown anchor (its block was reorged away)
+/// is dropped: its inputs are released and it is no longer rebroadcast. The
+/// replacement built under the same key spends the same inputs, so the two can
+/// never both be mined.
+#[test]
+fn an_invalid_send_is_replaced_from_its_own_inputs() {
+    use crate::wstore::WalletOps;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = store.scanned_height().unwrap();
+    store.chain_tip = Some(tip);
+    let seed = fixture_seed();
+    let params = std::path::Path::new("/nonexistent");
+    let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
+
+    let first = ops.build_signed(&seed, params, pay_job(&keys, 20_000)).unwrap();
+    let (txid1, raw1) = (first.txid, first.raw.clone());
+    ops.commit(first).unwrap();
+    let held = |s: &crate::lean::Store, t: &zcash_primitives::transaction::TxId| {
+        s.notes.iter().filter(|n| n.pending.is_some_and(|(p, _)| p == *t.as_ref())).count()
+    };
+    assert!(held(ops.store, &txid1) > 0, "the send holds its inputs");
+
+    let second = ops.build_replacement(&seed, params, pay_job(&keys, 20_000), (&txid1, &raw1[..])).unwrap();
+    assert_ne!(second.txid, txid1);
+    let branch = zcash_protocol::consensus::BranchId::for_height(
+        &NET,
+        zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
+    );
+    assert!(crate::send::conflicts(&raw1, &second.raw, branch).unwrap(), "shares an input");
+    assert!(ops.store.prefer_spends.is_empty(), "the preference lasts one build");
+    assert_eq!(held(ops.store, &txid1), 0, "the invalid send's inputs are released");
+    let txid2 = second.txid;
+    ops.commit(second).unwrap();
+    assert!(held(ops.store, &txid2) > 0, "the replacement holds them");
+
+    // The invalid send is neither rebroadcast nor kept as ours.
+    let dropped: u32 = ops
+        .store
+        .conn
+        .query_row("SELECT dropped FROM sent_txs WHERE txid = ?1", [&txid1.as_ref()[..]], |r| r.get(0))
+        .unwrap();
+    assert_eq!(dropped, 1);
+}

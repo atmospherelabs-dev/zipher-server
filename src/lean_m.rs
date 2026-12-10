@@ -67,7 +67,7 @@ impl LeanBalances {
 impl Store {
     fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
         self.conn
-            .prepare("SELECT txid FROM sent_txs")?
+            .prepare("SELECT txid FROM sent_txs WHERE dropped = 0")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
             .collect()
@@ -91,6 +91,8 @@ impl Store {
         let target_h = tip + 1;
         let target = TargetHeight::from(BlockHeight::from_u32(target_h));
         let mut b = LeanBalances::default();
+        // A note above the anchor cannot be spent yet (as in the SDK summary).
+        let anchor = crate::lean_db::anchor_height(target_h, policy.trusted().get());
         for n in self.notes.iter().filter(|n| n.account == account && n.spent.is_none()) {
             // Spent by our (or a mempool) transaction that can still be mined.
             if n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
@@ -105,7 +107,11 @@ impl Store {
                 None,
                 false,
             );
-            if wait == 0 && n.mature_at(target_h) { b.spendable += n.value_zat } else { b.pending += n.value_zat }
+            if wait == 0 && n.height <= anchor && n.mature_at(target_h) {
+                b.spendable += n.value_zat
+            } else {
+                b.pending += n.value_zat
+            }
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
@@ -254,7 +260,8 @@ pub async fn rebroadcast(client: &NodeClient, store: &mut Store) -> Result<usize
     let rows: Vec<(Vec<u8>, Vec<u8>)> = store
         .conn
         .prepare(
-            "SELECT txid, raw FROM sent_txs WHERE mined_height IS NULL AND (expiry_height = 0 OR expiry_height > ?1)",
+            "SELECT txid, raw FROM sent_txs
+             WHERE mined_height IS NULL AND dropped = 0 AND (expiry_height = 0 OR expiry_height > ?1)",
         )?
         .query_map([tip], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;

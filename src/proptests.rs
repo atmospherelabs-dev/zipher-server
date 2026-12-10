@@ -573,6 +573,31 @@ fn rewinding_and_rescanning_the_fixture_is_identical() {
 
 // ---------------------------------------------------------------- parsers
 
+// ---------------------------------------------------------------- anchors
+
+proptest! {
+    #![proptest_config(proptest::test_runner::Config { cases: 512, ..Default::default() })]
+
+    /// The node store picks the anchor the SDK store picks: the tip less the
+    /// trusted confirmations, never above the tip, deeper for a stricter policy.
+    #[test]
+    fn the_anchor_is_the_sdks(tip in 0..5_000_000u32, trusted in 1..200u32, more in 0..50u32) {
+        use zcash_client_backend::data_api::wallet::TargetHeight;
+        use zcash_protocol::consensus::BlockHeight;
+        let target = tip + 1;
+        let ours = crate::lean_db::anchor_height(target, trusted);
+        let policy = ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(trusted).unwrap(), false);
+        prop_assert_eq!(BlockHeight::from_u32(ours), policy.anchor_height(TargetHeight::from(BlockHeight::from_u32(target))));
+        prop_assert_eq!(ours, tip.saturating_sub(trusted));
+        prop_assert!(ours < target);
+        prop_assert!(crate::lean_db::anchor_height(target, trusted + more) <= ours);
+        // A reorg of fewer than `trusted + 1` blocks replaces only blocks above it.
+        if tip >= trusted {
+            prop_assert!(tip - ours >= trusted);
+        }
+    }
+}
+
 proptest! {
     #![proptest_config(Config { cases: 2_000, ..Config::default() })]
 

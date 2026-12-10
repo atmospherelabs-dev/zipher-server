@@ -81,6 +81,21 @@ work with few changes, and it is built directly on the
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.
+- Reorgs: shielded spends are anchored where the SDK anchors them, the tip
+  less the trusted confirmations (3 by default, `minconf` when given), so a
+  reorg of up to that depth leaves a send valid. A send mined and then
+  reorged out goes back to pending and is rebroadcast. With the node store,
+  a send the node rejects for an unknown anchor (a deeper reorg removed its
+  block) while holding it neither in its mempool nor its chain becomes
+  `invalid`: it is no longer rebroadcast and its inputs are spendable again,
+  but it stays `unresolved` until it expires, since a reorg back could still
+  mine it. A retry with the same Idempotency-Key builds a replacement that
+  must spend at least one of the same inputs (refused otherwise), so at most
+  one of the two can be mined; the key resolves with whichever is. A send
+  whose first broadcast hits this is replaced once automatically.
+  `zipherd_sendstatus` of the invalid send shows `replaced_by` (follow it),
+  and the outcome `replaced` once it has expired. TEX payments and PCZTs
+  signed elsewhere are not rebuilt.
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
   transparent coinbase; until then it counts as pending.
 

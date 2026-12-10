@@ -482,14 +482,24 @@ async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: 
             continue;
         }
         let outcome = crate::chain::Backend::from_config(config)?.broadcast(&p.raw).await;
-        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        match outcome {
-            BroadcastOutcome::Accepted => s.record_broadcast(&p.txid, true, None, None)?,
-            BroadcastOutcome::Unreachable(e) => s.record_broadcast(&p.txid, false, None, Some(&e))?,
-            BroadcastOutcome::Rejected(e) => {
-                tracing::warn!("rebroadcast of {} rejected: {e}", p.txid);
-                s.record_broadcast(&p.txid, false, Some(&e), None)?
+        let rejected = {
+            let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+            match outcome {
+                BroadcastOutcome::Accepted => s.record_broadcast(&p.txid, true, None, None).map(|_| None)?,
+                BroadcastOutcome::Unreachable(e) => s.record_broadcast(&p.txid, false, None, Some(&e)).map(|_| None)?,
+                BroadcastOutcome::Rejected(e) => {
+                    tracing::warn!("rebroadcast of {} rejected: {e}", p.txid);
+                    s.record_broadcast(&p.txid, false, Some(&e), None)?;
+                    Some(e)
+                }
             }
+        };
+        // Its anchor was reorged away and the node does not hold it: stop
+        // rebroadcasting it and release its inputs (see store.rs).
+        if let Some(e) = rejected
+            && let Err(err) = crate::send_rpc::invalidate_if_dead(config, backend, store, &p.txid, &e).await
+        {
+            tracing::warn!("could not check whether {} is invalid: {err:#}", p.txid);
         }
     }
     Ok(())
