@@ -111,6 +111,13 @@ work with few changes, and it is built directly on the
     a node that disagrees is then an error).
   - Mainnet is refused: the key derivation is not final, and funds sent to
     keys derived today could become unrecoverable from the seed.
+  - Versions: wallet-libraries `3277adf` with Common `38ce631`, Bonsai
+    `zpq-blake2-160` 0.4.0-rc.2. Spends are signed under the fixed context
+    `ZcashT`, the same on every network. This follows the Bonsai test network
+    reset: the same seed now gives different Bonsai keys and addresses than
+    builds on earlier versions, and their signatures no longer verify, so
+    Bonsai coins received with an earlier build are not found or spendable by
+    this one.
 - Withdrawal idempotency: send an `Idempotency-Key` HTTP header. A retry with
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key
