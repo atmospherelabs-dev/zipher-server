@@ -1385,13 +1385,17 @@ pub fn prepare(
         if r.parameters() != zcash_transparent::pq::ParameterSet::Bonsai {
             bail!("post-quantum input {} is not a Bonsai input", r.pq_input());
         }
+        // Every signer signs under the one fixed context; fail closed if the
+        // libraries ever ask for another.
+        if r.signing_context() != crate::pq_signer::SIGNING_CONTEXT {
+            bail!("post-quantum input {} asks for an unexpected signing context", r.pq_input());
+        }
         let input =
             pq_inputs.get(r.pq_input()).ok_or_else(|| anyhow!("post-quantum input {} missing", r.pq_input()))?;
         inputs.push(crate::pq_signer::SignInput {
             index: r.pq_input(),
             public_key: r.public_key().to_vec(),
             digest: *r.digest(),
-            context: r.signing_context().to_vec(),
             amount_zat: input.coin().value().into_u64(),
             prevout: (*input.prevout_txid().as_ref(), input.prevout_index()),
         });
@@ -1833,9 +1837,23 @@ mod tests {
         };
 
         let coins = select(&s, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
-        let paid =
-            pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
+        let seed = fixture_seed();
+        let prepared =
+            prepare(&mut s, NET, Some(&seed), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
                 .unwrap();
+        let signer = crate::pq_signer::SeedSigner {
+            seed: &seed,
+            network: NET,
+            target: BlockHeight::from_u32(prepared.target),
+            origins: &prepared.seed_origins,
+        };
+        let job = prepared.job.clone();
+        let sigs = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(crate::pq_signer::sign_verified(&signer, &job))
+            .unwrap();
+        let paid = finish(&mut s, NET, prepared, &sigs, |_| Ok(())).unwrap();
         let tx = Transaction::read(&paid.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(TIP + 1))).unwrap();
         assert_eq!(tx.version(), TxVersion::V7);
         // The ZIP 233 NSM bundle is active in v7: a payment removes nothing

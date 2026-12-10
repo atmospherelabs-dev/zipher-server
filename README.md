@@ -248,7 +248,11 @@ zipherd_pqimportkey "<public_key_hex>" "<key_id>" ( birthday )
   BLAKE2b commitment of the public key), and a spend reveals the public key,
   so zipherd needs the key itself, not only the commitment or address: it
   computes the commitment and address from it (compare the address with the
-  signer's) and checks every signature against it.
+  signer's) and checks every signature against it. For the same reason a
+  PQ transparent viewing key exported from a signer (the libraries'
+  `export_pq_transparent_uivk`) is not accepted: it lists receiver
+  commitments only, which can watch for payments but not build or check a
+  spend.
 - `key_id` (1-64 letters, digits, `.`, `_`, `:`, `-`) is the key's name at the
   signer. `birthday` is recorded for reference only: coins are found through
   the node's address index, so nothing is rescanned.
@@ -296,7 +300,7 @@ token file is set):
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "request_id": "<SHA-256 of the unsigned PCZT, hex>",
   "network": "test",
   "key_id": "vault-1",
@@ -307,7 +311,7 @@ token file is set):
     {
       "index": 0,
       "digest": "<32-byte signature digest, hex>",
-      "signing_context": "5a434153482f50512f4f55542f746573740001",
+      "signing_context": "5a6361736854",
       "amount_zat": 200000000,
       "prevout": {"txid": "<funding txid, display hex>", "index": 1}
     }
@@ -323,10 +327,15 @@ token file is set):
 ```
 
 - `index` is the input's position among the transaction's post-quantum inputs.
-- The signer signs the digest under the signing context the way
-  `transparent::pq` does: Bonsai over the context's length as one byte, the
-  context, then the digest. It returns the bare signature (7,812 bytes, no
-  hash-type byte).
+- `signing_context` is always `ZcashT` (`5a6361736854`), on every network:
+  the digest already commits to the transaction and the spent output's format
+  and scheme. The signer passes the digest as the message and the context to
+  Bonsai's `sign(message, context)` (`zpq-blake2-160` 0.4.0-rc.2, which binds
+  them as FIPS 205 pure SLH-DSA does: a zero byte, the context's length, the
+  context, then the digest), and should refuse any other context. Version 1
+  (Bonsai rc.1 with a per-network context) is gone: its signatures no longer
+  verify. The signer returns the bare signature (7,812 bytes, no hash-type
+  byte). The path stays `/v1/sign`; `version` is what changed.
 - `outputs` lists every output of the payment as the PCZT has it (an Ironwood
   output's recipient is its raw address, hex). With `unsigned_pczt` and
   `funding_txs` a signer's policy engine can recompute every digest, amount
@@ -354,7 +363,7 @@ What zipherd checks before anything is recorded or broadcast:
    repeated.
 3. Each is 7,812 bytes and verifies, with the wallet libraries'
    `transparent::pq::verify`, against the public key registered for `key_id`,
-   the exact digest zipherd computed and the signing context.
+   the exact digest zipherd computed and the fixed context `ZcashT`.
 4. The libraries check each signature again as it is attached, and every
    input script against its funding transaction when the transaction is
    extracted.

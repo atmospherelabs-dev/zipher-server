@@ -17,8 +17,9 @@ use crate::node_rpc::Utxo;
 use crate::pq_signer::{self, ExternalSigner, ExternalSignerConfig, PqSigner, SeedSigner, SignJob};
 use crate::pq_signer_ref::{Quorum, RefSigner};
 
-/// Testnet's NU8 height (the network's own, past the fixture blocks other
-/// tests read); every test here builds above it.
+/// A Testnet NU8 height these tests pin (as a node would report it after a
+/// test network reset; past the fixture blocks other tests read); every test
+/// here builds above it.
 const NU8: u32 = 4_714_777;
 const TIP: u32 = NU8 + 1_000;
 const NET: Network = Network::TestNetwork;
@@ -268,7 +269,7 @@ async fn an_externally_signed_spend_is_the_seed_signed_spend() {
         zcash_transparent::pq::ParameterSet::Bonsai,
         signer.public_key(),
         &job_b.inputs[0].digest,
-        &job_b.inputs[0].context,
+        crate::pq_signer::SIGNING_CONTEXT,
         sig,
     )
     .unwrap();
@@ -349,7 +350,7 @@ async fn a_bad_or_missing_external_signature_aborts_the_send() {
         zcash_transparent::pq::bonsai::KeyMode::Regular,
         &[3; zcash_transparent::pq::bonsai::SEED_BYTES],
     );
-    let forged = vec![(0, other.sign(&job.inputs[0].digest, &job.inputs[0].context).unwrap())];
+    let forged = vec![(0, other.sign(&job.inputs[0].digest, crate::pq_signer::SIGNING_CONTEXT).unwrap())];
     assert!(pq_signer::verify(&job, forged).unwrap_err().to_string().contains("does not verify"));
     // The signing step failed: finish is never reached, nothing was recorded.
     nothing_recorded(&b);
@@ -431,6 +432,15 @@ async fn the_reference_signer_checks_the_request_against_the_payment() {
     let mut r = good.clone();
     r.request_id = "00".repeat(32);
     assert!(refused(&r).contains("request_id"));
+    // A version 1 request, and any context but the fixed one (the version 1
+    // per-network context included).
+    let mut r = good.clone();
+    r.version = 1;
+    assert!(refused(&r).contains("unsupported protocol version 1"));
+    assert_eq!(good.inputs[0].signing_context, hex::encode(b"ZcashT"));
+    let mut r = good.clone();
+    r.inputs[0].signing_context = hex::encode(b"ZCASH/PQ/OUT/test\x00\x01");
+    assert!(refused(&r).contains("signing context"));
     // The genuine request is signed; reusing its id for another request is refused.
     let answer = tokio::task::block_in_place(|| signer.handle(&good)).unwrap();
     assert_eq!(answer.signatures.len(), 1);

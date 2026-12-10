@@ -18,8 +18,8 @@
 //! signature per input ([`SignResponse`]).
 //!
 //! Whatever the backend, [`verify`] checks every signature against the
-//! key's registered public key, the exact digest and the signing context
-//! before anything is attached; the wallet libraries check them again when
+//! key's registered public key, the exact digest and the fixed signing
+//! context [`SIGNING_CONTEXT`] before anything is attached; the wallet libraries check them again when
 //! they are attached and when the transaction is extracted. A missing,
 //! extra, duplicated, wrong-length or invalid signature, a reply for another
 //! request, an error reply or a timeout aborts the payment: nothing is
@@ -39,8 +39,14 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType};
 use crate::lean::Bytes32;
 use crate::net::Network;
 
-/// The protocol version a request carries.
-pub const PROTOCOL_VERSION: u32 = 1;
+/// The protocol version a request carries. Version 2: Bonsai
+/// `zpq-blake2-160` 0.4.0-rc.2 under the fixed context `ZcashT`; version 1
+/// signers used rc.1 and a per-network context, and their signatures no
+/// longer verify.
+pub const PROTOCOL_VERSION: u32 = 2;
+/// The context every Bonsai spend is signed under, on every network:
+/// `ZcashT` (the wallet libraries' `pq::output::SIGNING_CONTEXT`).
+pub const SIGNING_CONTEXT: &[u8] = zcash_transparent::pq::output::SIGNING_CONTEXT;
 /// The path, under `pq_external_signer`, that takes a signing request.
 pub const SIGN_PATH: &str = "/v1/sign";
 /// Largest reply read from an external signer (a Bonsai signature is 7,812
@@ -64,10 +70,9 @@ pub struct SignInput {
     pub index: usize,
     /// The encoded public key that must sign.
     pub public_key: Vec<u8>,
-    /// The input's signature digest.
+    /// The input's signature digest (it commits to the spent output's
+    /// format and scheme; the context is [`SIGNING_CONTEXT`]).
     pub digest: [u8; 32],
-    /// The signing context (binds the network and the output's scheme).
-    pub context: Vec<u8>,
     pub amount_zat: u64,
     /// The coin it spends: (txid in internal byte order, output index).
     pub prevout: (Bytes32, u32),
@@ -114,7 +119,7 @@ impl SignJob {
                 .map(|i| WireInput {
                     index: i.index as u32,
                     digest: hex::encode(i.digest),
-                    signing_context: hex::encode(&i.context),
+                    signing_context: hex::encode(SIGNING_CONTEXT),
                     amount_zat: i.amount_zat,
                     prevout: Prevout { txid: crate::history::display_hex(&i.prevout.0), index: i.prevout.1 },
                 })
@@ -169,8 +174,10 @@ pub struct WireInput {
     pub index: u32,
     /// The 32-byte signature digest to sign, hex.
     pub digest: String,
-    /// The signing context, hex: the signer signs the context's length as
-    /// one byte, the context, then the digest (as `transparent::pq` does).
+    /// The signing context, hex: always `5a6361736854` (`ZcashT`), on every
+    /// network. The signer passes the digest as the message and this as the
+    /// context to Bonsai's `sign(message, context)` (`zpq-blake2-160`
+    /// 0.4.0-rc.2, which binds them as FIPS 205 pure SLH-DSA does).
     pub signing_context: String,
     pub amount_zat: u64,
     pub prevout: Prevout,
@@ -264,7 +271,7 @@ pub fn outputs_summary(pczt: &pczt::v3::Pczt, network: NetworkType, own: &[Bytes
 
 /// Check signatures from any signer before they are attached: exactly one
 /// per input of `job`, each of the Bonsai length and valid under the input's
-/// public key, digest and signing context (`transparent::pq::verify`).
+/// public key and digest, under [`SIGNING_CONTEXT`] (`transparent::pq::verify`).
 /// Returns them by input.
 pub fn verify(job: &SignJob, signatures: Vec<(usize, Vec<u8>)>) -> Result<BTreeMap<usize, Vec<u8>>> {
     use zcash_transparent::pq::ParameterSet;
@@ -287,7 +294,7 @@ pub fn verify(job: &SignJob, signatures: Vec<(usize, Vec<u8>)>) -> Result<BTreeM
         if sig.len() != expected {
             bail!("the signature for input {index} is {} bytes, not {expected}", sig.len());
         }
-        zcash_transparent::pq::verify(ParameterSet::Bonsai, &input.public_key, &input.digest, &input.context, &sig)
+        zcash_transparent::pq::verify(ParameterSet::Bonsai, &input.public_key, &input.digest, SIGNING_CONTEXT, &sig)
             .map_err(|_| anyhow!("the signature for input {index} does not verify against its key and digest"))?;
         out.insert(index, sig);
     }
@@ -359,7 +366,7 @@ impl PqSigner for SeedSigner<'_> {
                 Ok(zakura_pq_keys::PqSignRequest {
                     origin: *origin,
                     message: i.digest.to_vec(),
-                    ctx: i.context.clone(),
+                    ctx: SIGNING_CONTEXT.to_vec(),
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -584,7 +591,6 @@ mod tests {
                     index: i,
                     public_key: k.public_key().to_vec(),
                     digest: *d,
-                    context: b"ZCASH/PQ/OUT/test\x00\x01".to_vec(),
                     amount_zat: 1_000 * (i as u64 + 1),
                     prevout: ([i as u8; 32], i as u32),
                 })
@@ -602,7 +608,11 @@ mod tests {
     }
 
     fn sign_all(k: &bonsai::SigningKey, job: &SignJob) -> Vec<(usize, Vec<u8>)> {
-        job.inputs.iter().map(|i| (i.index, k.sign(&i.digest, &i.context).unwrap())).collect()
+        sign_under(k, job, SIGNING_CONTEXT)
+    }
+
+    fn sign_under(k: &bonsai::SigningKey, job: &SignJob, context: &[u8]) -> Vec<(usize, Vec<u8>)> {
+        job.inputs.iter().map(|i| (i.index, k.sign(&i.digest, context).unwrap())).collect()
     }
 
     #[test]
@@ -629,10 +639,11 @@ mod tests {
         // The right digest under another key.
         let other = key(9);
         assert!(verify(&j, sign_all(&other, &j)).unwrap_err().to_string().contains("does not verify"));
-        // The right digest and key with another context (network).
-        let mut ctx = j.clone();
-        ctx.inputs[0].context = b"ZCASH/PQ/OUT/main\x00\x01".to_vec();
-        assert!(verify(&j, sign_all(&k, &ctx)).unwrap_err().to_string().contains("does not verify"));
+        // The right digest and key under another context: the version 1
+        // per-network contexts, or none.
+        for context in [&b"ZCASH/PQ/OUT/test\x00\x01"[..], b"ZCASH/PQ/OUT/main\x00\x01", b""] {
+            assert!(verify(&j, sign_under(&k, &j, context)).unwrap_err().to_string().contains("does not verify"));
+        }
         // A missing input.
         assert!(verify(&j, good[..1].to_vec()).unwrap_err().to_string().contains("no signature for input 1"));
         // A duplicate and an unknown input.
@@ -651,7 +662,7 @@ mod tests {
         // An input whose key is not the registered external key.
         let mut foreign = j.clone();
         foreign.inputs[1].public_key = other.public_key().to_vec();
-        let sigs = vec![good[0].clone(), (1, other.sign(&j.inputs[1].digest, &j.inputs[1].context).unwrap())];
+        let sigs = vec![good[0].clone(), (1, other.sign(&j.inputs[1].digest, SIGNING_CONTEXT).unwrap())];
         assert!(verify(&foreign, sigs).unwrap_err().to_string().contains("not spent by the registered key"));
     }
 
@@ -664,7 +675,8 @@ mod tests {
         let back: SignRequest = serde_json::from_str(&text).unwrap();
         assert_eq!(back, req);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["version"], 1);
+        assert_eq!(v["version"], 2);
+        assert_eq!(v["inputs"][0]["signing_context"], "5a6361736854", "ZcashT on every network");
         assert_eq!(v["network"], "test");
         assert_eq!(v["key_id"], "k1");
         assert_eq!(v["request_id"].as_str().unwrap().len(), 64);
@@ -678,7 +690,7 @@ mod tests {
         // The same payment always has the same id.
         assert_eq!(j.request_id(), job(&k, &[[7; 32]]).request_id());
 
-        let sig = k.sign(&[7; 32], &j.inputs[0].context).unwrap();
+        let sig = k.sign(&[7; 32], SIGNING_CONTEXT).unwrap();
         let reply = SignResponse {
             request_id: req.request_id.clone(),
             signatures: vec![WireSignature { index: 0, signature: hex::encode(&sig) }],

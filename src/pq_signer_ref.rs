@@ -26,7 +26,9 @@ use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqScheme, 
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters};
 
 use crate::lean::Bytes32;
-use crate::pq_signer::{ErrorResponse, SIGN_PATH, SignRequest, SignResponse, WireSignature, network_name};
+use crate::pq_signer::{
+    ErrorResponse, SIGN_PATH, SIGNING_CONTEXT, SignRequest, SignResponse, WireSignature, network_name,
+};
 
 /// Consensus parameters for the signer: every upgrade active from height 1.
 /// The network type is what binds keys, signatures and PCZTs; the signer
@@ -224,7 +226,11 @@ impl RefSigner {
             if r.public_key() != self.public_key.as_slice() {
                 return Err(bad(format!("input {i} is not spent by key {}", self.key_id)));
             }
-            if w.digest != hex::encode(r.digest()) || w.signing_context != hex::encode(r.signing_context()) {
+            // Only the fixed context is ever signed under, whatever the request says.
+            if w.signing_context != hex::encode(SIGNING_CONTEXT) || r.signing_context() != SIGNING_CONTEXT {
+                return Err(bad(format!("input {i}: the signing context is not ZcashT")));
+            }
+            if w.digest != hex::encode(r.digest()) {
                 return Err(bad(format!("input {i}: the digest does not match the payment")));
             }
             if w.amount_zat != input.coin().value().into_u64()
@@ -277,7 +283,7 @@ impl RefSigner {
             .map(|r| zakura_pq_keys::PqSignRequest {
                 origin: self.origin,
                 message: r.digest().to_vec(),
-                ctx: r.signing_context().to_vec(),
+                ctx: SIGNING_CONTEXT.to_vec(),
             })
             .collect();
         let mut signer = SeedPqSigner::new(&self.seed, &params, target)
