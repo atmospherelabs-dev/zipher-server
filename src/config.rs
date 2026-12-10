@@ -62,7 +62,8 @@ pub struct FileConfig {
     /// proofs, so a dishonest server could still hide a payment.
     pub compact_blocks: Option<String>,
     /// Optional, next to `node_rpc`: the node's own indexer gRPC listener
-    /// (Zakura `indexer_listen_addr`, loopback only). Raw blocks then come
+    /// (Zakura only: `indexer_listen_addr`, loopback only; Zebra's indexer
+    /// listener lacks `GetBlockRange`, checked at startup). Raw blocks then come
     /// as binary streams instead of hex inside JSON; they are parsed and
     /// checked exactly like `getblock` blocks, plus hashes, links and tree
     /// sizes against the node at both ends of each range.

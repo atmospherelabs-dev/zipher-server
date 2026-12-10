@@ -205,9 +205,10 @@ zipherd config
 At startup zipherd logs which block path it uses (`blocks: node getblock`,
 `blocks: node indexer stream ...`, `blocks: compact block source ...` or
 `blocks: lightwalletd`). On `getblock` next to a mainnet node on this host it
-also checks once whether the node's indexer listener answers on
-`127.0.0.1:8230`, and if so suggests setting `node_indexer`; it never switches
-by itself.
+also checks once, in the background, whether the node's indexer listener on
+`127.0.0.1:8230` serves the `GetBlockRange` stream (Zakura does; Zebra's
+indexer listener does not), and only then suggests setting `node_indexer`; it
+never switches by itself.
 
 ## Security notes
 
@@ -227,10 +228,14 @@ blocks, tree states, shard roots, UTXOs and the mempool come from it, and
 transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
 (`lightwalletd`) remains as a fallback with the SDK store.
 
-**Optional node indexer stream** (`node_indexer = "http://127.0.0.1:8230"`,
-next to `node_rpc`): read raw blocks from Zakura's indexer gRPC listener
-(`indexer_listen_addr` in the node's `[rpc]` section) instead of `getblock`
-hex inside JSON. Same node, same block bytes, same parser; the node reads them
+**Optional node indexer stream, Zakura only** (`node_indexer =
+"http://127.0.0.1:8230"`, next to `node_rpc`): read raw blocks from Zakura's
+indexer gRPC listener (`indexer_listen_addr` in the node's `[rpc]` section)
+instead of `getblock` hex inside JSON. Zebra also has an indexer listener, but
+it does not offer the `GetBlockRange` stream this uses: with a Zebra node,
+leave `node_indexer` unset. zipherd checks at startup by asking the listener
+for one block near the tip, and refuses to start if the method is missing or
+nothing listens there; other failures of that check only log a warning. Same node, same block bytes, same parser; the node reads them
 from disk without re-encoding, so it uses far less CPU. Each range is also
 checked against the node's JSON-RPC (hashes at both ends, links between
 blocks, tree sizes), and blocks past the node's finalized tip still come from

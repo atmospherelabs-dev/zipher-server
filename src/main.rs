@@ -305,7 +305,14 @@ fn main() -> Result<()> {
     }
     create_private_dir(&config.datadir)?;
     let rt = tokio::runtime::Runtime::new()?;
-    match cli.command.unwrap_or(Command::Run) {
+    let command = cli.command.unwrap_or(Command::Run);
+    if matches!(
+        command,
+        Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
+    ) {
+        rt.block_on(chain::Backend::check_node_indexer(&config))?;
+    }
+    match command {
         Command::Run => rt.block_on(run(config)),
         Command::ExampleConfig { .. } | Command::Config => unreachable!("handled before the config is loaded"),
         Command::FetchParams => rt.block_on(async {
@@ -1137,18 +1144,19 @@ async fn run(config: Config) -> Result<()> {
             config::BackendConfig::Lightwalletd(url) => format!("lightwalletd {url}"),
         }
     );
-    // Which block path is in use. On getblock next to a loopback node, look
-    // once (in the background, about a second at most) for the node's indexer
-    // listener and suggest it; never switch to it.
+    // Which block path is in use. On getblock next to a loopback node, ask
+    // once (in the background, about two seconds at most) whether the node's
+    // indexer listener serves GetBlockRange, the same check `node_indexer`
+    // gets at startup, and suggest it only then; never switch to it.
     let blocks = config.block_path();
-    match config.indexer_probe_addr() {
-        Some(addr) => {
+    match (config.indexer_probe_addr(), chain::Backend::from_config(&config)) {
+        (Some(addr), Ok(chain::Backend::Node(node))) => {
             tokio::spawn(async move {
-                let hint = config_doc::indexer_hint(addr).await;
+                let hint = config_doc::indexer_hint(&node, addr).await;
                 tracing::info!("blocks: {blocks}{hint}");
             });
         }
-        None => tracing::info!("blocks: {blocks}"),
+        _ => tracing::info!("blocks: {blocks}"),
     }
     if let Some(p) = &config.proxy {
         tracing::info!("outbound connections to other hosts go through SOCKS5 proxy {p} (no direct fallback)");
