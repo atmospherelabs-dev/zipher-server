@@ -19,8 +19,8 @@
 //! - `coinbase.found` / `coinbase.matured` / `coinbase.orphaned`: a block
 //!   reward of this wallet was mined (immature), reached 100 confirmations
 //!   (spendable), or left the chain with its block. A reward mined again in
-//!   another block is found again. These come on top of the `deposit.*`
-//!   events, which report coinbase too.
+//!   another block is found again. Coinbase at the miner address gets only
+//!   these; coinbase at any other wallet address also gets `deposit.*` events.
 //!
 //! Events are written before delivery, numbered in order, and never deleted,
 //! so a receiver that was down catches up from its last id.

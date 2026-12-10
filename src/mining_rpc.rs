@@ -72,7 +72,7 @@ fn parse_options(v: Option<&Value>) -> Result<PayoutOptions, RpcError> {
 /// shielded send can pay (Unified with an Orchard receiver, or transparent),
 /// a positive amount in `amount_zat` (integer) or `amount` (ZEC), an optional
 /// hex memo for shielded recipients. Each address at most once.
-pub fn parse_payees(network: zcash_protocol::consensus::Network, entries: &[Value]) -> Result<Vec<Payee>, RpcError> {
+pub fn parse_payees(network: crate::net::Network, entries: &[Value]) -> Result<Vec<Payee>, RpcError> {
     use zcash_keys::address::Address;
     if entries.is_empty() {
         return Err(param_err("No recipients"));
@@ -921,7 +921,7 @@ mod tests {
 
     const UA_TEST: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
     const T_TEST: &str = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
-    const NET: zcash_protocol::consensus::Network = zcash_protocol::consensus::Network::TestNetwork;
+    const NET: crate::net::Network = crate::net::Network::TestNetwork;
 
     #[test]
     fn payees_are_validated() {

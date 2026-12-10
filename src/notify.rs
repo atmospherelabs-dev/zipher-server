@@ -42,6 +42,12 @@ pub struct NotifyConfig {
     /// Also report deposits seen in the mempool (`deposit.pending`) and those
     /// that left it unmined (`deposit.dropped`). Off by default.
     pub mempool_events: bool,
+    /// The wallet's network ("main", "test" or "regtest"), in every payload.
+    pub network: &'static str,
+    /// Set when webhook_url or walletnotify were configured but are off on
+    /// this network (testnet and regtest need `notify_networks`): the
+    /// network's name, for the startup warning. Events are still recorded.
+    pub suppressed_on: Option<&'static str>,
 }
 
 impl NotifyConfig {
@@ -69,6 +75,33 @@ impl NotifyConfig {
         }
         Ok(())
     }
+}
+
+/// Whether webhooks and `walletnotify` may fire on `network`: always on
+/// Mainnet; on Testnet and regtest only when `notify_networks` lists it, so a
+/// test wallet sharing a production `zipherd.toml` never notifies the
+/// production endpoint of coins that cost nothing.
+pub fn delivers_on(network: &str, notify_networks: &[String]) -> bool {
+    network == "main" || notify_networks.iter().any(|n| n == network)
+}
+
+/// Check `notify_networks` values.
+pub fn check_notify_networks(list: &[String]) -> Result<()> {
+    for n in list {
+        if !matches!(n.as_str(), "main" | "test" | "regtest") {
+            bail!("notify_networks: {n:?} is not a network; use \"main\", \"test\" or \"regtest\"");
+        }
+    }
+    Ok(())
+}
+
+/// `payload` with the wallet's network, as webhooks and `zipherd_listevents`
+/// return it.
+pub fn with_network(mut payload: Value, network: &str) -> Value {
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("network".into(), json!(network));
+    }
+    payload
 }
 
 fn host_is_local(host: &str) -> bool {
@@ -258,7 +291,7 @@ pub async fn scan(
 pub async fn deliver(notify: &NotifyConfig, events: &Arc<Mutex<EventDb>>, http: &reqwest::Client) -> Result<usize> {
     let mut delivered = 0;
     if let (Some(url), Some(secret)) = (&notify.webhook_url, &notify.webhook_secret) {
-        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), events, http).await?;
+        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), notify.network, events, http).await?;
     }
     if let Some(template) = &notify.walletnotify {
         let wallet = notify.wallet.as_deref().unwrap_or(crate::wallet::DEFAULT_ACCOUNT);
@@ -275,6 +308,7 @@ async fn deliver_webhooks(
     url: &str,
     secret: &str,
     wallet: Option<&str>,
+    network: &str,
     events: &Arc<Mutex<EventDb>>,
     http: &reqwest::Client,
 ) -> Result<usize> {
@@ -287,7 +321,8 @@ async fn deliver_webhooks(
         ev.list(cursor, 50)?
     };
     let mut sent = 0;
-    for (id, mut payload) in pending {
+    for (id, payload) in pending {
+        let mut payload = with_network(payload, network);
         if let (Some(w), Some(o)) = (wallet, payload.as_object_mut()) {
             o.insert("wallet".into(), json!(w));
         }
@@ -476,5 +511,54 @@ mod tests {
         assert_eq!(p["amount"], json!("1.50000000"));
         assert_eq!(p["confirmations"], json!(10));
         assert_eq!(deposit_payload(&e, 19, true)["memo"], json!(hex::encode(b"customer 42")));
+    }
+
+    #[test]
+    fn only_mainnet_delivers_without_opting_in() {
+        assert!(delivers_on("main", &[]));
+        assert!(!delivers_on("test", &[]) && !delivers_on("regtest", &[]));
+        assert!(delivers_on("test", &["test".into()]) && !delivers_on("regtest", &["test".into()]));
+        assert!(delivers_on("regtest", &["regtest".into()]));
+        assert!(check_notify_networks(&["main".into(), "test".into(), "regtest".into()]).is_ok());
+        assert!(check_notify_networks(&["testnet".into()]).is_err());
+        assert_eq!(with_network(json!({"txid": "a"}), "regtest"), json!({"txid": "a", "network": "regtest"}));
+    }
+
+    /// Every webhook body names the wallet's network.
+    #[tokio::test]
+    async fn webhooks_carry_the_network() {
+        use axum::{Router, routing::post};
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |body: String| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(serde_json::from_str(&body).unwrap());
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        ev.cursor("webhook").unwrap();
+        ev.withdrawal_outcome(&"ab".repeat(32), "withdrawal.final_paid", &json!({"txid": "ab".repeat(32)})).unwrap();
+        let events = Arc::new(Mutex::new(ev));
+        let notify = NotifyConfig {
+            webhook_url: Some(format!("http://{addr}/")),
+            webhook_secret: Some("s".repeat(32)),
+            deposit_confirmations: 10,
+            network: "test",
+            ..Default::default()
+        };
+        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), 1);
+        let got = bodies.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["network"], json!("test"));
+        assert_eq!(got[0]["txid"], json!("ab".repeat(32)));
     }
 }

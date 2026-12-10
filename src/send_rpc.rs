@@ -333,7 +333,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
 
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
 /// Unified Address whose only shielded receiver is Sapling.
-pub(crate) fn needs_sapling(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
     use zcash_keys::address::Address;
     match Address::decode(&network, address) {
         Some(Address::Sapling(_)) => true,
@@ -342,7 +342,7 @@ pub(crate) fn needs_sapling(network: zcash_protocol::consensus::Network, address
     }
 }
 
-pub(crate) fn is_transparent(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> bool {
     zcash_keys::address::Address::decode(&network, address).is_some_and(|a| {
         matches!(a, zcash_keys::address::Address::Transparent(_) | zcash_keys::address::Address::Tex(_))
     })
@@ -617,7 +617,7 @@ impl Work {
         hex::encode(h.finalize())
     }
 
-    pub(crate) fn into_job(self, network: zcash_protocol::consensus::Network) -> Result<send::Job, RpcError> {
+    pub(crate) fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;

@@ -23,6 +23,7 @@ mod lean_t;
 mod message_rpc;
 mod mining;
 mod mining_rpc;
+mod net;
 mod node;
 mod node_rpc;
 mod node_sync;
@@ -77,6 +78,9 @@ struct Cli {
     /// Use Zcash testnet
     #[arg(long, global = true)]
     testnet: bool,
+    /// Use a local regtest node (activation heights from `[regtest]`)
+    #[arg(long, global = true, conflicts_with = "testnet")]
+    regtest: bool,
     /// Zakura/Zebra node JSON-RPC URL (overrides zipherd.toml)
     #[arg(long, global = true)]
     node_rpc: Option<String>,
@@ -283,7 +287,7 @@ fn main() -> Result<()> {
         _ => "default",
     };
     let cli = Cli::from_arg_matches(&matches)?;
-    let chain = cli.testnet.then_some(Chain::Test);
+    let chain = config_doc::flag_chain(cli.testnet, cli.regtest);
     if let Some(Command::ExampleConfig { markdown }) = &cli.command {
         print!(
             "{}",
@@ -304,6 +308,7 @@ fn main() -> Result<()> {
             datadir,
             datadir_source,
             testnet: cli.testnet,
+            regtest: cli.regtest,
             node_rpc: cli.node_rpc,
             lightwalletd: cli.lightwalletd,
         };
@@ -329,6 +334,7 @@ fn main() -> Result<()> {
         command,
         Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
     ) {
+        rt.block_on(chain::Backend::check_network(&config, matches!(command, Command::Run)))?;
         rt.block_on(chain::Backend::check_node_indexer(&config))?;
     }
     match command {
@@ -708,7 +714,7 @@ fn print_lean_history(store: &lean::Store, account: u32) -> Result<()> {
 async fn lean_act(
     config: &Config,
     client: &node_rpc::NodeClient,
-    network: zcash_protocol::consensus::Network,
+    network: crate::net::Network,
     path: &Path,
     act: LeanAct,
 ) -> Result<()> {
@@ -1076,7 +1082,7 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
         "Wallet created in {} (birthday height {}). Start the daemon with `zipherd{}`.",
         config.datadir.display(),
         u32::from(start),
-        if config.chain == Chain::Test { " --testnet" } else { "" }
+        config.chain.flag()
     );
     Ok(())
 }

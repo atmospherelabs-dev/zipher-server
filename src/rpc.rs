@@ -569,11 +569,12 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             Ok(json!({"mine": {
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
-                "immature": 0.0,
+                "immature": wallet::zec_amount(b.immature),
             },
             "transparent": {
                 "trusted": wallet::zec_amount(b.transparent_spendable),
                 "untrusted_pending": wallet::zec_amount(b.transparent_pending),
+                "immature": wallet::zec_amount(b.transparent_immature),
             }}))
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
@@ -599,7 +600,9 @@ fn zipherd_listevents(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
             .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "limit must be 1-1000"))? as usize,
     };
     let ev = state.events.lock().map_err(|_| RpcError::new(code::MISC_ERROR, "event log poisoned"))?;
-    let events: Vec<Value> = ev.list(after, limit)?.into_iter().map(|(_, p)| p).collect();
+    let network = state.config.chain.bitcoind_name();
+    let events: Vec<Value> =
+        ev.list(after, limit)?.into_iter().map(|(_, p)| crate::notify::with_network(p, network)).collect();
     Ok(json!({
         "events": events,
         "last_id": ev.last_id()?,
@@ -690,6 +693,7 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
         "walletname": state.wallet_name,
         "balance": wallet::zec_amount(balances.spendable),
         "unconfirmed_balance": wallet::zec_amount(balances.pending),
+        "immature_balance": wallet::zec_amount(balances.immature),
         "private_keys_enabled": !state.config.is_watch_only(),
         "unlocked_until": state.keystore.unlocked_until().await,
         "scanning": scanning,
@@ -997,6 +1001,8 @@ mod tests {
         let b = call(r#"{"method":"getbalances","id":1}"#.into()).await;
         assert_eq!(b["result"]["transparent"]["trusted"], json!(0.0005));
         assert_eq!(b["result"]["mine"]["trusted"], json!(0.0));
+        assert_eq!(b["result"]["mine"]["immature"], json!(0.0));
+        assert_eq!(b["result"]["transparent"]["immature"], json!(0.0));
         let l = call(r#"{"method":"listtransactions","id":1}"#.into()).await;
         assert_eq!(l["result"][0]["category"], json!("receive"));
         assert_eq!(l["result"][0]["confirmations"], json!(51));
@@ -1008,6 +1014,7 @@ mod tests {
         assert_eq!(r["result"], json!(0.0005));
         let w = call(r#"{"method":"getwalletinfo","id":1}"#.into()).await;
         assert_eq!(w["result"]["balance"], json!(0.0));
+        assert_eq!(w["result"]["immature_balance"], json!(0.0));
     }
 
     /// A named wallet in the default wallet's node store: its own account
@@ -1490,8 +1497,7 @@ mod tests {
         .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
         // TEX (ZIP 320): alone, without a memo, and never as a merge destination.
-        let tex =
-            { zcash_keys::address::Address::Tex([7; 20]).encode(&zcash_protocol::consensus::Network::TestNetwork) };
+        let tex = { zcash_keys::address::Address::Tex([7; 20]).encode(&crate::net::Network::TestNetwork) };
         let (_, v) = post_with(
             s.clone(),
             None,

@@ -5,8 +5,8 @@
 `UPDATE_DOCS=1 cargo test config_doc`). -->
 
 zipherd reads `<datadir>/zipherd.toml` (default `~/.zipherd/zipherd.toml`).
-Every key is optional; command-line flags (`--testnet`, `--node-rpc`,
-`--lightwalletd`, `--datadir`) override the file.
+Every key is optional; command-line flags (`--testnet`, `--regtest`,
+`--node-rpc`, `--lightwalletd`, `--datadir`) override the file.
 
 - `zipherd example-config` prints a commented example with every key and its
   default. `zipherd init` writes the same file into the data directory when
@@ -25,13 +25,14 @@ must be readable by its owner only (`chmod 600`).
 
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
-| `chain` | `"main"` | required | Which network: "main" or "test". Change it for testnet (the --testnet flag also does). |
+| `chain` | `"main"` | required | Which network: "main", "test" or "regtest" (a local test node). Change it for testnet (the --testnet flag also does) or regtest (--regtest). |
 | `node_rpc` | `"http://127.0.0.1:8232"` | required | Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232). |
 
 ## Network and node
 
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
+| `regtest` | unset | expert | Regtest only: upgrade activation heights, the same as the node's (checked at startup); only the upgrades listed are active. Unset: every upgrade from height 1. |
 | `node_rpc_cookie` | unset | common | Set when the node uses cookie authentication: the path of its .cookie file. |
 | `node_rpc_user` | unset | common | Set, with node_rpc_password, when the node uses a fixed RPC login instead of a cookie. |
 | `node_rpc_password` | unset | common | Password for node_rpc_user. |
@@ -92,6 +93,7 @@ must be readable by its owner only (`chmod 600`).
 | `webhook_secret` | unset | common | HMAC-SHA256 key for webhook signatures, 32 characters or more. |
 | `webhook_include_memos` | `false` | expert | Set true to include shielded memos in webhook events. |
 | `notify_mempool` | `false` | expert | Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool. |
+| `notify_networks` | `[]` | common | Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers. |
 | `walletnotify` | unset | common | Set to run a command per event, as in Bitcoin Core; %s is replaced by the txid. |
 
 ## RPC access
@@ -155,7 +157,7 @@ The output of `zipherd example-config`:
 # it. Tiers: [required] decide these; [common] often changed; [expert] leave
 # alone unless you know why.
 #
-# Command-line flags (--testnet, --node-rpc, --lightwalletd) override this
+# Command-line flags (--testnet, --regtest, --node-rpc, --lightwalletd) override this
 # file. `zipherd config` prints the settings in effect and where each one
 # comes from; docs/config.md describes every key.
 #
@@ -166,12 +168,14 @@ The output of `zipherd example-config`:
 # (chmod 600).
 
 # ---- Required ----
-# [required] Which network: "main" or "test". Change it for testnet (the --testnet flag also does).
+# [required] Which network: "main", "test" or "regtest" (a local test node). Change it for testnet (the --testnet flag also does) or regtest (--regtest).
 chain = "main"
 # [required] Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232).
 node_rpc = "http://127.0.0.1:8232"
 
 # ---- Network and node ----
+# [expert] Regtest only: upgrade activation heights, the same as the node's (checked at startup); only the upgrades listed are active. Unset: every upgrade from height 1. (Unset by default.)
+# regtest = { overwinter = 1, sapling = 1, blossom = 1, heartwood = 1, canopy = 1, nu5 = 1, nu6 = 1, nu6_1 = 1, nu6_2 = 1, nu6_3 = 1, nu7 = 1 }
 # [common] Set when the node uses cookie authentication: the path of its .cookie file. (Unset by default.)
 # node_rpc_cookie = "/path/to/node/.cookie"
 # [common] Set, with node_rpc_password, when the node uses a fixed RPC login instead of a cookie. (Unset by default.)
@@ -236,6 +240,8 @@ node_rpc = "http://127.0.0.1:8232"
 # webhook_include_memos = false
 # [expert] Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.
 # notify_mempool = false
+# [common] Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers.
+# notify_networks = []
 # [common] Set to run a command per event, as in Bitcoin Core; %s is replaced by the txid. (Unset by default.)
 # walletnotify = "/usr/local/bin/on-deposit %s"
 

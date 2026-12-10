@@ -71,7 +71,7 @@ pub struct MiningKeys {
 impl MiningConfig {
     /// Validate the keys for `network`. Anything that would make an automatic
     /// spend go wrong refuses to start.
-    pub fn from_keys(k: MiningKeys, network: zcash_protocol::consensus::Network, node_store: bool) -> Result<Self> {
+    pub fn from_keys(k: MiningKeys, network: crate::net::Network, node_store: bool) -> Result<Self> {
         // The fee and idle settings, and the sweep minimum, may be set (or
         // written out with their defaults) while their feature is off; they
         // are checked either way.
@@ -111,7 +111,7 @@ impl MiningConfig {
 /// A sweep destination must be a valid address of this network that a
 /// shielded send can pay: a Unified Address with an Orchard receiver, or a
 /// transparent address.
-pub fn check_sweep_address(to: &str, network: zcash_protocol::consensus::Network) -> Result<()> {
+pub fn check_sweep_address(to: &str, network: crate::net::Network) -> Result<()> {
     use zcash_keys::address::Address;
     match Address::decode(&network, to) {
         Some(Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
@@ -120,13 +120,18 @@ pub fn check_sweep_address(to: &str, network: zcash_protocol::consensus::Network
         Some(Address::Tex(_)) => bail!("sweep_to cannot be a TEX address"),
         Some(Address::Sapling(_)) => bail!("sweep_to cannot be a Sapling address; use a Unified Address"),
         None => {
-            use zcash_protocol::consensus::Network;
-            let (other, name) = match network {
-                Network::MainNetwork => (Network::TestNetwork, "testnet"),
-                Network::TestNetwork => (Network::MainNetwork, "mainnet"),
-            };
-            if Address::decode(&other, to).is_some() {
-                bail!("sweep_to {to} is a {name} address, but this wallet is on another network");
+            use crate::net::Network;
+            // Regtest shares testnet's transparent prefix, so a `tm` address
+            // decodes on both; only Unified and Sapling encodings tell them apart.
+            let others = [
+                (Network::MainNetwork, "mainnet"),
+                (Network::TestNetwork, "testnet"),
+                (Network::Regtest(crate::net::all_at_1()), "regtest"),
+            ];
+            for (other, name) in others {
+                if other.bitcoind_name() != network.bitcoind_name() && Address::decode(&other, to).is_some() {
+                    bail!("sweep_to {to} is a {name} address, but this wallet is on another network");
+                }
             }
             bail!("sweep_to {to} is not a valid Zcash address")
         }
@@ -354,10 +359,7 @@ fn now() -> i64 {
 /// from the seed, and sequential addresses (`getnewaddress`) never reach it.
 /// Orchard only, so a node can never pay its coinbase to a Sapling receiver
 /// this wallet does not spend.
-pub fn miner_ua(
-    ufvk: &zcash_keys::keys::UnifiedFullViewingKey,
-    network: zcash_protocol::consensus::Network,
-) -> Option<String> {
+pub fn miner_ua(ufvk: &zcash_keys::keys::UnifiedFullViewingKey, network: crate::net::Network) -> Option<String> {
     let j = zip32::DiversifierIndex::try_from(crate::parity_rpc::MINER_INDEX).ok()?;
     let a = ufvk.orchard()?.address_at(j, orchard::keys::Scope::External);
     zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
@@ -374,7 +376,7 @@ pub fn not_at_miner(e: &crate::history::Entry, miner: Option<&str>) -> bool {
 /// wallet, so the merged note is change, never a receive or a deposit.
 pub fn consolidation_ua(
     ufvk: &zcash_keys::keys::UnifiedFullViewingKey,
-    network: zcash_protocol::consensus::Network,
+    network: crate::net::Network,
 ) -> Option<String> {
     let a = ufvk.orchard()?.address_at(0u32, orchard::keys::Scope::Internal);
     zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
@@ -494,8 +496,8 @@ async fn sweep_offline(state: &Arc<AppState>, s: &Sweep) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use crate::net::Network;
     use proptest::prelude::*;
-    use zcash_protocol::consensus::Network;
 
     use super::*;
 
@@ -534,6 +536,35 @@ mod tests {
         assert!(MiningConfig::from_keys(keys(None, Some(0)), net, true).is_err());
         // The SDK store cannot run it.
         assert!(MiningConfig::from_keys(keys(Some(UA_TEST), None), net, false).is_err());
+    }
+
+    /// On regtest the sweep destination is a regtest Unified Address or a
+    /// `tm` address (regtest shares testnet's transparent prefix); a testnet
+    /// or mainnet Unified Address is refused and named, and a testnet wallet
+    /// refuses a regtest one. The miner address is a `uregtest` address.
+    #[test]
+    fn sweep_and_miner_addresses_on_regtest() {
+        use zcash_keys::address::Address;
+        let reg = Network::regtest_default();
+        let Some(Address::Unified(ua)) = Address::decode(&Network::TestNetwork, UA_TEST) else { panic!() };
+        let ua_reg = ua.encode(&reg);
+        assert!(ua_reg.starts_with("uregtest1"), "{ua_reg}");
+        assert!(MiningConfig::from_keys(keys(Some(&ua_reg), None), reg, true).is_ok());
+        assert!(MiningConfig::from_keys(keys(Some(T_TEST), None), reg, true).is_ok());
+        let e = MiningConfig::from_keys(keys(Some(UA_TEST), None), reg, true).unwrap_err().to_string();
+        assert!(e.contains("testnet"), "{e}");
+        let e = MiningConfig::from_keys(keys(Some(T_MAIN), None), reg, true).unwrap_err().to_string();
+        assert!(e.contains("mainnet"), "{e}");
+        let e = MiningConfig::from_keys(keys(Some(&ua_reg), None), Network::TestNetwork, true).unwrap_err().to_string();
+        assert!(e.contains("regtest"), "{e}");
+        let e = MiningConfig::from_keys(keys(Some(&ua_reg), None), Network::MainNetwork, true).unwrap_err().to_string();
+        assert!(e.contains("regtest"), "{e}");
+        // The miner and consolidation addresses encode for the wallet's network.
+        let k = &crate::difftest::ufvks()[0];
+        let miner = miner_ua(k, reg).unwrap();
+        assert!(miner.starts_with("uregtest1"), "{miner}");
+        assert_eq!(crate::parity_rpc::receiver_types(&reg, &miner), vec!["orchard"]);
+        assert!(consolidation_ua(k, reg).unwrap().starts_with("uregtest1"));
     }
 
     #[test]

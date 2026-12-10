@@ -165,7 +165,7 @@ pub struct Received {
 /// customer's deposit.
 pub fn customer_receives(
     w: &dyn crate::wstore::WalletOps,
-    network: zcash_protocol::consensus::Network,
+    network: crate::net::Network,
 ) -> anyhow::Result<Vec<history::Entry>> {
     let mut all = w.history(Filter::All)?;
     if let Some(miner) = w.miner_address(network)? {

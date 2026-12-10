@@ -11,11 +11,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::net::Network;
 use bip0039::{English, Mnemonic};
 use zcash_client_backend::data_api::chain::{BlockCache, CommitmentTreeRoot, scan_cached_blocks};
 use zcash_client_backend::data_api::{AccountBirthday, AccountPurpose, WalletCommitmentTrees, WalletWrite};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 
 use crate::fixture::Fixture;
 use crate::lean::{AccountRow, Pool, Store};

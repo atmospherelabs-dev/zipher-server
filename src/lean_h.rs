@@ -26,6 +26,7 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -33,7 +34,7 @@ use zcash_client_backend::{TransferType, decrypt_transaction};
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 use zcash_protocol::value::Zatoshis;
 
 use crate::history::{Entry, Filter};

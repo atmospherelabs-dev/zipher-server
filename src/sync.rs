@@ -130,6 +130,57 @@ fn batch_size() -> u32 {
     crate::tune::scan_batch() as u32
 }
 
+/// Passes between two checks of the node's network while sync succeeds.
+const NETWORK_RECHECK_PASSES: u32 = 30;
+
+/// Checks that the node is on the wallet's network before the first pass,
+/// again after any failed pass (a reconnect may reach another node) and every
+/// [`NETWORK_RECHECK_PASSES`] passes. A node on another network stops sync for
+/// good (until restart): every later pass fails with the same error. A node
+/// that does not answer only fails that pass; the next one checks again.
+#[derive(Debug, Default)]
+pub(crate) struct NetworkGuard {
+    /// Passes since the last successful check; `None` until one succeeds.
+    since_check: Option<u32>,
+    mismatch: Option<String>,
+}
+
+impl NetworkGuard {
+    pub(crate) async fn check(&mut self, config: &Config) -> Result<()> {
+        if let Some(m) = &self.mismatch {
+            anyhow::bail!("sync stopped: {m}");
+        }
+        if let Some(n) = self.since_check.as_mut()
+            && *n < NETWORK_RECHECK_PASSES
+        {
+            *n += 1;
+            return Ok(());
+        }
+        let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(config)? else {
+            return Ok(());
+        };
+        let node = client.node_chain().await?;
+        self.verify(&config.chain.network(), &node)
+    }
+
+    fn verify(&mut self, network: &crate::net::Network, node: &crate::net::NodeChain) -> Result<()> {
+        if let Err(e) = crate::net::check_node(network, node) {
+            tracing::error!(
+                "REFUSING TO SYNC: {e:#}. Sync stays stopped until zipherd is restarted against the right node."
+            );
+            self.mismatch = Some(format!("{e:#}"));
+            return Err(e);
+        }
+        self.since_check = Some(0);
+        Ok(())
+    }
+
+    /// A pass failed: check the node again before the next one.
+    pub(crate) fn failed(&mut self) {
+        self.since_check = None;
+    }
+}
+
 /// Run sync passes until `shutdown` flips to true.
 pub async fn run_forever(
     config: Config,
@@ -146,6 +197,12 @@ pub async fn run_forever(
             return;
         }
     };
+    if let Some(net) = config.notify.suppressed_on {
+        tracing::warn!(
+            "webhook_url/walletnotify are set but off on {net}: add notify_networks = [\"{net}\"] to zipherd.toml \
+             to deliver this network's events (they are still recorded; zipherd_listevents reads them)"
+        );
+    }
     // Create delivery cursors before the first scan, so events that scan
     // records are delivered rather than treated as pre-existing history.
     if let Ok(ev) = events.lock() {
@@ -168,6 +225,7 @@ pub async fn run_forever(
     // finishes a pass and only look for their own sends and events.
     let mut passes = backend.handle().map(|h| h.passes.subscribe());
     let follower = backend.handle().is_some_and(|h| !h.scanner);
+    let mut guard = NetworkGuard::default();
     loop {
         // A watch-only wallet waiting for `z_importviewingkey` has nothing to
         // scan, unless it scans a store other wallets' accounts share.
@@ -189,7 +247,14 @@ pub async fn run_forever(
             continue;
         }
         if scan {
-            match pass(&config, &status, &backend).await {
+            let result = match guard.check(&config).await {
+                Ok(()) => pass(&config, &status, &backend).await,
+                Err(e) => Err(e),
+            };
+            if result.is_err() {
+                guard.failed();
+            }
+            match result {
                 Ok(()) if backend.lean().is_some() => {
                     // The lean scan already fetched full transactions and the mempool.
                     mark_synced(&status).await;
@@ -590,12 +655,7 @@ mod scanned_tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        crate::node_rpc::NodeClient::new(
-            &format!("http://{addr}/"),
-            None,
-            zcash_protocol::consensus::Network::TestNetwork,
-        )
-        .unwrap()
+        crate::node_rpc::NodeClient::new(&format!("http://{addr}/"), None, crate::net::Network::TestNetwork).unwrap()
     }
 
     /// A reorg that keeps the height: the node's block at our tip differs from
@@ -615,5 +675,99 @@ mod scanned_tests {
         assert_eq!(handle.store.lock().await.scanned_height(), Some(100), "node behind us: wait for it");
         replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 100).await.unwrap();
         assert_eq!(handle.store.lock().await.tip_block(), Some((99, vec![1; 32])), "replaced: one block back");
+    }
+
+    /// A fake node answering `getblockchaininfo` and `getblockhash` with what
+    /// `state` holds (chain name, genesis hash); upgrades all at height 1.
+    async fn switchable_node(state: Arc<std::sync::Mutex<(String, String)>>) -> String {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let upgrades: serde_json::Map<String, Value> = crate::net::UPGRADES
+            .iter()
+            .map(|(nu, _)| (format!("{:08x}", u32::from(nu.branch_id())), json!({"activationheight": 1})))
+            .collect();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let (chain, genesis) = state.lock().unwrap().clone();
+                let upgrades = upgrades.clone();
+                async move {
+                    let result = match v["method"].as_str() {
+                        Some("getblockchaininfo") => json!({"chain": chain, "blocks": 5, "upgrades": upgrades}),
+                        _ => json!(genesis),
+                    };
+                    Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    fn regtest_config(node: &str) -> Config {
+        let file = crate::config::FileConfig { node_rpc: Some(node.into()), ..Default::default() };
+        Config::load_from(std::path::Path::new("/d"), file, Some(crate::config::Chain::regtest_default()), None)
+            .unwrap()
+    }
+
+    /// An unreachable node at startup is a warning for `run` (it starts and
+    /// sync checks later) and an error elsewhere; a node on another network
+    /// is refused either way.
+    #[tokio::test]
+    async fn startup_check_tolerates_an_unreachable_node_but_never_a_mismatch() {
+        use crate::net::{MAIN_GENESIS, REGTEST_GENESIS};
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/", l.local_addr().unwrap())
+        };
+        let down = regtest_config(&closed);
+        crate::chain::Backend::check_network(&down, true).await.unwrap();
+        assert!(crate::chain::Backend::check_network(&down, false).await.is_err());
+        let state = Arc::new(std::sync::Mutex::new(("main".to_string(), MAIN_GENESIS.to_string())));
+        let config = regtest_config(&switchable_node(state.clone()).await);
+        for lenient in [true, false] {
+            let e = crate::chain::Backend::check_network(&config, lenient).await.unwrap_err().to_string();
+            assert!(e.contains("this wallet is for \"regtest\""), "{e}");
+        }
+        *state.lock().unwrap() = ("test".into(), REGTEST_GENESIS.into());
+        crate::chain::Backend::check_network(&config, false).await.unwrap();
+    }
+
+    /// Sync checks the node before its first pass, after a failed pass and
+    /// every `NETWORK_RECHECK_PASSES` passes; a mismatch stops it for good.
+    #[tokio::test]
+    async fn sync_checks_the_network_first_periodically_and_fails_closed() {
+        use crate::net::{MAIN_GENESIS, REGTEST_GENESIS};
+        // Unreachable: that pass fails, nothing is latched.
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}/", l.local_addr().unwrap())
+        };
+        let mut g = NetworkGuard::default();
+        assert!(g.check(&regtest_config(&closed)).await.is_err());
+        assert!(g.mismatch.is_none() && g.since_check.is_none());
+
+        let state = Arc::new(std::sync::Mutex::new(("test".to_string(), REGTEST_GENESIS.to_string())));
+        let config = regtest_config(&switchable_node(state.clone()).await);
+        g.check(&config).await.unwrap();
+        // The node switches networks: unnoticed until the next periodic check...
+        *state.lock().unwrap() = ("main".into(), MAIN_GENESIS.into());
+        for _ in 0..NETWORK_RECHECK_PASSES {
+            g.check(&config).await.unwrap();
+        }
+        // ...which refuses, and keeps refusing even once the node is right again.
+        let e = g.check(&config).await.unwrap_err().to_string();
+        assert!(e.contains("this wallet is for \"regtest\""), "{e}");
+        *state.lock().unwrap() = ("test".into(), REGTEST_GENESIS.into());
+        assert!(g.check(&config).await.unwrap_err().to_string().starts_with("sync stopped"));
+
+        // A failed pass makes the next pass check again.
+        let mut g = NetworkGuard::default();
+        g.check(&config).await.unwrap();
+        *state.lock().unwrap() = ("main".into(), MAIN_GENESIS.into());
+        g.failed();
+        assert!(g.check(&config).await.is_err());
     }
 }

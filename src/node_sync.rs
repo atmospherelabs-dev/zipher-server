@@ -6,6 +6,7 @@
 //! the wallet suggests, rewinding on a reorg. While one batch is being scanned
 //! the next one is already being fetched from the node.
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow};
 use zcash_client_backend::data_api::chain::{
     BlockDecryption, ChainState, CommitmentTreeRoot, decrypt_cached_blocks, error::Error as ChainError,
@@ -18,7 +19,7 @@ use zcash_client_backend::proto::compact_formats::CompactBlock;
 use zcash_client_backend::wallet::WalletTransparentOutput;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::Script;
 use zcash_transparent::bundle::{OutPoint, TxOut};
@@ -56,15 +57,8 @@ fn roots<H: HashSer>(raw: Vec<(Vec<u8>, u32)>) -> Result<Vec<CommitmentTreeRoot<
 
 /// Run one sync pass to the node's tip.
 pub async fn pass(path: &std::path::Path, network: Network, client: &NodeClient, batch: u32) -> Result<PassStats> {
-    // A wallet must never scan another network's chain.
-    let chain = client.chain_name().await?;
-    let expected = match network {
-        Network::MainNetwork => "main",
-        Network::TestNetwork => "test",
-    };
-    if chain != expected {
-        return Err(anyhow!("node is on chain {chain:?} but this wallet is for {expected:?}"));
-    }
+    // A wallet must never scan another network's chain: `sync::NetworkGuard`
+    // checked the node before this pass.
     let mut stats = PassStats { tip: client.tip().await?, ..Default::default() };
 
     let sapling = client.subtree_roots(ShieldedPool::Sapling).await?;

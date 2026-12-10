@@ -19,10 +19,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
-use zcash_protocol::consensus::Network;
 
 use crate::events::{DepositChange, DepositKey, EventDb, diff_deposits_with};
 use crate::history::Entry;
@@ -176,13 +176,22 @@ fn balance_buckets_partition_the_wallet() {
                         .filter(|u| s.taddrs[u.addr].account == account && !live_hold(u.pending, target))
                         .map(|u| u.value_zat)
                         .sum();
-                    prop_assert_eq!(b.spendable + b.pending, shielded, "shielded buckets");
+                    prop_assert_eq!(b.spendable + b.pending + b.immature, shielded, "shielded buckets");
                     prop_assert_eq!(
-                        b.transparent_spendable + b.transparent_pending,
+                        b.transparent_spendable + b.transparent_pending + b.transparent_immature,
                         transparent,
                         "transparent buckets"
                     );
                     prop_assert_eq!(b.incoming + b.transparent_incoming, 0, "nothing in the mempool");
+                    // Coinbase younger than 100 blocks is immature, in neither other bucket.
+                    let young_coinbase: u64 = s
+                        .utxos
+                        .iter()
+                        .filter(|u| s.taddrs[u.addr].account == account && !live_hold(u.pending, target))
+                        .filter(|u| u.coinbase && target - u.height < 100)
+                        .map(|u| u.value_zat)
+                        .sum();
+                    prop_assert_eq!(b.transparent_immature, young_coinbase, "transparent immature");
 
                     // A stricter policy moves value from spendable to pending only.
                     let st = s.balances(account, strict).unwrap();
