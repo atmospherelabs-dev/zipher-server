@@ -511,7 +511,28 @@ impl FileConfig {
             || self.node_rpc_password.is_some()
             || self.webhook_secret.is_some()
             || !self.rpcauth.is_empty()
+            || [&self.node_rpc, &self.lightwalletd, &self.compact_blocks, &self.node_indexer, &self.proxy]
+                .into_iter()
+                .flatten()
+                .any(|u| url_has_credentials(u))
+            || self.webhook_url.as_deref().is_some_and(|u| url_has_credentials(u) || url_has_query(u))
     }
+}
+
+/// `user:password@` (or just `user@`) in a URL or a `host:port` proxy value.
+fn url_has_credentials(value: &str) -> bool {
+    match reqwest::Url::parse(value) {
+        Ok(u) if u.has_host() => !u.username().is_empty() || u.password().is_some(),
+        // Not a URL with a host (e.g. `user:pass@host:9050`): any `@` may be
+        // credentials.
+        _ => value.contains('@'),
+    }
+}
+
+/// Webhook receivers often take a token in the query string; treat any
+/// query as one.
+fn url_has_query(value: &str) -> bool {
+    reqwest::Url::parse(value).map_or(value.contains('?'), |u| u.query().is_some_and(|q| !q.is_empty()))
 }
 
 /// A config that sets a secret must not be readable by other users.
@@ -705,13 +726,45 @@ mod tests {
             "node_rpc_user = \"u\"\nnode_rpc_password = \"p\"".to_string(),
             "webhook_url = \"https://h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\"".to_string(),
             format!("rpcauth = [\"{rpcauth}\"]"),
+            // Credentials inside URLs, and a webhook token in the query string.
+            "node_rpc = \"http://u:p@127.0.0.1:8232\"".to_string(),
+            "lightwalletd = \"https://u:p@l.example:443\"".to_string(),
+            "compact_blocks = \"http://u:p@127.0.0.1:9067\"".to_string(),
+            "node_indexer = \"http://u:p@127.0.0.1:8230\"".to_string(),
+            "proxy = \"socks5h://u:p@127.0.0.1:9050\"".to_string(),
+            "proxy = \"u:p@127.0.0.1:9050\"".to_string(),
+            "webhook_url = \"https://u:p@h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\""
+                .to_string(),
+            "webhook_url = \"https://h.example/x?token=abc\"".to_string(),
         ] {
-            // Uncommented, after the example's own key lines.
-            write(&format!("{secret}\n{example}"));
+            // Set uncommented in front of the example, replacing the example's
+            // own line for that key if it has one.
+            let mut keys: Vec<String> =
+                secret.lines().filter_map(|l| l.split_once(" = ")).map(|(k, _)| format!("{k} = ")).collect();
+            if secret.starts_with("lightwalletd") {
+                keys.push("node_rpc = ".into()); // one backend only
+            }
+            let rest: String = example
+                .lines()
+                .filter(|l| !keys.iter().any(|k| l.starts_with(k.as_str())))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            write(&format!("{secret}\n{rest}"));
             let e = format!("{:#}", Config::load(dir.path(), None, None, None).expect_err(&secret));
             assert!(e.contains("contains secrets") && e.contains("chmod 600"), "{e}");
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(Config::load(dir.path(), None, None, None).is_ok(), "{secret} at mode 600");
+            match Config::load(dir.path(), None, None, None) {
+                Ok(_) => {}
+                // zipherd takes no proxy credentials: past the permission
+                // check, the proxy setting itself is refused.
+                Err(e) if secret.starts_with("proxy") => assert!(format!("{e:#}").contains("invalid proxy"), "{e:#}"),
+                // The query token alone trips the permission check; a working
+                // webhook also needs webhook_secret.
+                Err(e) if secret.contains("?token=") => {
+                    assert!(format!("{e:#}").contains("webhook_secret must be set"), "{e:#}")
+                }
+                Err(e) => panic!("{secret} at mode 600: {e:#}"),
+            }
         }
     }
 
