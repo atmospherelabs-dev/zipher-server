@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 use crate::config::Config;
-use crate::events::{DepositChange, EventDb};
+use crate::events::{CoinbaseChange, DepositChange, EventDb};
 use crate::history::{Entry, Filter};
 use crate::store::{FINALITY_MARGIN, Store};
 
@@ -199,6 +199,48 @@ pub fn record_deposits(
     Ok(ev.apply_deposits(&with_payloads)?.len())
 }
 
+/// A coinbase event's payload: the reward, where it was mined, and from
+/// which height it is spendable.
+fn coinbase_payload(e: &Entry, tip: u32) -> Value {
+    let mut p = deposit_payload(e, tip, false);
+    if let (Some(h), Some(o)) = (e.mined_height, p.as_object_mut()) {
+        o.insert("maturity_height".into(), json!(h + crate::lean::COINBASE_MATURITY));
+    }
+    p
+}
+
+/// Record coinbase lifecycle events (`coinbase.found`, `.matured`,
+/// `.orphaned`) for `entries` at `tip`. As with deposits, `entries` must be
+/// the whole history the tracker covers.
+pub fn record_coinbase(ev: &mut EventDb, entries: &[Entry], tip: u32) -> Result<usize> {
+    let tracked = ev.tracked_coinbase()?;
+    let changes = crate::events::diff_coinbase(&tracked, entries, tip);
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let with_payloads: Vec<(CoinbaseChange, Value)> = changes
+        .into_iter()
+        .map(|c| {
+            let p = match &c {
+                CoinbaseChange::Found(e) | CoinbaseChange::Matured(e) => coinbase_payload(e, tip),
+                CoinbaseChange::Orphaned(k) => {
+                    let row = tracked.get(k);
+                    json!({
+                        "txid": k.txid,
+                        "vout": k.vout,
+                        "pool": k.pool,
+                        "coinbase": true,
+                        "amount_zat": row.map(|r| r.amount_zat),
+                        "blockheight": row.map(|r| r.height),
+                    })
+                }
+            };
+            (c, p)
+        })
+        .collect();
+    Ok(ev.apply_coinbase(&with_payloads)?.len())
+}
+
 /// Record new events from the wallet and zipherd's send log.
 pub async fn scan(
     config: &Config,
@@ -207,9 +249,10 @@ pub async fn scan(
     store: &Arc<Mutex<Store>>,
     events: &Arc<Mutex<EventDb>>,
 ) -> Result<usize> {
-    let (entries, tip) = crate::wstore::with(config, backend, |w| {
-        let Some(tip) = w.scanned_height()? else { return Ok((vec![], 0)) };
-        Ok((w.history(Filter::All)?, tip))
+    let network = config.chain.network();
+    let (entries, miner, tip) = crate::wstore::with(config, backend, move |w| {
+        let Some(tip) = w.scanned_height()? else { return Ok((vec![], None, 0)) };
+        Ok((w.history(Filter::All)?, w.miner_address(network)?, tip))
     })
     .await?;
     if tip == 0 {
@@ -218,7 +261,11 @@ pub async fn scan(
 
     let mut created = {
         let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-        record_deposits(&mut ev, &entries, tip, notify, &|_| None)?
+        // What arrives at the miner address (coinbase, or anything else paid
+        // there) is the wallet's own: coinbase events, never deposit events.
+        let deposits: Vec<Entry> =
+            entries.iter().filter(|e| crate::mining::not_at_miner(e, miner.as_deref())).cloned().collect();
+        record_deposits(&mut ev, &deposits, tip, notify, &|_| None)? + record_coinbase(&mut ev, &entries, tip)?
     };
 
     // Withdrawals that reached a final outcome.

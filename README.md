@@ -130,7 +130,9 @@ work with few changes, and it is built directly on the
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
   least 100) — credit here, `deposit.reversed` (a reported deposit was reorged
-  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`, and with
+  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`,
+  `coinbase.found` / `coinbase.matured` / `coinbase.orphaned` (see
+  [Mining](#mining)), and with
   `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
   deposits still in the mempool (never credit these). Events are
   written before delivery and numbered; delivery is in order and retried with
@@ -316,11 +318,12 @@ the node the heights explicitly:
    zipherd --regtest &
    rpc() { curl -s -u "$(cat ~/.zipherd/regtest/.cookie)" --data-binary \
      "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" http://127.0.0.1:18382/; }
-   rpc getnewaddress            # a uregtest1... address
+   rpc zipherd_mineraddress     # "address": a uregtest1... (Orchard only)
    ```
 
 4. Put that address in `miner_address` and restart zebrad: coinbase then pays
-   the wallet's Orchard receiver. A regtest transparent address (`tm...`, the
+   the wallet's Orchard receiver, with `coinbase.*` events and no deposit
+   events (see Mining below). A regtest transparent address (`tm...`, the
    same prefix as testnet) works too. Regtest and testnet share the `tm`
    transparent prefix and the coin type (1), so a `tm` address and keys
    derived from one seed look the same on both; Unified and Sapling addresses
@@ -407,6 +410,121 @@ Two ways around it:
   pool topped up. A transaction that splits change has more outputs, so a
   slightly higher fee.
 
+## Mining
+
+Pools and solo miners get batched payouts, block lifecycle events, an
+accounting report, and two opt-in automations. Everything that spends on its
+own is off unless configured. Amounts are integer zatoshis throughout.
+
+**Solo-miner setup.** `zipherd_mineraddress` (or `zipherd miner-address`
+against the running daemon) prints the wallet's miner address: an
+Orchard-only Unified Address at a reserved diversifier index (2^80), derived
+from the viewing key, so it is the same after a restart or a restore from the
+seed. `getnewaddress` and `z_getaddressforaccount` never return it (their
+sequence starts at 2^32 and never reaches the reserved range, which cannot be
+asked for by index), so it is never a customer's deposit address. Set it as
+the node's miner address (in Zebra and Zakura, `miner_address` in the node
+config's `[mining]` section) and restart the node: block rewards then arrive
+as shielded coinbase, spendable after 100 confirmations. What arrives there
+is the wallet's own: it gets `coinbase.*` events, never `deposit.*` events,
+and is left out of `getreceivedbyaddress` / `listreceivedbyaddress`. Needs the
+node store.
+
+*Upgrading from a build of this branch before the reserved index:* its miner
+address was the first shielded `getnewaddress` address (index 2^32), which
+may also have been given to a customer. Nothing moves on its own: that
+address stays one of the wallet's handed-out addresses, and anything a node
+mined to it is still found, counted in the balance and spendable (and shows
+as `generate` in history and in the mining report). Point the node at the new
+`zipherd_mineraddress` and restart it. While coinbase still lands on the old
+address it is reported like any receive at that address (including
+`deposit.*` events), so if that address was also a customer's, reconcile it by
+hand.
+
+**Block lifecycle events.** For each coinbase output the wallet receives:
+`coinbase.found` (mined, immature, with `maturity_height`), `coinbase.matured`
+(100 confirmations: spendable) and `coinbase.orphaned` (its block left the
+chain; a reward mined again in another block is found again). They follow
+the same durable, ordered event log as deposits (webhooks, `walletnotify`,
+`zipherd_listevents`). Coinbase at the miner address gets only these;
+coinbase paid to any other wallet address (an older miner address, say) also
+gets the `deposit.*` events of a receive there.
+
+**Batched payouts.** `zipherd_payout` pays a list of recipients, splitting
+them across as many transactions as the size limit needs:
+
+```sh
+curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id":1,"method":"zipherd_payout","params":[
+  [{"address":"u1…","amount_zat":125000000},{"address":"t1…","amount":"0.5"}],
+  {"idempotency_key":"payout-2026-12-10"}]}' http://127.0.0.1:8282/
+```
+
+- Recipients: a Unified Address with an Orchard receiver or a transparent
+  address, `amount_zat` (integer) or `amount` (ZEC, at most 8 decimals), an
+  optional hex `memo` for shielded recipients. Each address at most once; up
+  to 10,000 per batch. Sapling and TEX recipients are refused.
+- Splitting: recipients stay in request order and fill each transaction up to
+  `max_tx_bytes` (planned with one change output and room for 10 extra
+  actions for inputs), or `max_recipients_per_tx` if given. A transaction
+  that still needs more inputs than fit is refused before proving; merge
+  notes first (or turn on consolidation).
+- Durability: the whole batch (transactions and recipients) is stored before
+  anything is built. Each transaction is then sent like any withdrawal under
+  its own idempotency key (`zipherd-payout/<batch>/<n>`), one at a time, in
+  order. A retry with the same `idempotency_key` (option or HTTP header;
+  required) returns the existing batch; a crash at any point resumes where it
+  stopped, and a transaction whose key already holds a txid is never built
+  again. A transaction that cannot be built yet (funds not spendable, wallet
+  locked, fee over budget) leaves the batch pending: it resumes on its own
+  (15 s doubling to 10 min between attempts) while the wallet is unlocked.
+- Fees follow ZIP 317 and are paid by the wallet on top of the amounts.
+  `max_fee_zat` caps the batch's total: the planned fees must fit at creation,
+  and each transaction is refused before signing if it would leave too little
+  for the ones after it.
+- Status: `zipherd_getpayout "batch_id"|"key"` lists every transaction
+  (txid, fee, confirmations) and recipient (`pending`, `broadcast`, `mined`,
+  `failed`, `cancelled`) with its share of its transaction's fee; the batch is
+  `pending`, `sent` or `complete` (every transaction 10 deep or failed). A
+  transaction that expires unmined fails its recipients: they are never paid
+  again automatically; pay them in a new batch. `zipherd_cancelpayout` cancels
+  what was not built yet.
+- Dry run: `{"dry_run": true}` returns the transaction count, each
+  transaction's fee, the total and each recipient's fee share, from the same
+  proposals the batch would build, without storing, holding or signing
+  anything. Transactions that the currently spendable notes cannot fund show
+  `fundable_now: false` and a ZIP 317 estimate.
+- `sendmany` and `z_sendmany` are unchanged, except that recipients that
+  cannot fit in one transaction are refused up front with a pointer here.
+- Needs the node store. While a batch is unfinished, sweeps and consolidation
+  wait.
+
+**Coinbase sweep (opt-in).** `sweep_to` (a Unified Address with an Orchard
+receiver, or a transparent address) and `sweep_min_zat` (default
+100,000,000): once the wallet's mature, unheld coinbase notes reach the
+minimum, they are sent to `sweep_to` (as many per transaction as fit). zipherd
+refuses to start if the address is invalid or belongs to another network. A
+seeded wallet sweeps while it is unlocked. A watch-only wallet (offline
+signing) creates a PCZT instead, one at a time: sign it with
+`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it). Shielded
+coinbase only; transparent coinbase is shielded with `z_shieldcoinbase`.
+
+**Consolidation (opt-in).** `consolidate_min_notes` (2 to 1,000) turns it on:
+when more notes than that are spendable, no send is running, no payout batch
+is unfinished and nothing was sent for `consolidate_idle_secs` (default 600),
+the smallest mature notes (coinbase included) are merged into one note at an
+internal (change) address of the wallet, so the merged note is change, never a
+receive or a deposit; as many as `consolidate_max_fee_zat` (default
+100,000) and the size limit allow. Notes spent by an unmined send, held by an
+unsent PCZT, or kept by the ready-note pool are never touched.
+
+Sweeps and consolidation run for the default wallet only.
+
+**Accounting.** `zipherd_miningreport ( from to )`: heights, or `YYYY-MM-DD`
+dates (UTC, whole days). It returns each block reward (height, txid, amount,
+`matured`/`immature`/`orphaned`), each payout recipient paid by a transaction
+mined in the range (batch, txid, amount, fee share) and totals.
+`zipherd mining-report --from … --to … --csv` prints the same as CSV.
+
 ## Sync tuning
 
 Defaults suit a node on the same machine. A few `ZIPHERD_*` environment
@@ -421,8 +539,9 @@ without a rebuild; they are listed with their defaults and accepted ranges in
    `subtractfeefromamount`, optional auto-shielding of deposits.
 2. Multiple accounts over RPC (the store already scans several in one pass),
    event scanning that scales to very large histories.
-3. Mining pools: batched payouts across action limits,
-   coinbase maturity, node passthrough (`getblocktemplate`, `submitblock`).
+3. Mining pools: node passthrough (`getblocktemplate`, `submitblock`).
+   Batched payouts, coinbase lifecycle events, sweeps, consolidation and the
+   mining report are done (see [Mining](#mining)).
 4. FROST multisig signers for PCZTs (offline signing is done).
 5. Metrics, reproducible builds, audit.
 
@@ -440,8 +559,10 @@ cargo clippy --all-targets
 
 Besides unit and RPC tests, `cargo test` runs a differential test (the node
 store and the SDK store scan 1,801 recorded testnet blocks and must agree on
-every note and every tree root), property tests (balances, deposit events over
-random reorgs, address allocation, rewind-and-rescan, parsers) and a check that
+every note and every tree root), property tests (balances, deposit and
+coinbase events over random reorgs, payout splitting, crash-and-resume of
+payout batches, consolidation never touching held notes, address allocation,
+rewind-and-rescan, parsers) and a check that
 cached witness trees equal trees built from scratch.
 `cargo test --release sendprof -- --ignored --nocapture` profiles a send.
 
