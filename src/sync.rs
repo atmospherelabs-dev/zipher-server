@@ -564,8 +564,16 @@ async fn settle_sends(
         .await?;
         let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
         for (id, h) in paid.iter().zip(heights) {
-            if h.is_none() {
-                s.reorged_after_report(id)?;
+            match h {
+                None => {
+                    s.reorged_after_report(id)?;
+                }
+                // Still mined after a reorg, maybe in a block at another height.
+                Some(h) => {
+                    if s.paid_moved(id, h)? {
+                        tracing::warn!("send {id} reported paid was reorged into block {h}; still paid");
+                    }
+                }
             }
         }
     }

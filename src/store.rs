@@ -840,6 +840,17 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// A send reported paid is still mined, but a reorg moved it to another
+    /// block at height `height`: record that height, so confirmations and the
+    /// reorg watch count from the block it is in now. Returns whether it moved.
+    pub fn paid_moved(&self, txid: &str, height: u32) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sends SET mined_height = ?2, updated_at = unixepoch()
+             WHERE txid = ?1 AND state = 'mined' AND mined_height IS NOT ?2",
+            params![txid, height],
+        )? > 0)
+    }
+
     /// A send reported paid is no longer on the chain: the finality margin
     /// was not enough. It goes back to the broadcast queue, its payment is open
     /// again (reported again once final) and a `withdrawal.reorged` notice is
@@ -1382,6 +1393,13 @@ mod tests {
         assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx".into() });
         assert_eq!(s.recently_paid(150).unwrap(), vec!["tx".to_string()]);
         assert!(s.recently_paid(100 + REORG_WATCH).unwrap().is_empty(), "watched for a while only");
+        // A reorg that left it mined, in a block at another height.
+        assert!(s.paid_moved("tx", 94).unwrap());
+        assert!(!s.paid_moved("tx", 94).unwrap(), "already there");
+        assert_eq!(s.status("tx").unwrap().unwrap().mined_height, Some(94));
+        assert_eq!(s.recently_paid(94 + REORG_WATCH - 1).unwrap(), vec!["tx".to_string()]);
+        assert!(s.recently_paid(94 + REORG_WATCH).unwrap().is_empty(), "watched from the block it is in now");
+        assert!(s.paid_moved("tx", 100).unwrap());
 
         assert!(s.reorged_after_report("tx").unwrap());
         assert!(!s.reorged_after_report("tx").unwrap(), "once");
