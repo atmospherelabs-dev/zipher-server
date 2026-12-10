@@ -194,9 +194,11 @@ impl Config {
     ) -> Result<Self> {
         let path = datadir.join("zipherd.toml");
         let file: FileConfig = if path.exists() {
-            check_private(&path)?;
+            check_not_writable_by_others(&path)?;
             let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+            let file: FileConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            check_secrets_private(&path, &file)?;
+            file
         } else {
             FileConfig::default()
         };
@@ -488,27 +490,46 @@ fn check_secret_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The config must not be writable by other users, nor readable when it holds a secret.
-fn check_private(path: &Path) -> Result<()> {
+/// The config must not be writable by other users: anyone who can edit it
+/// can set walletnotify or a webhook.
+fn check_not_writable_by_others(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path)?.permissions().mode();
-        // Anyone who can edit the config can set walletnotify or a webhook.
         if mode & 0o022 != 0 {
             bail!("{} is writable by other users (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777);
         }
-        if mode & 0o077 != 0 {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
-            if text.contains("rpcpassword") || text.contains("webhook_secret") || text.contains("node_rpc_password") {
-                bail!(
-                    "{} contains secrets but is readable by other users (mode {:o}); run chmod 600 on it",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
+    }
+    Ok(())
+}
+
+impl FileConfig {
+    /// Whether a secret is actually set (comments and unset keys do not count).
+    fn holds_secrets(&self) -> bool {
+        self.rpcpassword.is_some()
+            || self.node_rpc_password.is_some()
+            || self.webhook_secret.is_some()
+            || !self.rpcauth.is_empty()
+    }
+}
+
+/// A config that sets a secret must not be readable by other users.
+fn check_secrets_private(path: &Path, file: &FileConfig) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 && file.holds_secrets() {
+            bail!(
+                "{} contains secrets but is readable by other users (mode {:o}); run chmod 600 on it",
+                path.display(),
+                mode & 0o777
+            );
         }
     }
+    #[cfg(not(unix))]
+    let _ = (path, file);
     Ok(())
 }
 
@@ -661,6 +682,37 @@ mod tests {
         assert!(Config::load(dir.path(), None, None, None).is_err());
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Config::load(dir.path(), None, None, None).is_ok());
+    }
+
+    /// Only secrets actually set count: the commented example (which names
+    /// every secret key in comments) may be group/world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn readable_config_is_refused_only_for_secrets_actually_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("zipherd.toml");
+        let example = crate::config_doc::example_toml(crate::config_doc::Required::Set(Chain::Main));
+        let write = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        write(&example);
+        assert!(Config::load(dir.path(), None, None, None).is_ok(), "the example at mode 644");
+        let (rpcauth, _) = crate::auth::generate("w", Some("watch-password-long-enough")).unwrap();
+        for secret in [
+            "rpcuser = \"u\"\nrpcpassword = \"0123456789abcdef\"".to_string(),
+            "node_rpc_user = \"u\"\nnode_rpc_password = \"p\"".to_string(),
+            "webhook_url = \"https://h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\"".to_string(),
+            format!("rpcauth = [\"{rpcauth}\"]"),
+        ] {
+            // Uncommented, after the example's own key lines.
+            write(&format!("{secret}\n{example}"));
+            let e = format!("{:#}", Config::load(dir.path(), None, None, None).expect_err(&secret));
+            assert!(e.contains("contains secrets") && e.contains("chmod 600"), "{e}");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(Config::load(dir.path(), None, None, None).is_ok(), "{secret} at mode 600");
+        }
     }
 
     #[test]

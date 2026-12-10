@@ -198,7 +198,7 @@ a password or secret must be mode 600. To start one by hand when there is none
 yet:
 
 ```sh
-(umask 077 && zipherd example-config > ~/.zipherd/zipherd.toml)
+zipherd example-config > ~/.zipherd/zipherd.toml
 zipherd config
 ```
 
