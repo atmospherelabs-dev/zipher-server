@@ -27,6 +27,10 @@ impl Backend {
                     (None, up) => up.clone(),
                 };
                 let client = NodeClient::with_proxy(url, auth, config.chain.network(), config.proxy.as_deref())?;
+                let client = match &config.node_indexer {
+                    Some(i) => client.with_indexer(i)?,
+                    None => client,
+                };
                 Backend::Node(match &config.compact_blocks {
                     Some(c) => client.with_compact_source(c, config.proxy.as_deref())?,
                     None => client,

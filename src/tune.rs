@@ -35,6 +35,11 @@ knob!(
     node_inflight, "ZIPHERD_NODE_INFLIGHT", 8, 256
 );
 knob!(
+    /// Blocks per `GetBlockRange` stream from the node's indexer listener
+    /// (`ZIPHERD_INDEXER_RANGE`).
+    indexer_range, "ZIPHERD_INDEXER_RANGE", 1000, 100_000
+);
+knob!(
     /// Blocks per scan batch (`ZIPHERD_SCAN_BATCH`).
     scan_batch, "ZIPHERD_SCAN_BATCH", 5_000, 100_000
 );
