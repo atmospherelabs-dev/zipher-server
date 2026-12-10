@@ -295,10 +295,6 @@ fn main() -> Result<()> {
         })
         .init();
     let cli = Cli::parse();
-    let datadir = match cli.datadir {
-        Some(d) => d,
-        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --datadir")?).join(".zipherd"),
-    };
     // The reference signer needs no wallet, node or configuration.
     if let Some(Command::PqSignerRef {
         listen,
@@ -341,6 +337,12 @@ fn main() -> Result<()> {
             token_file.as_deref(),
         ));
     }
+    // Resolved only after the reference signer: it runs without HOME (e.g. as a
+    // systemd DynamicUser service) and takes no --datadir.
+    let datadir = match cli.datadir {
+        Some(d) => d,
+        None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --datadir")?).join(".zipherd"),
+    };
     let chain = cli.testnet.then_some(Chain::Test);
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
