@@ -109,6 +109,13 @@ impl Keystore {
     }
 
     /// A copy of the seed if unlocked. The copy is zeroized on drop.
+    /// Whether a seed is unlocked now (without copying it).
+    pub async fn is_unlocked(&self) -> bool {
+        let mut guard = self.inner.lock().await;
+        expire(&mut guard);
+        guard.is_some()
+    }
+
     pub async fn seed(&self) -> Option<SecretVec<u8>> {
         let mut guard = self.inner.lock().await;
         expire(&mut guard);

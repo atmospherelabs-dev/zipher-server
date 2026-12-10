@@ -160,6 +160,20 @@ pub struct Received {
     pub txids: Vec<String>,
 }
 
+/// The wallet's history without what arrived at its miner address (coinbase
+/// and anything else paid there): that is the wallet's own, never a
+/// customer's deposit.
+pub fn customer_receives(
+    w: &dyn crate::wstore::WalletOps,
+    network: crate::net::Network,
+) -> anyhow::Result<Vec<history::Entry>> {
+    let mut all = w.history(Filter::All)?;
+    if let Some(miner) = w.miner_address(network)? {
+        all.retain(|e| crate::mining::not_at_miner(e, Some(miner.as_str())));
+    }
+    Ok(all)
+}
+
 /// Sum mined, non-change receives (including coinbase) per address, counting
 /// only those with at least `minconf` confirmations.
 pub fn received_by_address(entries: &[history::Entry], tip: u32, minconf: u32) -> BTreeMap<String, Received> {
@@ -232,7 +246,7 @@ pub async fn getreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Re
         return Err(RpcError::new(code::WALLET_ERROR, "Address not found in wallet"));
     }
     with_history(state, move |w, tip| {
-        let all = w.history(Filter::All)?;
+        let all = customer_receives(w, network)?;
         let total = received_by_address(&all, tip, minconf).get(&address).map(|r| r.amount_zat).unwrap_or(0);
         Ok(zec_value(total))
     })
@@ -248,10 +262,14 @@ pub async fn listreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> R
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "address_filter must be a string")),
     };
+    let network = state.config.chain.network();
     let addrs = wallet_addresses(state).await?;
     with_history(state, move |w, tip| {
-        let all = w.history(Filter::All)?;
+        let all = customer_receives(w, network)?;
         let received = received_by_address(&all, tip, minconf);
+        // The miner address is the wallet's own, not a customer's.
+        let miner = w.miner_address(network)?;
+        let addrs: Vec<String> = addrs.iter().filter(|a| Some(*a) != miner.as_ref()).cloned().collect();
         let mut rows = Vec::new();
         for addr in &addrs {
             if filter.as_ref().is_some_and(|f| f != addr) {

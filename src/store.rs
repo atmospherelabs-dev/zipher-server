@@ -280,6 +280,31 @@ impl Store {
         Ok(state)
     }
 
+    /// What `key` holds now, without claiming it: `None` when it was never
+    /// used (or was released because nothing was signed).
+    pub fn key_state(&self, key: &str) -> Result<Option<KeyState>> {
+        type Row = (String, Option<String>, Option<i64>, Option<String>);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT state, txid, error_code, error_message FROM idempotency_keys WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(state, txid, code, message)| match state.as_str() {
+            "done" => KeyState::Done { txid: txid.unwrap_or_default() },
+            "failed" => KeyState::Failed { message: message.unwrap_or_default(), code: code.unwrap_or(-4) },
+            "inflight" => KeyState::InFlight { txid: txid.unwrap_or_default(), rejected: None, expiry_height: 0 },
+            _ => KeyState::Building,
+        }))
+    }
+
+    /// When the last transaction was signed (unix seconds), if any.
+    pub fn last_send_at(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MAX(created_at) FROM sends", [], |r| r.get(0))?)
+    }
+
     /// Forget a key whose request failed before anything was signed, so the
     /// caller may retry it.
     pub fn release_key(&self, key: &str) -> Result<()> {

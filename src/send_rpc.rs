@@ -164,10 +164,35 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
             })
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
+    fits_one_transaction(state, &recipients)?;
     let txid =
         execute(state, ctx, "sendmany", params, Work::Pay { recipients, minconf, source: send::Source::Shielded })
             .await?;
     Ok(json!(txid))
+}
+
+/// Refuse recipients that no single transaction can pay under `max_tx_bytes`
+/// (even with no spare actions), pointing at `zipherd_payout`, which splits
+/// them across transactions. Such a send would fail anyway, later.
+pub(crate) fn fits_one_transaction(state: &Arc<AppState>, recipients: &[Recipient]) -> Result<(), RpcError> {
+    let max = state.config.max_tx_bytes;
+    if max == 0 {
+        return Ok(());
+    }
+    let network = state.config.chain.network();
+    let transparent = recipients.iter().filter(|r| is_transparent(network, &r.address)).count();
+    // Sapling outputs are smaller than actions: not counted, so this stays a lower bound.
+    let sapling = recipients.iter().filter(|r| needs_sapling(network, &r.address)).count();
+    let shielded = recipients.len() - transparent - sapling;
+    let est = crate::payout::min_shape(shielded, transparent).bytes();
+    if est > max {
+        return Err(param_err(format!(
+            "{} recipients do not fit in one transaction (at least {est} bytes, over the {max}-byte limit nodes \
+             relay); pay them with zipherd_payout, which splits a batch across transactions",
+            recipients.len()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn opt_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
@@ -355,6 +380,7 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
     if source == send::Source::Shielded {
         policy.check_sapling(recipients.iter().filter(|r| needs_sapling(network, &r.address)).count())?;
     }
+    fits_one_transaction(state, &recipients)?;
     // Validate fully before queueing, as zcashd does.
     Work::Pay { recipients: recipients.clone(), minconf, source: source.clone() }.into_job(network)?;
 
@@ -505,6 +531,19 @@ pub enum Work {
         txid: String,
         pczt: Box<pczt::Pczt>,
     },
+    /// One transaction of a payout batch (`zipherd_payout`).
+    Payout {
+        recipients: Vec<Recipient>,
+        /// Not part of the request's identity: the batch recomputes it from
+        /// what is left of its fee budget on every attempt.
+        max_fee_zat: Option<u64>,
+    },
+    /// Spend exactly these notes to `to` (consolidation, sweeps).
+    SpendNotes {
+        notes: Vec<crate::lean_db::LeanNoteRef>,
+        to: String,
+        max_fee_zat: Option<u64>,
+    },
 }
 
 impl Work {
@@ -554,6 +593,26 @@ impl Work {
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
+            // In order: a batch's transactions are fixed when it is created.
+            Work::Payout { recipients, .. } => {
+                let lines: Vec<String> = recipients
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}|{}|{}",
+                            r.address,
+                            r.amount.into_u64(),
+                            r.memo.as_deref().map(hex::encode).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                h.update(format!("payout|{}", lines.join(";")).as_bytes());
+            }
+            Work::SpendNotes { notes, to, .. } => {
+                let mut ids: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
+                ids.sort();
+                h.update(format!("notes|{to}|{}", ids.join(";")).as_bytes());
+            }
         }
         hex::encode(h.finalize())
     }
@@ -596,6 +655,17 @@ impl Work {
                 send::Job::Shield { from, filter, threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000) }
             }
             Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
+            Work::Payout { recipients, max_fee_zat } => send::Job::Payout {
+                request: send::build_request(network, &recipients)?,
+                policy: wallet::default_policy(),
+                max_fee_zat,
+            },
+            Work::SpendNotes { notes, to, max_fee_zat } => send::Job::SpendNotes {
+                notes,
+                to: zcash_keys::address::Address::decode(&network, &to)
+                    .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?,
+                max_fee_zat,
+            },
         })
     }
 }
