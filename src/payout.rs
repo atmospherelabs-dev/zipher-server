@@ -1,0 +1,822 @@
+//! Payout batches (`zipherd_payout`): one request paying many recipients,
+//! split across as many transactions as the size limit needs, recorded
+//! durably before anything is signed, and resumable after a crash without
+//! paying anyone twice.
+//!
+//! How a batch stays safe:
+//! - The request is validated in full, split into transactions (the split
+//!   never changes afterwards), and the batch, its transactions and its
+//!   recipients are stored in one SQLite transaction before any transaction
+//!   is built. Amounts are integer zatoshis throughout.
+//! - Transaction `seq` of batch `id` is sent like any other send, under the
+//!   idempotency key `zipherd-payout/<id>/<seq>`. That key is what says
+//!   whether it was paid: a retried request, a restart or the background
+//!   resumer that reaches the same transaction gets its txid back instead of
+//!   building a second one. The batch tables only cache the txid.
+//! - Transactions are built one at a time, in order. A build that fails
+//!   before signing (funds not spendable yet, wallet locked, fee over the
+//!   cap) leaves the transaction pending, and the batch resumes later.
+//! - A transaction that expires unmined fails its recipients. They are never
+//!   paid again automatically: pay them in a new batch.
+
+use std::ops::Range;
+use std::path::Path;
+
+use anyhow::{Context, Result, bail};
+use rusqlite::{Connection, OptionalExtension, params};
+use sha2::{Digest, Sha256};
+
+use crate::tx_size::Shape;
+
+/// Shielded actions kept free in every payout transaction for spends beyond
+/// its outputs (a transaction with more inputs than outputs has more actions).
+pub const SPEND_HEADROOM: usize = 10;
+
+/// Most recipients one batch may hold.
+pub const MAX_RECIPIENTS: usize = 10_000;
+
+/// ZIP 317 marginal fee per logical action, and the grace actions.
+pub const MARGINAL_FEE: u64 = 5_000;
+pub const GRACE_ACTIONS: u64 = 2;
+
+/// How a recipient is paid, for sizing its transaction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// An Orchard/Ironwood output.
+    Shielded,
+    /// A P2PKH/P2SH output.
+    Transparent,
+}
+
+/// The upper bound on the size of a payout transaction paying `shielded`
+/// shielded and `transparent` transparent recipients, from notes only: every
+/// shielded output, one change output and [`SPEND_HEADROOM`] spare actions
+/// in one bundle, a padded second shielded bundle, the transparent outputs.
+pub fn payout_shape(shielded: usize, transparent: usize) -> Shape {
+    Shape {
+        transparent_outputs: transparent,
+        orchard_actions: 2,
+        ironwood_actions: (shielded + 1).max(2) + SPEND_HEADROOM,
+        ..Default::default()
+    }
+}
+
+/// A lower bound on any transaction paying these recipients (one bundle, no
+/// change, no spare actions): when even this is over the limit, no single
+/// transaction can pay them.
+pub fn min_shape(shielded: usize, transparent: usize) -> Shape {
+    let actions = if shielded == 0 { 0 } else { shielded.max(2) };
+    Shape { transparent_outputs: transparent, ironwood_actions: actions, ..Default::default() }
+}
+
+/// The size limit payouts plan against (`max_tx_bytes`; 0, no check, still
+/// plans against the relay default).
+pub fn plan_limit(max_tx_bytes: usize) -> usize {
+    if max_tx_bytes == 0 { crate::tx_size::DEFAULT_MAX_TX_BYTES } else { max_tx_bytes }
+}
+
+/// Split recipients (in request order) into consecutive transactions: each
+/// as large as fits under `max_bytes` (by [`payout_shape`]) and holds at most
+/// `max_per_tx` recipients. Every recipient lands in exactly one transaction,
+/// in order.
+pub fn split(kinds: &[Kind], max_bytes: usize, max_per_tx: usize) -> Result<Vec<Range<usize>>, String> {
+    let max_per_tx = max_per_tx.max(1);
+    let mut out = Vec::new();
+    let mut start = 0;
+    let (mut s, mut t) = (0usize, 0usize);
+    for (i, k) in kinds.iter().enumerate() {
+        let (s2, t2) = match k {
+            Kind::Shielded => (s + 1, t),
+            Kind::Transparent => (s, t + 1),
+        };
+        let fits = payout_shape(s2, t2).bytes() <= max_bytes && i - start < max_per_tx;
+        if fits {
+            (s, t) = (s2, t2);
+            continue;
+        }
+        if i == start {
+            return Err(format!("recipient {i} alone does not fit in a transaction under {max_bytes} bytes"));
+        }
+        out.push(start..i);
+        start = i;
+        (s, t) = match k {
+            Kind::Shielded => (1, 0),
+            Kind::Transparent => (0, 1),
+        };
+        if payout_shape(s, t).bytes() > max_bytes {
+            return Err(format!("recipient {i} alone does not fit in a transaction under {max_bytes} bytes"));
+        }
+    }
+    if start < kinds.len() {
+        out.push(start..kinds.len());
+    }
+    Ok(out)
+}
+
+/// A ZIP 317 estimate for a payout transaction that cannot be proposed now
+/// (its funds are not spendable yet): outputs plus one change output, as if
+/// the inputs fit in the same actions.
+pub fn estimate_fee(shielded: usize, transparent: usize) -> u64 {
+    MARGINAL_FEE * (shielded as u64 + 1 + transparent as u64).max(GRACE_ACTIONS)
+}
+
+/// Share `fee` among `n` recipients in zatoshis: equal parts, the remainder
+/// one zatoshi each to the first recipients. The shares sum to `fee` exactly.
+pub fn fee_shares(fee: u64, n: usize) -> Vec<u64> {
+    if n == 0 {
+        return vec![];
+    }
+    let base = fee / n as u64;
+    let rem = (fee % n as u64) as usize;
+    (0..n).map(|i| base + u64::from(i < rem)).collect()
+}
+
+/// One recipient of a batch, validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Payee {
+    pub address: String,
+    pub amount_zat: u64,
+    pub memo: Option<Vec<u8>>,
+    pub kind: Kind,
+}
+
+/// The identity of a payout request: what it pays, in order, and its limits.
+pub fn request_hash(payees: &[Payee], max_fee_zat: Option<u64>, max_per_tx: usize) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("payout-batch|{max_fee_zat:?}|{max_per_tx}|").as_bytes());
+    for p in payees {
+        h.update(
+            format!("{}|{}|{};", p.address, p.amount_zat, p.memo.as_deref().map(hex::encode).unwrap_or_default())
+                .as_bytes(),
+        );
+    }
+    hex::encode(h.finalize())
+}
+
+/// The idempotency key transaction `seq` of batch `id` is sent under.
+pub fn send_key(id: &str, seq: usize) -> String {
+    format!("zipherd-payout/{id}/{seq}")
+}
+
+pub fn new_batch_id() -> String {
+    let mut b = [0u8; 16];
+    let _ = getrandom::fill(&mut b);
+    hex::encode(b)
+}
+
+/// A transaction of a batch as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TxRow {
+    pub seq: usize,
+    pub send_key: String,
+    pub planned_fee_zat: u64,
+    pub txid: Option<String>,
+    pub fee_zat: Option<u64>,
+    /// `pending` (not built yet), `sent`, `failed` (its send expired unmined:
+    /// nothing paid) or `cancelled` (never built).
+    pub state: String,
+    pub error: Option<String>,
+}
+
+/// A recipient as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientRow {
+    pub index: usize,
+    pub seq: usize,
+    pub address: String,
+    pub amount_zat: u64,
+    pub memo: Option<Vec<u8>>,
+}
+
+/// A batch as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchRow {
+    pub id: String,
+    pub idempotency_key: String,
+    pub request_hash: String,
+    pub max_fee_zat: Option<u64>,
+    pub created_at: i64,
+    pub last_error: Option<String>,
+    pub attempts: u32,
+    pub last_attempt_at: i64,
+}
+
+/// What a create call found.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Created {
+    New(String),
+    /// The key was used before for the same request: that batch.
+    Existing(String),
+    /// The key was used for a different request.
+    Conflict,
+}
+
+/// Payout batches, in zipherd's own database (`zipherd.sqlite`).
+pub struct PayoutDb {
+    conn: Connection,
+}
+
+impl PayoutDb {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS payout_batches (
+                id TEXT PRIMARY KEY,
+                idempotency_key TEXT NOT NULL UNIQUE,
+                request_hash TEXT NOT NULL,
+                max_fee_zat INTEGER,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                last_error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0,
+                last_attempt_at INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE IF NOT EXISTS payout_txs (
+                batch_id TEXT NOT NULL REFERENCES payout_batches(id),
+                seq INTEGER NOT NULL,
+                send_key TEXT NOT NULL UNIQUE,
+                planned_fee_zat INTEGER NOT NULL,
+                txid TEXT,
+                fee_zat INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled')),
+                error TEXT,
+                PRIMARY KEY (batch_id, seq)
+             );
+             CREATE TABLE IF NOT EXISTS payout_recipients (
+                batch_id TEXT NOT NULL REFERENCES payout_batches(id),
+                idx INTEGER NOT NULL,
+                seq INTEGER NOT NULL,
+                address TEXT NOT NULL,
+                amount_zat INTEGER NOT NULL CHECK (amount_zat > 0),
+                memo BLOB,
+                PRIMARY KEY (batch_id, idx)
+             );
+             CREATE TABLE IF NOT EXISTS mining_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+             );",
+        )?;
+        Ok(Self { conn })
+    }
+
+    /// Store a new batch (all of it, atomically), or find the one `key`
+    /// already names. `txs` are the recipient ranges with their planned fees.
+    pub fn create(
+        &mut self,
+        key: &str,
+        hash: &str,
+        max_fee_zat: Option<u64>,
+        payees: &[Payee],
+        txs: &[(Range<usize>, u64)],
+    ) -> Result<Created> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row("SELECT id, request_hash FROM payout_batches WHERE idempotency_key = ?1", [key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        if let Some((id, h)) = existing {
+            return Ok(if h == hash { Created::Existing(id) } else { Created::Conflict });
+        }
+        // Every recipient exactly once, in order.
+        let covered: Vec<usize> = txs.iter().flat_map(|(r, _)| r.clone()).collect();
+        if covered != (0..payees.len()).collect::<Vec<_>>() {
+            bail!("internal error: the split does not cover every recipient exactly once");
+        }
+        let id = new_batch_id();
+        tx.execute(
+            "INSERT INTO payout_batches (id, idempotency_key, request_hash, max_fee_zat, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, unixepoch(), unixepoch())",
+            params![id, key, hash, max_fee_zat.map(i64::try_from).transpose()?],
+        )?;
+        for (seq, (range, fee)) in txs.iter().enumerate() {
+            tx.execute(
+                "INSERT INTO payout_txs (batch_id, seq, send_key, planned_fee_zat, state)
+                 VALUES (?1, ?2, ?3, ?4, 'pending')",
+                params![id, seq as i64, send_key(&id, seq), i64::try_from(*fee)?],
+            )?;
+            for i in range.clone() {
+                let p = &payees[i];
+                tx.execute(
+                    "INSERT INTO payout_recipients (batch_id, idx, seq, address, amount_zat, memo)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![id, i as i64, seq as i64, p.address, i64::try_from(p.amount_zat)?, p.memo],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(Created::New(id))
+    }
+
+    pub fn batch(&self, id_or_key: &str) -> Result<Option<BatchRow>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, idempotency_key, request_hash, max_fee_zat, created_at, last_error, attempts, last_attempt_at
+                 FROM payout_batches WHERE id = ?1 OR idempotency_key = ?1",
+                [id_or_key],
+                |r| {
+                    Ok(BatchRow {
+                        id: r.get(0)?,
+                        idempotency_key: r.get(1)?,
+                        request_hash: r.get(2)?,
+                        max_fee_zat: r.get::<_, Option<i64>>(3)?.map(|v| v as u64),
+                        created_at: r.get(4)?,
+                        last_error: r.get(5)?,
+                        attempts: r.get(6)?,
+                        last_attempt_at: r.get(7)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn txs(&self, id: &str) -> Result<Vec<TxRow>> {
+        let mut q = self.conn.prepare(
+            "SELECT seq, send_key, planned_fee_zat, txid, fee_zat, state, error FROM payout_txs
+             WHERE batch_id = ?1 ORDER BY seq",
+        )?;
+        let rows = q.query_map([id], |r| {
+            Ok(TxRow {
+                seq: r.get::<_, i64>(0)? as usize,
+                send_key: r.get(1)?,
+                planned_fee_zat: r.get::<_, i64>(2)? as u64,
+                txid: r.get(3)?,
+                fee_zat: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                state: r.get(5)?,
+                error: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn recipients(&self, id: &str) -> Result<Vec<RecipientRow>> {
+        let mut q = self.conn.prepare(
+            "SELECT idx, seq, address, amount_zat, memo FROM payout_recipients WHERE batch_id = ?1 ORDER BY idx",
+        )?;
+        let rows = q.query_map([id], |r| {
+            Ok(RecipientRow {
+                index: r.get::<_, i64>(0)? as usize,
+                seq: r.get::<_, i64>(1)? as usize,
+                address: r.get(2)?,
+                amount_zat: r.get::<_, i64>(3)? as u64,
+                memo: r.get(4)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Batches with a transaction still to build, oldest first.
+    pub fn unfinished(&self) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare(
+            "SELECT b.id FROM payout_batches b WHERE EXISTS
+               (SELECT 1 FROM payout_txs t WHERE t.batch_id = b.id AND t.state = 'pending')
+             ORDER BY b.created_at, b.id",
+        )?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Every batch id, oldest first.
+    pub fn batch_ids(&self) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare("SELECT id FROM payout_batches ORDER BY created_at, id")?;
+        let rows = q.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Transaction `seq` was sent as `txid` (only a pending one moves).
+    pub fn set_sent(&self, id: &str, seq: usize, txid: &str, fee_zat: Option<u64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET state = 'sent', txid = ?3, fee_zat = ?4, error = NULL
+             WHERE batch_id = ?1 AND seq = ?2 AND state = 'pending'",
+            params![id, seq as i64, txid, fee_zat.map(i64::try_from).transpose()?],
+        )?;
+        self.conn.execute(
+            "UPDATE payout_batches SET attempts = 0, last_error = NULL, updated_at = unixepoch() WHERE id = ?1",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    /// Fill in a sent transaction's fee once it is known.
+    pub fn set_fee(&self, id: &str, seq: usize, fee_zat: u64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET fee_zat = ?3 WHERE batch_id = ?1 AND seq = ?2 AND fee_zat IS NULL",
+            params![id, seq as i64, i64::try_from(fee_zat)?],
+        )?;
+        Ok(())
+    }
+
+    /// Transaction `seq` will never pay (its send resolved as not paid).
+    pub fn set_failed(&self, id: &str, seq: usize, why: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET state = 'failed', error = ?3 WHERE batch_id = ?1 AND seq = ?2 AND state IN ('pending','sent')",
+            params![id, seq as i64, why],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_cancelled(&self, id: &str, seq: usize) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET state = 'cancelled' WHERE batch_id = ?1 AND seq = ?2 AND state = 'pending'",
+            params![id, seq as i64],
+        )?;
+        Ok(())
+    }
+
+    /// A build attempt stopped (nothing signed): note why, for status and backoff.
+    pub fn attempt_failed(&self, id: &str, why: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_batches SET last_error = ?2, attempts = attempts + 1, last_attempt_at = unixepoch(),
+                updated_at = unixepoch() WHERE id = ?1",
+            params![id, why],
+        )?;
+        Ok(())
+    }
+
+    pub fn meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row("SELECT value FROM mining_meta WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: Option<&str>) -> Result<()> {
+        match value {
+            Some(v) => self.conn.execute(
+                "INSERT INTO mining_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, v],
+            )?,
+            None => self.conn.execute("DELETE FROM mining_meta WHERE key = ?1", [key])?,
+        };
+        Ok(())
+    }
+}
+
+/// The next transaction of a batch to build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NextTx {
+    pub seq: usize,
+    pub send_key: String,
+    pub recipients: Vec<RecipientRow>,
+    /// What is left of the batch's fee budget for this transaction: the
+    /// budget less the fees of the transactions sent and the planned fees of
+    /// the ones after it.
+    pub max_fee_zat: Option<u64>,
+    /// Transactions in the batch.
+    pub total: usize,
+}
+
+/// Settle what the send log already decided for the batch's pending
+/// transactions (a send key holding a txid is sent; one resolved as failed
+/// paid nothing), then return the first transaction still to build.
+///
+/// This is what makes a batch safe to resume after a crash at any point: a
+/// transaction is built only when its send key is unused, and a send key is
+/// claimed before anything is signed and holds the txid before the wallet
+/// commits the transaction.
+pub fn next_to_build(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Result<Option<NextTx>> {
+    use crate::store::KeyState;
+    let batch = db.batch(id)?.with_context(|| format!("no payout {id}"))?;
+    loop {
+        let txs = db.txs(id)?;
+        let Some(t) = txs.iter().find(|t| t.state == "pending").cloned() else { return Ok(None) };
+        match store.key_state(&t.send_key)? {
+            Some(KeyState::Failed { message, .. }) => {
+                db.set_failed(id, t.seq, &message)?;
+                continue;
+            }
+            Some(KeyState::Done { txid } | KeyState::InFlight { txid, .. }) => {
+                db.set_sent(id, t.seq, &txid, None)?;
+                continue;
+            }
+            Some(_) => bail!("a transaction of this batch is still being built"),
+            None => {}
+        }
+        let max_fee_zat = batch.max_fee_zat.map(|m| {
+            let spent: u64 =
+                txs.iter().filter(|x| x.state == "sent").map(|x| x.fee_zat.unwrap_or(x.planned_fee_zat)).sum();
+            let later: u64 =
+                txs.iter().filter(|x| x.state == "pending" && x.seq > t.seq).map(|x| x.planned_fee_zat).sum();
+            m.saturating_sub(spent.saturating_add(later))
+        });
+        let recipients = db.recipients(id)?.into_iter().filter(|r| r.seq == t.seq).collect();
+        return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, total: txs.len() }));
+    }
+}
+
+/// Seconds to wait before retrying a batch after `attempts` failed builds:
+/// 15 s doubling to 10 min.
+pub fn retry_after(attempts: u32) -> i64 {
+    (15i64 << attempts.min(6)).min(600)
+}
+
+/// What one recipient's payment looks like now.
+pub fn recipient_status(tx_state: &str, send_state: Option<&str>) -> &'static str {
+    match (tx_state, send_state) {
+        ("pending", _) => "pending",
+        ("cancelled", _) => "cancelled",
+        ("failed", _) => "failed",
+        (_, Some("mined")) => "mined",
+        (_, Some("expired" | "abandoned")) => "failed",
+        _ => "broadcast",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn kinds(s: usize, t: usize) -> Vec<Kind> {
+        let mut v = vec![Kind::Shielded; s];
+        v.extend(vec![Kind::Transparent; t]);
+        v
+    }
+
+    #[test]
+    fn small_batches_are_one_transaction() {
+        assert_eq!(split(&kinds(3, 2), 250_000, 1000).unwrap(), vec![0..5]);
+        assert_eq!(split(&[], 250_000, 1000).unwrap(), Vec::<Range<usize>>::new());
+    }
+
+    #[test]
+    fn a_thousand_recipients_split_under_the_relay_limit() {
+        let k = kinds(1000, 0);
+        let txs = split(&k, 250_000, 1000).unwrap();
+        assert!(txs.len() > 1 && txs.len() < 25, "{}", txs.len());
+        for r in &txs {
+            assert!(payout_shape(r.len(), 0).bytes() <= 250_000);
+        }
+        // The cap on recipients per transaction also applies.
+        assert_eq!(split(&k, 250_000, 10).unwrap().len(), 100);
+    }
+
+    #[test]
+    fn a_limit_too_small_for_one_recipient_is_an_error() {
+        assert!(split(&kinds(1, 0), 1_000, 1000).is_err());
+    }
+
+    #[test]
+    fn shares_sum_exactly() {
+        assert_eq!(fee_shares(10_000, 3), vec![3_334, 3_333, 3_333]);
+        assert_eq!(fee_shares(15_000, 3), vec![5_000; 3]);
+        assert_eq!(fee_shares(7, 10).iter().sum::<u64>(), 7);
+        assert!(fee_shares(5, 0).is_empty());
+    }
+
+    #[test]
+    fn statuses_follow_the_send() {
+        assert_eq!(recipient_status("pending", None), "pending");
+        assert_eq!(recipient_status("sent", Some("accepted")), "broadcast");
+        assert_eq!(recipient_status("sent", Some("pending")), "broadcast");
+        assert_eq!(recipient_status("sent", Some("mined")), "mined");
+        assert_eq!(recipient_status("sent", Some("expired")), "failed");
+        assert_eq!(recipient_status("failed", None), "failed");
+        assert_eq!(recipient_status("cancelled", None), "cancelled");
+    }
+
+    fn payee(i: usize, zat: u64) -> Payee {
+        Payee { address: format!("addr{i}"), amount_zat: zat, memo: None, kind: Kind::Shielded }
+    }
+
+    #[test]
+    fn a_batch_is_stored_whole_and_its_key_finds_it_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = PayoutDb::open(&dir.path().join("z.sqlite")).unwrap();
+        let payees: Vec<_> = (0..5).map(|i| payee(i, 1000 + i as u64)).collect();
+        let hash = request_hash(&payees, None, 2);
+        let txs = vec![(0..2, 10_000), (2..4, 10_000), (4..5, 10_000)];
+        let Created::New(id) = db.create("k1", &hash, None, &payees, &txs).unwrap() else { panic!() };
+        assert_eq!(db.create("k1", &hash, None, &payees, &txs).unwrap(), Created::Existing(id.clone()));
+        let other = request_hash(&payees[..4], None, 2);
+        assert_eq!(db.create("k1", &other, None, &payees[..4], &txs[..2]).unwrap(), Created::Conflict);
+        let rows = db.recipients(&id).unwrap();
+        assert_eq!(rows.iter().map(|r| r.seq).collect::<Vec<_>>(), vec![0, 0, 1, 1, 2]);
+        assert_eq!(rows.iter().map(|r| r.amount_zat).sum::<u64>(), 5_010);
+        assert_eq!(db.txs(&id).unwrap()[1].send_key, send_key(&id, 1));
+        assert_eq!(db.unfinished().unwrap(), vec![id.clone()]);
+        // Found by key or id.
+        assert_eq!(db.batch("k1").unwrap().unwrap().id, id);
+        assert_eq!(db.batch(&id).unwrap().unwrap().idempotency_key, "k1");
+        // A split that skips or repeats a recipient is refused before anything is stored.
+        assert!(db.create("k2", "h", None, &payees, &[(0..2, 1), (3..5, 1)]).is_err());
+        assert!(db.create("k3", "h", None, &payees, &[(0..3, 1), (2..5, 1)]).is_err());
+        assert!(db.batch("k2").unwrap().is_none());
+    }
+
+    /// Where a simulated process dies while sending one transaction.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Crash {
+        None,
+        /// Key claimed, nothing signed.
+        BeforeSign,
+        /// Signed and recorded as prepared, not committed to the wallet.
+        AfterRecord,
+        /// Committed to the wallet, not yet marked committed.
+        AfterCommit,
+        /// Sent; the batch table not updated yet.
+        BeforeBatchUpdate,
+    }
+
+    fn crash() -> impl Strategy<Value = Crash> {
+        prop_oneof![
+            4 => Just(Crash::None),
+            1 => Just(Crash::BeforeSign),
+            1 => Just(Crash::AfterRecord),
+            1 => Just(Crash::AfterCommit),
+            1 => Just(Crash::BeforeBatchUpdate),
+        ]
+    }
+
+    /// A send as `send_rpc::execute` makes it, with the same store calls in
+    /// the same order. Returns the txid, or `None` when the process "dies".
+    fn send(
+        store: &mut crate::store::Store,
+        wallet: &mut Vec<(String, String)>,
+        key: &str,
+        crash: Crash,
+        built: &mut usize,
+    ) -> Option<String> {
+        use crate::store::KeyState;
+        match store.claim(key, "zipherd_payout", "same-request").unwrap() {
+            KeyState::New => {}
+            KeyState::InFlight { txid, .. } | KeyState::Done { txid } => return Some(txid),
+            other => panic!("unexpected key state {other:?}"),
+        }
+        if crash == Crash::BeforeSign {
+            return None;
+        }
+        *built += 1;
+        let txid = format!("{:064x}", *built);
+        store.record_prepared(Some(key), &txid, b"raw", 1_000).unwrap();
+        if crash == Crash::AfterRecord {
+            return None;
+        }
+        wallet.push((key.to_string(), txid.clone()));
+        if crash == Crash::AfterCommit {
+            return None;
+        }
+        store.mark_committed(&txid).unwrap();
+        Some(txid)
+    }
+
+    /// A restart: the store is reopened (a key claimed before signing is
+    /// freed) and prepared sends are reconciled against the wallet, as
+    /// `sync::reconcile_prepared` does.
+    fn restart(path: &Path, wallet: &[(String, String)]) -> crate::store::Store {
+        let mut store = crate::store::Store::open(path).unwrap();
+        for txid in store.prepared().unwrap() {
+            if wallet.iter().any(|(_, t)| *t == txid) {
+                store.mark_committed(&txid).unwrap();
+            } else {
+                store.abandon(&txid).unwrap();
+            }
+        }
+        store
+    }
+
+    #[test]
+    fn an_expired_transaction_fails_its_recipients_and_is_never_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut db = PayoutDb::open(&path).unwrap();
+        let payees: Vec<_> = (0..2).map(|i| payee(i, 1_000)).collect();
+        let Created::New(id) = db.create("k", "h", None, &payees, &[(0..1, 10_000), (1..2, 10_000)]).unwrap() else {
+            panic!()
+        };
+        let (mut wallet, mut built) = (vec![], 0);
+        let first = next_to_build(&db, &store, &id).unwrap().unwrap();
+        let txid = send(&mut store, &mut wallet, &first.send_key, Crash::None, &mut built).unwrap();
+        db.set_sent(&id, first.seq, &txid, Some(10_000)).unwrap();
+        // It never confirms: past expiry plus the margin, the key resolves as not paid.
+        store.observe(&txid, None, 1_000 + crate::store::FINALITY_MARGIN + 1).unwrap();
+        db.set_failed(&id, first.seq, "expired").unwrap();
+        let next = next_to_build(&db, &store, &id).unwrap().unwrap();
+        assert_eq!(next.seq, 1, "the expired transaction is not built again");
+        assert_eq!(db.txs(&id).unwrap()[0].state, "failed");
+        // A crash right after a send whose key then resolved as failed: the
+        // batch learns it from the key, and still never rebuilds it.
+        let txid2 = send(&mut store, &mut wallet, &next.send_key, Crash::None, &mut built).unwrap();
+        store.observe(&txid2, None, 5_000).unwrap();
+        assert!(next_to_build(&db, &store, &id).unwrap().is_none());
+        assert_eq!(db.txs(&id).unwrap()[1].state, "failed");
+        assert_eq!(built, 2);
+    }
+
+    #[test]
+    fn the_fee_budget_shrinks_with_what_was_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let store = crate::store::Store::open(&path).unwrap();
+        let mut db = PayoutDb::open(&path).unwrap();
+        let payees: Vec<_> = (0..3).map(|i| payee(i, 1_000)).collect();
+        let txs = [(0..1, 10_000), (1..2, 15_000), (2..3, 20_000)];
+        let Created::New(id) = db.create("k", "h", Some(50_000), &payees, &txs).unwrap() else { panic!() };
+        // First: 50,000 less the 35,000 planned for the other two.
+        assert_eq!(next_to_build(&db, &store, &id).unwrap().unwrap().max_fee_zat, Some(15_000));
+        db.set_sent(&id, 0, &"aa".repeat(32), Some(12_000)).unwrap();
+        // Second: 50,000 - 12,000 paid - 20,000 planned after it.
+        assert_eq!(next_to_build(&db, &store, &id).unwrap().unwrap().max_fee_zat, Some(18_000));
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(200))]
+
+        /// Crashes at any point of any transaction, then restarts: every
+        /// transaction of the batch ends up sent exactly once, and the batch
+        /// records the transaction the wallet committed.
+        #[test]
+        fn crash_and_resume_never_pays_twice(
+            n_txs in 1usize..8,
+            crashes in prop::collection::vec(crash(), 0..40),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("zipherd.sqlite");
+            let mut db = PayoutDb::open(&path).unwrap();
+            let payees: Vec<_> = (0..n_txs * 2).map(|i| payee(i, 1_000 + i as u64)).collect();
+            let txs: Vec<_> = (0..n_txs).map(|i| (i * 2..i * 2 + 2, 10_000)).collect();
+            let Created::New(id) = db.create("key", "hash", None, &payees, &txs).unwrap() else { panic!() };
+            let mut wallet: Vec<(String, String)> = vec![];
+            let mut built = 0usize;
+            let mut crashes = crashes.into_iter();
+            let mut store = restart(&path, &wallet);
+            let mut lifetimes = 0;
+            'process: loop {
+                lifetimes += 1;
+                prop_assert!(lifetimes < 200, "the batch never finished");
+                while let Some(next) = next_to_build(&db, &store, &id).unwrap() {
+                    let c = crashes.next().unwrap_or(Crash::None);
+                    let Some(txid) = send(&mut store, &mut wallet, &next.send_key, c, &mut built) else {
+                        store = restart(&path, &wallet);
+                        continue 'process;
+                    };
+                    if c == Crash::BeforeBatchUpdate {
+                        store = restart(&path, &wallet);
+                        continue 'process;
+                    }
+                    db.set_sent(&id, next.seq, &txid, Some(10_000)).unwrap();
+                }
+                break;
+            }
+            // One committed transaction per batch transaction, and it is the one recorded.
+            let rows = db.txs(&id).unwrap();
+            prop_assert_eq!(rows.len(), n_txs);
+            for t in &rows {
+                prop_assert_eq!(&t.state, "sent");
+                let committed: Vec<&String> = wallet.iter().filter(|(k, _)| *k == t.send_key).map(|(_, t)| t).collect();
+                prop_assert_eq!(committed.len(), 1, "transaction {} committed {} times", t.seq, committed.len());
+                prop_assert_eq!(t.txid.as_ref(), Some(committed[0]));
+            }
+            // Every recipient is in exactly one sent transaction.
+            let recipients = db.recipients(&id).unwrap();
+            prop_assert_eq!(recipients.len(), payees.len());
+            prop_assert_eq!(
+                recipients.iter().map(|r| r.amount_zat).sum::<u64>(),
+                payees.iter().map(|p| p.amount_zat).sum::<u64>()
+            );
+        }
+
+        /// The split never exceeds the limits, keeps order, and pays every
+        /// recipient exactly once; the amounts each transaction carries sum to
+        /// the batch total.
+        #[test]
+        fn split_is_exact_and_within_limits(
+            spec in prop::collection::vec((any::<bool>(), 1u64..=2_100_000_000_000_000u64 / 10_000), 0..600),
+            max_bytes in prop::sample::select(vec![60_000usize, 100_000, 250_000, 2_000_000]),
+            max_per_tx in 1usize..400,
+        ) {
+            let kinds: Vec<Kind> = spec.iter().map(|(t, _)| if *t { Kind::Transparent } else { Kind::Shielded }).collect();
+            let txs = split(&kinds, max_bytes, max_per_tx).unwrap();
+            let mut next = 0;
+            let mut total = 0u64;
+            for r in &txs {
+                prop_assert_eq!(r.start, next);
+                prop_assert!(!r.is_empty());
+                prop_assert!(r.len() <= max_per_tx);
+                let t = kinds[r.clone()].iter().filter(|k| **k == Kind::Transparent).count();
+                prop_assert!(payout_shape(r.len() - t, t).bytes() <= max_bytes);
+                total += spec[r.clone()].iter().map(|(_, z)| *z).sum::<u64>();
+                next = r.end;
+            }
+            prop_assert_eq!(next, kinds.len());
+            prop_assert_eq!(total, spec.iter().map(|(_, z)| *z).sum::<u64>());
+            // Greedy: a transaction could not have taken the next recipient.
+            for w in txs.windows(2) {
+                let r = w[0].start..w[1].start + 1;
+                let t = kinds[r.clone()].iter().filter(|k| **k == Kind::Transparent).count();
+                prop_assert!(r.len() > max_per_tx || payout_shape(r.len() - t, t).bytes() > max_bytes);
+            }
+        }
+
+        #[test]
+        fn fee_shares_always_sum(fee in 0u64..10_000_000, n in 1usize..500) {
+            let s = fee_shares(fee, n);
+            prop_assert_eq!(s.len(), n);
+            prop_assert_eq!(s.iter().sum::<u64>(), fee);
+            prop_assert!(s.iter().max().unwrap() - s.iter().min().unwrap() <= 1);
+        }
+    }
+}

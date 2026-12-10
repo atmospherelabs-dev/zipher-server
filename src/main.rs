@@ -20,6 +20,8 @@ mod lean_h;
 mod lean_m;
 mod lean_t;
 mod message_rpc;
+mod mining;
+mod mining_rpc;
 mod node;
 mod node_rpc;
 mod node_sync;
@@ -27,6 +29,7 @@ mod notify;
 mod offline;
 mod offline_cli;
 mod parity_rpc;
+mod payout;
 mod pczt_rpc;
 mod pczt_wallet;
 #[cfg(test)]
@@ -142,6 +145,22 @@ enum Command {
     },
     /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
     FetchParams,
+    /// Print the shielded address to set as the node's miner address (asks
+    /// the running daemon)
+    MinerAddress,
+    /// Block rewards, payouts and totals between two heights or dates (asks
+    /// the running daemon)
+    MiningReport {
+        /// First height, or YYYY-MM-DD (UTC)
+        #[arg(long)]
+        from: Option<String>,
+        /// Last height, or YYYY-MM-DD (UTC, the whole day)
+        #[arg(long)]
+        to: Option<String>,
+        /// Print CSV instead of JSON
+        #[arg(long)]
+        csv: bool,
+    },
     /// Print a salted `rpcauth` credential line (and a generated password if
     /// none is given) for zipherd.toml
     Rpcauth { user: String, password: Option<String> },
@@ -276,6 +295,25 @@ fn main() -> Result<()> {
             sapling_params::fetch(&dir, &http).await?;
             sapling_params::load(&dir)?;
             println!("Sapling parameters installed and verified in {}", dir.display());
+            Ok(())
+        }),
+        Command::MinerAddress => rt.block_on(async {
+            let r = rpc_call(&config, "zipherd_mineraddress", serde_json::json!([])).await?;
+            println!("{}", r["address"].as_str().unwrap_or_default());
+            eprintln!("{}", r["how"].as_str().unwrap_or_default());
+            Ok(())
+        }),
+        Command::MiningReport { from, to, csv } => rt.block_on(async {
+            let bound = |b: Option<String>| match b {
+                None => serde_json::Value::Null,
+                Some(s) => s.parse::<u32>().map(serde_json::Value::from).unwrap_or(serde_json::Value::String(s)),
+            };
+            let r = rpc_call(&config, "zipherd_miningreport", serde_json::json!([bound(from), bound(to)])).await?;
+            if csv {
+                print!("{}", mining_rpc::report_csv(&r));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            }
             Ok(())
         }),
         Command::Rpcauth { user, password } => {
@@ -1012,6 +1050,38 @@ async fn init_watch_only(
         config.datadir.display()
     );
     Ok(())
+}
+
+/// Call the running daemon's JSON-RPC, as `zipherd.toml` configures it
+/// (cookie or `rpcuser`/`rpcpassword`).
+async fn rpc_call(config: &Config, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let (user, password) = match &config.rpc_credentials {
+        Some((u, p)) => (u.clone(), p.clone()),
+        None => {
+            let cookie = std::fs::read_to_string(config.cookie_path())
+                .with_context(|| format!("reading {} (is zipherd running?)", config.cookie_path().display()))?;
+            let (u, p) = cookie.trim().split_once(':').context("malformed RPC cookie")?;
+            (u.to_string(), p.to_string())
+        }
+    };
+    let mut addr = config.rpc_addr;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(120)).build()?;
+    let resp: serde_json::Value = http
+        .post(format!("http://{addr}/"))
+        .basic_auth(user, Some(password))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .send()
+        .await
+        .with_context(|| format!("calling zipherd at {addr} (is it running?)"))?
+        .json()
+        .await?;
+    if let Some(e) = resp.get("error").filter(|e| !e.is_null()) {
+        bail!("{method}: {}", e["message"].as_str().unwrap_or("error"));
+    }
+    Ok(resp["result"].clone())
 }
 
 fn write_cookie(path: &Path) -> Result<String> {

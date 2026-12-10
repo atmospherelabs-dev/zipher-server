@@ -91,6 +91,8 @@ pub struct AppState {
     pub events: Arc<std::sync::Mutex<crate::events::EventDb>>,
     /// The wallet's store: the lean store next to a node, else the SDK store.
     pub backend: crate::wstore::Backend,
+    /// Payout batches and the mining automation.
+    pub mining: crate::mining::Runtime,
 }
 
 /// Largest accepted request body; Bitcoin Core-style requests are tiny.
@@ -262,7 +264,11 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
             if ctx.idempotency_key.is_some()
                 && batch
                     .iter()
-                    .filter(|r| r.get("method").and_then(Value::as_str).is_some_and(|m| SENDING_METHODS.contains(&m)))
+                    .filter(|r| {
+                        r.get("method")
+                            .and_then(Value::as_str)
+                            .is_some_and(|m| SENDING_METHODS.contains(&m) || m == "zipherd_payout")
+                    })
                     .count()
                     > 1
             {
@@ -361,6 +367,17 @@ const METHODS: &[(&str, &str)] = &[
     ("z_shieldcoinbase", "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\""),
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
+    (
+        "zipherd_payout",
+        "zipherd_payout [{\"address\":..,\"amount_zat\":n},..] ( {\"idempotency_key\":..,\"dry_run\":bool,\"max_fee_zat\":n,\"max_recipients_per_tx\":n} )  (batched payout across transactions)",
+    ),
+    ("zipherd_getpayout", "zipherd_getpayout \"batch_id\"|\"idempotency_key\""),
+    ("zipherd_cancelpayout", "zipherd_cancelpayout \"batch_id\"|\"idempotency_key\"  (cancel what is not built yet)"),
+    ("zipherd_mineraddress", "zipherd_mineraddress  (the shielded address to set as the node's miner address)"),
+    (
+        "zipherd_miningreport",
+        "zipherd_miningreport ( from to )  (heights or YYYY-MM-DD dates: rewards, payouts, totals)",
+    ),
     (
         "walletcreatefundedpczt",
         "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks )  (unsigned, for an offline signer)",
@@ -490,6 +507,11 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
         "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
+        "zipherd_payout" => crate::mining_rpc::zipherd_payout(state, ctx, params).await,
+        "zipherd_getpayout" => crate::mining_rpc::zipherd_getpayout(state, params).await,
+        "zipherd_cancelpayout" => crate::mining_rpc::zipherd_cancelpayout(state, params).await,
+        "zipherd_mineraddress" => crate::mining_rpc::zipherd_mineraddress(state).await,
+        "zipherd_miningreport" => crate::mining_rpc::zipherd_miningreport(state, params).await,
         "listtransactions" => history_rpc::listtransactions(state, params).await,
         "gettransaction" => history_rpc::gettransaction(state, params).await,
         "listsinceblock" => history_rpc::listsinceblock(state, params).await,
@@ -709,6 +731,7 @@ mod tests {
             unlock_lock: Default::default(),
             events: Arc::new(std::sync::Mutex::new(events)),
             backend: crate::wstore::Backend::Sdk,
+            mining: Default::default(),
         })
     }
 
@@ -846,7 +869,88 @@ mod tests {
             unlock_lock: Default::default(),
             events: Arc::new(std::sync::Mutex::new(events)),
             backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(lean)),
+            mining: Default::default(),
         })
+    }
+
+    #[tokio::test]
+    async fn mining_rpcs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        // Watch-only: a dry run works, a payout is refused.
+        let one_ua = r#"[{"address":"tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU","amount_zat":100000}]"#;
+        let r = call(format!(r#"{{"method":"zipherd_payout","params":[{one_ua},{{"idempotency_key":"w"}}],"id":1}}"#))
+            .await;
+        assert!(r["error"]["message"].as_str().unwrap().contains("Private keys are disabled"), "{r}");
+        let r = call(format!(r#"{{"method":"zipherd_payout","params":[{one_ua},{{"dry_run":true}}],"id":1}}"#)).await;
+        assert_eq!(r["result"]["transactions"], json!(1), "{r}");
+        // From here on the wallet has a (sealed, locked) seed.
+        std::fs::write(s.config.seed_path(), "{}").unwrap();
+        let keys = crate::difftest::ufvks();
+        let ua = |j: u32| {
+            keys[1]
+                .find_address(zip32::DiversifierIndex::from(j), zcash_keys::keys::UnifiedAddressRequest::SHIELDED)
+                .unwrap()
+                .0
+                .encode(&zcash_protocol::consensus::Network::TestNetwork)
+        };
+        // The miner address: shielded, the same every call.
+        let a = call(r#"{"method":"zipherd_mineraddress","id":1}"#.into()).await;
+        let addr = a["result"]["address"].as_str().unwrap().to_string();
+        assert!(addr.starts_with("utest1"), "{a}");
+        assert!(a["result"]["receiver_types"].as_array().unwrap().contains(&json!("orchard")));
+        assert!(!a["result"]["receiver_types"].as_array().unwrap().contains(&json!("p2pkh")));
+        let again = call(r#"{"method":"zipherd_mineraddress","id":1}"#.into()).await;
+        assert_eq!(again["result"]["address"], json!(addr));
+
+        // A payout needs an idempotency key, and validates before anything else.
+        let one = format!(r#"[{{"address":"{}","amount_zat":100000}}]"#, ua(1));
+        let r = call(format!(r#"{{"method":"zipherd_payout","params":[{one}],"id":1}}"#)).await;
+        assert!(r["error"]["message"].as_str().unwrap().contains("idempotency key"), "{r}");
+        let r =
+            call(format!(r#"{{"method":"zipherd_payout","params":[{one},{{"idempotency_key":"p1"}}],"id":1}}"#)).await;
+        assert_eq!(r["error"]["code"], json!(code::UNLOCK_NEEDED), "{r}");
+        let r = call(
+            r#"{"method":"zipherd_payout","params":[[{"address":"nope","amount_zat":1}],{"dry_run":true}],"id":1}"#
+                .into(),
+        )
+        .await;
+        assert_eq!(r["error"]["code"], json!(code::INVALID_ADDRESS), "{r}");
+
+        // A dry run of 200 recipients: several transactions, nothing held.
+        let many: Vec<Value> = (0..200).map(|j| json!({"address": ua(j * 7 + 1), "amount_zat": 10_000 + j})).collect();
+        let body = json!({"method": "zipherd_payout", "params": [many, {"dry_run": true}], "id": 1}).to_string();
+        let r = call(body).await;
+        let res = &r["result"];
+        assert_eq!(res["dry_run"], json!(true), "{r}");
+        let n = res["transactions"].as_u64().unwrap();
+        assert!(n >= 3, "{res}");
+        assert_eq!(res["recipients"].as_array().unwrap().len(), 200);
+        assert_eq!(res["fundable_now"], json!(false), "this wallet holds no shielded notes");
+        let fees: u64 = res["fee_per_transaction"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap()).sum();
+        assert_eq!(fees, res["total_fee_zat"].as_u64().unwrap());
+        // No batch was stored.
+        let r = call(r#"{"method":"zipherd_getpayout","params":["p1"],"id":1}"#.into()).await;
+        assert!(r["error"].is_object(), "{r}");
+
+        // sendmany with more recipients than one transaction can hold points at zipherd_payout.
+        let mut amounts = serde_json::Map::new();
+        for j in 0..100 {
+            amounts.insert(ua(j * 7 + 1), json!(0.0001));
+        }
+        let body = json!({"method": "sendmany", "params": ["", amounts], "id": 1}).to_string();
+        let r = call(body).await;
+        assert!(r["error"]["message"].as_str().unwrap().contains("zipherd_payout"), "{r}");
+
+        // An empty report.
+        let r = call(r#"{"method":"zipherd_miningreport","params":[0,2000],"id":1}"#.into()).await;
+        assert_eq!(r["result"]["totals"]["rewards"], json!(0), "{r}");
+        let r = call(r#"{"method":"zipherd_miningreport","params":[0,"2024-01-01"],"id":1}"#.into()).await;
+        assert!(r["error"]["message"].as_str().unwrap().contains("both"), "{r}");
     }
 
     #[tokio::test]
@@ -980,6 +1084,7 @@ mod tests {
             unlock_lock: Default::default(),
             events: Arc::new(std::sync::Mutex::new(crate::events::EventDb::open(&config.store_path()).unwrap())),
             backend: crate::wstore::Backend::Lean(handle.follower("hot")),
+            mining: Default::default(),
         });
         let call = |s: &Arc<AppState>, body: String| {
             let s = s.clone();

@@ -124,6 +124,15 @@ pub enum Job {
     /// and an external signer signed: finalize, store and broadcast it. The
     /// PCZT is the wallet's own copy with the signatures combined in.
     Presigned(Box<pczt::Pczt>),
+    /// One transaction of a payout batch (`zipherd_payout`, node store): pay
+    /// `request` from shielded notes with a single change output (no
+    /// ready-note split), so its size follows from its recipients. Refused
+    /// before signing when its ZIP 317 fee is over `max_fee_zat`.
+    Payout { request: TransactionRequest, policy: ConfirmationsPolicy, max_fee_zat: Option<u64> },
+    /// Spend exactly `notes` (or those of them still spendable) to `to`, less
+    /// the fee (node store): consolidation into the wallet's own address and
+    /// coinbase sweeps. Refused before signing when the fee is over `max_fee_zat`.
+    SpendNotes { notes: Vec<crate::lean_db::LeanNoteRef>, to: Address, max_fee_zat: Option<u64> },
 }
 
 pub(crate) fn classify(text: String) -> SendError {
@@ -221,6 +230,12 @@ pub fn build_signed(
         }
         Job::Presigned(_) => {
             return Err(SendError::new(code::WALLET_ERROR, "Offline signing needs the node store"));
+        }
+        Job::Payout { .. } | Job::SpendNotes { .. } => {
+            return Err(SendError::new(
+                code::WALLET_ERROR,
+                "Payout batches, consolidation and sweeps need the node store (wallet_store = \"node\")",
+            ));
         }
         Job::Shield { from, filter, threshold } => {
             let from = match from {
@@ -542,7 +557,13 @@ pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> B
 /// the single-output strategy makes it (both run the same balance code with a
 /// single-output split policy).
 pub fn change_strategy<I>() -> MultiOutputChangeStrategy<StandardFeeRule, I> {
-    let (target, min_zat) = crate::tune::note_pool();
+    change_strategy_with(true)
+}
+
+/// [`change_strategy`], or with `pool = false` always a single change output
+/// (payout batches, whose transaction sizes must follow from their recipients).
+pub fn change_strategy_with<I>(pool: bool) -> MultiOutputChangeStrategy<StandardFeeRule, I> {
+    let (target, min_zat) = if pool { crate::tune::note_pool() } else { (1, 0) };
     let split = match (std::num::NonZeroUsize::new(target), Zatoshis::from_u64(min_zat)) {
         (Some(t), Ok(min)) if target > 1 => SplitPolicy::with_min_output_value(t, min),
         _ => SplitPolicy::single_output(),
