@@ -14,11 +14,12 @@
 
 use std::path::Path;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use secrecy::{ExposeSecret, SecretVec};
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::transaction::Transaction;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{AccountRow, ShardState, Store};
 use crate::lean_h::Mined;

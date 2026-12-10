@@ -547,7 +547,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             Ok(json!({"mine": {
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
-                "immature": 0.0,
+                "immature": wallet::zec_amount(b.immature),
             },
             "transparent": {
                 "trusted": wallet::zec_amount(b.transparent_spendable),
@@ -1385,8 +1385,7 @@ mod tests {
         .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
         // TEX (ZIP 320): alone, without a memo, and never as a merge destination.
-        let tex =
-            { zcash_keys::address::Address::Tex([7; 20]).encode(&zcash_protocol::consensus::Network::TestNetwork) };
+        let tex = { zcash_keys::address::Address::Tex([7; 20]).encode(&crate::net::Network::TestNetwork) };
         let (_, v) = post_with(
             s.clone(),
             None,

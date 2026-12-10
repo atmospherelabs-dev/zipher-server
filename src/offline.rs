@@ -18,12 +18,13 @@
 //!   balance, so no value hides in parts the summary does not show. The fee
 //!   is then what the transaction itself implies.
 
+use crate::net::Network;
 use secrecy::{ExposeSecret, SecretVec};
 use serde::Serialize;
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::transaction::txid::{TxIdDigester, to_txid};
-use zcash_protocol::consensus::{Network, NetworkConstants};
+use zcash_protocol::consensus::NetworkConstants;
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};

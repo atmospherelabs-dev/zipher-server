@@ -12,7 +12,7 @@ publish = false
 zcash_client_backend = { package = "zakura-client-backend", version = "=0.1.0-rc9.8", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
 zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.1.0-rc9.8", features = ["orchard", "transparent-inputs", "serde"] }
 zcash_keys = { package = "zakura-keys", version = "5.4.0", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
-zcash_protocol = { package = "zakura-protocol", version = "5.4.0" }
+zcash_protocol = { package = "zakura-protocol", version = "5.4.0", features = ["local-consensus"] }
 zcash_address = { package = "zakura-address", version = "5.4.0" }
 zcash_primitives = { package = "zakura-primitives", version = "5.4.0" }
 zip321 = { package = "zakura-zip321", version = "5.4.0" }

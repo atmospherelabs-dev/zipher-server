@@ -19,6 +19,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -27,7 +28,7 @@ use zcash_client_backend::proto::compact_formats as pb;
 use zcash_client_backend::proto::service::TreeState;
 use zcash_primitives::block::Block;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 
 #[derive(Clone)]
 pub struct NodeClient {
@@ -406,9 +407,33 @@ impl NodeClient {
         Ok(h)
     }
 
-    pub async fn chain_name(&self) -> Result<String> {
+    /// The node's network: `getblockchaininfo` (chain name, activation
+    /// heights by branch ID) and the hash of its genesis block.
+    pub async fn node_chain(&self) -> Result<crate::net::NodeChain> {
         let info = self.call("getblockchaininfo", json!([])).await?;
-        Ok(info["chain"].as_str().unwrap_or_default().to_string())
+        let genesis = self.call("getblockhash", json!([0])).await?;
+        let mut upgrades = std::collections::BTreeMap::new();
+        if let Some(map) = info["upgrades"].as_object() {
+            for (id, u) in map {
+                let branch = u32::from_str_radix(id, 16).map_err(|_| anyhow!("getblockchaininfo upgrade {id:?}"))?;
+                let height = u["activationheight"]
+                    .as_u64()
+                    .and_then(|h| u32::try_from(h).ok())
+                    .ok_or_else(|| anyhow!("getblockchaininfo upgrade {id} without activationheight"))?;
+                upgrades.insert(branch, height);
+            }
+        }
+        Ok(crate::net::NodeChain {
+            chain: info["chain"].as_str().unwrap_or_default().to_string(),
+            genesis: genesis.as_str().unwrap_or_default().to_string(),
+            upgrades,
+        })
+    }
+
+    /// Refuse a node on another network than this client's wallet
+    /// ([`crate::net::check_node`]).
+    pub async fn check_network(&self) -> Result<()> {
+        crate::net::check_node(&self.network, &self.node_chain().await?)
     }
 
     pub async fn tree_state(&self, height: u32) -> Result<TreeState> {
@@ -419,10 +444,7 @@ impl NodeClient {
         }
         let frontier = |pool: &str| v[pool]["commitments"]["finalState"].as_str().unwrap_or_default().to_string();
         Ok(TreeState {
-            network: match self.network {
-                Network::MainNetwork => "main".into(),
-                Network::TestNetwork => "test".into(),
-            },
+            network: self.network.bitcoind_name().into(),
             height: got,
             hash: v["hash"].as_str().unwrap_or_default().to_string(),
             time: v["time"].as_u64().unwrap_or(0) as u32,
@@ -1053,6 +1075,65 @@ mod tests {
         assert_eq!(sizes, (7, 8, 9));
         assert!(compact_from_raw(&raw, &Network::MainNetwork, 415_001, (0, 0, 0)).is_err());
         assert!(compact_from_raw(&raw[..raw.len() / 2], &Network::MainNetwork, 415_000, (0, 0, 0)).is_err());
+    }
+
+    /// A block with only a v5 coinbase transaction, committing to `branch`,
+    /// at `height` (pushed as two bytes, so 256 to 32767).
+    fn coinbase_block(height: u32, branch: zcash_protocol::consensus::BranchId) -> Vec<u8> {
+        let mut b = vec![];
+        b.extend(4i32.to_le_bytes()); // header version
+        b.extend([0u8; 32 * 3]); // previous block, merkle root, block commitments
+        b.extend([0u8; 8]); // time, bits
+        b.extend([0u8; 32]); // nonce
+        b.push(0); // empty solution
+        b.push(1); // one transaction
+        b.extend(0x8000_0005u32.to_le_bytes()); // v5, overwintered
+        b.extend(0x26a7_270au32.to_le_bytes()); // v5 version group
+        b.extend(u32::from(branch).to_le_bytes());
+        b.extend([0u8; 8]); // lock time, expiry height
+        b.push(1); // one input: the coinbase one
+        b.extend([0u8; 32]);
+        b.extend(u32::MAX.to_le_bytes());
+        let h = (height as u16).to_le_bytes();
+        b.extend([4, 2, h[0], h[1], 0]); // scriptSig: push the height
+        b.extend(u32::MAX.to_le_bytes()); // sequence
+        b.push(1); // one output
+        b.extend(625_000_000i64.to_le_bytes());
+        b.extend([1, 0x51]); // OP_TRUE
+        b.extend([0, 0, 0]); // no Sapling spends or outputs, no Orchard actions
+        b
+    }
+
+    /// The failure that kept zipherd off regtest: a block at a height where
+    /// regtest has activated NU6 but Testnet has not even Overwinter parses
+    /// only with the regtest activation heights.
+    #[test]
+    fn a_block_with_regtest_heights_parses_with_regtest_params() {
+        use zcash_protocol::consensus::BranchId;
+        let regtest = crate::net::RegtestHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            nu5: Some(100),
+            nu6: Some(200),
+            ..Default::default()
+        }
+        .network()
+        .unwrap();
+        assert_eq!(BranchId::for_height(&regtest, BlockHeight::from_u32(300)), BranchId::Nu6);
+        let raw = coinbase_block(300, BranchId::Nu6);
+        let (cb, _) = compact_from_raw(&raw, &regtest, 300, (0, 0, 0)).unwrap();
+        assert_eq!((cb.height, cb.vtx.len()), (300, 1));
+        // Testnet's heights (and Mainnet's) put block 300 before Overwinter.
+        for other in [Network::TestNetwork, Network::MainNetwork] {
+            let e = format!("{:#}", compact_from_raw(&raw, &other, 300, (0, 0, 0)).unwrap_err());
+            assert!(e.contains("consensus branch ID"), "{e}");
+        }
+        // Default regtest, everything at height 1: the NU5 block is refused.
+        let e = format!("{:#}", compact_from_raw(&raw, &Network::regtest_default(), 300, (0, 0, 0)).unwrap_err());
+        assert!(e.contains("consensus branch ID"), "{e}");
     }
 
     /// The indexer messages match Zakura's `indexer.proto` field numbers and

@@ -21,12 +21,12 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde_json::json;
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_keys::keys::UnifiedFullViewingKey;
-use zcash_protocol::consensus::Network;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{IncomingViewingKey, NonHardenedChildIndex, TransparentKeyScope};
 

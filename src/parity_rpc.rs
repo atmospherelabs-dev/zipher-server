@@ -244,7 +244,7 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
 }
 
 /// The receiver types of an encoded address, in zcashd's names.
-pub fn receiver_types(network: &zcash_protocol::consensus::Network, address: &str) -> Vec<&'static str> {
+pub fn receiver_types(network: &crate::net::Network, address: &str) -> Vec<&'static str> {
     match zcash_keys::address::Address::decode(network, address) {
         Some(zcash_keys::address::Address::Unified(ua)) => {
             let mut out = vec![];

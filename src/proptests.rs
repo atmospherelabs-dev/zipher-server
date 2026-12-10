@@ -16,10 +16,10 @@
 
 use std::collections::{HashMap, HashSet};
 
+use crate::net::Network;
 use proptest::prelude::*;
 use proptest::test_runner::{Config, TestRunner};
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
-use zcash_protocol::consensus::Network;
 
 use crate::events::{DepositChange, DepositKey, EventDb, diff_deposits_with};
 use crate::history::Entry;

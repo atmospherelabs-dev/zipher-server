@@ -31,6 +31,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::time::Instant;
 
+use crate::net::Network;
 use anyhow::{Context, Result, anyhow, bail};
 use incrementalmerkletree::frontier::NonEmptyFrontier;
 use incrementalmerkletree::{Hashable, Level};
@@ -41,7 +42,6 @@ use zcash_client_backend::scanning::{Nullifiers, ScanningKeys, scan_block};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::Network;
 
 use crate::node_rpc::NodeClient;
 

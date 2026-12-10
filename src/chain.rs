@@ -10,6 +10,9 @@ use crate::node_rpc::NodeClient;
 use crate::send::BroadcastOutcome;
 use crate::{node, send};
 
+// A client is built per use and never stored in bulk, so its size (the
+// network carries regtest's activation heights) does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Backend {
     Node(NodeClient),
     /// lightwalletd URL and the SOCKS5 proxy to reach it through.
@@ -45,6 +48,15 @@ impl Backend {
     pub async fn check_node_indexer(config: &Config) -> Result<()> {
         if let (Some(url), Backend::Node(client)) = (&config.node_indexer, Self::from_config(config)?) {
             client.probe_indexer(url).await?;
+        }
+        Ok(())
+    }
+
+    /// Startup check that the node is on the wallet's network (chain name,
+    /// genesis block and, on regtest, activation heights).
+    pub async fn check_network(config: &Config) -> Result<()> {
+        if let Backend::Node(client) = Self::from_config(config)? {
+            client.check_network().await?;
         }
         Ok(())
     }

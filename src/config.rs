@@ -5,28 +5,63 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use zcash_protocol::consensus::Network;
+use zcash_protocol::local_consensus::LocalNetwork;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+use crate::net::Network;
+
+/// The network a wallet is for. Regtest carries its activation heights (the
+/// `[regtest]` table); it is used only when asked for by name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Chain {
     Main,
     Test,
+    Regtest(LocalNetwork),
+}
+
+impl<'de> Deserialize<'de> for Chain {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        match String::deserialize(d)?.as_str() {
+            "main" => Ok(Chain::Main),
+            "test" => Ok(Chain::Test),
+            // Heights from the `[regtest]` table, applied by `Config::load_from`.
+            "regtest" => Ok(Chain::regtest_default()),
+            other => {
+                Err(serde::de::Error::custom(format!("chain must be \"main\", \"test\" or \"regtest\", not {other:?}")))
+            }
+        }
+    }
 }
 
 impl Chain {
+    /// Regtest with every upgrade active from height 1.
+    pub fn regtest_default() -> Self {
+        Chain::Regtest(crate::net::all_at_1())
+    }
+
+    pub fn is_regtest(self) -> bool {
+        matches!(self, Chain::Regtest(_))
+    }
+
     pub fn network(self) -> Network {
         match self {
             Chain::Main => Network::MainNetwork,
             Chain::Test => Network::TestNetwork,
+            Chain::Regtest(l) => Network::Regtest(l),
         }
     }
 
-    /// Name used by Bitcoin Core's `getblockchaininfo.chain`.
+    /// Name used by Bitcoin Core's `getblockchaininfo.chain`, and the
+    /// network's subdirectory of the data directory.
     pub fn bitcoind_name(self) -> &'static str {
+        self.network().bitcoind_name()
+    }
+
+    /// The command-line flag that selects this network.
+    pub fn flag(self) -> &'static str {
         match self {
-            Chain::Main => "main",
-            Chain::Test => "test",
+            Chain::Main => "",
+            Chain::Test => " --testnet",
+            Chain::Regtest(_) => " --regtest",
         }
     }
 
@@ -34,6 +69,7 @@ impl Chain {
         match self {
             Chain::Main => 8282,
             Chain::Test => 18282,
+            Chain::Regtest(_) => 18382,
         }
     }
 }
@@ -43,6 +79,9 @@ impl Chain {
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub chain: Option<Chain>,
+    /// Regtest activation heights by upgrade (used with `chain = "regtest"`
+    /// or `--regtest`). Without it every upgrade is active from height 1.
+    pub regtest: Option<crate::net::RegtestHeights>,
     /// Zakura or Zebra JSON-RPC endpoint (the default backend). Default
     /// `http://127.0.0.1:8232` (mainnet) or `http://127.0.0.1:18232` (testnet).
     pub node_rpc: Option<String>,
@@ -219,8 +258,20 @@ impl Config {
         chain_override: Option<Chain>,
         lwd_override: Option<String>,
     ) -> Result<Self> {
-        let chain = chain_override.or(file.chain).unwrap_or(Chain::Main);
+        let chain = match chain_override.or(file.chain).unwrap_or(Chain::Main) {
+            Chain::Regtest(_) => match &file.regtest {
+                Some(h) => Chain::Regtest(h.local()?),
+                None => Chain::regtest_default(),
+            },
+            c => c,
+        };
         let lightwalletd = lwd_override.or(file.lightwalletd);
+        if chain.is_regtest() && lightwalletd.is_some() {
+            bail!(
+                "regtest needs node_rpc: remove lightwalletd (zipherd checks a regtest node's genesis block and \
+                 activation heights, which only the node reports)"
+            );
+        }
         let backend = match (file.node_rpc, lightwalletd) {
             (Some(_), Some(_)) => bail!(
                 "node_rpc and lightwalletd are both set: remove one of them from zipherd.toml (node_rpc is the default)"
@@ -878,5 +929,41 @@ mod tests {
                 .unwrap();
         assert_eq!(c.rpc_addr.port(), 18282);
         assert_eq!(c.datadir, Path::new("/d/test"));
+    }
+
+    #[test]
+    fn regtest_is_chosen_only_by_name() {
+        use zcash_protocol::consensus::{NetworkType, NetworkUpgrade, Parameters};
+        let load = |t: &str, flag: Option<Chain>| Config::load_from(Path::new("/d"), file(t), flag, None);
+        // Never implicitly: no flag and no `chain` is Mainnet, even with a `[regtest]` table.
+        assert_eq!(load("", None).unwrap().chain, Chain::Main);
+        assert_eq!(load("[regtest]\nnu5 = 1", None).unwrap().chain, Chain::Main);
+        assert_eq!(load("chain = \"test\"\n[regtest]\nnu5 = 1", None).unwrap().chain, Chain::Test);
+        // The flag or `chain = "regtest"`: its own port, data directory and default node.
+        for c in [load("", Some(Chain::regtest_default())).unwrap(), load("chain = \"regtest\"", None).unwrap()] {
+            assert!(c.chain.is_regtest());
+            assert_eq!(c.chain.network().network_type(), NetworkType::Regtest);
+            assert_eq!(c.datadir, Path::new("/d/regtest"));
+            assert_eq!(c.rpc_addr.port(), 18382);
+            assert_eq!(c.backend.url(), "http://127.0.0.1:18232");
+            assert_eq!(c.chain.flag(), " --regtest");
+            // No table: every upgrade from height 1.
+            assert_eq!(c.chain.network().activation_height(NetworkUpgrade::Nu7).map(u32::from), Some(1));
+        }
+        // `--testnet` wins over a file's `chain = "regtest"`, as over "main".
+        assert_eq!(load("chain = \"regtest\"", Some(Chain::Test)).unwrap().chain, Chain::Test);
+        // The table sets the heights; only the upgrades listed are active.
+        let c = load("chain = \"regtest\"\n[regtest]\noverwinter = 1\nsapling = 1\nblossom = 1\nheartwood = 1\ncanopy = 1\nnu5 = 5", None)
+            .unwrap();
+        let n = c.chain.network();
+        assert_eq!(n.activation_height(NetworkUpgrade::Nu5).map(u32::from), Some(5));
+        assert_eq!(n.activation_height(NetworkUpgrade::Nu6), None);
+        // Refused: bad heights, unknown upgrades, unknown chains, lightwalletd.
+        assert!(load("chain = \"regtest\"\n[regtest]\nnu5 = 0", None).is_err());
+        assert!(toml::from_str::<FileConfig>("[regtest]\nnu8 = 1").is_err());
+        assert!(toml::from_str::<FileConfig>("chain = \"regnet\"").is_err());
+        assert!(toml::from_str::<FileConfig>("chain = \"Regtest\"").is_err());
+        let e = load("chain = \"regtest\"\nlightwalletd = \"https://l:443\"", None).unwrap_err().to_string();
+        assert!(e.contains("regtest needs node_rpc"), "{e}");
     }
 }
