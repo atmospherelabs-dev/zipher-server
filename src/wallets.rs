@@ -255,12 +255,15 @@ impl Registry {
             let _ = global.wait_for(|s| *s).await;
             let _ = forward.send(true);
         });
+        // Sends and the sync task's revival of invalid sends take turns.
+        let send_lock: Arc<tokio::sync::Mutex<()>> = Default::default();
         let sync = tokio::spawn(sync::run_forever(
             config.clone(),
             status.clone(),
             Arc::clone(&store),
             Arc::clone(&events),
             backend.clone(),
+            Arc::clone(&send_lock),
             stop_rx,
         ));
         let state = Arc::new(AppState {
@@ -273,7 +276,7 @@ impl Registry {
             shutdown: self.shared.shutdown.clone(),
             keystore: Default::default(),
             store,
-            send_lock: Default::default(),
+            send_lock,
             operations: Default::default(),
             unlock_lock: Default::default(),
             events,

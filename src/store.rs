@@ -47,6 +47,9 @@ pub struct Store {
     /// Sends left `prepared` by an earlier process. Only these are reconciled:
     /// a send of this process sits in `prepared` while its commit runs.
     interrupted: Vec<String>,
+    /// Payment outcomes computed by [`Store::settled`] (to show that a pass
+    /// does not look at payments already reported).
+    pub(crate) outcome_queries: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -238,6 +241,18 @@ impl Store {
                  ALTER TABLE sends ADD COLUMN anchor_rejections INTEGER NOT NULL DEFAULT 0;",
             )?;
         }
+        // When the payment a send belongs to had its final outcome reported
+        // (`Store::mark_reported`): later passes skip it.
+        let has_reported: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'reported_at'")?.exists([])?;
+        if !has_reported {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN reported_at INTEGER")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
+             CREATE INDEX IF NOT EXISTS sends_by_replaces ON sends(replaces);
+             CREATE INDEX IF NOT EXISTS sends_to_report ON sends(state) WHERE reported_at IS NULL;",
+        )?;
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
         // otherwise still open.
         conn.execute(
@@ -250,7 +265,7 @@ impl Store {
             let rows = stmt.query_map([], |r| r.get(0))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        Ok(Self { conn, interrupted })
+        Ok(Self { conn, interrupted, outcome_queries: Default::default() })
     }
 
     /// Keep the wallet's copy of an unsigned PCZT handed to a signer.
@@ -504,10 +519,24 @@ impl Store {
     /// An invalid send that can be mined again (back in the node's mempool, or
     /// its anchor block is back): rebroadcast it again, and let its key follow
     /// it. Returns whether it was invalid.
+    ///
+    /// Not while another transaction of its payment is prepared, pending,
+    /// accepted or mined: that one spends (or holds) a shared input, and the
+    /// key stays with it.
     pub fn revive(&mut self, txid: &str) -> Result<bool> {
         let tx = self.conn.transaction()?;
+        let live_sibling: i64 = tx.query_row(
+            "SELECT count(*) FROM sends s JOIN sends n ON n.idempotency_key = s.idempotency_key AND n.txid != s.txid
+             WHERE s.txid = ?1 AND n.state IN ('prepared','pending','accepted','mined')",
+            params![txid],
+            |r| r.get(0),
+        )?;
+        if live_sibling > 0 {
+            return Ok(false);
+        }
         let changed = tx.execute(
-            "UPDATE sends SET state = 'pending', anchor_rejections = 0, updated_at = unixepoch()
+            "UPDATE sends SET state = 'pending', anchor_rejections = 0, rejected_reason = NULL, last_error = NULL,
+                updated_at = unixepoch()
              WHERE txid = ?1 AND state = 'invalid'",
             params![txid],
         )? == 1;
@@ -526,6 +555,7 @@ impl Store {
     /// transactions is mined `margin` deep, not paid only once every one of them
     /// has expired or was abandoned.
     pub fn key_outcome(&self, key: &str, tip: u32, margin: u32) -> Result<KeyOutcome> {
+        self.outcome_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut stmt = self.conn.prepare(
             "SELECT txid, state, mined_height FROM sends WHERE idempotency_key = ?1 ORDER BY created_at, rowid",
         )?;
@@ -582,7 +612,10 @@ impl Store {
             )?;
         } else {
             self.conn.execute(
-                "UPDATE sends SET rejected_reason = COALESCE(?2, rejected_reason), last_error = ?3,
+                "UPDATE sends SET
+                    anchor_rejections = CASE WHEN ?2 IS NOT NULL AND rejected_reason IS NOT ?2 THEN 0
+                        ELSE anchor_rejections END,
+                    rejected_reason = COALESCE(?2, rejected_reason), last_error = ?3,
                     attempts = attempts + 1, updated_at = unixepoch()
                  WHERE txid = ?1",
                 params![txid, rejected, error.or(rejected)],
@@ -696,11 +729,14 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Payments whose outcome is final: mined at least `margin` deep (paid), or
-    /// expired/abandoned (not paid). A send without a key is its own payment; the
-    /// sends of one idempotency key (an invalid send and its replacements) are
-    /// one payment, reported once by [`Self::key_outcome`], with the
-    /// transaction that paid or the last one that did not.
+    /// Payments whose outcome is final and not reported yet: mined at least
+    /// `margin` deep (paid), or expired/abandoned (not paid). A send without a
+    /// key is its own payment; the sends of one idempotency key (an invalid
+    /// send and its replacements) are one payment, reported once by
+    /// [`Self::key_outcome`], with the transaction that paid or the last one
+    /// that did not. Once the caller has recorded it, [`Self::mark_reported`]
+    /// takes the payment out of later passes, so a pass only looks at
+    /// payments still open (indexed: `sends_to_report`, `sends_by_key`).
     pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
         let row = |r: &rusqlite::Row<'_>| {
             let state: String = r.get(1)?;
@@ -713,21 +749,21 @@ impl Store {
                 idempotency_key: r.get(4)?,
             })
         };
+        let finished = "reported_at IS NULL
+            AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))";
         let mut out: Vec<Settled> = self
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
-                 WHERE idempotency_key IS NULL
-                   AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))",
-            )?
+                 WHERE idempotency_key IS NULL AND {finished}"
+            ))?
             .query_map(params![margin, tip], row)?
             .collect::<rusqlite::Result<_>>()?;
         let keys: Vec<String> = self
             .conn
-            .prepare(
-                "SELECT DISTINCT idempotency_key FROM sends WHERE idempotency_key IS NOT NULL
-                   AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))",
-            )?
+            .prepare(&format!(
+                "SELECT DISTINCT idempotency_key FROM sends WHERE idempotency_key IS NOT NULL AND {finished}"
+            ))?
             .query_map(params![margin, tip], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         for k in keys {
@@ -742,6 +778,22 @@ impl Store {
             )?);
         }
         Ok(out)
+    }
+
+    /// The outcome of `s` (from [`Self::settled`]) is recorded: leave its
+    /// payment (every send of its key, or the send alone) out of later passes.
+    pub fn mark_reported(&self, s: &Settled) -> Result<()> {
+        match &s.idempotency_key {
+            Some(k) => self.conn.execute(
+                "UPDATE sends SET reported_at = unixepoch() WHERE idempotency_key = ?1 AND reported_at IS NULL",
+                params![k],
+            )?,
+            None => self.conn.execute(
+                "UPDATE sends SET reported_at = unixepoch() WHERE txid = ?1 AND reported_at IS NULL",
+                params![s.txid],
+            )?,
+        };
+        Ok(())
     }
 
     /// Status by txid or by idempotency key.
@@ -1114,6 +1166,86 @@ mod tests {
         assert!(!s.revive("O").unwrap(), "only an invalid send");
         assert_eq!(s.status("O").unwrap().unwrap().state, "pending");
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { txid, .. } if txid == "O"));
+    }
+
+    /// Each pass looks only at payments not reported yet: with many finished
+    /// payments, a later pass computes no outcome again.
+    #[test]
+    fn settled_payments_are_not_rescanned() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (_d, mut s) = store();
+        for i in 0..300 {
+            let (k, t) = (format!("k{i}"), format!("t{i}"));
+            s.claim(&k, "m", "h").unwrap();
+            s.record_prepared(Some(&k), &t, b"r", 100).unwrap();
+            s.mark_committed(&t).unwrap();
+            if i % 2 == 0 {
+                s.observe(&t, Some(90), 200).unwrap();
+            } else {
+                s.observe(&t, None, 200).unwrap();
+            }
+        }
+        let first = s.settled(200, FINALITY_MARGIN).unwrap();
+        assert_eq!(first.len(), 300);
+        assert_eq!(s.outcome_queries.swap(0, Relaxed), 300);
+        for x in &first {
+            s.mark_reported(x).unwrap();
+        }
+        assert!(s.settled(201, FINALITY_MARGIN).unwrap().is_empty());
+        assert_eq!(s.outcome_queries.load(Relaxed), 0, "no payment computed again");
+        // The queries use the indexes.
+        let plan: Vec<String> = s
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT DISTINCT idempotency_key FROM sends WHERE idempotency_key IS NOT NULL
+                   AND reported_at IS NULL AND state IN ('expired','abandoned')",
+            )
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(plan.iter().any(|p| p.contains("sends_to_report") || p.contains("sends_by_key")), "{plan:?}");
+        let by_key: Vec<String> = s
+            .conn
+            .prepare("EXPLAIN QUERY PLAN SELECT txid FROM sends WHERE idempotency_key = 'k1'")
+            .unwrap()
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(by_key.iter().any(|p| p.contains("sends_by_key")), "{by_key:?}");
+    }
+
+    /// An original is not revived while its replacement is live (pending or
+    /// mined): the key stays with the replacement.
+    #[test]
+    fn an_original_is_not_revived_over_a_live_replacement() {
+        let (_d, mut s) = store();
+        invalid_and_replaced(&mut s);
+        assert!(!s.revive("O").unwrap(), "R pending");
+        s.observe("R", Some(105), 106).unwrap();
+        assert!(!s.revive("O").unwrap(), "R mined");
+        assert_eq!(s.status("O").unwrap().unwrap().state, "invalid");
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { txid, .. } if txid == "R"));
+    }
+
+    #[test]
+    fn a_different_rejection_resets_the_anchor_count_and_revival_clears_it() {
+        let (_d, mut s) = store();
+        s.record_prepared(None, "tx", b"r", 100).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.record_broadcast("tx", false, Some("unknown Ironwood anchor"), None).unwrap();
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 1);
+        s.record_broadcast("tx", false, Some("insufficient fee"), None).unwrap();
+        s.record_broadcast("tx", false, Some("unknown Ironwood anchor"), None).unwrap();
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 1, "the run restarted");
+        s.record_broadcast("tx", false, None, Some("connection refused")).unwrap();
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 2, "a transport error is not a rejection");
+        s.mark_invalid("tx", "unknown Ironwood anchor").unwrap();
+        assert!(s.revive("tx").unwrap());
+        let st = s.status("tx").unwrap().unwrap();
+        assert_eq!((st.rejected_reason, st.last_error), (None, None));
     }
 
     fn inflight_until(txid: &str, expiry_height: u32) -> KeyState {

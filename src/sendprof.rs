@@ -378,3 +378,53 @@ fn a_dropped_send_frees_its_inputs_once_and_stays_in_history() {
     assert_eq!(store.drop_dead_send(*txid.as_ref()).unwrap(), 0, "already dropped");
     assert!(store.notes.iter().any(|n| n.pending.is_some_and(|(p, _)| p == *txid.as_ref())), "still held");
 }
+
+/// O was dropped as invalid and R replaced it, holding a shared input. When O
+/// shows up again (mempool scan or revival), R keeps its holds: releasing O
+/// never frees what R spends. A drop is refused unless the send log says the
+/// send is invalid.
+#[test]
+fn a_live_replacement_keeps_its_holds_when_the_original_comes_back() {
+    use crate::wstore::WalletOps;
+    use zcash_primitives::transaction::Transaction;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = store.scanned_height().unwrap();
+    store.chain_tip = Some(tip);
+    let seed = fixture_seed();
+    let params = std::path::Path::new("/nonexistent");
+    let branch = zcash_protocol::consensus::BranchId::for_height(
+        &NET,
+        zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
+    );
+    let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
+    let o = ops.build_signed(&seed, params, pay_job(&keys, 20_000)).unwrap();
+    let (o_id, o_raw) = (o.txid, o.raw.clone());
+    ops.commit(o).unwrap();
+    // Not invalid in the send log: nothing is released.
+    assert!(!ops.drop_dead_send(&o_id, "pending").unwrap());
+    assert!(!ops.drop_dead_send(&o_id, "accepted").unwrap());
+    let holder = |s: &crate::lean::Store, t: &zcash_primitives::transaction::TxId| {
+        s.notes.iter().filter(|n| n.pending.is_some_and(|(p, _)| p == *t.as_ref())).count()
+    };
+    assert!(holder(ops.store, &o_id) > 0, "still held by O");
+
+    let r = ops.build_replacement(&seed, params, pay_job(&keys, 20_000), &[(o_id, o_raw.clone())]).unwrap();
+    let r_id = r.txid;
+    ops.commit(r).unwrap();
+    let r_holds = holder(ops.store, &r_id);
+    assert!(r_holds > 0);
+
+    // O seen again: its shared inputs stay R's.
+    let tx = Transaction::read(&o_raw[..], branch).unwrap();
+    store.hold_spent_by(&tx).unwrap();
+    assert_eq!(holder(&store, &r_id), r_holds, "no hold moved from R to O");
+    store.revive_sent(&o_raw, branch).unwrap();
+    assert_eq!(holder(&store, &r_id), r_holds, "nor on revival");
+    // Releasing O frees nothing R holds.
+    crate::pczt_wallet::release(&mut store, *o_id.as_ref()).unwrap();
+    assert_eq!(holder(&store, &r_id), r_holds);
+}

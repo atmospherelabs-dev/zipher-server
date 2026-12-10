@@ -205,10 +205,16 @@ impl Store {
         if let Some(b) = tx.ironwood_bundle() {
             keys.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
         }
+        // A hold never moves from a live send of ours to another transaction
+        // (a dropped send seen again, a copy elsewhere): the live one keeps it,
+        // so releasing the other never frees what the live send spends.
+        let ours = self.sent_txids()?;
+        let held_by_other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
         let mut held = 0;
         for k in keys {
             if let Some(&i) = self.by_nf.get(&k)
                 && self.notes[i].spent.is_none()
+                && !held_by_other_send(self.notes[i].pending)
             {
                 self.set_note_pending(i, Some((txid, expiry)));
                 held += 1;
@@ -216,8 +222,11 @@ impl Store {
         }
         let prevouts: Vec<(Bytes32, u32)> = tx
             .transparent_bundle()
-            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
-            .unwrap_or_default();
+            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == *p && held_by_other_send(u.pending)))
+            .collect();
         held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
         self.mark_utxos_pending(txid, expiry, &prevouts)?;
         Ok(held)

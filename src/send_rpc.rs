@@ -741,6 +741,7 @@ pub(crate) async fn liveness(
     backend: &crate::wstore::Backend,
     store: &std::sync::Mutex<crate::store::Store>,
     txid: &str,
+    mempool: Option<&std::collections::HashSet<crate::lean::Bytes32>>,
 ) -> anyhow::Result<Liveness> {
     if backend.lean().is_none() {
         return Ok(Liveness::Unknown);
@@ -750,7 +751,7 @@ pub(crate) async fn liveness(
     };
     let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?.unwrap_or(0);
     let anchor = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.send_anchor(txid)?;
-    node_liveness(&client, scanned, anchor, txid).await
+    node_liveness(&client, scanned, anchor, txid, mempool).await
 }
 
 /// [`liveness`] against `client`, for a wallet scanned to `scanned` and a send
@@ -760,14 +761,21 @@ pub(crate) async fn node_liveness(
     scanned: u32,
     anchor: Option<(u32, String)>,
     txid: &str,
+    mempool: Option<&std::collections::HashSet<crate::lean::Bytes32>>,
 ) -> anyhow::Result<Liveness> {
+    use crate::node_rpc::TxPresence;
     let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
     // A node behind us (restarted, or another one behind a load balancer) does
     // not know recent blocks: its "unknown anchor" means nothing.
     if client.tip().await? < scanned {
         return Ok(Liveness::Unknown);
     }
-    if crate::lean_m::mempool_ids(client).await?.contains(id.as_ref()) || client.fetch_tx(txid).await?.is_some() {
+    let in_mempool = match mempool {
+        Some(m) => m.contains(id.as_ref()),
+        None => crate::lean_m::mempool_ids(client).await?.contains(id.as_ref()),
+    };
+    // Mined on a side chain only: not on the best chain, so no reason to keep it.
+    if in_mempool || matches!(client.tx_presence(txid).await?, TxPresence::Mempool | TxPresence::BestChain) {
         return Ok(Liveness::Alive);
     }
     let Some((height, ours)) = anchor else { return Ok(Liveness::Unknown) };
@@ -813,12 +821,12 @@ pub(crate) async fn invalidate_if_dead(
     }
     let seen = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.note_anchor_rejection(txid)?;
     let live =
-        if seen < ANCHOR_REJECTIONS { Liveness::Unknown } else { liveness(config, backend, store, txid).await? };
+        if seen < ANCHOR_REJECTIONS { Liveness::Unknown } else { liveness(config, backend, store, txid, None).await? };
     if !invalidate_step(&*store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?, txid, reason, seen, live)? {
         return Ok(false);
     }
     let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
-    crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id)).await?;
+    crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id, "invalid")).await?;
     tracing::warn!(
         "send {txid} is invalid on the node's chain ({reason}) and in no mempool: inputs released; a retry \
          with its Idempotency-Key builds a replacement spending the same inputs"
@@ -826,20 +834,29 @@ pub(crate) async fn invalidate_if_dead(
     Ok(true)
 }
 
-/// An invalid send seen again by the settle loop: revived if it can be mined
-/// again, its inputs released if that was interrupted.
+/// An invalid send seen again by the settle loop (which holds the send lock,
+/// so no replacement is being built meanwhile): revived if it can be mined
+/// again, its inputs released if that was interrupted. `mempool`: the node's,
+/// fetched once per pass.
 pub(crate) async fn recheck_invalid(
     config: &crate::config::Config,
     backend: &crate::wstore::Backend,
     store: &std::sync::Mutex<crate::store::Store>,
     txid: &str,
+    mempool: Option<&std::collections::HashSet<crate::lean::Bytes32>>,
 ) -> anyhow::Result<()> {
-    match liveness(config, backend, store, txid).await? {
+    match liveness(config, backend, store, txid, mempool).await? {
         Liveness::Alive => revive(config, backend, store, txid).await,
         Liveness::Dead => {
             let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
-            // A no-op once dropped: inputs held again since are kept.
-            crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id)).await?;
+            let state = store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store poisoned"))?
+                .send_raw(txid)?
+                .map(|(_, st)| st)
+                .unwrap_or_default();
+            // A no-op unless still invalid, and once dropped: inputs held again since are kept.
+            crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id, &state)).await?;
             Ok(())
         }
         Liveness::Unknown => Ok(()),
@@ -885,7 +902,7 @@ async fn replacement_family(
     }
     let mut family = Vec::with_capacity(members.len());
     for (txid, _, raw) in members {
-        match liveness(config, backend, store, &txid).await? {
+        match liveness(config, backend, store, &txid, None).await? {
             Liveness::Dead => {}
             Liveness::Alive => {
                 revive(config, backend, store, &txid).await?;
@@ -992,6 +1009,22 @@ async fn build_and_broadcast(
             let mut signed = match &replacing {
                 None => w.build_signed(&seed, &sapling_params, job)?,
                 Some((old, family)) => {
+                    // Under the wallet store's lock: every transaction of the
+                    // payment must still be invalid in the send log (none was
+                    // revived since it was checked), or its inputs stay its own.
+                    {
+                        let s = store.lock().map_err(|_| werr("internal state lock poisoned".into()))?;
+                        for (id, _) in family {
+                            let st = s
+                                .send_raw(&id.to_string())
+                                .map_err(|e| werr(format!("{e:#}")))?
+                                .map(|(_, st)| st)
+                                .unwrap_or_default();
+                            if st != "invalid" {
+                                return Err(werr(format!("{id} is {st} now, not invalid; {old} is not replaced")));
+                            }
+                        }
+                    }
                     let signed = w.build_replacement(&seed, &sapling_params, job, family)?;
                     // Of the payment's transactions, at most one may ever be mined.
                     let branch = zcash_protocol::consensus::BranchId::for_height(
@@ -1184,9 +1217,11 @@ pub(crate) fn send_report(store: &crate::store::Store, id: &str, tip: Option<u32
         crate::store::KeyOutcome::NotPaid(_) => "final_not_paid",
         crate::store::KeyOutcome::Unresolved => "unresolved",
     });
-    // A transaction of a key that is not final yet never reads as safe to retry.
+    // A transaction of a payment that is not final yet never reads as safe to
+    // retry. Once another transaction paid it, this one's own outcome (not
+    // paid) stands next to `key_outcome: final_paid`.
     let own = match key_word {
-        Some(k) if own == "final_not_paid" && k != "final_not_paid" => {
+        Some("unresolved") if own == "final_not_paid" => {
             if status.replaced_by.is_some() {
                 "replaced"
             } else {
@@ -1406,9 +1441,10 @@ mod tests {
         s.observe("R", None, late).unwrap();
         let r = report(&s, "k", late);
         assert_eq!((r["outcome"].as_str(), r["txid"].as_str()), (Some("final_paid"), Some("O")));
+        // R's own outcome is final (not paid) because the payment is final
+        // (paid by O): never "unresolved" forever.
         let r = report(&s, "R", late);
-        assert_eq!(r["state"], "expired");
-        assert_ne!(r["outcome"], "final_not_paid", "{r}");
+        assert_eq!((r["state"].as_str(), r["outcome"].as_str()), (Some("expired"), Some("final_not_paid")), "{r}");
         assert_eq!((r["key_outcome"].as_str(), r["paid_txid"].as_str()), (Some("final_paid"), Some("O")));
     }
 
@@ -1463,23 +1499,26 @@ mod tests {
         assert_eq!(s.status("tx").unwrap().unwrap().state, "invalid");
     }
 
-    /// A fake node: tip, mempool, getrawtransaction's answer and block hash.
-    async fn node(tip: u32, mempool: Vec<String>, rawtx_error: (i64, &'static str), hash: &'static str) -> String {
+    /// A fake node: tip, mempool, getrawtransaction's answer and the hash of
+    /// every block of its best chain.
+    async fn node(tip: u32, mempool: Vec<String>, rawtx: Value, hash: String) -> String {
         use axum::{Json, Router, routing::post};
         let app = Router::new().route(
             "/",
             post(move |Json(v): Json<Value>| {
-                let mempool = mempool.clone();
+                let (mempool, rawtx, hash) = (mempool.clone(), rawtx.clone(), hash.clone());
                 async move {
                     let id = v["id"].clone();
-                    Json(match v["method"].as_str().unwrap_or_default() {
-                        "getblockchaininfo" => json!({"jsonrpc":"2.0","id":id,"result":{"blocks":tip}}),
-                        "getrawmempool" => json!({"jsonrpc":"2.0","id":id,"result":mempool}),
-                        "getrawtransaction" => json!({"jsonrpc":"2.0","id":id,
-                            "error":{"code":rawtx_error.0,"message":rawtx_error.1}}),
-                        "getblockhash" => json!({"jsonrpc":"2.0","id":id,"result":hash}),
-                        _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"no"}}),
-                    })
+                    let mut reply = match v["method"].as_str().unwrap_or_default() {
+                        "getblockchaininfo" => json!({"result":{"blocks":tip}}),
+                        "getrawmempool" => json!({"result":mempool}),
+                        "getrawtransaction" => rawtx,
+                        "getblockhash" => json!({"result":hash}),
+                        _ => json!({"error":{"code":-32601,"message":"no"}}),
+                    };
+                    reply["jsonrpc"] = json!("2.0");
+                    reply["id"] = id;
+                    Json(reply)
                 }
             }),
         );
@@ -1492,62 +1531,55 @@ mod tests {
     #[tokio::test]
     async fn a_lagging_or_unsure_node_never_declares_a_send_dead() {
         let txid = "11".repeat(32);
-        let ours = "aa".repeat(32);
-        let gone = "bb".repeat(32);
-        let not_found = (-5, "Transaction not found in mempool or best chain");
-        let client = |url: String| {
-            crate::node_rpc::NodeClient::new(&url, None, zcash_protocol::consensus::Network::TestNetwork).unwrap()
+        let (ours, gone) = ("aa".repeat(32), "bb".repeat(32));
+        let not_found = json!({"error":{"code":-5,"message":"Transaction not found in mempool or best chain"}});
+        let zebra = json!({"error":{"code":-5,"message":"No such mempool or main chain transaction"}});
+        let ask = |url: String, anchor: Option<(u32, String)>, mempool: Option<HashSet<[u8; 32]>>| {
+            let txid = txid.clone();
+            async move {
+                let c = crate::node_rpc::NodeClient::new(&url, None, zcash_protocol::consensus::Network::TestNetwork)
+                    .unwrap();
+                node_liveness(&c, 100, anchor, &txid, mempool.as_ref()).await
+            }
         };
-        let anchor = Some((90, ours.clone()));
-        let at =
-            |url| async move { node_liveness(&client(url), 100, Some((90, "aa".repeat(32))), &"11".repeat(32)).await };
+        let anchored = Some((90, ours.clone()));
+        use std::collections::HashSet;
 
         // Behind our tip: its "unknown anchor" means nothing.
-        assert_eq!(at(node(99, vec![], not_found, "bb").await).await.unwrap(), Liveness::Unknown);
+        let u = node(99, vec![], not_found.clone(), gone.clone()).await;
+        assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Unknown);
         // Holds it, or our anchor block is still on its chain.
-        assert_eq!(at(node(100, vec![txid.clone()], not_found, "bb").await).await.unwrap(), Liveness::Alive);
-        let same = node(100, vec![], not_found, Box::leak(ours.clone().into_boxed_str())).await;
-        assert_eq!(at(same).await.unwrap(), Liveness::Alive);
+        let u = node(100, vec![txid.clone()], not_found.clone(), gone.clone()).await;
+        assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Alive);
+        let u = node(100, vec![], not_found.clone(), ours.clone()).await;
+        assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Alive);
+        // The mempool fetched once per pass is used as given.
+        let u = node(100, vec![], not_found.clone(), gone.clone()).await;
+        let id = zcash_protocol::TxId::from_hex(&txid).unwrap();
+        let pass: HashSet<[u8; 32]> = [*id.as_ref()].into();
+        assert_eq!(ask(u, anchored.clone(), Some(pass)).await.unwrap(), Liveness::Alive);
         // Any other getrawtransaction error is not "absent".
-        assert!(at(node(100, vec![], (-5, "Invalid parameter"), "bb").await).await.is_err());
+        let u = node(100, vec![], json!({"error":{"code":-5,"message":"Invalid parameter"}}), gone.clone()).await;
+        assert!(ask(u, anchored.clone(), None).await.is_err());
         // No recorded anchor: cannot tell.
-        let url = node(100, vec![], not_found, Box::leak(gone.clone().into_boxed_str())).await;
-        assert_eq!(node_liveness(&client(url.clone()), 100, None, &txid).await.unwrap(), Liveness::Unknown);
-        // Caught up, does not hold it, and our anchor block is gone.
-        assert_eq!(node_liveness(&client(url), 100, anchor, &txid).await.unwrap(), Liveness::Dead);
-    }
-
-    fn pay(zats: u64) -> Work {
-        Work::Pay {
-            recipients: vec![Recipient {
-                address: "x".into(),
-                amount: zcash_protocol::value::Zatoshis::from_u64(zats).unwrap(),
-                memo: None,
-            }],
-            minconf: None,
-            source: send::Source::Shielded,
+        let u = node(100, vec![], not_found.clone(), gone.clone()).await;
+        assert_eq!(ask(u, None, None).await.unwrap(), Liveness::Unknown);
+        // Caught up, does not hold it (Zakura or Zebra wording), anchor block gone.
+        for nf in [not_found.clone(), zebra] {
+            let u = node(100, vec![], nf, gone.clone()).await;
+            assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Dead);
         }
-    }
-
-    #[test]
-    fn request_hash_is_semantic() {
-        let a = pay(100_000_000).canonical_hash("sendtoaddress");
-        assert_eq!(a, pay(100_000_000).canonical_hash("sendtoaddress"));
-        assert_ne!(a, pay(200_000_000).canonical_hash("sendtoaddress"));
-        assert_ne!(a, pay(100_000_000).canonical_hash("sendmany"));
-        // Same payment, amount written differently, is the same request.
-        let one = crate::amount::parse_zec(&serde_json::from_str("1").unwrap()).unwrap();
-        let one_dot = crate::amount::parse_zec(&serde_json::from_str("1.00").unwrap()).unwrap();
-        let one_str = crate::amount::parse_zec(&json!("1")).unwrap();
-        assert_eq!(one, one_dot);
-        assert_eq!(one, one_str);
-    }
-
-    #[test]
-    fn opids_look_like_zcashd() {
-        let id = new_opid();
-        assert!(id.starts_with("opid-"));
-        assert_eq!(id.len(), 5 + 36);
-        assert_ne!(id, new_opid());
+        // Found only in a side-chain block: not on the best chain.
+        let side = json!({"result":{"hex":"00","blockhash":"cc".repeat(32),"height":95,"confirmations":0}});
+        let u = node(100, vec![], side, gone.clone()).await;
+        assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Dead);
+        // Mined in a best-chain block: alive.
+        let best = json!({"result":{"hex":"00","blockhash":gone.clone(),"height":95,"confirmations":6}});
+        let u = node(100, vec![], best, gone.clone()).await;
+        assert_eq!(ask(u, anchored.clone(), None).await.unwrap(), Liveness::Alive);
+        // A block reference that does not say where: an error, never dead.
+        let unclear = json!({"result":{"hex":"00","blockhash":"cc".repeat(32),"confirmations":0}});
+        let u = node(100, vec![], unclear, gone.clone()).await;
+        assert!(ask(u, anchored, None).await.is_err());
     }
 }

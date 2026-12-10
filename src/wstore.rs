@@ -107,7 +107,10 @@ pub trait WalletOps {
     /// Drop a send the node refused as invalid (unknown anchor) and does not
     /// hold, releasing its inputs (node store). `false` where the store cannot:
     /// the SDK store keeps them held until the transaction expires.
-    fn drop_dead_send(&mut self, _txid: &TxId) -> Result<bool> {
+    ///
+    /// `log_state` is the send's state in zipherd's send log: nothing happens
+    /// unless it is `invalid`.
+    fn drop_dead_send(&mut self, _txid: &TxId, _log_state: &str) -> Result<bool> {
         Ok(false)
     }
     /// Undo [`Self::drop_dead_send`] for a send that can be mined again: hold
@@ -116,9 +119,10 @@ pub trait WalletOps {
         Ok(())
     }
     /// Build a replacement for the invalid sends `family` (txid, raw bytes;
-    /// every unexpired transaction of the payment): their inputs are released
-    /// and spent first, those most of them spend first of all (node store). The
-    /// caller must still check that the result spends an input of each.
+    /// every unexpired transaction of the payment, each checked `invalid` in
+    /// the send log by the caller under this store's lock): their inputs are
+    /// released and spent first, those most of them spend first of all (node
+    /// store). The caller must still check that the result spends an input of each.
     fn build_replacement(
         &mut self,
         _seed: &SecretVec<u8>,
@@ -816,7 +820,10 @@ impl WalletOps for LeanOps<'_> {
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
     }
-    fn drop_dead_send(&mut self, txid: &TxId) -> Result<bool> {
+    fn drop_dead_send(&mut self, txid: &TxId, log_state: &str) -> Result<bool> {
+        if log_state != "invalid" {
+            return Ok(false);
+        }
         let n = self.store.drop_dead_send(*txid.as_ref())?;
         tracing::info!("released {n} input(s) of invalid send {txid}");
         Ok(true)

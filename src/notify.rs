@@ -191,7 +191,7 @@ pub async fn scan(
     // Withdrawals that reached a final outcome.
     let settled = store.lock().map_err(|_| anyhow!("store poisoned"))?.settled(tip, FINALITY_MARGIN)?;
     let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-    for s in settled {
+    for s in &settled {
         let kind = if s.paid { "withdrawal.final_paid" } else { "withdrawal.final_not_paid" };
         let payload = json!({
             "txid": s.txid,
@@ -203,6 +203,12 @@ pub async fn scan(
         if ev.withdrawal_outcome(&s.txid, kind, &payload)?.is_some() {
             created += 1;
         }
+    }
+    drop(ev);
+    // Recorded (or already were): later passes skip these payments.
+    let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
+    for s in &settled {
+        st.mark_reported(s)?;
     }
     Ok(created)
 }
