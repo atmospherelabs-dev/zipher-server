@@ -255,10 +255,18 @@ zipherd_pqimportkey "<public_key_hex>" "<key_id>" ( birthday )
 
 Spend from it with `zipherd_pqsend "external:<key_id>" "to" amount|"max"`
 (`to` may be `"shield"`). A payment spends one external key's coins only and
-pays change back to that key; it needs no unlocked seed. The `Idempotency-Key`
-header works as for other sends: a retry with the same key and payment returns
-the same transaction without signing again, and the same key with another
-payment is refused (this applies to every `zipherd_pqsend`).
+pays change back to that key; it needs no unlocked seed.
+
+Every `zipherd_pqsend` (seed or external) goes through the same send
+lifecycle as other sends: it is recorded before the wallet commits it,
+`zipherd_sendstatus` reports it by txid or `Idempotency-Key`, and it is
+rebroadcast until mined. Its mined height comes from the history pass that
+fetches the transactions of the wallet's addresses, as for sends funded by
+transparent coins, so a mined payment is reported `mined` at its height and
+never expired; one that passes its expiry unmined is reported `expired`. A
+retry with the same `Idempotency-Key` and payment returns the same
+transaction without signing again; the same key with another payment is
+refused.
 
 Configuration (`zipherd.toml`):
 

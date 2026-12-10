@@ -158,6 +158,11 @@ fn prepare_external(s: &mut Store, key: u32, raw: &[u8]) -> lean_pq::Prepared {
         .unwrap()
 }
 
+/// zipherd's send lifecycle store (what `zipherd_sendstatus` reads).
+fn sends(dir: &tempfile::TempDir, name: &str) -> std::sync::Mutex<crate::store::Store> {
+    std::sync::Mutex::new(crate::store::Store::open(&dir.path().join(name)).unwrap())
+}
+
 fn nothing_recorded(s: &Store) {
     let sent: u32 = s.conn.query_row("SELECT COUNT(*) FROM sent_txs", [], |r| r.get(0)).unwrap();
     assert_eq!(sent, 0, "nothing recorded, so nothing is broadcast");
@@ -221,7 +226,8 @@ async fn an_externally_signed_spend_is_the_seed_signed_spend() {
         origins: &pa.seed_origins,
     };
     let sigs_a = pq_signer::sign_verified(&seed_signer as &dyn PqSigner, &job_a).await.unwrap();
-    let paid_a = lean_pq::finish(&mut a, NET, pa, &sigs_a, None).unwrap();
+    let sends_a = sends(&dir, "sends-a.sqlite");
+    let paid_a = crate::pq_rpc::finish_recorded(&sends_a, &mut a, NET, pa, &sigs_a, None).unwrap();
 
     // Externally signed payment, over HTTP on loopback.
     let pb = prepare_external(&mut b, key, &raw);
@@ -239,7 +245,11 @@ async fn an_externally_signed_spend_is_the_seed_signed_spend() {
     assert_eq!(job_a.inputs[0].digest, job_b.inputs[0].digest);
     let ext = external(&url, None);
     let sigs_b = pq_signer::sign_verified(&ext, &job_b).await.unwrap();
-    let paid_b = lean_pq::finish(&mut b, NET, pb, &sigs_b, Some(("retry-key", "request-hash"))).unwrap();
+    let sends_b = sends(&dir, "sends-b.sqlite");
+    use crate::store::KeyState;
+    let claim = |hash: &str| sends_b.lock().unwrap().claim("retry-key", "zipherd_pqsend", hash).unwrap();
+    assert_eq!(claim("request-hash"), KeyState::New);
+    let paid_b = crate::pq_rpc::finish_recorded(&sends_b, &mut b, NET, pb, &sigs_b, Some("retry-key")).unwrap();
 
     // Deterministic signatures by the same key: the very same transaction.
     assert_eq!(sigs_a, sigs_b);
@@ -266,13 +276,15 @@ async fn an_externally_signed_spend_is_the_seed_signed_spend() {
     assert!(b.pq_utxos.iter().all(|u| u.pending.is_some()));
     assert!(b.sent_raw(tx.txid().as_ref()).unwrap().is_some());
 
+    // In the send lifecycle, with its key, like every other send.
+    let status = sends_b.lock().unwrap().status("retry-key").unwrap().unwrap();
+    assert_eq!((status.txid.as_str(), status.state.as_str()), (paid_b.txid.as_str(), "pending"));
+    assert_eq!(sends_a.lock().unwrap().status(&paid_a.txid).unwrap().unwrap().state, "pending");
+    assert_eq!(b.sent_fee(tx.txid().as_ref()).unwrap(), Some(paid_b.fee_zat));
     // Idempotency: the same key and request return the same transaction; the
     // key with another request is refused.
-    let again = b.pq_send_by_key("retry-key", "request-hash").unwrap().unwrap();
-    assert_eq!(crate::history::display_hex(&again.0), paid_b.txid);
-    assert_eq!(again.1, paid_b.fee_zat);
-    assert!(b.pq_send_by_key("retry-key", "another-request").is_err());
-    assert!(b.pq_send_by_key("unused-key", "request-hash").unwrap().is_none());
+    assert!(matches!(claim("request-hash"), KeyState::InFlight { txid, .. } if txid == paid_b.txid));
+    assert_eq!(claim("another-request"), KeyState::Conflict);
     // The signer answers a retry of the same request with the same signatures.
     assert_eq!(pq_signer::sign_verified(&ext, &job_b).await.unwrap(), sigs_b);
 }
@@ -344,8 +356,10 @@ async fn a_bad_or_missing_external_signature_aborts_the_send() {
     // And signatures that skip verification are refused by the libraries too.
     let mut wrong = std::collections::BTreeMap::new();
     wrong.insert(0usize, vec![0u8; 7812]);
-    assert!(lean_pq::finish(&mut b, NET, prepared, &wrong, None).is_err());
+    let sends_b = sends(&dir, "sends.sqlite");
+    assert!(crate::pq_rpc::finish_recorded(&sends_b, &mut b, NET, prepared, &wrong, None).is_err());
     nothing_recorded(&b);
+    assert!(sends_b.lock().unwrap().unsettled(TIP).unwrap().is_empty(), "nothing in the send lifecycle");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -467,4 +481,108 @@ fn external_keys_are_registered_from_their_public_key_only() {
     s.remove_account(0).unwrap();
     let left: u32 = s.conn.query_row("SELECT COUNT(*) FROM pq_external_keys", [], |r| r.get(0)).unwrap();
     assert_eq!(left, 0);
+}
+
+/// A post-quantum send's status follows the chain like any other send's: the
+/// node store learns its mined height when the history pass fetches its block
+/// (the path a send without shielded notes takes), and `zipherd_sendstatus`
+/// reports it mined at that height, never rebroadcast or expired. One that
+/// passes its expiry unmined is reported expired, and its key fails.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pqsend_is_reported_mined_at_its_height_or_expired() {
+    use crate::store::KeyState;
+    use crate::wstore::WalletOps;
+    nu8();
+    let dir = tempfile::tempdir().unwrap();
+    let (signer, url) = reference(None).await;
+
+    // A seed-signed send, recorded in the send lifecycle.
+    let mut a = store(&dir, "seed.sqlite", true);
+    a.fix_pq_profile(0, PqProfile::Regular).unwrap();
+    let addr = lean_pq::new_address(&mut a, NET, &seed(), 0).unwrap();
+    let commitment = a.pq_key_by_address(&addr).unwrap().commitment;
+    let (raw, txid, index) = funding(&addr, &commitment, FUNDS);
+    fund(&mut a, &addr, txid, index, FUNDS);
+    let coins = lean_pq::select(&a, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+    let pa = lean_pq::prepare(
+        &mut a,
+        NET,
+        Some(&seed()),
+        0,
+        PqSource::Bonsai,
+        &coins,
+        &[raw],
+        &recipient(),
+        Zatoshis::from_u64(PAY).ok(),
+    )
+    .unwrap();
+    let seed_value = seed();
+    let signer_a = SeedSigner {
+        seed: &seed_value,
+        network: NET,
+        target: BlockHeight::from_u32(pa.target),
+        origins: &pa.seed_origins,
+    };
+    let sigs = pq_signer::sign_verified(&signer_a as &dyn PqSigner, &pa.job).await.unwrap();
+    let sends_a = sends(&dir, "sends-a.sqlite");
+    let paid = crate::pq_rpc::finish_recorded(&sends_a, &mut a, NET, pa, &sigs, None).unwrap();
+    let id = zcash_protocol::TxId::from_bytes(
+        crate::history::internal_bytes(&paid.txid).unwrap().as_slice().try_into().unwrap(),
+    );
+    let ops = |s: &mut Store| -> Option<u32> {
+        crate::wstore::LeanOps { store: s, network: NET, account: Some(0) }.tx_height(&id).unwrap()
+    };
+    assert_eq!(ops(&mut a), None, "not mined yet");
+
+    // Its block is scanned and the history pass fetches it (as from
+    // getaddresstxids + getrawtransaction for the wallet's addresses).
+    let mined_at = TIP + 3;
+    let scanned = TIP + 5;
+    for h in TIP + 1..=scanned {
+        a.blocks.push_back((h, vec![h as u8; 32], [0, 0, 0]));
+    }
+    let plan = crate::lean_h::enhance_plan(&a).unwrap().unwrap();
+    let fetched = vec![Ok(Some((
+        paid.raw.clone(),
+        crate::lean_h::Mined { height: Some(mined_at), block_hash: Some([7; 32]), block_time: Some(1_800_000_000) },
+    )))];
+    crate::lean_h::enhance_apply(&mut a, NET, &plan, fetched).unwrap();
+    assert_eq!(ops(&mut a), Some(mined_at), "the node store records the mined height");
+    // The sync loop's observation (settle_sends): mined at that height, not
+    // due for a rebroadcast, and never expired however far the chain goes.
+    {
+        let mut s = sends_a.lock().unwrap();
+        s.observe(&paid.txid, ops(&mut a), scanned).unwrap();
+        let st = s.status(&paid.txid).unwrap().unwrap();
+        assert_eq!((st.state.as_str(), st.mined_height), ("mined", Some(mined_at)));
+        assert!(s.unsettled(scanned).unwrap().iter().all(|u| !crate::store::due_for_broadcast(u)));
+        s.observe(&paid.txid, ops(&mut a), paid.expiry + 100).unwrap();
+        assert_eq!(s.status(&paid.txid).unwrap().unwrap().state, "mined");
+    }
+
+    // An externally signed send with an Idempotency-Key that never gets mined.
+    let (mut b, key, raw_b) = external_wallet(&dir, &signer);
+    let pb = prepare_external(&mut b, key, &raw_b);
+    let sigs_b = pq_signer::sign_verified(&external(&url, None), &pb.job).await.unwrap();
+    let sends_b = sends(&dir, "sends-b.sqlite");
+    let claim = || sends_b.lock().unwrap().claim("withdrawal-7", "zipherd_pqsend", "hash").unwrap();
+    assert_eq!(claim(), KeyState::New);
+    let paid_b = crate::pq_rpc::finish_recorded(&sends_b, &mut b, NET, pb, &sigs_b, Some("withdrawal-7")).unwrap();
+    let id_b = zcash_protocol::TxId::from_bytes(
+        crate::history::internal_bytes(&paid_b.txid).unwrap().as_slice().try_into().unwrap(),
+    );
+    let height_b = crate::wstore::LeanOps { store: &mut b, network: NET, account: Some(0) }.tx_height(&id_b).unwrap();
+    assert_eq!(height_b, None);
+    let mut s = sends_b.lock().unwrap();
+    // At its expiry it is still pending (and rebroadcast)...
+    s.observe(&paid_b.txid, height_b, paid_b.expiry).unwrap();
+    assert_eq!(s.status("withdrawal-7").unwrap().unwrap().state, "pending");
+    assert_eq!(s.unsettled(paid_b.expiry).unwrap().len(), 1);
+    // ...and past it, by the finality margin, expired: nothing was paid.
+    s.observe(&paid_b.txid, height_b, paid_b.expiry + crate::store::FINALITY_MARGIN + 1).unwrap();
+    let st = s.status("withdrawal-7").unwrap().unwrap();
+    assert_eq!((st.txid.as_str(), st.state.as_str(), st.mined_height), (paid_b.txid.as_str(), "expired", None));
+    assert!(s.unsettled(paid_b.expiry + 20).unwrap().is_empty(), "no longer rebroadcast");
+    drop(s);
+    assert!(matches!(claim(), KeyState::Failed { .. }), "the key reports the failure");
 }

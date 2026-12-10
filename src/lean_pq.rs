@@ -48,9 +48,7 @@ pub(crate) const TABLES: &str = "
       PRIMARY KEY(txid, idx)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS pq_external_keys(
       account INTEGER NOT NULL, idx INTEGER NOT NULL, key_id TEXT NOT NULL UNIQUE, birthday INTEGER,
-      PRIMARY KEY(account, idx)) WITHOUT ROWID;
-    CREATE TABLE IF NOT EXISTS pq_sends(
-      key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, txid BLOB NOT NULL, fee_zat INTEGER NOT NULL) WITHOUT ROWID;";
+      PRIMARY KEY(account, idx)) WITHOUT ROWID;";
 
 /// External keys are numbered from here: past every seed key index (seed
 /// indices are below 2^31, ZIP 32 hardened children).
@@ -467,29 +465,14 @@ impl Store {
         )
     }
 
-    /// An earlier `zipherd_pqsend` with Idempotency-Key `key`: `Some((txid,
-    /// fee))` when it was recorded for the same request (`request_hash`), an
-    /// error when the key was used for another request. A key whose
-    /// transaction never reached the store (interrupted before it was
-    /// recorded) is forgotten, so the request is built again.
-    pub fn pq_send_by_key(&self, key: &str, request_hash: &str) -> Result<Option<(Bytes32, u64)>> {
+    /// The fee of a transaction of ours in the send log.
+    pub fn sent_fee(&self, txid: &Bytes32) -> Result<Option<u64>> {
         use rusqlite::OptionalExtension;
-        let row: Option<(String, Vec<u8>, i64)> = self
+        let fee: Option<i64> = self
             .conn
-            .query_row("SELECT request_hash, txid, fee_zat FROM pq_sends WHERE key = ?1", [key], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+            .query_row("SELECT fee_zat FROM sent_txs WHERE txid = ?1", [&txid[..]], |r| r.get(0))
             .optional()?;
-        let Some((hash, txid, fee)) = row else { return Ok(None) };
-        if hash != request_hash {
-            bail!("Idempotency-Key was already used for a different request");
-        }
-        let txid = arr(&txid)?;
-        if !self.conn.prepare("SELECT 1 FROM sent_txs WHERE txid = ?1")?.exists([&txid[..]])? {
-            self.conn.execute("DELETE FROM pq_sends WHERE key = ?1", [key])?;
-            return Ok(None);
-        }
-        Ok(Some((txid, u64::try_from(fee)?)))
+        fee.map(u64::try_from).transpose().map_err(Into::into)
     }
 }
 
@@ -1468,14 +1451,15 @@ pub fn prepare(
 /// Attach `signatures` (by post-quantum input; already checked with
 /// [`crate::pq_signer::verify`]) to a prepared payment, extract it (the
 /// libraries check every signature and script again) and record it as ours.
-/// With `idempotency` (Idempotency-Key, request hash) the key is recorded
-/// with the transaction, so a retry returns it ([`Store::pq_send_by_key`]).
+/// `before_commit` runs with the signed transaction before the store records
+/// it (zipherd records the send in its send lifecycle there, as for every
+/// other send); its error aborts, with nothing recorded here.
 pub fn finish(
     store: &mut Store,
     network: Network,
     prepared: Prepared,
     signatures: &std::collections::BTreeMap<usize, Vec<u8>>,
-    idempotency: Option<(&str, &str)>,
+    before_commit: impl FnOnce(&PqPayment) -> Result<()>,
 ) -> Result<PqPayment> {
     let Prepared { mut pczt, funding, job, fee_zat, target, account, prevouts, .. } = prepared;
     if let Some(missing) = job.inputs.iter().find(|i| !signatures.contains_key(&i.index)) {
@@ -1492,24 +1476,16 @@ pub fn finish(
     let expiry = u32::from(tx.expiry_height());
     let txid = *tx.txid().as_ref();
     let record = PqRecord { raw: raw.clone(), target, fee_zat, account, nullifiers: vec![], prevouts };
-    if let Some((key, hash)) = idempotency {
-        store.conn.execute(
-            "INSERT INTO pq_sends(key, request_hash, txid, fee_zat) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![key, hash, &txid[..], i64::try_from(fee_zat)?],
-        )?;
-    }
+    let payment = PqPayment { txid: tx.txid().to_string(), raw, fee_zat, expiry };
+    before_commit(&payment)?;
     if let Err(e) = commit(store, network, &record) {
-        // Not recorded at all: nothing will be sent, so the key is free again.
-        // Recorded in part: the send log has it (and rebroadcasts it), so the
-        // key keeps pointing at it.
-        if let Some((key, _)) = idempotency
-            && store.sent_raw(&txid).ok().flatten().is_none()
-        {
-            let _ = store.conn.execute("DELETE FROM pq_sends WHERE key = ?1", [key]);
+        // In the send log already (it is rebroadcast from there): committed.
+        if store.sent_raw(&txid).ok().flatten().is_none() {
+            return Err(e);
         }
-        return Err(e);
+        tracing::error!("post-quantum send {} is in the send log but recording it failed ({e:#})", payment.txid);
     }
-    Ok(PqPayment { txid: tx.txid().to_string(), raw, fee_zat, expiry })
+    Ok(payment)
 }
 
 /// A signed post-quantum payment, ready to be recorded as ours.

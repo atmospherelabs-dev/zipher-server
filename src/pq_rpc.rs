@@ -17,7 +17,8 @@ use crate::lean_pq::PqSource;
 use crate::pq_signer::PqSigner;
 use crate::rpc::{AppState, RpcError, code};
 use crate::send::BroadcastOutcome;
-use crate::send_rpc::Ctx;
+use crate::send_rpc::{Ctx, poisoned};
+use crate::store::KeyState;
 
 fn err(e: impl std::fmt::Display) -> RpcError {
     RpcError::new(code::WALLET_ERROR, e.to_string())
@@ -94,17 +95,30 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
     };
     // One send at a time, as for every other send.
     let _send = Arc::clone(&state.send_lock).lock_owned().await;
+    // The Idempotency-Key, claimed in the send lifecycle like every other send.
+    let key = ctx.idempotency_key.clone();
+    if let Some(k) = &key {
+        let claimed = state.store.lock().map_err(poisoned)?.claim(k, METHOD, &request_hash).map_err(RpcError::from)?;
+        match claimed {
+            KeyState::New => {}
+            // Committed sends report their transaction; its outcome is in zipherd_sendstatus.
+            KeyState::Done { txid } | KeyState::InFlight { txid, .. } => return previous(h, &txid).await,
+            KeyState::Failed { message, code } => return Err(RpcError::new(code, message)),
+            KeyState::Building => {
+                return Err(err("A request with this Idempotency-Key is still being built"));
+            }
+            KeyState::Conflict => {
+                return Err(RpcError::new(
+                    code::INVALID_PARAMETER,
+                    "Idempotency-Key was already used for a different request",
+                ));
+            }
+        }
+    }
+    let result: Result<Value, RpcError> = async {
     let (account, source, coins) = {
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store"))?;
-        if let Some(key) = &ctx.idempotency_key
-            && let Some((txid, fee)) = s.pq_send_by_key(key, &request_hash).map_err(err)?
-        {
-            return Ok(json!({
-                "txid": crate::history::display_hex(&txid),
-                "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(fee)),
-            }));
-        }
         let source = match &from {
             Source::Transparent => PqSource::Transparent,
             Source::Bonsai => PqSource::Bonsai,
@@ -179,12 +193,18 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
     let t_store = std::time::Instant::now();
     let payment = {
         let mut s = h.store.lock().await;
-        let idempotency = ctx.idempotency_key.as_deref().map(|k| (k, request_hash.as_str()));
-        crate::lean_pq::finish(&mut s, network, prepared, &signatures, idempotency).map_err(err)?
+        finish_recorded(&state.store, &mut s, network, prepared, &signatures, key.as_deref()).map_err(err)?
     };
     let store_ms = ms(t_store);
     let t2 = std::time::Instant::now();
     let outcome = crate::chain::Backend::Node(client).broadcast(&payment.raw).await;
+    if let Ok(s) = state.store.lock() {
+        let _ = match &outcome {
+            BroadcastOutcome::Accepted => s.record_broadcast(&payment.txid, true, None, None),
+            BroadcastOutcome::Unreachable(e) => s.record_broadcast(&payment.txid, false, None, Some(e)),
+            BroadcastOutcome::Rejected(r) => s.record_broadcast(&payment.txid, false, Some(r), None),
+        };
+    }
     tracing::info!(
         "zipherd_pqsend {}: fee {} zat, expires at {} ({outcome:?})",
         payment.txid,
@@ -207,6 +227,77 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         _ => Ok(
             json!({ "txid": payment.txid, "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(payment.fee_zat)) }),
         ),
+    }
+    }
+    .await;
+    // Failed before the send was recorded: the key is free for a retry (a
+    // recorded send keeps it; release only frees a key still being built).
+    if result.is_err()
+        && let Some(k) = &key
+        && let Ok(s) = state.store.lock()
+    {
+        let _ = s.release_key(k);
+    }
+    result
+}
+
+const METHOD: &str = "zipherd_pqsend";
+
+/// The reply for a send this Idempotency-Key already made.
+async fn previous(h: &crate::wstore::LeanHandle, txid: &str) -> Result<Value, RpcError> {
+    let id = crate::history::internal_bytes(txid).ok_or_else(|| err(format!("bad txid {txid}")))?;
+    let id: crate::lean::Bytes32 = id.as_slice().try_into().map_err(|_| err(format!("bad txid {txid}")))?;
+    let fee = h.store.lock().await.sent_fee(&id).map_err(err)?.unwrap_or(0);
+    Ok(json!({ "txid": txid, "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(fee)) }))
+}
+
+/// [`crate::lean_pq::finish`] inside zipherd's send lifecycle, as every other
+/// send: the transaction is recorded as prepared (with its Idempotency-Key)
+/// before the node store commits it, marked committed after, and abandoned if
+/// the commit fails. From then on `zipherd_sendstatus` reports it, the sync
+/// loop rebroadcasts it until mined, and its mined height comes from the
+/// node store (history fetch of our addresses' transactions), so a mined
+/// send is never reported expired or rebroadcast.
+pub(crate) fn finish_recorded(
+    sends: &std::sync::Mutex<crate::store::Store>,
+    lean: &mut crate::lean::Store,
+    network: crate::net::Network,
+    prepared: crate::lean_pq::Prepared,
+    signatures: &std::collections::BTreeMap<usize, Vec<u8>>,
+    key: Option<&str>,
+) -> anyhow::Result<crate::lean_pq::PqPayment> {
+    let mut recorded = None;
+    let result = crate::lean_pq::finish(lean, network, prepared, signatures, |p| {
+        let mut s = sends.lock().map_err(|_| anyhow::anyhow!("the send store is poisoned"))?;
+        s.record_prepared(key, &p.txid, &p.raw, p.expiry)
+            .map_err(|e| anyhow::anyhow!("recording transaction {} failed, nothing was sent: {e:#}", p.txid))?;
+        recorded = Some(p.txid.clone());
+        Ok(())
+    });
+    match result {
+        Ok(p) => {
+            match sends.lock() {
+                Ok(s) => {
+                    if let Err(e) = s.mark_committed(&p.txid) {
+                        tracing::error!(
+                            "send {} is committed but marking it failed ({e:#}); broadcasting anyway",
+                            p.txid
+                        );
+                    }
+                }
+                Err(_) => tracing::error!("send {} is committed but the send store is poisoned", p.txid),
+            }
+            Ok(p)
+        }
+        Err(e) => {
+            // Not in the node store and never broadcast: nothing was paid.
+            if let Some(txid) = recorded
+                && let Ok(mut s) = sends.lock()
+            {
+                let _ = s.abandon(&txid);
+            }
+            Err(e)
+        }
     }
 }
 
