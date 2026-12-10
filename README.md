@@ -189,20 +189,27 @@ curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
   '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":[]}' http://127.0.0.1:18282/
 ```
 
-`~/.zipherd/zipherd.toml` accepts `chain`, `node_rpc` (default
-`http://127.0.0.1:8232`, testnet 18232) with `node_rpc_cookie` or
-`node_rpc_user`/`node_rpc_password`, or `lightwalletd`; `wallet_store`;
-`rpcbind`, `rpcport`, `rpcuser`, `rpcpassword`, `rpcpassword_file`, `rpcauth`,
-`rpcallowedmethods`, `[rpcauth_methods]`, `rpcallowremote`; `health_port`,
-`health_bind`, `readiness`, `max_scan_lag`; `sync_interval_secs`,
-`deposit_gap_limit` (issued-but-unfunded deposit addresses, default 1000; use
-the same value or larger when restoring), `deposit_confirmations`,
-`max_tx_bytes`, `shared_node_store`, `webhook_url`, `webhook_secret`, `webhook_include_memos`,
-`notify_mempool`, `walletnotify`, `sapling_params_dir`, `proxy`,
-`compact_blocks`, `node_indexer`, `note_pool_target` and `note_pool_min_zat` (see below),
-`consolidate_min_notes`, `consolidate_max_fee_zat`, `consolidate_idle_secs`,
-`sweep_to` and `sweep_min_zat` (see [Mining](#mining)). A
-config holding a password or secret must be mode 600.
+Settings live in `~/.zipherd/zipherd.toml`; every key is optional and
+command-line flags override the file. `zipherd init` writes a commented one
+there (when there is none) listing every key with its default, grouped by
+purpose and marked required, common or expert; `zipherd example-config` prints
+the same text. `zipherd config` prints the settings in effect and where each
+comes from (file, environment, flag or default), with secrets shown only as
+`(set)`. [docs/config.md](docs/config.md) describes every key. A config holding
+a password or secret must be mode 600. To start one by hand when there is none
+yet:
+
+```sh
+zipherd example-config > ~/.zipherd/zipherd.toml
+zipherd config
+```
+
+At startup zipherd logs which block path it uses (`blocks: node getblock`,
+`blocks: node indexer stream ...`, `blocks: compact block source ...` or
+`blocks: lightwalletd`). On `getblock` next to a mainnet node on this host it
+also checks once whether the node's indexer listener answers on
+`127.0.0.1:8230`, and if so suggests setting `node_indexer`; it never switches
+by itself.
 
 ## Security notes
 
@@ -362,23 +369,11 @@ mined in the range (batch, txid, amount, fee share) and totals.
 
 ## Sync tuning
 
-Defaults suit a node on the same machine; these environment variables override
-them without a rebuild: `ZIPHERD_NODE_BATCH` (blocks per JSON-RPC batch, 50),
-`ZIPHERD_NODE_INFLIGHT` (batches in flight, 8), `ZIPHERD_SCAN_BATCH` (blocks
-per scan batch, 5,000), `ZIPHERD_PREFETCH` (scan batches fetched ahead, 1),
-`ZIPHERD_COMPACT_RANGE` and `ZIPHERD_COMPACT_INFLIGHT` (compact block source:
-blocks per stream, 1,000, and streams at once, 8), `ZIPHERD_DECRYPT_CHUNK`
-(outputs per batched trial decryption, 64).
-
-Trial decryption tries the wallet's keys on all outputs of a scan batch at
-once, spread over every core; only blocks with a match get the full scan, so
-the notes found are the same. `ZIPHERD_PREFILTER=0` turns that off.
-`ZIPHERD_DEFER_CHANGE=1` (off by default) tries change keys only on
-transactions that can hold this seed's change (ones spending the wallet's
-notes, with transparent inputs, or coinbase): about 1.7 times less decryption
-on a restore, but a payment sent from outside straight to one of the wallet's
-change addresses (which wallets never hand out) would be missed until a rescan
-without it.
+Defaults suit a node on the same machine. A few `ZIPHERD_*` environment
+variables (batch sizes, requests in flight, trial decryption) override them
+without a rebuild; they are listed with their defaults and accepted ranges in
+[docs/config.md](docs/config.md#sync-tuning-environment-only-expert), and
+`zipherd config` shows which are in effect.
 
 ## Roadmap
 

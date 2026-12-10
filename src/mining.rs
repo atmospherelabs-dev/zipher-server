@@ -71,44 +71,32 @@ impl MiningConfig {
     /// Validate the keys for `network`. Anything that would make an automatic
     /// spend go wrong refuses to start.
     pub fn from_keys(k: MiningKeys, network: zcash_protocol::consensus::Network, node_store: bool) -> Result<Self> {
+        // The fee and idle settings, and the sweep minimum, may be set (or
+        // written out with their defaults) while their feature is off; they
+        // are checked either way.
+        let max_fee_zat = k.consolidate_max_fee_zat.unwrap_or(DEFAULT_CONSOLIDATE_MAX_FEE_ZAT);
+        // Two inputs and one output need 15,000 zatoshis (three ZIP 317 actions).
+        if !(3 * MARGINAL_FEE..=100_000_000).contains(&max_fee_zat) {
+            bail!("consolidate_max_fee_zat {max_fee_zat} is out of range (15,000 to 100,000,000)");
+        }
+        let idle_secs = k.consolidate_idle_secs.unwrap_or(DEFAULT_CONSOLIDATE_IDLE_SECS);
         let consolidate = match k.consolidate_min_notes {
-            None => {
-                if k.consolidate_max_fee_zat.is_some() || k.consolidate_idle_secs.is_some() {
-                    bail!(
-                        "consolidate_max_fee_zat and consolidate_idle_secs need consolidate_min_notes (which turns consolidation on)"
-                    );
-                }
-                None
-            }
+            None => None,
             Some(n) => {
                 if !(2..=1_000).contains(&n) {
                     bail!("consolidate_min_notes {n} is out of range (2 to 1,000)");
                 }
-                let max_fee_zat = k.consolidate_max_fee_zat.unwrap_or(DEFAULT_CONSOLIDATE_MAX_FEE_ZAT);
-                // Two inputs and one output need 15,000 zatoshis (three ZIP 317 actions).
-                if !(3 * MARGINAL_FEE..=100_000_000).contains(&max_fee_zat) {
-                    bail!("consolidate_max_fee_zat {max_fee_zat} is out of range (15,000 to 100,000,000)");
-                }
-                Some(Consolidate {
-                    min_notes: n as usize,
-                    max_fee_zat,
-                    idle_secs: k.consolidate_idle_secs.unwrap_or(DEFAULT_CONSOLIDATE_IDLE_SECS),
-                })
+                Some(Consolidate { min_notes: n as usize, max_fee_zat, idle_secs })
             }
         };
+        let min_zat = k.sweep_min_zat.unwrap_or(DEFAULT_SWEEP_MIN_ZAT);
+        if !(100_000..=crate::amount::MAX_MONEY).contains(&min_zat) {
+            bail!("sweep_min_zat {min_zat} is out of range (100,000 to 21,000,000 ZEC)");
+        }
         let sweep = match k.sweep_to {
-            None => {
-                if k.sweep_min_zat.is_some() {
-                    bail!("sweep_min_zat needs sweep_to");
-                }
-                None
-            }
+            None => None,
             Some(to) => {
                 check_sweep_address(&to, network)?;
-                let min_zat = k.sweep_min_zat.unwrap_or(DEFAULT_SWEEP_MIN_ZAT);
-                if !(100_000..=crate::amount::MAX_MONEY).contains(&min_zat) {
-                    bail!("sweep_min_zat {min_zat} is out of range (100,000 to 21,000,000 ZEC)");
-                }
                 Some(Sweep { to, min_zat })
             }
         };
@@ -495,9 +483,10 @@ mod tests {
         // Not an address at all.
         assert!(MiningConfig::from_keys(keys(Some("nonsense"), None), net, true).is_err());
         assert!(MiningConfig::from_keys(keys(Some(""), None), net, true).is_err());
-        // A minimum without a destination, or out of range.
-        assert!(MiningConfig::from_keys(keys(None, Some(1_000_000)), net, true).is_err());
+        // A minimum without a destination does nothing; out of range is refused either way.
+        assert_eq!(MiningConfig::from_keys(keys(None, Some(1_000_000)), net, true).unwrap(), MiningConfig::default());
         assert!(MiningConfig::from_keys(keys(Some(UA_TEST), Some(0)), net, true).is_err());
+        assert!(MiningConfig::from_keys(keys(None, Some(0)), net, true).is_err());
         // The SDK store cannot run it.
         assert!(MiningConfig::from_keys(keys(Some(UA_TEST), None), net, false).is_err());
     }
@@ -522,8 +511,12 @@ mod tests {
         );
         assert!(MiningConfig::from_keys(k(Some(1), None, None), net, true).is_err());
         assert!(MiningConfig::from_keys(k(Some(20), Some(5_000), None), net, true).is_err());
-        assert!(MiningConfig::from_keys(k(None, Some(50_000), None), net, true).is_err(), "no-op setting");
-        assert!(MiningConfig::from_keys(k(None, None, Some(60)), net, true).is_err(), "no-op setting");
+        // Without consolidate_min_notes the others do nothing, but are still checked.
+        assert_eq!(
+            MiningConfig::from_keys(k(None, Some(50_000), Some(60)), net, true).unwrap(),
+            MiningConfig::default()
+        );
+        assert!(MiningConfig::from_keys(k(None, Some(5_000), None), net, true).is_err());
     }
 
     fn view(position: u64, value_zat: u64, coinbase: bool, spendable: bool, held: bool) -> NoteView {

@@ -30,7 +30,7 @@ impl Chain {
         }
     }
 
-    fn default_rpc_port(self) -> u16 {
+    pub(crate) fn default_rpc_port(self) -> u16 {
         match self {
             Chain::Main => 8282,
             Chain::Test => 18282,
@@ -213,9 +213,11 @@ impl Config {
     ) -> Result<Self> {
         let path = datadir.join("zipherd.toml");
         let file: FileConfig = if path.exists() {
-            check_private(&path)?;
+            check_not_writable_by_others(&path)?;
             let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-            toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?
+            let file: FileConfig = toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+            check_secrets_private(&path, &file)?;
+            file
         } else {
             FileConfig::default()
         };
@@ -238,7 +240,9 @@ impl Config {
         let chain = chain_override.or(file.chain).unwrap_or(Chain::Main);
         let lightwalletd = lwd_override.or(file.lightwalletd);
         let backend = match (file.node_rpc, lightwalletd) {
-            (Some(_), Some(_)) => bail!("set either node_rpc or lightwalletd, not both"),
+            (Some(_), Some(_)) => bail!(
+                "node_rpc and lightwalletd are both set: remove one of them from zipherd.toml (node_rpc is the default)"
+            ),
             (None, Some(url)) => BackendConfig::Lightwalletd(url),
             (node, None) => {
                 // Credentials written into the URL move to the password
@@ -255,17 +259,21 @@ impl Config {
                     (None, None, c) => c,
                     (Some(u), Some(p), None) => Some(format!("{u}:{p}")),
                     (Some(_), Some(_), Some(_)) => {
-                        bail!("node_rpc carries credentials and node_rpc_user/node_rpc_password are set: use one")
+                        bail!(
+                            "node_rpc carries credentials and node_rpc_user/node_rpc_password are set: remove the \
+                             user:password@ part from node_rpc, or remove node_rpc_user and node_rpc_password"
+                        )
                     }
                     _ => bail!("set both node_rpc_user and node_rpc_password, or neither"),
                 };
                 if user_password.is_some() && file.node_rpc_cookie.is_some() {
-                    bail!("set node_rpc_cookie or node_rpc_user/node_rpc_password, not both");
+                    bail!(
+                        "node_rpc_cookie and a node login (node_rpc_user/node_rpc_password or user:password@ in \
+                         node_rpc) are both set: remove one"
+                    );
                 }
                 BackendConfig::Node {
-                    url: node.unwrap_or_else(|| {
-                        format!("http://127.0.0.1:{}", if chain == Chain::Main { 8232 } else { 18232 })
-                    }),
+                    url: node.unwrap_or_else(|| crate::config_doc::default_node_rpc(chain)),
                     cookie: file.node_rpc_cookie,
                     user_password,
                 }
@@ -286,7 +294,10 @@ impl Config {
                     .to_string(),
             ),
             (None, None, Some(p)) => Some(p),
-            _ => bail!("set the RPC password one way: rpcpassword, rpcpassword_file or ZIPHERD_RPC_PASSWORD"),
+            _ => bail!(
+                "the RPC password is set more than one way: keep one of rpcpassword, rpcpassword_file or \
+                 ZIPHERD_RPC_PASSWORD"
+            ),
         };
         let auth = crate::auth::AuthConfig {
             rpcauth: file.rpcauth,
@@ -304,11 +315,17 @@ impl Config {
             (Some(user), Some(password)) => {
                 // An empty password must never be a working login.
                 if user.is_empty() || password.len() < 16 {
-                    bail!("rpcuser must be set and rpcpassword must be at least 16 characters");
+                    bail!(
+                        "rpcuser must not be empty and the RPC password (rpcpassword, rpcpassword_file or \
+                         ZIPHERD_RPC_PASSWORD) must be at least 16 characters"
+                    );
                 }
                 Some((user, password))
             }
-            _ => bail!("set both rpcuser and rpcpassword, or neither (cookie authentication)"),
+            _ => bail!(
+                "set both rpcuser and an RPC password (rpcpassword, rpcpassword_file or ZIPHERD_RPC_PASSWORD), or \
+                 neither for cookie authentication"
+            ),
         };
         let health = match file.health_port {
             None => None,
@@ -328,17 +345,26 @@ impl Config {
         let proxy = file.proxy.as_deref().map(crate::proxy::parse).transpose()?;
         let compact_blocks = match (&backend, file.compact_blocks) {
             (BackendConfig::Lightwalletd(_), Some(_)) => {
-                bail!("compact_blocks goes with node_rpc; with lightwalletd every block already comes from it")
+                bail!(
+                    "compact_blocks needs node_rpc: remove compact_blocks (with lightwalletd every block already \
+                     comes from it), or use node_rpc instead of lightwalletd"
+                )
             }
             (_, c) => c,
         };
         let node_indexer = match (&backend, file.node_indexer) {
-            (BackendConfig::Lightwalletd(_), Some(_)) => bail!("node_indexer goes with node_rpc"),
+            (BackendConfig::Lightwalletd(_), Some(_)) => {
+                bail!("node_indexer needs node_rpc: remove node_indexer, or use node_rpc instead of lightwalletd")
+            }
             (_, Some(url)) => {
-                let parsed = reqwest::Url::parse(&url).with_context(|| format!("invalid node_indexer URL {url}"))?;
+                let parsed = reqwest::Url::parse(&url).with_context(|| {
+                    format!("node_indexer {url:?} is not a URL: use e.g. \"http://127.0.0.1:8230\"")
+                })?;
                 if parsed.scheme() != "http" || !parsed.host_str().is_some_and(crate::proxy::is_loopback) {
                     bail!(
-                        "node_indexer must be http:// on a loopback address (the node serves it without TLS only there)"
+                        "node_indexer {url:?} must be http:// on a loopback address, e.g. \
+                         node_indexer = \"http://127.0.0.1:8230\" (the node serves it without TLS only there); \
+                         remove node_indexer if the node is on another host"
                     );
                 }
                 Some(url)
@@ -384,10 +410,13 @@ impl Config {
                     match m {
                         None => crate::tune::DEFAULT_NOTE_POOL_MIN_ZAT,
                         Some(m) if (10_000..=21_000_000 * 100_000_000).contains(&m) => m,
-                        Some(m) => bail!("note_pool_min_zat {m} is out of range (10,000 to 21,000,000 ZEC)"),
+                        Some(m) => bail!(
+                            "note_pool_min_zat {m} is out of range: set it between 10000 and 2100000000000000 \
+                             zatoshis, or remove it for the default 500000"
+                        ),
                     },
                 ),
-                (t, _) => bail!("note_pool_target {t} is out of range (1 to 100)"),
+                (t, _) => bail!("note_pool_target {t} is out of range: set it between 1 and 100"),
             },
             deposit_gap_limit: file
                 .deposit_gap_limit
@@ -451,7 +480,7 @@ impl Config {
 
 /// Split `user:password@` out of a URL: the URL without them, and
 /// `user:password` (percent-decoded) if present.
-fn split_url_credentials(url: &str) -> Result<(String, Option<String>)> {
+pub(crate) fn split_url_credentials(url: &str) -> Result<(String, Option<String>)> {
     let mut parsed = reqwest::Url::parse(url).with_context(|| "node_rpc is not a valid URL".to_string())?;
     if parsed.username().is_empty() && parsed.password().is_none() {
         return Ok((url.to_string(), None));
@@ -493,27 +522,67 @@ fn check_secret_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The config must not be writable by other users, nor readable when it holds a secret.
-fn check_private(path: &Path) -> Result<()> {
+/// The config must not be writable by other users: anyone who can edit it
+/// can set walletnotify or a webhook.
+fn check_not_writable_by_others(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = std::fs::metadata(path)?.permissions().mode();
-        // Anyone who can edit the config can set walletnotify or a webhook.
         if mode & 0o022 != 0 {
             bail!("{} is writable by other users (mode {:o}); run chmod 600 on it", path.display(), mode & 0o777);
         }
-        if mode & 0o077 != 0 {
-            let text = std::fs::read_to_string(path).unwrap_or_default();
-            if text.contains("rpcpassword") || text.contains("webhook_secret") || text.contains("node_rpc_password") {
-                bail!(
-                    "{} contains secrets but is readable by other users (mode {:o}); run chmod 600 on it",
-                    path.display(),
-                    mode & 0o777
-                );
-            }
+    }
+    Ok(())
+}
+
+impl FileConfig {
+    /// Whether a secret is actually set (comments and unset keys do not count).
+    fn holds_secrets(&self) -> bool {
+        self.rpcpassword.is_some()
+            || self.node_rpc_password.is_some()
+            || self.webhook_secret.is_some()
+            || !self.rpcauth.is_empty()
+            || [&self.node_rpc, &self.lightwalletd, &self.compact_blocks, &self.node_indexer, &self.proxy]
+                .into_iter()
+                .flatten()
+                .any(|u| url_has_credentials(u))
+            || self.webhook_url.as_deref().is_some_and(|u| url_has_credentials(u) || url_has_query(u))
+    }
+}
+
+/// `user:password@` (or just `user@`) in a URL or a `host:port` proxy value.
+fn url_has_credentials(value: &str) -> bool {
+    match reqwest::Url::parse(value) {
+        Ok(u) if u.has_host() => !u.username().is_empty() || u.password().is_some(),
+        // Not a URL with a host (e.g. `user:pass@host:9050`): any `@` may be
+        // credentials.
+        _ => value.contains('@'),
+    }
+}
+
+/// Webhook receivers often take a token in the query string; treat any
+/// query as one.
+fn url_has_query(value: &str) -> bool {
+    reqwest::Url::parse(value).map_or(value.contains('?'), |u| u.query().is_some_and(|q| !q.is_empty()))
+}
+
+/// A config that sets a secret must not be readable by other users.
+fn check_secrets_private(path: &Path, file: &FileConfig) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(path)?.permissions().mode();
+        if mode & 0o077 != 0 && file.holds_secrets() {
+            bail!(
+                "{} contains secrets but is readable by other users (mode {:o}); run chmod 600 on it",
+                path.display(),
+                mode & 0o777
+            );
         }
     }
+    #[cfg(not(unix))]
+    let _ = (path, file);
     Ok(())
 }
 
@@ -668,6 +737,69 @@ mod tests {
         assert!(Config::load(dir.path(), None, None, None).is_ok());
     }
 
+    /// Only secrets actually set count: the commented example (which names
+    /// every secret key in comments) may be group/world-readable.
+    #[cfg(unix)]
+    #[test]
+    fn readable_config_is_refused_only_for_secrets_actually_set() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("zipherd.toml");
+        let example = crate::config_doc::example_toml(crate::config_doc::Required::Set(Chain::Main));
+        let write = |text: &str| {
+            std::fs::write(&p, text).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        };
+        write(&example);
+        assert!(Config::load(dir.path(), None, None, None).is_ok(), "the example at mode 644");
+        let (rpcauth, _) = crate::auth::generate("w", Some("watch-password-long-enough")).unwrap();
+        for secret in [
+            "rpcuser = \"u\"\nrpcpassword = \"0123456789abcdef\"".to_string(),
+            "node_rpc_user = \"u\"\nnode_rpc_password = \"p\"".to_string(),
+            "webhook_url = \"https://h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\"".to_string(),
+            format!("rpcauth = [\"{rpcauth}\"]"),
+            // Credentials inside URLs, and a webhook token in the query string.
+            "node_rpc = \"http://u:p@127.0.0.1:8232\"".to_string(),
+            "lightwalletd = \"https://u:p@l.example:443\"".to_string(),
+            "compact_blocks = \"http://u:p@127.0.0.1:9067\"".to_string(),
+            "node_indexer = \"http://u:p@127.0.0.1:8230\"".to_string(),
+            "proxy = \"socks5h://u:p@127.0.0.1:9050\"".to_string(),
+            "proxy = \"u:p@127.0.0.1:9050\"".to_string(),
+            "webhook_url = \"https://u:p@h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\""
+                .to_string(),
+            "webhook_url = \"https://h.example/x?token=abc\"".to_string(),
+        ] {
+            // Set uncommented in front of the example, replacing the example's
+            // own line for that key if it has one.
+            let mut keys: Vec<String> =
+                secret.lines().filter_map(|l| l.split_once(" = ")).map(|(k, _)| format!("{k} = ")).collect();
+            if secret.starts_with("lightwalletd") {
+                keys.push("node_rpc = ".into()); // one backend only
+            }
+            let rest: String = example
+                .lines()
+                .filter(|l| !keys.iter().any(|k| l.starts_with(k.as_str())))
+                .map(|l| format!("{l}\n"))
+                .collect();
+            write(&format!("{secret}\n{rest}"));
+            let e = format!("{:#}", Config::load(dir.path(), None, None, None).expect_err(&secret));
+            assert!(e.contains("contains secrets") && e.contains("chmod 600"), "{e}");
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600)).unwrap();
+            match Config::load(dir.path(), None, None, None) {
+                Ok(_) => {}
+                // zipherd takes no proxy credentials: past the permission
+                // check, the proxy setting itself is refused.
+                Err(e) if secret.starts_with("proxy") => assert!(format!("{e:#}").contains("invalid proxy"), "{e:#}"),
+                // The query token alone trips the permission check; a working
+                // webhook also needs webhook_secret.
+                Err(e) if secret.contains("?token=") => {
+                    assert!(format!("{e:#}").contains("webhook_secret must be set"), "{e:#}")
+                }
+                Err(e) => panic!("{secret} at mode 600: {e:#}"),
+            }
+        }
+    }
+
     #[test]
     fn credentials_in_the_node_url_never_stay_in_it() {
         let t = "node_rpc = \"http://alice:p%40ss@10.0.0.5:8232/\"";
@@ -716,6 +848,53 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(c.backend, BackendConfig::Node { cookie: Some(_), .. }));
+    }
+
+    /// Each refusal names the key to change.
+    #[test]
+    fn refusals_name_the_fix() {
+        let err = |t: &str| format!("{:#}", Config::load_from(Path::new("/d"), file(t), None, None).expect_err(t));
+        let lwd = "lightwalletd = \"https://x:443\"\n";
+        for (t, wants) in [
+            (
+                "node_rpc = \"http://n:1\"\nlightwalletd = \"https://l:1\"",
+                &["remove one", "node_rpc", "lightwalletd"][..],
+            ),
+            (
+                "node_rpc = \"http://a:b@n:1\"\nnode_rpc_user = \"a\"\nnode_rpc_password = \"b\"",
+                &["remove the user:password@ part from node_rpc", "remove node_rpc_user"],
+            ),
+            (
+                "node_rpc_user = \"a\"\nnode_rpc_password = \"b\"\nnode_rpc_cookie = \"/c\"",
+                &["node_rpc_cookie", "remove one"],
+            ),
+            (&format!("{lwd}rpcuser = \"u\"\nrpcpassword = \"short\""), &["at least 16 characters", "rpcpassword"]),
+            (&format!("{lwd}rpcuser = \"u\""), &["set both rpcuser and an RPC password", "rpcpassword_file"]),
+            (
+                &format!("{lwd}compact_blocks = \"http://127.0.0.1:9067\""),
+                &["remove compact_blocks", "use node_rpc instead of lightwalletd"],
+            ),
+            (
+                &format!("{lwd}node_indexer = \"http://127.0.0.1:8230\""),
+                &["remove node_indexer", "use node_rpc instead of lightwalletd"],
+            ),
+            (
+                "node_indexer = \"https://127.0.0.1:8230\"",
+                &["node_indexer = \"http://127.0.0.1:8230\"", "remove node_indexer"],
+            ),
+            ("node_indexer = \"not a url\"", &["node_indexer", "http://127.0.0.1:8230"]),
+            ("note_pool_min_zat = 5", &["note_pool_min_zat", "between 10000 and", "zatoshis"]),
+            ("note_pool_target = 0", &["note_pool_target", "between 1 and 100"]),
+            (
+                &format!("{lwd}rpcuser = \"u\"\nrpcpassword = \"0123456789abcdef\"\nrpcpassword_file = \"/p\""),
+                &["keep one of rpcpassword, rpcpassword_file or ZIPHERD_RPC_PASSWORD"],
+            ),
+        ] {
+            let e = err(t);
+            for w in wants {
+                assert!(e.contains(w), "{t:?}: {e:?} should mention {w:?}");
+            }
+        }
     }
 
     #[test]
