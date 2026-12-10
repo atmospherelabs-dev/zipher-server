@@ -1582,4 +1582,38 @@ mod tests {
         let u = node(100, vec![], unclear, gone.clone()).await;
         assert!(ask(u, anchored, None).await.is_err());
     }
+
+    fn pay(zats: u64) -> Work {
+        Work::Pay {
+            recipients: vec![Recipient {
+                address: "x".into(),
+                amount: zcash_protocol::value::Zatoshis::from_u64(zats).unwrap(),
+                memo: None,
+            }],
+            minconf: None,
+            source: send::Source::Shielded,
+        }
+    }
+
+    #[test]
+    fn request_hash_is_semantic() {
+        let a = pay(100_000_000).canonical_hash("sendtoaddress");
+        assert_eq!(a, pay(100_000_000).canonical_hash("sendtoaddress"));
+        assert_ne!(a, pay(200_000_000).canonical_hash("sendtoaddress"));
+        assert_ne!(a, pay(100_000_000).canonical_hash("sendmany"));
+        // Same payment, amount written differently, is the same request.
+        let one = crate::amount::parse_zec(&serde_json::from_str("1").unwrap()).unwrap();
+        let one_dot = crate::amount::parse_zec(&serde_json::from_str("1.00").unwrap()).unwrap();
+        let one_str = crate::amount::parse_zec(&json!("1")).unwrap();
+        assert_eq!(one, one_dot);
+        assert_eq!(one, one_str);
+    }
+
+    #[test]
+    fn opids_look_like_zcashd() {
+        let id = new_opid();
+        assert!(id.starts_with("opid-"));
+        assert_eq!(id.len(), 5 + 36);
+        assert_ne!(id, new_opid());
+    }
 }

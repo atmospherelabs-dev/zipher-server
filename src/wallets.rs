@@ -45,6 +45,16 @@ pub struct Shared {
     pub started: Instant,
 }
 
+/// Stop a wallet: signal its sync task, wait for it to end, then for a send
+/// in progress (it holds the send lock). The sync task is joined first: it can
+/// itself be waiting on the send lock, and gives up when signalled
+/// (`sync::lock_unless_stopping`), so taking the lock first could deadlock.
+async fn stop_wallet(stop: &watch::Sender<bool>, sync: JoinHandle<()>, send_lock: &tokio::sync::Mutex<()>) {
+    let _ = stop.send(true);
+    let _ = sync.await;
+    let _guard = send_lock.lock().await;
+}
+
 struct Loaded {
     state: Arc<AppState>,
     stop: watch::Sender<bool>,
@@ -303,9 +313,7 @@ impl Registry {
             bail!("The default wallet cannot be unloaded");
         }
         let l = self.loaded.write().await.remove(name).ok_or_else(|| anyhow!("Wallet \"{name}\" is not loaded"))?;
-        let _ = l.stop.send(true);
-        let _guard = l.state.send_lock.lock().await;
-        let _ = l.sync.await;
+        stop_wallet(&l.stop, l.sync, &l.state.send_lock).await;
         self.set_autoload(name, false)?;
         tracing::info!("wallet \"{name}\" unloaded");
         Ok(())
@@ -456,6 +464,49 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Unloading while a send holds the lock and the sync task's settle pass
+    /// waits for it: the pass gives up on the stop signal, the task ends, then
+    /// unload waits for the send. No deadlock either way round.
+    #[tokio::test]
+    async fn unload_while_a_settle_pass_waits_on_the_send_lock() {
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let (stop, rx) = watch::channel(false);
+        let send = Arc::clone(&lock).lock_owned().await;
+
+        // A settle pass that waits on the lock with the stop signal.
+        let (l, r) = (Arc::clone(&lock), rx.clone());
+        let polite = tokio::spawn(async move {
+            assert!(crate::sync::lock_unless_stopping(&l, &r).await.is_none(), "gave up on stop");
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), stop_wallet(&stop, polite, &lock));
+        // The send finishes a little later; unload then gets the lock.
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(send);
+        });
+        done.await.expect("unload finished");
+        release.await.unwrap();
+
+        // Even a task that waits on the lock without the signal is joined
+        // before unload takes the lock (taking it first would deadlock).
+        let send = Arc::clone(&lock).lock_owned().await;
+        let l = Arc::clone(&lock);
+        let blunt = tokio::spawn(async move {
+            let _g = l.lock().await;
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            drop(send);
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), stop_wallet(&stop, blunt, &lock))
+            .await
+            .expect("unload finished");
+        release.await.unwrap();
+        drop(rx);
+    }
 
     #[test]
     fn names_are_checked() {

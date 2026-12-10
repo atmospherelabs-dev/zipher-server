@@ -42,6 +42,10 @@ pub type PcztRow = (String, u32, u64, String, i64);
 /// Blocks past expiry (or below the tip, for mined) before an outcome is final.
 pub const FINALITY_MARGIN: u32 = 10;
 
+/// Blocks after it was mined that a send reported paid is still checked
+/// against the chain (the node store's own rewind limit).
+pub const REORG_WATCH: u32 = 100;
+
 pub struct Store {
     conn: Connection,
     /// Sends left `prepared` by an earlier process. Only these are reconciled:
@@ -242,11 +246,31 @@ impl Store {
             )?;
         }
         // When the payment a send belongs to had its final outcome reported
-        // (`Store::mark_reported`): later passes skip it.
+        // (`Store::mark_reported_all`): later passes skip it.
         let has_reported: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'reported_at'")?.exists([])?;
         if !has_reported {
-            conn.execute_batch("ALTER TABLE sends ADD COLUMN reported_at INTEGER")?;
+            // Sends already final before the upgrade were reported per send by
+            // the older version (each was its own payment then): mark them, so
+            // the first pass re-evaluates none of them. A mined send counts as
+            // final only if it is deep below the highest mined send, a lower
+            // bound of the tip; a shallower one is evaluated as usual.
+            conn.execute_batch(&format!(
+                "BEGIN;
+                 ALTER TABLE sends ADD COLUMN reported_at INTEGER;
+                 UPDATE sends SET reported_at = unixepoch()
+                    WHERE state IN ('expired','abandoned')
+                       OR (state = 'mined' AND mined_height + {FINALITY_MARGIN} <=
+                           (SELECT MAX(mined_height) FROM sends) + 1);
+                 COMMIT;"
+            ))?;
+        }
+        // A send reported paid that a reorg deeper than the finality margin
+        // un-mined, not yet announced (`withdrawal.reorged`).
+        let has_reorged: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'reorged'")?.exists([])?;
+        if !has_reorged {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN reorged INTEGER NOT NULL DEFAULT 0")?;
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
@@ -735,7 +759,7 @@ impl Store {
     /// send and its replacements) are one payment, reported once by
     /// [`Self::key_outcome`], with the transaction that paid or the last one
     /// that did not. Once the caller has recorded it, [`Self::mark_reported`]
-    /// takes the payment out of later passes, so a pass only looks at
+    /// [`Self::mark_reported_all`] takes the payment out of later passes, so a pass only looks at
     /// payments still open (indexed: `sends_to_report`, `sends_by_key`).
     pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
         let row = |r: &rusqlite::Row<'_>| {
@@ -780,20 +804,82 @@ impl Store {
         Ok(out)
     }
 
-    /// The outcome of `s` (from [`Self::settled`]) is recorded: leave its
-    /// payment (every send of its key, or the send alone) out of later passes.
-    pub fn mark_reported(&self, s: &Settled) -> Result<()> {
-        match &s.idempotency_key {
-            Some(k) => self.conn.execute(
-                "UPDATE sends SET reported_at = unixepoch() WHERE idempotency_key = ?1 AND reported_at IS NULL",
-                params![k],
-            )?,
-            None => self.conn.execute(
-                "UPDATE sends SET reported_at = unixepoch() WHERE txid = ?1 AND reported_at IS NULL",
-                params![s.txid],
-            )?,
-        };
+    /// The outcomes `settled` (from [`Self::settled`]) are recorded: leave
+    /// their payments (every send of a key, or a send alone) out of later
+    /// passes; and the reorg notices of `reorged` (txids) are delivered. One
+    /// transaction per pass.
+    pub fn mark_reported_all(&mut self, settled: &[Settled], reorged: &[String]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for s in settled {
+            match &s.idempotency_key {
+                Some(k) => tx.execute(
+                    "UPDATE sends SET reported_at = unixepoch() WHERE idempotency_key = ?1 AND reported_at IS NULL",
+                    params![k],
+                )?,
+                None => tx.execute(
+                    "UPDATE sends SET reported_at = unixepoch() WHERE txid = ?1 AND reported_at IS NULL",
+                    params![s.txid],
+                )?,
+            };
+        }
+        for t in reorged {
+            tx.execute("UPDATE sends SET reorged = 0 WHERE txid = ?1", params![t])?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Sends reported paid within the last [`REORG_WATCH`] blocks: still
+    /// checked against the chain, since a reorg deeper than the finality margin
+    /// would un-mine them.
+    pub fn recently_paid(&self, tip: u32) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT txid FROM sends WHERE state = 'mined' AND reported_at IS NOT NULL AND mined_height + ?1 > ?2",
+        )?;
+        let rows = stmt.query_map(params![REORG_WATCH, tip], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// A send reported paid is no longer on the chain: the finality margin
+    /// was not enough. It goes back to the broadcast queue, its payment is open
+    /// again (reported again once final) and a `withdrawal.reorged` notice is
+    /// due. Returns whether it was such a send.
+    pub fn reorged_after_report(&mut self, txid: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let key: Option<Option<String>> = tx
+            .query_row(
+                "SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = 'mined' AND reported_at IS NOT NULL",
+                params![txid],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(key) = key else { return Ok(false) };
+        tx.execute(
+            "UPDATE sends SET state = 'pending', mined_height = NULL, reorged = 1, reported_at = NULL,
+                updated_at = unixepoch()
+             WHERE txid = ?1",
+            params![txid],
+        )?;
+        if let Some(k) = &key {
+            tx.execute("UPDATE sends SET reported_at = NULL WHERE idempotency_key = ?1", params![k])?;
+            tx.execute(
+                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch() WHERE key = ?1",
+                params![k, txid],
+            )?;
+        }
+        tx.commit()?;
+        tracing::error!(
+            "send {txid} was reported paid ({FINALITY_MARGIN} confirmations) but a deeper reorg removed it from \
+             the chain; rebroadcasting it and announcing withdrawal.reorged"
+        );
+        Ok(true)
+    }
+
+    /// Reorg notices due: (txid, idempotency key).
+    pub fn reorged(&self) -> Result<Vec<(String, Option<String>)>> {
+        let mut stmt = self.conn.prepare("SELECT txid, idempotency_key FROM sends WHERE reorged = 1")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Status by txid or by idempotency key.
@@ -1188,9 +1274,7 @@ mod tests {
         let first = s.settled(200, FINALITY_MARGIN).unwrap();
         assert_eq!(first.len(), 300);
         assert_eq!(s.outcome_queries.swap(0, Relaxed), 300);
-        for x in &first {
-            s.mark_reported(x).unwrap();
-        }
+        s.mark_reported_all(&first, &[]).unwrap();
         assert!(s.settled(201, FINALITY_MARGIN).unwrap().is_empty());
         assert_eq!(s.outcome_queries.load(Relaxed), 0, "no payment computed again");
         // The queries use the indexes.
@@ -1246,6 +1330,69 @@ mod tests {
         assert!(s.revive("tx").unwrap());
         let st = s.status("tx").unwrap().unwrap();
         assert_eq!((st.rejected_reason, st.last_error), (None, None));
+    }
+
+    /// A send log from before this version, with many sends already final:
+    /// the upgrade marks them reported, so the first pass evaluates only the
+    /// one still shallow.
+    #[test]
+    fn an_upgrade_marks_sends_already_final_as_reported() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z.sqlite");
+        {
+            let c = Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE sends (txid TEXT PRIMARY KEY, raw BLOB NOT NULL, expiry_height INTEGER NOT NULL,
+                    state TEXT NOT NULL CHECK (state IN ('prepared','pending','accepted','mined','expired','abandoned')),
+                    mined_height INTEGER, attempts INTEGER NOT NULL DEFAULT 0, rejected_reason TEXT, last_error TEXT,
+                    idempotency_key TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            let mut ins =
+                c.prepare("INSERT INTO sends VALUES (?1, x'00', 2000, ?2, ?3, 1, NULL, NULL, ?4, 1, 1)").unwrap();
+            for i in 0..1000u32 {
+                let (state, mined) = if i % 2 == 0 { ("mined", Some(500 + i)) } else { ("expired", None) };
+                ins.execute(params![format!("t{i}"), state, mined, format!("k{i}")]).unwrap();
+            }
+            // The highest mined send, and one 5 blocks below it: neither is
+            // provably final at upgrade time (the tip is not known there).
+            ins.execute(params!["top", "mined", 2000u32, "kt"]).unwrap();
+            ins.execute(params!["shallow", "mined", 1995u32, "ks"]).unwrap();
+        }
+        let s = Store::open(&path).unwrap();
+        let mut first: Vec<String> = s.settled(2100, FINALITY_MARGIN).unwrap().into_iter().map(|x| x.txid).collect();
+        first.sort();
+        assert_eq!(first, vec!["shallow", "top"]);
+        assert_eq!(s.outcome_queries.load(Relaxed), 2, "only the two not yet provably final are evaluated");
+    }
+
+    /// A send reported paid and then un-mined by a reorg deeper than the
+    /// finality margin: its payment is open again and a notice is due once.
+    #[test]
+    fn a_reorg_deeper_than_finality_reopens_a_reported_payment() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 1000).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.observe("tx", Some(100), 120).unwrap();
+        let paid = s.settled(120, FINALITY_MARGIN).unwrap();
+        assert_eq!(paid.len(), 1);
+        s.mark_reported_all(&paid, &[]).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx".into() });
+        assert_eq!(s.recently_paid(150).unwrap(), vec!["tx".to_string()]);
+        assert!(s.recently_paid(100 + REORG_WATCH).unwrap().is_empty(), "watched for a while only");
+
+        assert!(s.reorged_after_report("tx").unwrap());
+        assert!(!s.reorged_after_report("tx").unwrap(), "once");
+        assert_eq!(s.reorged().unwrap(), vec![("tx".to_string(), Some("k".to_string()))]);
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
+        assert_eq!(s.status("tx").unwrap().unwrap().state, "pending");
+        s.mark_reported_all(&[], &["tx".to_string()]).unwrap();
+        assert!(s.reorged().unwrap().is_empty(), "the notice went out");
+        // Mined again and final again: reported again.
+        s.observe("tx", Some(130), 140).unwrap();
+        assert_eq!(s.settled(140, FINALITY_MARGIN).unwrap().len(), 1);
     }
 
     fn inflight_until(txid: &str, expiry_height: u32) -> KeyState {

@@ -106,6 +106,11 @@ work with few changes, and it is built directly on the
   `invalid` state and the `dropped` flag (it would treat the send as pending
   and rebroadcast it until it expires); do not downgrade while a send is
   `invalid`.
+- Finality: a payment is reported `final_paid` at 10 confirmations, on the
+  assumption that no reorg goes deeper. Sends reported paid are still checked
+  against the chain for 100 blocks; if a deeper reorg un-mines one, zipherd
+  logs an error, emits `withdrawal.reorged` (txid and key), puts the send back
+  in the broadcast queue and reports the payment again once it is final.
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
   transparent coinbase; until then it counts as pending.
 
@@ -131,8 +136,9 @@ work with few changes, and it is built directly on the
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
   least 100) — credit here, `deposit.reversed` (a reported deposit was reorged
-  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`, and with
-  `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
+  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`
+  (`withdrawal.reorged` if a paid one is undone), and with `notify_mempool =
+  true` also `deposit.pending` / `deposit.dropped` for
   deposits still in the mempool (never credit these). Events are
   written before delivery and numbered; delivery is in order and retried with
   backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.

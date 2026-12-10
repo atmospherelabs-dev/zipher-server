@@ -188,9 +188,19 @@ pub async fn scan(
         record_deposits(&mut ev, &entries, tip, notify, &|_| None)?
     };
 
-    // Withdrawals that reached a final outcome.
-    let settled = store.lock().map_err(|_| anyhow!("store poisoned"))?.settled(tip, FINALITY_MARGIN)?;
+    // Withdrawals that reached a final outcome, and any reported paid that a
+    // reorg deeper than the finality margin undid.
+    let (settled, reorged) = {
+        let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
+        (st.settled(tip, FINALITY_MARGIN)?, st.reorged()?)
+    };
     let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
+    for (txid, key) in &reorged {
+        let payload = json!({"txid": txid, "idempotency_key": key, "state": "reorged"});
+        if ev.withdrawal_outcome(txid, "withdrawal.reorged", &payload)?.is_some() {
+            created += 1;
+        }
+    }
     for s in &settled {
         let kind = if s.paid { "withdrawal.final_paid" } else { "withdrawal.final_not_paid" };
         let payload = json!({
@@ -205,11 +215,10 @@ pub async fn scan(
         }
     }
     drop(ev);
-    // Recorded (or already were): later passes skip these payments.
-    let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
-    for s in &settled {
-        st.mark_reported(s)?;
-    }
+    // Recorded (or already were): later passes skip these payments; one
+    // transaction for the pass.
+    let reorged: Vec<String> = reorged.into_iter().map(|(t, _)| t).collect();
+    store.lock().map_err(|_| anyhow!("store poisoned"))?.mark_reported_all(&settled, &reorged)?;
     Ok(created)
 }
 
