@@ -164,10 +164,35 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
             })
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
+    fits_one_transaction(state, &recipients)?;
     let txid =
         execute(state, ctx, "sendmany", params, Work::Pay { recipients, minconf, source: send::Source::Shielded })
             .await?;
     Ok(json!(txid))
+}
+
+/// Refuse recipients that no single transaction can pay under `max_tx_bytes`
+/// (even with no spare actions), pointing at `zipherd_payout`, which splits
+/// them across transactions. Such a send would fail anyway, later.
+pub(crate) fn fits_one_transaction(state: &Arc<AppState>, recipients: &[Recipient]) -> Result<(), RpcError> {
+    let max = state.config.max_tx_bytes;
+    if max == 0 {
+        return Ok(());
+    }
+    let network = state.config.chain.network();
+    let transparent = recipients.iter().filter(|r| is_transparent(network, &r.address)).count();
+    // Sapling outputs are smaller than actions: not counted, so this stays a lower bound.
+    let sapling = recipients.iter().filter(|r| needs_sapling(network, &r.address)).count();
+    let shielded = recipients.len() - transparent - sapling;
+    let est = crate::payout::min_shape(shielded, transparent).bytes();
+    if est > max {
+        return Err(param_err(format!(
+            "{} recipients do not fit in one transaction (at least {est} bytes, over the {max}-byte limit nodes \
+             relay); pay them with zipherd_payout, which splits a batch across transactions",
+            recipients.len()
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn opt_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
@@ -355,6 +380,7 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
     if source == send::Source::Shielded {
         policy.check_sapling(recipients.iter().filter(|r| needs_sapling(network, &r.address)).count())?;
     }
+    fits_one_transaction(state, &recipients)?;
     // Validate fully before queueing, as zcashd does.
     Work::Pay { recipients: recipients.clone(), minconf, source: source.clone() }.into_job(network)?;
 
@@ -505,6 +531,19 @@ pub enum Work {
         txid: String,
         pczt: Box<pczt::Pczt>,
     },
+    /// One transaction of a payout batch (`zipherd_payout`).
+    Payout {
+        recipients: Vec<Recipient>,
+        /// Not part of the request's identity: the batch recomputes it from
+        /// what is left of its fee budget on every attempt.
+        max_fee_zat: Option<u64>,
+    },
+    /// Spend exactly these notes to `to` (consolidation, sweeps).
+    SpendNotes {
+        notes: Vec<crate::lean_db::LeanNoteRef>,
+        to: String,
+        max_fee_zat: Option<u64>,
+    },
 }
 
 impl Work {
@@ -554,6 +593,26 @@ impl Work {
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
+            // In order: a batch's transactions are fixed when it is created.
+            Work::Payout { recipients, .. } => {
+                let lines: Vec<String> = recipients
+                    .iter()
+                    .map(|r| {
+                        format!(
+                            "{}|{}|{}",
+                            r.address,
+                            r.amount.into_u64(),
+                            r.memo.as_deref().map(hex::encode).unwrap_or_default()
+                        )
+                    })
+                    .collect();
+                h.update(format!("payout|{}", lines.join(";")).as_bytes());
+            }
+            Work::SpendNotes { notes, to, .. } => {
+                let mut ids: Vec<String> = notes.iter().map(|n| n.to_string()).collect();
+                ids.sort();
+                h.update(format!("notes|{to}|{}", ids.join(";")).as_bytes());
+            }
         }
         hex::encode(h.finalize())
     }
@@ -596,8 +655,45 @@ impl Work {
                 send::Job::Shield { from, filter, threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000) }
             }
             Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
+            Work::Payout { recipients, max_fee_zat } => send::Job::Payout {
+                request: send::build_request(network, &recipients)?,
+                policy: wallet::default_policy(),
+                max_fee_zat,
+            },
+            Work::SpendNotes { notes, to, max_fee_zat } => send::Job::SpendNotes {
+                notes,
+                to: zcash_keys::address::Address::decode(&network, &to)
+                    .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?,
+                max_fee_zat,
+            },
         })
     }
+}
+
+/// The anchor depth (trusted confirmations) `job` is built with, so the send
+/// records the block it is anchored on (`lean_db::anchor_height`). Payout,
+/// consolidation and sweep proposals use the default policy. `None`: a
+/// transaction signed elsewhere, whose anchor this wallet did not choose.
+fn anchor_depth(job: &send::Job) -> Option<u32> {
+    match job {
+        send::Job::Pay { policy, .. }
+        | send::Job::SendMax { policy, .. }
+        | send::Job::PayTex { policy, .. }
+        | send::Job::Payout { policy, .. } => Some(policy.trusted().get()),
+        send::Job::Shield { .. } | send::Job::SpendNotes { .. } => Some(wallet::default_policy().trusted().get()),
+        send::Job::Presigned(_) => None,
+    }
+}
+
+/// Whether an invalid send of this job may be rebuilt under its key. A payout
+/// batch transaction is: the batch retries its key with the same recipients.
+/// Consolidation and sweeps have no key (their inputs are released and the
+/// next pass picks again); a TEX payment and a PCZT signed elsewhere are not.
+fn rebuildable(job: &send::Job) -> bool {
+    matches!(
+        job,
+        send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. } | send::Job::Payout { .. }
+    )
 }
 
 /// A built and committed send: txid, raw bytes, expiry height, stage timings
@@ -666,7 +762,7 @@ async fn execute_inner(
         None => None,
         Some(old) => {
             // A transaction signed elsewhere or paying through a TEX hop is not rebuilt.
-            if !matches!(job, send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. }) {
+            if !rebuildable(&job) {
                 tracing::warn!("{method}: invalid send {old} cannot be rebuilt; it stays unresolved until it expires");
                 return Ok(old.clone());
             }
@@ -944,13 +1040,7 @@ async fn build_and_broadcast(
     };
     // The anchor depth of the proposal (`lean_db::anchor_height`), to record
     // the block the transaction is anchored on.
-    let trusted = match &job {
-        send::Job::Pay { policy, .. } | send::Job::SendMax { policy, .. } | send::Job::PayTex { policy, .. } => {
-            Some(policy.trusted().get())
-        }
-        send::Job::Shield { .. } => Some(wallet::default_policy().trusted().get()),
-        send::Job::Presigned(_) => None,
-    };
+    let trusted = anchor_depth(&job);
 
     // Unresolvable (no home directory): the prover reports the files missing.
     let sapling_params = crate::sapling_params::dir(state.config.sapling_params_dir.as_deref()).unwrap_or_default();
@@ -1592,6 +1682,37 @@ mod tests {
             minconf: None,
             source: send::Source::Shielded,
         }
+    }
+
+    /// Payout, consolidation and sweep sends record their anchor like any
+    /// send; an invalid payout transaction is rebuilt under its key, and its
+    /// retry is the same request whatever fee cap the batch computes then.
+    #[test]
+    fn payout_sends_are_anchored_and_rebuildable() {
+        let to = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
+        let net = crate::net::Network::TestNetwork;
+        let recipients = vec![Recipient {
+            address: to.into(),
+            amount: zcash_protocol::value::Zatoshis::from_u64(5_000).unwrap(),
+            memo: None,
+        }];
+        let payout = |cap| Work::Payout { recipients: recipients.clone(), max_fee_zat: cap };
+        assert_eq!(
+            payout(Some(20_000)).canonical_hash("zipherd_payout"),
+            payout(Some(9_000)).canonical_hash("zipherd_payout")
+        );
+        let job = payout(None).into_job(net).unwrap();
+        assert_eq!(anchor_depth(&job), Some(3));
+        assert!(rebuildable(&job));
+        let notes = Work::SpendNotes {
+            notes: vec![crate::lean_db::LeanNoteRef { pool: 2, position: 7 }],
+            to: to.into(),
+            max_fee_zat: Some(10_000),
+        }
+        .into_job(net)
+        .unwrap();
+        assert_eq!(anchor_depth(&notes), Some(3));
+        assert!(!rebuildable(&notes), "consolidation and sweeps have no key; their inputs are released");
     }
 
     #[test]

@@ -167,11 +167,17 @@ type WitnessTree<H> = ShardTree<MemoryShardStore<H, BlockHeight>, 32, 16>;
 pub struct LeanDb<'a> {
     pub store: &'a mut Store,
     pub network: Network,
+    /// Notes proposals may not select, on top of the SDK's own exclusions
+    /// (a payout dry run excludes what its earlier transactions selected).
+    pub exclude: HashSet<LeanNoteRef>,
+    /// When set, the only notes proposals may select (consolidation and
+    /// sweeps spend exactly the notes they picked).
+    pub only: Option<HashSet<LeanNoteRef>>,
 }
 
 impl<'a> LeanDb<'a> {
     pub fn new(store: &'a mut Store, network: Network) -> Self {
-        LeanDb { store, network }
+        LeanDb { store, network, exclude: HashSet::new(), only: None }
     }
 
     fn account_row(&self, id: LeanAccountId) -> Option<&lean::AccountRow> {
@@ -510,6 +516,10 @@ impl<'a> LeanDb<'a> {
             // Only notes the anchor's tree contains can be witnessed (the SDK
             // store's `mined_at_anchor`).
             .filter(|n| policy.is_none_or(|p| n.height <= anchor_height(target_u, p.trusted().get())))
+            .filter(|n| {
+                let r = LeanNoteRef { pool: n.pool as u8, position: n.position };
+                !self.exclude.contains(&r) && self.only.as_ref().is_none_or(|o| o.contains(&r))
+            })
             .filter(|n| {
                 policy.is_none_or(|p| {
                     p.confirmations_until_spendable(
@@ -1271,6 +1281,15 @@ impl WalletWrite for LeanDb<'_> {
                 .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
                 .unwrap_or_default();
             self.store.mark_utxos_pending(*tx.txid().as_ref(), u32::from(tx.expiry_height()), &prevouts)?;
+            // Our own consolidation address (internal): a merge into change,
+            // recorded like change (see `apply_tx`), not as a send.
+            let consolidation = self
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.id == sent.funding_account().0)
+                .and_then(|a| UnifiedFullViewingKey::decode(&self.network, &a.ufvk).ok())
+                .and_then(|k| crate::mining::consolidation_ua(&k, self.network));
             // Send rows with the exact addresses that were requested.
             let sent_rows: Vec<lean_h::OutRow> = sent
                 .outputs()
@@ -1289,6 +1308,11 @@ impl WalletWrite for LeanDb<'_> {
                             })
                             .and_then(|t| self.store.taddr_by_script(&crate::wallet::script_bytes(&t)))
                             .is_some_and(|a| a.scope == lean_t::EPHEMERAL) =>
+                    {
+                        None
+                    }
+                    zcash_client_backend::wallet::Recipient::External { recipient_address, .. }
+                        if consolidation.as_deref() == Some(recipient_address.encode().as_str()) =>
                     {
                         None
                     }
@@ -1519,6 +1543,16 @@ pub(crate) fn propose_pczt(
             return Err(SendError::new(code::INVALID_ADDRESS, "A TEX payment cannot be built as one transaction"));
         }
         Job::Presigned(_) => return Err(wallet_err("a signed transaction is not built again")),
+        Job::Payout { request, policy, max_fee_zat } => {
+            let p = propose_payout(db, account, request, policy)?;
+            check_fee(proposal_fee(&p), max_fee_zat)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
+        Job::SpendNotes { notes, to, max_fee_zat } => {
+            let p = propose_notes(db, account, &notes, &to)?;
+            check_fee(proposal_fee(&p), max_fee_zat)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
                 Source::Shielded => {
@@ -1597,6 +1631,96 @@ pub(crate) fn propose_pczt(
             .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
     })
+}
+
+/// A proposal over the lean store.
+pub(crate) type LeanProposal =
+    zcash_client_backend::proposal::Proposal<zcash_client_backend::fees::StandardFeeRule, LeanNoteRef>;
+
+/// The ZIP 317 fee a single-step proposal pays, in zatoshis.
+pub(crate) fn proposal_fee(p: &LeanProposal) -> u64 {
+    p.steps().iter().map(|s| u64::from(s.balance().fee_required())).sum()
+}
+
+/// The shielded notes a proposal spends.
+pub(crate) fn proposal_notes(p: &LeanProposal) -> Vec<LeanNoteRef> {
+    p.steps()
+        .iter()
+        .filter_map(|s| s.shielded_inputs())
+        .flat_map(|i| i.notes().iter().map(|n| *n.internal_note_id()))
+        .collect()
+}
+
+/// Refuse a fee over the cap, before anything is signed.
+fn check_fee(fee: u64, max: Option<u64>) -> Result<(), crate::send::SendError> {
+    match max {
+        Some(m) if fee > m => Err(crate::send::SendError::new(
+            crate::rpc::code::WALLET_ERROR,
+            format!("The fee would be {fee} zatoshis, over the cap of {m}; nothing was signed"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Propose one payout transaction: `request` from Orchard/Ironwood notes,
+/// one change output. A payout dry run calls exactly this, so its fees are
+/// the fees the real transactions pay.
+pub(crate) fn propose_payout(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    request: zip321::TransactionRequest,
+    policy: ConfirmationsPolicy,
+) -> Result<LeanProposal, crate::send::SendError> {
+    use zcash_client_backend::data_api::wallet::input_selection::{GreedyInputSelector, SpendPolicy};
+    let network = db.network;
+    zcash_client_backend::data_api::wallet::propose_transfer::<_, _, _, _, Infallible>(
+        db,
+        &network,
+        LeanAccountId(account),
+        &GreedyInputSelector::new(),
+        &crate::send::change_strategy_with(false),
+        request,
+        policy,
+        &SpendPolicy::shielded_pools([ShieldedPool::Orchard, ShieldedPool::Ironwood]),
+        None,
+        None,
+    )
+    .map_err(|e| crate::send::classify(e.to_string()))
+}
+
+/// Propose spending exactly `notes` (those of them still spendable) to `to`,
+/// less the fee. Nothing else can be selected.
+pub(crate) fn propose_notes(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    notes: &[LeanNoteRef],
+    to: &zcash_keys::address::Address,
+) -> Result<LeanProposal, crate::send::SendError> {
+    use zcash_client_backend::data_api::MaxSpendMode;
+    use zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy;
+    let network = db.network;
+    let wanted: HashSet<LeanNoteRef> = notes.iter().copied().collect();
+    let saved = db.only.replace(wanted.clone());
+    let proposal = zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, Infallible>(
+        db,
+        &network,
+        LeanAccountId(account),
+        &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+        &zcash_client_backend::fees::StandardFeeRule::Zip317,
+        to.to_zcash_address(&network),
+        None,
+        MaxSpendMode::MaxSpendable,
+        crate::wallet::default_policy(),
+        &LockedInputPolicy::Exclude,
+        None,
+    );
+    db.only = saved;
+    let proposal = proposal.map_err(|e| crate::send::classify(e.to_string()))?;
+    // The filter guarantees it; checked again because these spends are automatic.
+    if proposal_notes(&proposal).iter().any(|n| !wanted.contains(n)) {
+        return Err(crate::send::wallet_err("the proposal selected a note that was not asked for"));
+    }
+    Ok(proposal)
 }
 
 /// Prove and sign `pczt`. Each transparent input is signed with the key of the

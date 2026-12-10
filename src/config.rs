@@ -182,6 +182,23 @@ pub struct FileConfig {
     /// SOCKS5 proxy (Tor) for every outbound connection to another host,
     /// like zcashd's `-proxy`: `"127.0.0.1:9050"` or `"socks5h://host:port"`.
     pub proxy: Option<String>,
+    /// Opt-in note consolidation: when more than this many notes are
+    /// spendable and the wallet is idle, merge the smallest into one note of
+    /// the wallet (2 to 1,000; off when unset). Node store, default wallet.
+    pub consolidate_min_notes: Option<u32>,
+    /// Largest fee one consolidation transaction may pay, in zatoshis
+    /// (default 100,000; it bounds how many notes one merge takes).
+    pub consolidate_max_fee_zat: Option<u64>,
+    /// Seconds without a send before consolidating (default 600).
+    pub consolidate_idle_secs: Option<u64>,
+    /// Opt-in coinbase sweep: send mature coinbase to this address (a Unified
+    /// Address with an Orchard receiver, or a transparent address, of this
+    /// network). A watch-only wallet makes a PCZT for the offline signer
+    /// instead. Off when unset. Node store, default wallet.
+    pub sweep_to: Option<String>,
+    /// Sweep once mature coinbase reaches this many zatoshis (default
+    /// 100,000,000 = 1 ZEC).
+    pub sweep_min_zat: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -210,6 +227,8 @@ pub struct Config {
     pub health: Option<crate::health::HealthConfig>,
     pub max_tx_bytes: usize,
     pub shared_node_store: bool,
+    /// Opt-in consolidation and coinbase sweep (default wallet only).
+    pub mining: crate::mining::MiningConfig,
 }
 
 /// Where chain data comes from.
@@ -408,7 +427,20 @@ impl Config {
             }
             (_, None) => None,
         };
+        let node_store = matches!(backend, BackendConfig::Node { .. }) && file.wallet_store.as_deref() != Some("sdk");
+        let mining = crate::mining::MiningConfig::from_keys(
+            crate::mining::MiningKeys {
+                consolidate_min_notes: file.consolidate_min_notes,
+                consolidate_max_fee_zat: file.consolidate_max_fee_zat,
+                consolidate_idle_secs: file.consolidate_idle_secs,
+                sweep_to: file.sweep_to,
+                sweep_min_zat: file.sweep_min_zat,
+            },
+            chain.network(),
+            node_store,
+        )?;
         Ok(Self {
+            mining,
             compact_blocks,
             node_indexer,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),

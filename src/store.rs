@@ -398,6 +398,43 @@ impl Store {
         Ok(state)
     }
 
+    /// What `key` holds now, without claiming it: `None` when it was never
+    /// used (or was released because nothing was signed).
+    pub fn key_state(&self, key: &str) -> Result<Option<KeyState>> {
+        type Row = (String, Option<String>, Option<i64>, Option<String>);
+        let row: Option<Row> = self
+            .conn
+            .query_row(
+                "SELECT state, txid, error_code, error_message FROM idempotency_keys WHERE key = ?1",
+                params![key],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(state, txid, code, message)| match state.as_str() {
+            "done" => KeyState::Done { txid: txid.unwrap_or_default() },
+            "failed" => KeyState::Failed { message: message.unwrap_or_default(), code: code.unwrap_or(-4) },
+            "inflight" => KeyState::InFlight { txid: txid.unwrap_or_default(), rejected: None, expiry_height: 0 },
+            _ => KeyState::Building,
+        }))
+    }
+
+    /// Keys starting with `prefix` whose current transaction is `invalid`: a
+    /// retry with the key builds a replacement (`KeyState::Replace`).
+    pub fn keys_to_replace(&self, prefix: &str) -> Result<Vec<String>> {
+        let mut q = self.conn.prepare(
+            "SELECT k.key FROM idempotency_keys k JOIN sends s ON s.txid = k.txid
+             WHERE k.state = 'inflight' AND s.state = 'invalid' AND substr(k.key, 1, length(?1)) = ?1
+             ORDER BY k.key",
+        )?;
+        let rows = q.query_map(params![prefix], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// When the last transaction was signed (unix seconds), if any.
+    pub fn last_send_at(&self) -> Result<Option<i64>> {
+        Ok(self.conn.query_row("SELECT MAX(created_at) FROM sends", [], |r| r.get(0))?)
+    }
+
     /// Forget a key whose request failed before anything was signed, so the
     /// caller may retry it.
     pub fn release_key(&self, key: &str) -> Result<()> {
@@ -1070,6 +1107,26 @@ mod tests {
         assert_eq!(s.status("tx").unwrap().unwrap().state, "prepared");
         assert_eq!(s.status("k").unwrap().unwrap().txid, "tx");
         assert!(s.status("nope").unwrap().is_none());
+    }
+
+    /// Only keys whose current transaction is invalid, and only under the prefix.
+    #[test]
+    fn keys_to_replace_lists_invalid_keys_under_a_prefix() {
+        let (_d, mut s) = store();
+        for (k, t) in [("p/a/0", "a0"), ("p/a/1", "a1"), ("other", "o")] {
+            s.claim(k, "m", "h").unwrap();
+            s.record_prepared(Some(k), t, b"r", 100).unwrap();
+            s.mark_committed(t).unwrap();
+        }
+        assert!(s.keys_to_replace("p/").unwrap().is_empty());
+        assert!(s.mark_invalid("a1", "unknown Ironwood anchor").unwrap());
+        assert!(s.mark_invalid("o", "unknown Ironwood anchor").unwrap());
+        assert_eq!(s.keys_to_replace("p/").unwrap(), vec!["p/a/1".to_string()]);
+        // Its replacement takes the key over: nothing left to replace.
+        s.record_send(Some("p/a/1"), "a1r", b"r2", 120, Some("a1"), None).unwrap();
+        s.mark_committed("a1r").unwrap();
+        assert!(s.keys_to_replace("p/").unwrap().is_empty());
+        assert_eq!(s.keys_to_replace("").unwrap(), vec!["other".to_string()]);
     }
 
     /// A send the node found invalid (unknown anchor, in no mempool): the key

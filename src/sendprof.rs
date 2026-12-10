@@ -336,6 +336,90 @@ fn an_invalid_send_is_replaced_from_its_own_inputs() {
     assert_eq!(dropped, 1);
 }
 
+/// The shielded anchors of `raw` are the store's tree roots `depth` blocks
+/// below `tip`.
+fn assert_anchored(db: &LeanDb<'_>, raw: &[u8], tip: u32, depth: u32, what: &str) {
+    use orchard::tree::MerkleHashOrchard;
+    use zcash_primitives::transaction::Transaction;
+    use zcash_protocol::consensus::{BlockHeight, BranchId};
+    let tx = Transaction::read(raw, BranchId::for_height(&NET, BlockHeight::from_u32(tip + 1))).unwrap();
+    let at = BlockHeight::from_u32(tip - depth);
+    let mut anchors = 0;
+    if let Some(b) = tx.orchard_bundle() {
+        let root = db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Orchard, |t| t.root_at_checkpoint_id(&at));
+        assert_eq!(Some(*b.anchor()), root.unwrap().unwrap().map(orchard::Anchor::from), "{what}: orchard anchor");
+        anchors += 1;
+    }
+    if let Some(b) = tx.ironwood_bundle() {
+        let root = db.with_tree::<MerkleHashOrchard, _>(crate::lean::Pool::Ironwood, |t| t.root_at_checkpoint_id(&at));
+        assert_eq!(Some(*b.anchor()), root.unwrap().unwrap().map(orchard::Anchor::from), "{what}: ironwood anchor");
+        anchors += 1;
+    }
+    assert!(anchors > 0, "{what}: has a shielded bundle");
+}
+
+/// Payout batch transactions, consolidation and sweeps are anchored like any
+/// send: three blocks below the tip. A payout transaction found invalid is
+/// rebuilt under its key from its own inputs, so the original and its
+/// replacement can never both be mined.
+#[test]
+fn payouts_and_note_spends_are_reorg_safe() {
+    use crate::wstore::WalletOps;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = store.scanned_height().unwrap();
+    store.chain_tip = Some(tip);
+    let seed = fixture_seed();
+    let params = std::path::Path::new("/nonexistent");
+    let to = keys[1].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&NET);
+    let payout = || crate::send::Job::Payout {
+        request: crate::send::build_request(
+            NET,
+            &[crate::send::Recipient { address: to.clone(), amount: Zatoshis::from_u64(15_000).unwrap(), memo: None }],
+        )
+        .unwrap(),
+        policy: crate::wallet::default_policy(),
+        max_fee_zat: None,
+    };
+    let own = keys[0].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0;
+    let notes: Vec<crate::lean_db::LeanNoteRef> = store
+        .notes
+        .iter()
+        .filter(|n| n.account == 0 && n.spent.is_none() && n.height + 3 <= tip)
+        .map(|n| crate::lean_db::LeanNoteRef { pool: n.pool as u8, position: n.position })
+        .take(2)
+        .collect();
+    assert!(!notes.is_empty(), "the fixture has notes below the anchor");
+    {
+        let mut db = LeanDb::new(&mut store, NET);
+        let paid = crate::lean_db::build_signed(&mut db, 0, &seed, params, payout()).unwrap();
+        assert_anchored(&db, &paid.raw, tip, 3, "payout");
+        let spend =
+            crate::send::Job::SpendNotes { notes, to: zcash_keys::address::Address::Unified(own), max_fee_zat: None };
+        let moved = crate::lean_db::build_signed(&mut db, 0, &seed, params, spend).unwrap();
+        assert_anchored(&db, &moved.raw, tip, 3, "consolidation/sweep");
+    }
+
+    let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
+    let first = ops.build_signed(&seed, params, payout()).unwrap();
+    let (txid1, raw1) = (first.txid, first.raw.clone());
+    ops.commit(first).unwrap();
+    let again = ops.build_replacement(&seed, params, payout(), &[(txid1, raw1.clone())]).unwrap();
+    assert_ne!(again.txid, txid1);
+    let branch = zcash_protocol::consensus::BranchId::for_height(
+        &NET,
+        zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
+    );
+    let spent = |raw: &[u8]| crate::send::spent_inputs(raw, branch).unwrap();
+    assert!(
+        crate::send::shares_an_input_with_each(&[spent(&raw1)], &spent(&again.raw)),
+        "the payout replacement spends an input of the invalid one"
+    );
+}
+
 /// A send dropped as invalid frees its inputs (the balance is what it was
 /// before the send), stays in history while zipherd watches it, and a second
 /// drop never releases inputs the mempool scan held again.

@@ -74,6 +74,16 @@ must be readable by its owner only (`chmod 600`).
 | `max_tx_bytes` | `250000` | expert | Largest transaction a send may build, in bytes; 0 turns the check off. |
 | `sapling_params_dir` | unset | expert | Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses). |
 
+## Mining (opt-in automation, default wallet, node store)
+
+| Key | Default (mainnet) | Tier | When to change it |
+|---|---|---|---|
+| `consolidate_min_notes` | unset | expert | Set (2 to 1000) to merge the smallest notes into one when more than this many are spendable and the wallet is idle; off when unset. |
+| `consolidate_max_fee_zat` | `100000` | expert | Largest fee one consolidation transaction may pay, in zatoshis (15000 to 100000000); bounds how many notes one merge takes. |
+| `consolidate_idle_secs` | `600` | expert | Seconds without a send before consolidating. |
+| `sweep_to` | unset | expert | Set to send mature coinbase to this address (a Unified Address with an Orchard receiver, or a transparent address, of this network); a watch-only wallet makes a PCZT instead. Off when unset. |
+| `sweep_min_zat` | `100000000` | expert | Sweep once mature coinbase reaches this many zatoshis (100000 to 2100000000000000). |
+
 ## Deposits and events
 
 | Key | Default (mainnet) | Tier | When to change it |
@@ -206,6 +216,18 @@ node_rpc = "http://127.0.0.1:8232"
 # max_tx_bytes = 250000
 # [expert] Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses). (Unset by default.)
 # sapling_params_dir = "/path/to/.zcash-params"
+
+# ---- Mining (opt-in automation, default wallet, node store) ----
+# [expert] Set (2 to 1000) to merge the smallest notes into one when more than this many are spendable and the wallet is idle; off when unset. (Unset by default.)
+# consolidate_min_notes = 50
+# [expert] Largest fee one consolidation transaction may pay, in zatoshis (15000 to 100000000); bounds how many notes one merge takes.
+# consolidate_max_fee_zat = 100000
+# [expert] Seconds without a send before consolidating.
+# consolidate_idle_secs = 600
+# [expert] Set to send mature coinbase to this address (a Unified Address with an Orchard receiver, or a transparent address, of this network); a watch-only wallet makes a PCZT instead. Off when unset. (Unset by default.)
+# sweep_to = "u1youraddress"
+# [expert] Sweep once mature coinbase reaches this many zatoshis (100000 to 2100000000000000).
+# sweep_min_zat = 100000000
 
 # ---- Deposits and events ----
 # [common] Depth at which deposits are reported as confirmed; raise it for larger amounts.

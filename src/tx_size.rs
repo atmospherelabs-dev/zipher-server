@@ -87,7 +87,8 @@ pub fn check(p: &pczt::Pczt) -> Result<usize, crate::send::SendError> {
             crate::rpc::code::INVALID_PARAMETER,
             format!(
                 "This transaction would be about {est} bytes, over the {max}-byte limit nodes relay; \
-                 send to fewer recipients, or merge small notes first (z_mergetoaddress)"
+                 send to fewer recipients (zipherd_payout splits a batch across transactions), or merge \
+                 small notes first (z_mergetoaddress)"
             ),
         ));
     }

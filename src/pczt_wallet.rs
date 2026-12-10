@@ -153,7 +153,7 @@ fn spends(pczt: &pczt::Pczt) -> anyhow::Result<Spends> {
 
 /// Hold the notes and coins `pczt` spends under `txid` until `expiry`, as a
 /// send of ours would.
-fn hold(store: &mut Store, pczt: &pczt::Pczt, txid: Bytes32, expiry: u32) -> anyhow::Result<()> {
+pub(crate) fn hold(store: &mut Store, pczt: &pczt::Pczt, txid: Bytes32, expiry: u32) -> anyhow::Result<()> {
     let (nfs, prevouts) = spends(pczt)?;
     for key in nfs {
         if let Some(&i) = store.by_nf.get(&key) {

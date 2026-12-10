@@ -106,6 +106,8 @@ impl Registry {
         if name != DEFAULT {
             c.datadir = self.wallets_dir().join(name);
             c.notify.wallet = Some(name.to_string());
+            // Consolidation and sweeps spend automatically: the default wallet only.
+            c.mining = Default::default();
         }
         c
     }
@@ -291,7 +293,9 @@ impl Registry {
             unlock_lock: Default::default(),
             events,
             backend,
+            mining: Default::default(),
         });
+        crate::mining::spawn(Arc::clone(&state), stop.subscribe());
         loaded.insert(name.to_string(), Loaded { state: Arc::clone(&state), stop, sync });
         tracing::info!("wallet \"{name}\" loaded");
         Ok(state)

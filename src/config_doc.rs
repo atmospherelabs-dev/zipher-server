@@ -39,19 +39,21 @@ pub enum Group {
     Wallets,
     DepositAddresses,
     Sending,
+    Mining,
     DepositsEvents,
     RpcAccess,
     Health,
 }
 
 impl Group {
-    const ALL: [Group; 9] = [
+    const ALL: [Group; 10] = [
         Group::NetworkNode,
         Group::BlockSource,
         Group::Sync,
         Group::Wallets,
         Group::DepositAddresses,
         Group::Sending,
+        Group::Mining,
         Group::DepositsEvents,
         Group::RpcAccess,
         Group::Health,
@@ -65,6 +67,7 @@ impl Group {
             Group::Wallets => "Wallets",
             Group::DepositAddresses => "Deposit addresses",
             Group::Sending => "Sending",
+            Group::Mining => "Mining (opt-in automation, default wallet, node store)",
             Group::DepositsEvents => "Deposits and events",
             Group::RpcAccess => "RPC access",
             Group::Health => "Health",
@@ -247,6 +250,42 @@ pub const KEYS: &[Key] = &[
         Some("250000"),
         "",
         "Largest transaction a send may build, in bytes; 0 turns the check off.",
+    ),
+    key(
+        "consolidate_min_notes",
+        Mining,
+        Expert,
+        None,
+        "50",
+        "Set (2 to 1000) to merge the smallest notes into one when more than this many are spendable and the \
+         wallet is idle; off when unset.",
+    ),
+    key(
+        "consolidate_max_fee_zat",
+        Mining,
+        Expert,
+        Some("100000"),
+        "",
+        "Largest fee one consolidation transaction may pay, in zatoshis (15000 to 100000000); bounds how many \
+         notes one merge takes.",
+    ),
+    key("consolidate_idle_secs", Mining, Expert, Some("600"), "", "Seconds without a send before consolidating."),
+    key(
+        "sweep_to",
+        Mining,
+        Expert,
+        None,
+        "\"u1youraddress\"",
+        "Set to send mature coinbase to this address (a Unified Address with an Orchard receiver, or a \
+         transparent address, of this network); a watch-only wallet makes a PCZT instead. Off when unset.",
+    ),
+    key(
+        "sweep_min_zat",
+        Mining,
+        Expert,
+        Some("100000000"),
+        "",
+        "Sweep once mature coinbase reaches this many zatoshis (100000 to 2100000000000000).",
     ),
     key(
         "sapling_params_dir",
@@ -915,6 +954,42 @@ mod tests {
         std::fs::write(&path, "node_indexer = \"http://node.example:8230\"\n").unwrap();
         let (out, err) = describe(&flags).unwrap();
         assert!(err.is_some() && out.contains("status: refused") && out.contains("node_indexer"), "{out}");
+    }
+
+    /// The mining keys show with their source; `sweep_to` is an address,
+    /// not a secret, so a readable config holding it is accepted.
+    #[test]
+    fn mining_keys_show_with_their_source_in_a_readable_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.toml");
+        std::fs::write(
+            &path,
+            "chain = \"test\"\nconsolidate_min_notes = 30\nsweep_to = \"tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let flags = Flags {
+            datadir: dir.path().into(),
+            datadir_source: "flag --datadir",
+            testnet: false,
+            regtest: false,
+            node_rpc: None,
+            lightwalletd: None,
+        };
+        let (out, err) = describe(&flags).unwrap();
+        assert!(err.is_none(), "{out}");
+        let line = |name: &str| out.lines().find(|l| l.starts_with(&format!("{name} "))).unwrap().to_string();
+        assert!(line("consolidate_min_notes").contains("30") && line("consolidate_min_notes").ends_with("file"));
+        assert!(line("sweep_to").contains("tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU") && line("sweep_to").ends_with("file"));
+        assert!(line("sweep_min_zat").contains("100000000") && line("sweep_min_zat").ends_with("default"));
+        assert!(line("consolidate_max_fee_zat").ends_with("default"));
+        assert!(line("consolidate_idle_secs").ends_with("default"));
+        let c = Config::load(dir.path(), None, None, None).unwrap();
+        assert_eq!(c.mining.sweep.unwrap().to, "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU");
     }
 
     #[test]
