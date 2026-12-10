@@ -1375,4 +1375,173 @@ mod tests {
         assert_eq!((s.pq_keys.len(), s.pq_utxos.len()), (1, 1));
         assert!(s.pq_keys[0].used);
     }
+
+    // Bonsai as Common 38ce631 and wallet-libraries 3277adf define it:
+    // zpq-blake2-160 0.4.0-rc.2, signatures under the fixed `ZcashT` context.
+
+    /// Testnet, well past its NU8 height (Common's, or one a test pins).
+    const TIP: u32 = 4_730_000;
+    const NET: Network = Network::TestNetwork;
+
+    /// The libraries' public fixture seed (bytes 00..1f), not a wallet's.
+    fn fixture_seed() -> SecretVec<u8> {
+        SecretVec::new((0..32).collect())
+    }
+
+    /// A store at `TIP` with account 0 from the fixture seed, regular profile.
+    fn seeded_store(dir: &tempfile::TempDir) -> Store {
+        use crate::wallet::UfvkText;
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &NET,
+            fixture_seed().expose_secret(),
+            zip32::AccountId::ZERO,
+        )
+        .unwrap();
+        let mut s = store(dir);
+        s.chain_tip = Some(TIP);
+        s.add_account(crate::lean::AccountRow {
+            id: 0,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().text(&NET).unwrap(),
+            birthday: TIP - 100,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.fix_pq_profile(0, PqProfile::Regular).unwrap();
+        s
+    }
+
+    #[test]
+    fn bonsai_keys_match_the_libraries_recovery_vectors() {
+        // wallet-libraries' bonsai_recovery_vectors.txt (rc.2), account 0:
+        // (index, public key, commitment). Testnet derives Regtest's keys.
+        const VECTORS: [(u32, &str, &str); 2] = [
+            (
+                0,
+                "59affd5a6017040de78affbbbfbf0fa6e7e348b33d674ce52ac5d1bc5f75a3daf42b8dcaca7763e6",
+                "6ae42241229eec55adbbbad833c7fbd1fb71a817f43fb4da53b4f38231eb701f",
+            ),
+            (
+                3,
+                "a3aac3f4eee00489d1969dbb654bbdfb03e302f1e626092754c83db6bbb3a411f8c7e834b864d7b2",
+                "72c62c56ddb4f41fe367208521b234aca233494ad1df7888b2fc005491e68c99",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let s = seeded_store(&dir);
+        let ctx = key_ctx(&s, 0).unwrap();
+        for (index, public_key, commitment) in VECTORS {
+            let k = derive_key(&ctx, NET, &fixture_seed(), 0, index, PqProfile::Regular).unwrap();
+            assert_eq!(hex::encode(&k.public_key), public_key, "key {index}");
+            assert_eq!(hex::encode(k.commitment), commitment, "key {index}");
+            assert!(k.address.starts_with("tutest1"), "{}", k.address);
+        }
+        // Mainnet stays refused.
+        assert!(derive_key(&ctx, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).is_err());
+    }
+
+    /// A transaction paying `value` to the Bonsai receiver `to` from a legacy
+    /// coin, as the libraries build it: (raw, txid, consensus index and
+    /// output of the Bonsai coin).
+    fn bonsai_funding(
+        to: &str,
+        commitment: &Bytes32,
+        value: u64,
+    ) -> (Vec<u8>, Bytes32, u32, zcash_primitives::transaction::v7::PqTxOut) {
+        use zcash_client_backend::pq_transparent::payment::{
+            Change, Destination, PaymentAmount, SelectedCoin, propose,
+        };
+        use zcash_primitives::transaction::{Authorized, TransactionData, TxVersion, fees::zip317::FeeRule};
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+        use zcash_transparent::bundle::{Bundle, OutPoint, TxOut};
+        let sk = secp256k1::SecretKey::from_secret_bytes([1; 32]).unwrap();
+        let legacy =
+            zcash_transparent::address::TransparentAddress::from_pubkey(&secp256k1::PublicKey::from_secret_key(&sk));
+        let coin = TxOut::new(Zatoshis::from_u64(1_000_000_000).unwrap(), legacy.script().into());
+        let seed_tx = TransactionData::<Authorized>::from_parts(
+            TxVersion::V5,
+            BranchId::Nu5,
+            0,
+            0.into(),
+            Some(Bundle {
+                vin: vec![],
+                vout: vec![coin.clone()],
+                authorization: zcash_transparent::bundle::Authorized,
+            }),
+            None,
+            None,
+            None,
+        )
+        .freeze()
+        .unwrap();
+        let target = BlockHeight::from_u32(TIP - 40);
+        let quoted = propose(
+            &NET,
+            target,
+            &[SelectedCoin::Legacy {
+                outpoint: OutPoint::new(*seed_tx.txid().as_ref(), 0),
+                coin,
+                public_key: secp256k1::PublicKey::from_secret_key(&sk),
+            }],
+            &Destination::from_payment_address(&NET, target, to).unwrap().unwrap(),
+            PaymentAmount::Exact(Zatoshis::from_u64(value).unwrap()),
+            Some(&Change::Legacy { network: NetworkType::Test, address: legacy }),
+            &FeeRule::standard(),
+        )
+        .unwrap();
+        let mut pczt = quoted.pczt;
+        pczt.finalize_io().unwrap();
+        let funding = [seed_tx];
+        pczt.sign_legacy_batch([(0, &sk)], &funding).unwrap();
+        let tx = pczt.finalize().unwrap().extract(&funding).unwrap();
+        let legacy_outputs = tx.transparent_bundle().map_or(0, |b| b.vout.len());
+        let outputs = tx.pq_parts().unwrap().outputs();
+        let pq_index = outputs.iter().position(|o| o.commitment() == commitment).unwrap();
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        (raw, *tx.txid().as_ref(), (legacy_outputs + pq_index) as u32, outputs[pq_index])
+    }
+
+    #[test]
+    fn a_bonsai_payment_is_a_valid_v7_transaction_with_no_nsm_value() {
+        use zcash_primitives::transaction::{Transaction, TxVersion, v7::BundleId};
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::{ZatBalance, Zatoshis};
+        const FUNDS: u64 = 200_000_000;
+        const PAY: u64 = 30_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let addr = new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let key = s.pq_key_by_address(&addr).unwrap().clone();
+        let (raw, txid, index, coin) = bonsai_funding(&addr, &key.commitment, FUNDS);
+        let reported = Utxo { address: addr.clone(), txid, index, script: vec![], value_zat: FUNDS, height: TIP - 30 };
+        s.replace_pq_utxos(&[reported]).unwrap();
+        let to = {
+            use zcash_address::ToAddress;
+            zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
+        };
+
+        let coins = select(&s, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+        let paid =
+            pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
+                .unwrap();
+        let tx = Transaction::read(&paid.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(TIP + 1))).unwrap();
+        assert_eq!(tx.version(), TxVersion::V7);
+        // The ZIP 233 NSM bundle is active in v7: a payment removes nothing
+        // from circulation, so its delta is zero and the map has no entry.
+        assert_eq!(tx.v7_fields().unwrap().value_deltas.nsm, ZatBalance::zero());
+        assert!(tx.value_pool_deltas().unwrap().iter().all(|d| d.bundle != BundleId::NSM));
+        // The v7 rules hold, including the PQ input script size.
+        tx.check_v7_transaction_rules().unwrap();
+        // The Bonsai signature verifies as a validator checks it: under the
+        // fixed context, with no network.
+        let prepared = tx.prepare_pq_inputs(&[], &[coin]).unwrap();
+        prepared.verify(0).unwrap();
+        assert_eq!(zcash_transparent::pq::output::SIGNING_CONTEXT, b"ZcashT");
+        // One Bonsai input of about 8 KB: 53 ZIP 317 actions, as documented.
+        assert_eq!(paid.fee_zat, 53 * 5_000);
+        assert!(s.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held");
+    }
 }

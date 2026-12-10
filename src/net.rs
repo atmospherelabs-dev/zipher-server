@@ -1,6 +1,7 @@
 //! zipherd's consensus parameters: Mainnet or Testnet as Common defines them,
-//! plus an NU8 activation height. Common has no NU8 height yet (the
-//! post-quantum transparent upgrade is still a draft). On test networks with a
+//! plus an NU8 activation height. Common sets NU8 only on Testnet, and a
+//! test network can move it (the post-quantum transparent upgrade is still a
+//! draft). On test networks with a
 //! node backend zipherd reads it from the node (`getblockchaininfo`) at startup
 //! and on every sync pass, so it follows a test network that moves its fork.
 //! `nu8_height` in the configuration pins it instead. Mainnet never takes it
