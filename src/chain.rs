@@ -10,6 +10,9 @@ use crate::node_rpc::NodeClient;
 use crate::send::BroadcastOutcome;
 use crate::{node, send};
 
+// A client is built per use and never stored in bulk, so its size (the
+// network carries regtest's activation heights) does not matter.
+#[allow(clippy::large_enum_variant)]
 pub enum Backend {
     Node(NodeClient),
     /// lightwalletd URL and the SOCKS5 proxy to reach it through.
@@ -47,6 +50,27 @@ impl Backend {
             client.probe_indexer(url).await?;
         }
         Ok(())
+    }
+
+    /// Startup check that the node is on the wallet's network (chain name,
+    /// genesis block and, on regtest, activation heights). A node on another
+    /// network is always refused. With `reachable_later`, a node that does not
+    /// answer is only a warning: the daemon starts, and its first sync pass
+    /// checks the node before scanning anything (see `sync::NetworkGuard`).
+    pub async fn check_network(config: &Config, reachable_later: bool) -> Result<()> {
+        let Backend::Node(client) = Self::from_config(config)? else { return Ok(()) };
+        let node = match client.node_chain().await {
+            Ok(n) => n,
+            Err(e) if reachable_later => {
+                tracing::warn!(
+                    "could not ask the node which network it is on ({e:#}); starting anyway: sync checks it \
+                     before scanning"
+                );
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        crate::net::check_node(&config.chain.network(), &node)
     }
 
     pub async fn tip(&self) -> Result<BlockHeight> {

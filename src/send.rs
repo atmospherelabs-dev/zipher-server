@@ -13,6 +13,7 @@
 
 use std::convert::Infallible;
 
+use crate::net::Network;
 use secrecy::{ExposeSecret, SecretVec};
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_client_backend::data_api::wallet::input_selection::{
@@ -32,7 +33,6 @@ use zcash_keys::keys::UnifiedSpendingKey;
 use zcash_primitives::transaction::TxId;
 use zcash_primitives::transaction::builder::{BundlePadding, cached_orchard_proving_key};
 use zcash_protocol::ShieldedPool;
-use zcash_protocol::consensus::Network;
 use zcash_protocol::memo::MemoBytes;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;

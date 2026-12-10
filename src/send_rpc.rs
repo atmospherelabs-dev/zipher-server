@@ -308,7 +308,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
 
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
 /// Unified Address whose only shielded receiver is Sapling.
-pub(crate) fn needs_sapling(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
     use zcash_keys::address::Address;
     match Address::decode(&network, address) {
         Some(Address::Sapling(_)) => true,
@@ -317,7 +317,7 @@ pub(crate) fn needs_sapling(network: zcash_protocol::consensus::Network, address
     }
 }
 
-pub(crate) fn is_transparent(network: zcash_protocol::consensus::Network, address: &str) -> bool {
+pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> bool {
     zcash_keys::address::Address::decode(&network, address).is_some_and(|a| {
         matches!(a, zcash_keys::address::Address::Transparent(_) | zcash_keys::address::Address::Tex(_))
     })
@@ -558,7 +558,7 @@ impl Work {
         hex::encode(h.finalize())
     }
 
-    pub(crate) fn into_job(self, network: zcash_protocol::consensus::Network) -> Result<send::Job, RpcError> {
+    pub(crate) fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
@@ -1537,8 +1537,7 @@ mod tests {
         let ask = |url: String, anchor: Option<(u32, String)>, mempool: Option<HashSet<[u8; 32]>>| {
             let txid = txid.clone();
             async move {
-                let c = crate::node_rpc::NodeClient::new(&url, None, zcash_protocol::consensus::Network::TestNetwork)
-                    .unwrap();
+                let c = crate::node_rpc::NodeClient::new(&url, None, crate::net::Network::TestNetwork).unwrap();
                 node_liveness(&c, 100, anchor, &txid, mempool.as_ref()).await
             }
         };

@@ -114,7 +114,18 @@ pub const KEYS: &[Key] = &[
         Required,
         Some("\"main\""),
         "",
-        "Which network: \"main\" or \"test\". Change it for testnet (the --testnet flag also does).",
+        "Which network: \"main\", \"test\" or \"regtest\" (a local test node). Change it for testnet (the \
+         --testnet flag also does) or regtest (--regtest).",
+    ),
+    key(
+        "regtest",
+        NetworkNode,
+        Expert,
+        None,
+        "{ overwinter = 1, sapling = 1, blossom = 1, heartwood = 1, canopy = 1, nu5 = 1, nu6 = 1, nu6_1 = 1, \
+         nu6_2 = 1, nu6_3 = 1, nu7 = 1 }",
+        "Regtest only: upgrade activation heights, the same as the node's (checked at startup); only the \
+         upgrades listed are active. Unset: every upgrade from height 1.",
     ),
     key(
         "node_rpc",
@@ -285,6 +296,15 @@ pub const KEYS: &[Key] = &[
         "Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.",
     ),
     key(
+        "notify_networks",
+        DepositsEvents,
+        Common,
+        Some("[]"),
+        "",
+        "Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. [\"test\"], so a test \
+         wallet sharing this file never notifies a production endpoint; Mainnet always delivers.",
+    ),
+    key(
         "walletnotify",
         DepositsEvents,
         Common,
@@ -392,6 +412,7 @@ pub const KEYS: &[Key] = &[
 fn default_on(key: &Key, chain: Chain) -> Option<String> {
     match (key.name, chain) {
         ("chain", Chain::Test) => Some("\"test\"".into()),
+        ("chain", Chain::Regtest(_)) => Some("\"regtest\"".into()),
         ("node_rpc", c) => Some(format!("\"{}\"", default_node_rpc(c))),
         ("rpcport", c) => Some(c.default_rpc_port().to_string()),
         _ => key.default.map(String::from),
@@ -419,7 +440,7 @@ const HEADER: &str = "\
 # it. Tiers: [required] decide these; [common] often changed; [expert] leave
 # alone unless you know why.
 #
-# Command-line flags (--testnet, --node-rpc, --lightwalletd) override this
+# Command-line flags (--testnet, --regtest, --node-rpc, --lightwalletd) override this
 # file. `zipherd config` prints the settings in effect and where each one
 # comes from; docs/config.md describes every key.
 #
@@ -480,8 +501,8 @@ pub fn markdown() -> String {
          `cargo run -- example-config --markdown > docs/config.md` (or\n\
          `UPDATE_DOCS=1 cargo test config_doc`). -->\n\n\
          zipherd reads `<datadir>/zipherd.toml` (default `~/.zipherd/zipherd.toml`).\n\
-         Every key is optional; command-line flags (`--testnet`, `--node-rpc`,\n\
-         `--lightwalletd`, `--datadir`) override the file.\n\n\
+         Every key is optional; command-line flags (`--testnet`, `--regtest`,\n\
+         `--node-rpc`, `--lightwalletd`, `--datadir`) override the file.\n\n\
          - `zipherd example-config` prints a commented example with every key and its\n  default. \
          `zipherd init` writes the same file into the data directory when\n  there is none \
          (it never overwrites one).\n\
@@ -554,8 +575,18 @@ pub struct Flags {
     /// "flag --datadir", "environment ZIPHERD_DATADIR" or "default".
     pub datadir_source: &'static str,
     pub testnet: bool,
+    pub regtest: bool,
     pub node_rpc: Option<String>,
     pub lightwalletd: Option<String>,
+}
+
+/// The network the command-line flags select, if any.
+pub fn flag_chain(testnet: bool, regtest: bool) -> Option<Chain> {
+    match (testnet, regtest) {
+        (true, _) => Some(Chain::Test),
+        (_, true) => Some(Chain::regtest_default()),
+        _ => None,
+    }
 }
 
 /// A value fit to print: credentials in a URL are hidden.
@@ -588,14 +619,11 @@ pub fn describe(flags: &Flags) -> Result<(String, Option<anyhow::Error>)> {
     } else {
         toml::Table::new()
     };
-    let chain = if flags.testnet {
-        Chain::Test
-    } else {
-        match table.get("chain").and_then(|v| v.as_str()) {
-            Some("test") => Chain::Test,
-            _ => Chain::Main,
-        }
-    };
+    let chain = flag_chain(flags.testnet, flags.regtest).unwrap_or(match table.get("chain").and_then(|v| v.as_str()) {
+        Some("test") => Chain::Test,
+        Some("regtest") => Chain::regtest_default(),
+        _ => Chain::Main,
+    });
     let env_password = std::env::var("ZIPHERD_RPC_PASSWORD").ok().filter(|p| !p.is_empty());
     let mut rows: Vec<(String, String, String)> = vec![
         ("datadir".into(), flags.datadir.display().to_string(), flags.datadir_source.into()),
@@ -610,6 +638,10 @@ pub fn describe(flags: &Flags) -> Result<(String, Option<anyhow::Error>)> {
         let from_file = table.get(k.name);
         let (value, source): (String, String) = match k.name {
             "chain" if flags.testnet => ("\"test\"".into(), "flag --testnet".into()),
+            "chain" if flags.regtest => ("\"regtest\"".into(), "flag --regtest".into()),
+            "regtest" if from_file.is_none() && chain.is_regtest() => {
+                ("(every upgrade from height 1)".into(), "default".into())
+            }
             "node_rpc" if flags.node_rpc.is_some() => {
                 (shown(&toml::Value::String(flags.node_rpc.clone().unwrap_or_default())), "flag --node-rpc".into())
             }
@@ -660,7 +692,7 @@ pub fn describe(flags: &Flags) -> Result<(String, Option<anyhow::Error>)> {
     let mut out: String = out.lines().map(|l| format!("{}\n", l.trim_end())).collect();
     let err = match Config::load(
         &flags.datadir,
-        flags.testnet.then_some(Chain::Test),
+        flag_chain(flags.testnet, flags.regtest),
         flags.lightwalletd.clone(),
         flags.node_rpc.clone(),
     ) {
@@ -795,7 +827,7 @@ mod tests {
     /// The defaults the example shows are the ones zipherd uses.
     #[test]
     fn documented_defaults_are_the_real_defaults() {
-        for chain in [Chain::Main, Chain::Test] {
+        for chain in [Chain::Main, Chain::Test, Chain::regtest_default()] {
             for extra in ["", "health_port = 8283\n"] {
                 let defaults: String =
                     KEYS.iter().filter_map(|k| default_on(k, chain).map(|d| format!("{} = {d}\n", k.name))).collect();
@@ -803,7 +835,11 @@ mod tests {
                     let c = Config::load_from(Path::new("/d"), toml::from_str(t).unwrap(), None, None).unwrap();
                     format!("{c:?}")
                 };
-                let chain_only = if chain == Chain::Test { "chain = \"test\"\n" } else { "" };
+                let chain_only = match chain {
+                    Chain::Main => "",
+                    Chain::Test => "chain = \"test\"\n",
+                    Chain::Regtest(_) => "chain = \"regtest\"\n",
+                };
                 assert_eq!(load(&format!("{defaults}{extra}")), load(&format!("{chain_only}{extra}")), "{chain:?}");
             }
         }
@@ -856,6 +892,7 @@ mod tests {
             datadir: dir.path().into(),
             datadir_source: "flag --datadir",
             testnet: true,
+            regtest: false,
             node_rpc: None,
             lightwalletd: None,
         };

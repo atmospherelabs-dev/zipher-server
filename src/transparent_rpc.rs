@@ -4,10 +4,10 @@
 
 use std::sync::Arc;
 
+use crate::net::Network;
 use serde_json::{Value, json};
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_keys::address::Address;
-use zcash_protocol::consensus::Network;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::rpc::{AppState, RpcError, code};

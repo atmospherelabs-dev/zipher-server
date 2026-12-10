@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+use crate::net::Network;
 use anyhow::{Result, anyhow};
 use rusqlite::OptionalExtension;
 use secrecy::SecretVec;
@@ -22,7 +23,7 @@ use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
 use zcash_client_backend::data_api::{CoinbaseFilter, InputSource, WalletRead};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::TxId;
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
@@ -671,9 +672,11 @@ impl WalletOps for LeanOps<'_> {
         Ok(wallet::Balances {
             spendable: z(b.spendable)?,
             pending: z(b.pending)?,
-            total: z(b.spendable + b.pending)?,
+            immature: z(b.immature)?,
+            total: z(b.spendable + b.pending + b.immature)?,
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
+            transparent_immature: z(b.transparent_immature)?,
         })
     }
     fn new_address(&mut self) -> Result<String> {
