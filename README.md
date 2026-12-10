@@ -284,11 +284,29 @@ accounting report, and two opt-in automations. Everything that spends on its
 own is off unless configured. Amounts are integer zatoshis throughout.
 
 **Solo-miner setup.** `zipherd_mineraddress` (or `zipherd miner-address`
-against the running daemon) prints a shielded Unified Address of the wallet,
-the same one every time. Set it as the node's miner address (in Zebra and
-Zakura, `miner_address` in the node config's `[mining]` section) and restart
-the node: block rewards then arrive as shielded coinbase, spendable after 100
-confirmations.
+against the running daemon) prints the wallet's miner address: an
+Orchard-only Unified Address at a reserved diversifier index (2^80), derived
+from the viewing key, so it is the same after a restart or a restore from the
+seed. `getnewaddress` and `z_getaddressforaccount` never return it (their
+sequence starts at 2^32 and never reaches the reserved range, which cannot be
+asked for by index), so it is never a customer's deposit address. Set it as
+the node's miner address (in Zebra and Zakura, `miner_address` in the node
+config's `[mining]` section) and restart the node: block rewards then arrive
+as shielded coinbase, spendable after 100 confirmations. What arrives there
+is the wallet's own: it gets `coinbase.*` events, never `deposit.*` events,
+and is left out of `getreceivedbyaddress` / `listreceivedbyaddress`. Needs the
+node store.
+
+*Upgrading from a build of this branch before the reserved index:* its miner
+address was the first shielded `getnewaddress` address (index 2^32), which
+may also have been given to a customer. Nothing moves on its own: that
+address stays one of the wallet's handed-out addresses, and anything a node
+mined to it is still found, counted in the balance and spendable (and shows
+as `generate` in history and in the mining report). Point the node at the new
+`zipherd_mineraddress` and restart it. While coinbase still lands on the old
+address it is reported like any receive at that address (including
+`deposit.*` events), so if that address was also a customer's, reconcile it by
+hand.
 
 **Block lifecycle events.** For each coinbase output the wallet receives:
 `coinbase.found` (mined, immature, with `maturity_height`), `coinbase.matured`
@@ -359,8 +377,9 @@ coinbase only; transparent coinbase is shielded with `z_shieldcoinbase`.
 **Consolidation (opt-in).** `consolidate_min_notes` (2 to 1,000) turns it on:
 when more notes than that are spendable, no send is running, no payout batch
 is unfinished and nothing was sent for `consolidate_idle_secs` (default 600),
-the smallest mature notes (coinbase included) are merged into one note of
-the wallet's miner address, as many as `consolidate_max_fee_zat` (default
+the smallest mature notes (coinbase included) are merged into one note at an
+internal (change) address of the wallet, so the merged note is change, never a
+receive or a deposit; as many as `consolidate_max_fee_zat` (default
 100,000) and the size limit allow. Notes spent by an unmined send, held by an
 unsent PCZT, or kept by the ready-note pool are never touched.
 

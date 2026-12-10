@@ -108,6 +108,11 @@ pub trait WalletOps {
     fn release_unsigned(&mut self, _txid: &TxId) -> Result<usize> {
         Err(anyhow!("offline signing needs the node store"))
     }
+    /// The wallet's miner address (derived from its viewing key, the same
+    /// after a restore); `None` without an Orchard viewing key.
+    fn miner_address(&self, network: Network) -> Result<Option<String>> {
+        Ok(self.ufvk()?.and_then(|k| crate::mining::miner_ua(&k, network)))
+    }
     /// This wallet's keys, as a PCZT summary reads them.
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         Err(anyhow!("offline signing needs the node store"))

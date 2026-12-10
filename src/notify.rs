@@ -216,9 +216,10 @@ pub async fn scan(
     store: &Arc<Mutex<Store>>,
     events: &Arc<Mutex<EventDb>>,
 ) -> Result<usize> {
-    let (entries, tip) = crate::wstore::with(config, backend, |w| {
-        let Some(tip) = w.scanned_height()? else { return Ok((vec![], 0)) };
-        Ok((w.history(Filter::All)?, tip))
+    let network = config.chain.network();
+    let (entries, miner, tip) = crate::wstore::with(config, backend, move |w| {
+        let Some(tip) = w.scanned_height()? else { return Ok((vec![], None, 0)) };
+        Ok((w.history(Filter::All)?, w.miner_address(network)?, tip))
     })
     .await?;
     if tip == 0 {
@@ -227,7 +228,11 @@ pub async fn scan(
 
     let mut created = {
         let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-        record_deposits(&mut ev, &entries, tip, notify, &|_| None)? + record_coinbase(&mut ev, &entries, tip)?
+        // What arrives at the miner address (coinbase, or anything else paid
+        // there) is the wallet's own: coinbase events, never deposit events.
+        let deposits: Vec<Entry> =
+            entries.iter().filter(|e| crate::mining::not_at_miner(e, miner.as_deref())).cloned().collect();
+        record_deposits(&mut ev, &deposits, tip, notify, &|_| None)? + record_coinbase(&mut ev, &entries, tip)?
     };
 
     // Withdrawals that reached a final outcome.

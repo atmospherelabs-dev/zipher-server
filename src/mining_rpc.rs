@@ -458,18 +458,8 @@ pub async fn zipherd_cancelpayout(state: &Arc<AppState>, params: &[Value]) -> Rp
     {
         // No build of this batch runs meanwhile.
         let _one = state.mining.payout_lock.lock().await;
-        for t in db(state, |d| d.txs(&b.id))?.into_iter().filter(|t| t.state == "pending") {
-            let known = state.store.lock().map_err(poisoned)?.key_state(&t.send_key).map_err(RpcError::from)?;
-            match known {
-                // It exists after all: record it rather than cancel it.
-                Some(KeyState::Done { txid } | KeyState::InFlight { txid, .. }) => {
-                    let fee = sent_fee(state, &txid).await;
-                    db(state, |d| d.set_sent(&b.id, t.seq, &txid, fee))?;
-                }
-                Some(KeyState::Failed { message, .. }) => db(state, |d| d.set_failed(&b.id, t.seq, &message))?,
-                _ => db(state, |d| d.set_cancelled(&b.id, t.seq))?,
-            }
-        }
+        let store = state.store.lock().map_err(poisoned)?;
+        db(state, |d| payout::cancel_pending(d, &store, &b.id))?;
     }
     tracing::info!("payout {}: cancelled what was not built", b.id);
     batch_status(state, &b.id).await

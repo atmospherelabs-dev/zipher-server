@@ -11,7 +11,8 @@
 //!    (`consolidate_min_notes`).
 //!
 //! Sweeps and consolidation are off unless configured, run for the default
-//! wallet only, and need the node store. They spend only notes that are
+//! wallet only, and need the node store. Consolidation merges into an
+//! internal (change) address: the merged note is never a receive. They spend only notes that are
 //! spendable now and held by nothing: a note spent by an unmined send of
 //! ours or held by an unsent PCZT is never picked, and neither are the notes
 //! the ready-note pool keeps.
@@ -347,17 +348,61 @@ fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
 }
 
-/// The wallet's stable miner address (and consolidation target): the first
-/// shielded-only Unified Address, at diversifier index 2^32.
+/// The wallet's miner address: the Orchard-only Unified Address at the
+/// reserved diversifier index [`crate::parity_rpc::MINER_INDEX`]. Derived from
+/// the viewing key alone, so it is the same after a restart or a restore
+/// from the seed, and sequential addresses (`getnewaddress`) never reach it.
+/// Orchard only, so a node can never pay its coinbase to a Sapling receiver
+/// this wallet does not spend.
+pub fn miner_ua(
+    ufvk: &zcash_keys::keys::UnifiedFullViewingKey,
+    network: zcash_protocol::consensus::Network,
+) -> Option<String> {
+    let j = zip32::DiversifierIndex::try_from(crate::parity_rpc::MINER_INDEX).ok()?;
+    let a = ufvk.orchard()?.address_at(j, orchard::keys::Scope::External);
+    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
+}
+
+/// Whether `e` counts as a customer receive: not something that arrived at
+/// the miner address (coinbase, or anything else paid there), which is the
+/// wallet's own. Sends always count.
+pub fn not_at_miner(e: &crate::history::Entry, miner: Option<&str>) -> bool {
+    miner.is_none() || e.category == "send" || e.address.as_deref() != miner
+}
+
+/// Where consolidation merges notes: an internal (change) address of the
+/// wallet, so the merged note is change, never a receive or a deposit.
+pub fn consolidation_ua(
+    ufvk: &zcash_keys::keys::UnifiedFullViewingKey,
+    network: zcash_protocol::consensus::Network,
+) -> Option<String> {
+    let a = ufvk.orchard()?.address_at(0u32, orchard::keys::Scope::Internal);
+    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
+}
+
+/// The miner address of this wallet (node store), remembered as one of its
+/// addresses so receives to it carry it.
 pub(crate) async fn miner_address(state: &Arc<AppState>) -> Result<String, RpcError> {
-    let kind = crate::parity_rpc::AddressKind::Unified {
-        request: zcash_keys::keys::UnifiedAddressRequest::SHIELDED,
-        transparent: false,
-    };
-    let (address, ..) =
-        crate::rpc::with_w(state, move |w| w.address_for_account(kind, Some(crate::parity_rpc::SHIELDED_FLOOR)))
-            .await?;
-    Ok(address)
+    let wallet_err = |m: &str| RpcError::new(crate::rpc::code::WALLET_ERROR, m);
+    let h = state.backend.handle().ok_or_else(|| wallet_err("The miner address needs the node store"))?;
+    let network = state.config.chain.network();
+    let store = h.store.lock().await;
+    let account = store.account_of(&h.owner).ok_or_else(|| wallet_err("This wallet has no account yet"))?;
+    let row = store.accounts.iter().find(|a| a.id == account).ok_or_else(|| wallet_err("no such account"))?;
+    let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&network, &row.ufvk).map_err(|e| wallet_err(&e))?;
+    let ua = miner_ua(&ufvk, network).ok_or_else(|| wallet_err("This wallet has no Orchard viewing key"))?;
+    let j = zip32::DiversifierIndex::try_from(crate::parity_rpc::MINER_INDEX).expect("below 2^88");
+    store.remember_ua(account, &j, &ua)?;
+    Ok(ua)
+}
+
+/// This wallet's consolidation address (node store).
+async fn consolidation_address(state: &Arc<AppState>) -> Result<String> {
+    let network = state.config.chain.network();
+    let ufvk = crate::wstore::with(&state.config, &state.backend, |w| w.ufvk())
+        .await?
+        .ok_or_else(|| anyhow!("this wallet has no viewing key"))?;
+    consolidation_ua(&ufvk, network).ok_or_else(|| anyhow!("this wallet has no Orchard viewing key"))
 }
 
 async fn consolidate(state: &Arc<AppState>, c: &Consolidate) -> Result<()> {
@@ -376,7 +421,7 @@ async fn consolidate(state: &Arc<AppState>, c: &Consolidate) -> Result<()> {
     if notes.is_empty() {
         return Ok(());
     }
-    let to = miner_address(state).await.map_err(|e| anyhow!(e.message))?;
+    let to = consolidation_address(state).await?;
     let n = notes.len();
     let work = Work::SpendNotes { notes, to, max_fee_zat: Some(c.max_fee_zat) };
     match crate::send_rpc::execute(state, &Ctx::default(), "consolidate", &[], work).await {
@@ -597,6 +642,148 @@ mod tests {
         assert!(e.message.contains("over the cap"), "{}", e.message);
         let job = crate::send::Job::SpendNotes { notes: small, to, max_fee_zat: Some(fee) };
         assert!(crate::lean_db::propose_pczt(&mut db, 0, job, None).is_ok());
+    }
+
+    fn fixture_store(dir: &std::path::Path) -> (crate::lean::Store, Vec<zcash_keys::keys::UnifiedFullViewingKey>, u32) {
+        let f = crate::difftest::fixture();
+        let keys = crate::difftest::ufvks();
+        let mut store = crate::difftest::lean_store(&f, &keys, &dir.join("lean.sqlite"));
+        let tip = f.blocks.last().unwrap().height as u32;
+        store.chain_tip = Some(tip);
+        (store, keys, tip)
+    }
+
+    /// The miner address is outside the sequence `getnewaddress` hands out,
+    /// whichever comes first, cannot be asked for by index, and is the same
+    /// after a restore from the seed.
+    #[test]
+    fn the_miner_address_is_never_a_deposit_address() {
+        use crate::difftest::NET;
+        use crate::parity_rpc::{AddressKind, MINER_INDEX, SHIELDED_FLOOR, check_index};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = fixture_store(dir.path());
+        let j = zip32::DiversifierIndex::try_from(MINER_INDEX).unwrap();
+        let miner = miner_ua(&keys[0], NET).unwrap();
+        // getnewaddress first, then the miner address: different.
+        let first = store.new_shielded_ua(&NET, 0).unwrap();
+        assert_ne!(first, miner);
+        // The miner address remembered (as zipherd_mineraddress does), then
+        // many getnewaddress: never it, and the sequence continues from 2^32.
+        store.remember_ua(0, &j, &miner).unwrap();
+        let mut seen = std::collections::HashSet::from([first]);
+        for _ in 0..60 {
+            let a = store.new_shielded_ua(&NET, 0).unwrap();
+            assert_ne!(a, miner);
+            assert!(seen.insert(a), "an address handed out twice");
+        }
+        let top = store.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap().unwrap();
+        assert!(top < SHIELDED_FLOOR + 200, "the sequence did not jump to the reserved range: {top}");
+        // The miner address first on a fresh wallet: getnewaddress still starts at 2^32.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut fresh, _, _) = fixture_store(dir2.path());
+        fresh.remember_ua(0, &j, &miner).unwrap();
+        let a = fresh.new_shielded_ua(&NET, 0).unwrap();
+        assert_ne!(a, miner);
+        assert_eq!(fresh.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap(), Some(SHIELDED_FLOOR));
+        // Orchard only (a node can never pay it to a Sapling receiver).
+        assert_eq!(crate::parity_rpc::receiver_types(&NET, &miner), vec!["orchard"]);
+        // Nobody can ask for an address in the reserved range by index.
+        let shielded =
+            AddressKind::Unified { request: zcash_keys::keys::UnifiedAddressRequest::SHIELDED, transparent: false };
+        assert!(check_index(shielded, Some(MINER_INDEX)).is_err());
+        assert!(check_index(shielded, Some(MINER_INDEX + 5)).is_err());
+        assert!(check_index(shielded, Some(MINER_INDEX - 1)).is_ok());
+        // A restore from the seed derives the same keys, hence the same address.
+        assert_eq!(miner_ua(&crate::difftest::ufvks()[0], NET).unwrap(), miner);
+        // The consolidation address is internal: never one of the external addresses.
+        let c = consolidation_ua(&keys[0], NET).unwrap();
+        assert_ne!(c, miner);
+        assert!(!seen.contains(&c));
+    }
+
+    /// What arrives at the miner address is the wallet's own: no deposit
+    /// events, no customer receive; coinbase there still gets coinbase events.
+    #[test]
+    fn receives_at_the_miner_address_are_not_deposits() {
+        use crate::history::Entry;
+        let e = |txid: &str, category: &'static str, coinbase: bool, address: &str| Entry {
+            txid: txid.into(),
+            mined_height: Some(100),
+            block_time: None,
+            expired: false,
+            coinbase,
+            category,
+            address: Some(address.into()),
+            amount_zat: 156_250_000,
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let entries = vec![
+            e("aa", "generate", true, "MINER"),
+            e("bb", "receive", false, "MINER"),
+            e("cc", "receive", false, "CUSTOMER"),
+            e("dd", "send", false, "MINER"),
+        ];
+        let kept: Vec<&str> =
+            entries.iter().filter(|x| not_at_miner(x, Some("MINER"))).map(|x| x.txid.as_str()).collect();
+        assert_eq!(kept, ["cc", "dd"]);
+        assert_eq!(entries.iter().filter(|x| not_at_miner(x, None)).count(), 4);
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = crate::events::EventDb::open(&dir.path().join("e.sqlite")).unwrap();
+        let deposits: Vec<Entry> = entries.iter().filter(|x| not_at_miner(x, Some("MINER"))).cloned().collect();
+        let n = crate::notify::NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        crate::notify::record_deposits(&mut ev, &deposits, 300, &n, &|_| None).unwrap();
+        crate::notify::record_coinbase(&mut ev, &entries, 300).unwrap();
+        let listed: Vec<(String, String)> = ev
+            .list(0, 50)
+            .unwrap()
+            .into_iter()
+            .map(|(_, p)| (p["type"].as_str().unwrap().to_string(), p["txid"].as_str().unwrap().to_string()))
+            .collect();
+        assert!(!listed.iter().any(|(t, x)| t.starts_with("deposit.") && (x == "aa" || x == "bb")), "{listed:?}");
+        assert!(listed.contains(&("deposit.detected".into(), "cc".into())));
+        assert!(listed.contains(&("coinbase.found".into(), "aa".into())));
+        // listreceivedbyaddress sums only what is left.
+        let received = crate::history_rpc::received_by_address(&deposits, 300, 1);
+        assert!(!received.contains_key("MINER"));
+    }
+
+    /// A real consolidation on the recorded testnet chain, built and signed
+    /// through the send path, merges into change: no receive in history, so
+    /// no deposit and nothing for listreceivedbyaddress.
+    #[test]
+    fn a_consolidation_is_change_not_a_receive() {
+        use crate::difftest::NET;
+        use crate::lean_db::LeanDb;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = fixture_store(dir.path());
+        let small: Vec<LeanNoteRef> = store
+            .notes
+            .iter()
+            .filter(|n| n.account == 0 && n.spent.is_none() && n.value_zat < 100_000)
+            .map(|n| LeanNoteRef { pool: n.pool as u8, position: n.position })
+            .collect();
+        let before = store.history(0, crate::history::Filter::All).unwrap();
+        let to = zcash_keys::address::Address::decode(&NET, &consolidation_ua(&keys[0], NET).unwrap()).unwrap();
+        let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
+                      abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
+        let seed = secrecy::SecretVec::new(
+            bip0039::Mnemonic::<bip0039::English>::from_phrase(phrase).unwrap().to_seed("").to_vec(),
+        );
+        let mut db = LeanDb::new(&mut store, NET);
+        let job = crate::send::Job::SpendNotes { notes: small, to, max_fee_zat: Some(100_000) };
+        let signed =
+            crate::lean_db::build_signed(&mut db, 0, &seed, std::path::Path::new("/nonexistent"), job).unwrap();
+        let txid = signed.txid.to_string();
+        crate::send::commit_to::<_, LeanNoteRef>(&mut db, NET, signed).unwrap();
+        let after = store.history(0, crate::history::Filter::All).unwrap();
+        let ours: Vec<_> = after.iter().filter(|e| e.txid == txid).collect();
+        assert!(!ours.is_empty(), "the consolidation is in history");
+        assert!(ours.iter().all(|e| e.category == "send" && e.amount_zat == 0), "{ours:?}");
+        let receives = |h: &[crate::history::Entry]| h.iter().filter(|e| e.category == "receive").count();
+        assert_eq!(receives(&after), receives(&before));
     }
 
     #[test]

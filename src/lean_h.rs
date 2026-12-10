@@ -221,7 +221,8 @@ impl Store {
         let next = match start {
             Some(j) if j < floor => anyhow::bail!("shielded-only addresses use diversifier indices from 2^32 up"),
             Some(j) => j,
-            None => self.max_ua_index_in(account, floor..u128::MAX)?.map_or(floor, |i| i + 1),
+            // The miner address's reserved range never moves the sequence.
+            None => self.max_ua_index_in(account, floor..crate::parity_rpc::MINER_INDEX)?.map_or(floor, |i| i + 1),
         };
         let start = zip32::DiversifierIndex::try_from(next).map_err(|_| anyhow!("diversifier space exhausted"))?;
         let (ua, j) = ufvk.find_address(start, request).map_err(|e| anyhow!("generating address: {e}"))?;

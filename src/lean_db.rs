@@ -1237,6 +1237,15 @@ impl WalletWrite for LeanDb<'_> {
                 .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
                 .unwrap_or_default();
             self.store.mark_utxos_pending(*tx.txid().as_ref(), u32::from(tx.expiry_height()), &prevouts)?;
+            // Our own consolidation address (internal): a merge into change,
+            // recorded like change (see `apply_tx`), not as a send.
+            let consolidation = self
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.id == sent.funding_account().0)
+                .and_then(|a| UnifiedFullViewingKey::decode(&self.network, &a.ufvk).ok())
+                .and_then(|k| crate::mining::consolidation_ua(&k, self.network));
             // Send rows with the exact addresses that were requested.
             let sent_rows: Vec<lean_h::OutRow> = sent
                 .outputs()
@@ -1255,6 +1264,11 @@ impl WalletWrite for LeanDb<'_> {
                             })
                             .and_then(|t| self.store.taddr_by_script(&crate::wallet::script_bytes(&t)))
                             .is_some_and(|a| a.scope == lean_t::EPHEMERAL) =>
+                    {
+                        None
+                    }
+                    zcash_client_backend::wallet::Recipient::External { recipient_address, .. }
+                        if consolidation.as_deref() == Some(recipient_address.encode().as_str()) =>
                     {
                         None
                     }

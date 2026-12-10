@@ -505,6 +505,22 @@ pub fn next_to_build(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Re
     }
 }
 
+/// Cancel what of a batch was not built: a pending transaction whose send key
+/// already holds a txid is recorded as sent (it exists), one whose key
+/// resolved as failed as failed, and the rest are cancelled and never built.
+/// The caller holds the batch lock, so no build of it runs meanwhile.
+pub fn cancel_pending(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Result<()> {
+    use crate::store::KeyState;
+    for t in db.txs(id)?.into_iter().filter(|t| t.state == "pending") {
+        match store.key_state(&t.send_key)? {
+            Some(KeyState::Done { txid } | KeyState::InFlight { txid, .. }) => db.set_sent(id, t.seq, &txid, None)?,
+            Some(KeyState::Failed { message, .. }) => db.set_failed(id, t.seq, &message)?,
+            _ => db.set_cancelled(id, t.seq)?,
+        }
+    }
+    Ok(())
+}
+
 /// Seconds to wait before retrying a batch after `attempts` failed builds:
 /// 15 s doubling to 10 min.
 pub fn retry_after(attempts: u32) -> i64 {
@@ -704,6 +720,35 @@ mod tests {
         assert!(next_to_build(&db, &store, &id).unwrap().is_none());
         assert_eq!(db.txs(&id).unwrap()[1].state, "failed");
         assert_eq!(built, 2);
+    }
+
+    /// Cancelling records what exists, fails what resolved as failed, and
+    /// cancels only what was never built; nothing is built afterwards.
+    #[test]
+    fn cancel_keeps_what_was_sent_and_stops_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut db = PayoutDb::open(&path).unwrap();
+        let payees: Vec<_> = (0..4).map(|i| payee(i, 1_000)).collect();
+        let txs: Vec<_> = (0..4).map(|i| (i..i + 1, 10_000)).collect();
+        let Created::New(id) = db.create("k", "h", None, &payees, &txs).unwrap() else { panic!() };
+        let (mut wallet, mut built) = (vec![], 0);
+        // 0: sent and recorded.
+        let n0 = next_to_build(&db, &store, &id).unwrap().unwrap();
+        let t0 = send(&mut store, &mut wallet, &n0.send_key, Crash::None, &mut built).unwrap();
+        db.set_sent(&id, 0, &t0, Some(10_000)).unwrap();
+        // 1: committed, then the process stopped before the batch noted it.
+        let n1 = next_to_build(&db, &store, &id).unwrap().unwrap();
+        assert!(send(&mut store, &mut wallet, &n1.send_key, Crash::BeforeBatchUpdate, &mut built).is_some());
+        cancel_pending(&db, &store, &id).unwrap();
+        let states: Vec<String> = db.txs(&id).unwrap().into_iter().map(|t| t.state).collect();
+        assert_eq!(states, ["sent", "sent", "cancelled", "cancelled"]);
+        assert_eq!(db.txs(&id).unwrap()[1].txid.as_deref(), Some(wallet[1].1.as_str()));
+        assert!(next_to_build(&db, &store, &id).unwrap().is_none(), "nothing is built after a cancel");
+        assert!(db.unfinished().unwrap().is_empty());
+        assert_eq!(built, 2);
+        assert_eq!(recipient_status("cancelled", None), "cancelled");
     }
 
     #[test]
