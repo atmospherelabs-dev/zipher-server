@@ -210,6 +210,88 @@ also checks once, in the background, whether the node's indexer listener on
 indexer listener does not), and only then suggests setting `node_indexer`; it
 never switches by itself.
 
+## Regtest (local testing)
+
+A private chain you mine on demand: coinbase, maturity, sends and reorgs in
+seconds, which testnet cannot give a wallet that does not mine. zipherd uses
+regtest only when asked (`--regtest` or `chain = "regtest"`), keeps it in its
+own data directory (`~/.zipherd/regtest/`) and RPC port (18382), and needs a
+node (`node_rpc`, not `lightwalletd`).
+
+Activation heights come from the `[regtest]` table in `zipherd.toml`; without
+it every upgrade zipherd knows (Overwinter to NU7) is active from height 1.
+At startup zipherd checks the node: regtest genesis block (Zebra's regtest
+reports `chain = "test"`, so the genesis block is what tells it apart) and
+exactly the same activation heights, from `getblockchaininfo.upgrades`. On any
+difference it refuses to start and prints the node's heights as a `[regtest]`
+table to paste. A mainnet or testnet wallet likewise refuses a regtest node.
+Zebra's own regtest default stops at Canopy (no NU5, so no Orchard), so give
+the node the heights explicitly:
+
+1. A Zebra config, `zebrad-regtest.toml` (loopback only, no cookie):
+
+   ```toml
+   [consensus]
+   checkpoint_sync = false
+   [mining]
+   internal_miner = false
+   # miner_address = "uregtest1..."   # set in step 4
+   [network]
+   network = "Regtest"
+   listen_addr = "127.0.0.1:18344"
+   cache_dir = false
+   [network.testnet_parameters.activation_heights]
+   Overwinter = 1
+   Sapling = 1
+   Blossom = 1
+   Heartwood = 1
+   Canopy = 1
+   NU5 = 1
+   NU6 = 1
+   "NU6.1" = 1
+   "NU6.2" = 1
+   "NU6.3" = 1
+   NU7 = 1
+   [rpc]
+   listen_addr = "127.0.0.1:18232"
+   enable_cookie_auth = false
+   [state]
+   cache_dir = "/tmp/zebra-regtest"
+   ```
+
+2. Start it: `zebrad -c zebrad-regtest.toml start`.
+3. Create the wallet and start zipherd (the default regtest `node_rpc` is
+   `http://127.0.0.1:18232`):
+
+   ```sh
+   export ZIPHERD_PASSPHRASE='regtest only'
+   zipherd --regtest init
+   zipherd --regtest &
+   rpc() { curl -s -u "$(cat ~/.zipherd/regtest/.cookie)" --data-binary \
+     "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" http://127.0.0.1:18382/; }
+   rpc getnewaddress            # a uregtest1... address
+   ```
+
+4. Put that address in `miner_address` and restart zebrad: coinbase then pays
+   the wallet's Orchard receiver. A regtest transparent address (`tm...`, the
+   same prefix as testnet) works too.
+5. Mine with the node's `generate`:
+
+   ```sh
+   node() { curl -s -H content-type:application/json --data-binary \
+     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" http://127.0.0.1:18232/; }
+   node generate '[1]'      # getbalances: the coinbase under mine.immature
+   node generate '[100]'    # 100 blocks later it is trusted (spendable)
+   rpc walletpassphrase '["regtest only", 600]'
+   rpc sendtoaddress '["uregtest1...", 1.5]'
+   node generate '[1]'      # mines the send
+   ```
+
+   `invalidateblock` and `reconsiderblock` on the node exercise reorgs. While
+   the node's chain is shorter than what zipherd scanned, zipherd waits (a
+   node behind it may just be lagging); once the node has a block at that
+   height again, a different block there is rewound and rescanned.
+
 ## Security notes
 
 - The backend is trusted: it decides what is mined. Run zipherd next to your
