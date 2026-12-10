@@ -5,6 +5,9 @@
 //! - Deposit events: over random chains (mining, mempool, reorgs, expiry) the
 //!   event stream per deposit follows its state machine, a repeated pass adds
 //!   nothing, and the tracker ends up matching the chain.
+//! - Coinbase events: over random mining and reorgs, each reward is found,
+//!   matured and orphaned in order, never early, and the tracker (orphans
+//!   included) matches the chain.
 //! - Address allocation: deposit addresses are handed out in order, never
 //!   twice, never past what a restore finds; shielded-only addresses never
 //!   carry a transparent receiver; everything survives a reload.
@@ -390,6 +393,123 @@ fn deposit_events_follow_the_chain() {
                             prop_assert_eq!(st.unwrap().confirmed, tip + 1 - h >= needed || model[&k].confirmed);
                         }
                         None => prop_assert!(!tracked.contains_key(&k), "unmined deposit still tracked"),
+                    }
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+// ---------------------------------------------------------------- coinbase
+
+#[derive(Debug, Clone)]
+enum MineOp {
+    Advance(u32),
+    /// The wallet mines the block at the tip (one coinbase output).
+    Mine,
+    /// Blocks above tip - depth leave the chain with their rewards.
+    Reorg(u32),
+    /// The nth orphaned reward is mined again, at the tip.
+    Remine(usize),
+}
+
+fn mine_op() -> impl Strategy<Value = MineOp> {
+    prop_oneof![
+        4 => (0..40u32).prop_map(MineOp::Advance),
+        3 => Just(MineOp::Mine),
+        1 => (1..100u32).prop_map(MineOp::Reorg),
+        1 => any::<usize>().prop_map(MineOp::Remine),
+    ]
+}
+
+#[test]
+fn coinbase_events_follow_the_chain_under_reorgs() {
+    use crate::events::CoinbaseChange;
+    const MATURITY: u32 = crate::lean_t::COINBASE_MATURITY;
+    let mut runner = TestRunner::new(Config { cases: 256, ..Config::default() });
+    runner
+        .run(&prop::collection::vec(mine_op(), 1..80), |ops| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut db = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+            // Every reward ever mined: (id, mined height or None when orphaned).
+            let mut rewards: Vec<(usize, Option<u32>)> = vec![];
+            let mut tip = 5_000u32;
+            // Model: per reward, (found, matured).
+            let mut model: HashMap<String, (bool, bool)> = HashMap::new();
+            for op in ops {
+                match op {
+                    MineOp::Advance(n) => tip += n,
+                    MineOp::Mine => {
+                        tip += 1;
+                        rewards.push((rewards.len(), Some(tip)));
+                    }
+                    MineOp::Reorg(depth) => {
+                        let fork = tip.saturating_sub(depth);
+                        for r in rewards.iter_mut() {
+                            if r.1.is_some_and(|h| h > fork) {
+                                r.1 = None;
+                            }
+                        }
+                        // The new chain is at least as long.
+                    }
+                    MineOp::Remine(i) => {
+                        let gone: Vec<usize> = (0..rewards.len()).filter(|&j| rewards[j].1.is_none()).collect();
+                        if !gone.is_empty() {
+                            tip += 1;
+                            rewards[gone[i % gone.len()]].1 = Some(tip);
+                        }
+                    }
+                }
+                let deps: Vec<Dep> = rewards
+                    .iter()
+                    .filter(|r| r.1.is_some())
+                    .map(|&(id, mined)| Dep { id, mined, coinbase: true, expired: false })
+                    .collect();
+                let current = entries(&deps);
+                let changes = crate::events::diff_coinbase(&db.tracked_coinbase().unwrap(), &current, tip);
+                for c in &changes {
+                    match c {
+                        CoinbaseChange::Found(e) => {
+                            let s = model.entry(e.txid.clone()).or_default();
+                            prop_assert!(!s.0, "found twice: {}", e.txid);
+                            *s = (true, false);
+                        }
+                        CoinbaseChange::Matured(e) => {
+                            let s = model.entry(e.txid.clone()).or_default();
+                            prop_assert!(s.0 && !s.1, "matured out of order: {}", e.txid);
+                            prop_assert!(tip + 1 - e.mined_height.unwrap() >= MATURITY, "matured too early");
+                            s.1 = true;
+                        }
+                        CoinbaseChange::Orphaned(k) => {
+                            let s = model.entry(k.txid.clone()).or_default();
+                            prop_assert!(s.0, "orphaned without being found: {}", k.txid);
+                            *s = (false, false);
+                        }
+                    }
+                }
+                let payloads: Vec<_> = changes.into_iter().map(|c| (c, serde_json::json!({}))).collect();
+                db.apply_coinbase(&payloads).unwrap();
+
+                // A second pass over the same chain reports nothing.
+                let again = crate::events::diff_coinbase(&db.tracked_coinbase().unwrap(), &current, tip);
+                prop_assert!(again.is_empty(), "repeat pass reported {again:?}");
+
+                // The tracker matches the chain: every mined reward is tracked
+                // with the right maturity, every orphaned one as orphaned.
+                let tracked = db.tracked_coinbase().unwrap();
+                for &(id, mined) in &rewards {
+                    let txid = format!("{id:064x}");
+                    let k = DepositKey { txid: txid.clone(), pool: "orchard".into(), vout: 0 };
+                    match (mined, tracked.get(&k)) {
+                        (Some(h), Some(row)) => {
+                            let want = if tip + 1 - h >= MATURITY { "matured" } else { "immature" };
+                            prop_assert_eq!(&row.state, want);
+                            prop_assert_eq!(row.height, h);
+                        }
+                        (Some(_), None) => prop_assert!(false, "mined reward not tracked"),
+                        (None, Some(row)) => prop_assert_eq!(&row.state, "orphaned"),
+                        (None, None) => prop_assert!(false, "an orphaned reward was forgotten"),
                     }
                 }
             }

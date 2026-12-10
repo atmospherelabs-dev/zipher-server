@@ -15,7 +15,12 @@
 //!   mempool without being mined. A pending deposit that is mined continues as
 //!   `deposit.detected`;
 //! - `withdrawal.final_paid` / `withdrawal.final_not_paid`: a send settled
-//!   (see `zipherd_sendstatus`).
+//!   (see `zipherd_sendstatus`);
+//! - `coinbase.found` / `coinbase.matured` / `coinbase.orphaned`: a block
+//!   reward of this wallet was mined (immature), reached 100 confirmations
+//!   (spendable), or left the chain with its block. A reward mined again in
+//!   another block is found again. These come on top of the `deposit.*`
+//!   events, which report coinbase too.
 //!
 //! Events are written before delivery, numbered in order, and never deleted,
 //! so a receiver that was down catches up from its last id.
@@ -137,6 +142,60 @@ pub fn diff_deposits_with(
     changes
 }
 
+/// What the tracker remembers about one coinbase output of the wallet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoinbaseRow {
+    pub key: DepositKey,
+    pub height: u32,
+    pub amount_zat: i64,
+    pub address: Option<String>,
+    pub block_time: Option<i64>,
+    /// `immature`, `matured` or `orphaned`.
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoinbaseChange {
+    /// Mined, not spendable yet.
+    Found(Entry),
+    /// 100 confirmations: spendable.
+    Matured(Entry),
+    /// Its block left the chain.
+    Orphaned(DepositKey),
+}
+
+/// Compare the coinbase outputs the wallet shows now with what was reported.
+///
+/// A tracked reward that is no longer mined was orphaned with its block; it
+/// stays in the tracker (for reports) as orphaned, and is found again if it is
+/// mined again. A reward first seen already 100 deep is found and matured in
+/// the same pass.
+pub fn diff_coinbase(tracked: &HashMap<DepositKey, CoinbaseRow>, current: &[Entry], tip: u32) -> Vec<CoinbaseChange> {
+    let mut changes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in current.iter().filter(|e| e.category == "generate" && e.coinbase) {
+        let Some(h) = e.mined_height else { continue };
+        let key = DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout };
+        seen.insert(key.clone());
+        let mature = tip.saturating_sub(h) + 1 >= COINBASE_MATURITY;
+        match tracked.get(&key).map(|r| r.state.as_str()) {
+            None | Some("orphaned") => {
+                changes.push(CoinbaseChange::Found(e.clone()));
+                if mature {
+                    changes.push(CoinbaseChange::Matured(e.clone()));
+                }
+            }
+            Some("immature") if mature => changes.push(CoinbaseChange::Matured(e.clone())),
+            Some(_) => {}
+        }
+    }
+    let mut gone: Vec<&DepositKey> =
+        tracked.values().filter(|r| r.state != "orphaned" && !seen.contains(&r.key)).map(|r| &r.key).collect();
+    gone.sort();
+    changes.extend(gone.into_iter().map(|k| CoinbaseChange::Orphaned(k.clone())));
+    changes
+}
+
 impl EventDb {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -161,6 +220,17 @@ impl EventDb {
                 txid TEXT NOT NULL,
                 pool TEXT NOT NULL,
                 vout INTEGER NOT NULL,
+                PRIMARY KEY (txid, pool, vout)
+             );
+             CREATE TABLE IF NOT EXISTS coinbase_tracker (
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                vout INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                amount_zat INTEGER NOT NULL,
+                address TEXT,
+                block_time INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('immature','matured','orphaned')),
                 PRIMARY KEY (txid, pool, vout)
              );
              CREATE TABLE IF NOT EXISTS withdrawal_tracker (
@@ -238,6 +308,66 @@ impl EventDb {
                         params![k.txid, k.pool, k.vout],
                     )?;
                     ("deposit.reversed", k.txid.clone())
+                }
+            };
+            ids.push(insert_event(&tx, kind, &txid, payload)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Every coinbase output reported so far, orphaned ones included.
+    pub fn tracked_coinbase(&self) -> Result<HashMap<DepositKey, CoinbaseRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT txid, pool, vout, height, amount_zat, address, block_time, state FROM coinbase_tracker")?;
+        let rows = stmt.query_map([], |r| {
+            let key = DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? };
+            Ok((
+                key.clone(),
+                CoinbaseRow {
+                    key,
+                    height: r.get(3)?,
+                    amount_zat: r.get(4)?,
+                    address: r.get(5)?,
+                    block_time: r.get(6)?,
+                    state: r.get(7)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Apply coinbase changes and append their events atomically.
+    pub fn apply_coinbase(&mut self, changes: &[(CoinbaseChange, Value)]) -> Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::new();
+        for (change, payload) in changes {
+            let (kind, txid) = match change {
+                CoinbaseChange::Found(e) => {
+                    tx.execute(
+                        "INSERT INTO coinbase_tracker (txid, pool, vout, height, amount_zat, address, block_time, state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'immature')
+                         ON CONFLICT(txid, pool, vout) DO UPDATE SET height = excluded.height,
+                            amount_zat = excluded.amount_zat, address = excluded.address,
+                            block_time = excluded.block_time, state = 'immature'",
+                        params![e.txid, e.pool, e.vout, e.mined_height, e.amount_zat, e.address, e.block_time],
+                    )?;
+                    ("coinbase.found", e.txid.clone())
+                }
+                CoinbaseChange::Matured(e) => {
+                    tx.execute(
+                        "UPDATE coinbase_tracker SET state = 'matured' WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    ("coinbase.matured", e.txid.clone())
+                }
+                CoinbaseChange::Orphaned(k) => {
+                    tx.execute(
+                        "UPDATE coinbase_tracker SET state = 'orphaned' WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![k.txid, k.pool, k.vout],
+                    )?;
+                    ("coinbase.orphaned", k.txid.clone())
                 }
             };
             ids.push(insert_event(&tx, kind, &txid, payload)?);
@@ -480,6 +610,41 @@ mod tests {
         assert_eq!(
             diff_deposits(&tracked(&[("c", false)]), &cur, 199, 10),
             vec![DepositChange::Confirmed(cur[0].clone())]
+        );
+    }
+
+    #[test]
+    fn coinbase_is_found_matures_and_can_be_orphaned_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = EventDb::open(&dir.path().join("e.sqlite")).unwrap();
+        let cb = entry("c", Some(100), true);
+        let pass = |db: &mut EventDb, cur: &[Entry], tip: u32| {
+            let changes = diff_coinbase(&db.tracked_coinbase().unwrap(), cur, tip);
+            let p: Vec<_> = changes.iter().cloned().map(|c| (c, json!({}))).collect();
+            db.apply_coinbase(&p).unwrap();
+            changes
+        };
+        assert_eq!(pass(&mut db, std::slice::from_ref(&cb), 100), vec![CoinbaseChange::Found(cb.clone())]);
+        assert!(pass(&mut db, std::slice::from_ref(&cb), 198).is_empty());
+        assert_eq!(pass(&mut db, std::slice::from_ref(&cb), 199), vec![CoinbaseChange::Matured(cb.clone())]);
+        assert!(pass(&mut db, std::slice::from_ref(&cb), 300).is_empty());
+        // Deposits and sends are not coinbase.
+        assert!(pass(&mut db, &[cb.clone(), entry("d", Some(150), false)], 300).is_empty());
+        // Its block leaves the chain: orphaned once, kept for reports.
+        assert_eq!(pass(&mut db, &[], 300), vec![CoinbaseChange::Orphaned(key("c"))]);
+        assert!(pass(&mut db, &[], 301).is_empty());
+        assert_eq!(db.tracked_coinbase().unwrap()[&key("c")].state, "orphaned");
+        // Mined again (deep at once): found and matured in one pass.
+        let again = entry("c", Some(150), true);
+        assert_eq!(
+            pass(&mut db, std::slice::from_ref(&again), 400),
+            vec![CoinbaseChange::Found(again.clone()), CoinbaseChange::Matured(again)]
+        );
+        let kinds: Vec<String> =
+            db.list(0, 10).unwrap().into_iter().map(|(_, p)| p["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(
+            kinds,
+            ["coinbase.found", "coinbase.matured", "coinbase.orphaned", "coinbase.found", "coinbase.matured"]
         );
     }
 
