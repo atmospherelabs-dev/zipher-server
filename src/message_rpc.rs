@@ -9,6 +9,7 @@
 
 use std::sync::Arc;
 
+use crate::net::Network;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use ripemd::Ripemd160;
@@ -18,7 +19,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use zcash_keys::address::Address;
 use zcash_keys::keys::UnifiedSpendingKey;
-use zcash_protocol::consensus::Network;
 use zcash_transparent::address::TransparentAddress;
 
 use crate::rpc::{AppState, RpcError, code};

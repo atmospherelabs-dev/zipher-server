@@ -253,7 +253,7 @@ mod tests {
     fn queries_run_against_the_real_schema() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("w.sqlite");
-        let mut db = crate::wallet::open(&path, zcash_protocol::consensus::Network::TestNetwork).unwrap();
+        let mut db = crate::wallet::open(&path, crate::net::Network::TestNetwork).unwrap();
         crate::wallet::init_or_migrate(&mut db, None).unwrap();
         let conn = open_read_only(&path).unwrap();
         let account = [7u8; 16];

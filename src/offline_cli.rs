@@ -10,7 +10,7 @@ use bip0039::{English, Mnemonic};
 use secrecy::{ExposeSecret, SecretVec};
 use zeroize::Zeroizing;
 
-use crate::config::{Chain, Config};
+use crate::config::Config;
 
 fn load_seed(config: &Config) -> Result<SecretVec<u8>> {
     let path = config.seed_path();
@@ -26,7 +26,7 @@ fn load_seed(config: &Config) -> Result<SecretVec<u8>> {
 }
 
 fn testnet_flag(config: &Config) -> &'static str {
-    if config.chain == Chain::Test { " --testnet" } else { "" }
+    config.chain.flag()
 }
 
 /// `zipherd init --offline [--restore]`: only the encrypted seed.

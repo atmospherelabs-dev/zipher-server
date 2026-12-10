@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 
+use crate::net::Network;
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::json;
@@ -28,7 +29,7 @@ use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight};
 use zcash_primitives::transaction::Transaction;
 use zcash_protocol::PoolType;
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network};
+use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{Bytes32, Pool, Store, arr};
 use crate::lean_h::{CHANGE, Mined, P_TRANSPARENT, RECEIVE};
@@ -42,12 +43,16 @@ pub struct LeanBalances {
     /// Mined shielded notes not deep enough yet, plus the change of our own
     /// unmined transactions.
     pub pending: u64,
+    /// Shielded coinbase outputs not yet 100 blocks deep.
+    pub immature: u64,
     /// Shielded payments to us still in the mempool.
     pub incoming: u64,
     pub transparent_spendable: u64,
-    /// Mined UTXOs not deep enough yet (or immature coinbase), plus
-    /// transparent outputs to us from our own unmined transactions.
+    /// Mined UTXOs not deep enough yet, plus transparent outputs to us from
+    /// our own unmined transactions.
     pub transparent_pending: u64,
+    /// Transparent coinbase outputs not yet 100 blocks deep.
+    pub transparent_immature: u64,
     /// Transparent payments to us still in the mempool.
     pub transparent_incoming: u64,
 }
@@ -57,9 +62,11 @@ impl LeanBalances {
     pub fn total(&self) -> u64 {
         self.spendable
             + self.pending
+            + self.immature
             + self.incoming
             + self.transparent_spendable
             + self.transparent_pending
+            + self.transparent_immature
             + self.transparent_incoming
     }
 }
@@ -105,14 +112,22 @@ impl Store {
                 None,
                 false,
             );
-            if wait == 0 && n.mature_at(target_h) { b.spendable += n.value_zat } else { b.pending += n.value_zat }
+            if !n.mature_at(target_h) {
+                b.immature += n.value_zat;
+            } else if wait == 0 {
+                b.spendable += n.value_zat;
+            } else {
+                b.pending += n.value_zat;
+            }
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
             if u.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
                 continue;
             }
-            if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
+            if u.coinbase && target_h.saturating_sub(u.height) < crate::lean_t::COINBASE_MATURITY {
+                b.transparent_immature += u.value_zat;
+            } else if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
                 b.transparent_spendable += u.value_zat;
             } else {
                 b.transparent_pending += u.value_zat;
@@ -460,13 +475,26 @@ mod tests {
             LeanBalances {
                 spendable: 100_000 + 3_000 + 60_000,
                 pending: 20_000 + 7_000 + 44_000,
+                immature: 0,
                 incoming: 11_000,
                 transparent_spendable: 0,
                 transparent_pending: 0,
+                transparent_immature: 0,
                 transparent_incoming: 2_500,
             }
         );
 
+        // Shielded coinbase: immature until 100 blocks deep, then spendable.
+        for (height, value) in [(950u32, 625_000u64), (901 - 1, 312_500)] {
+            let mut cb = note(height, value, 0, None);
+            cb.coinbase = true;
+            cb.nf = [height as u8 ^ 0x55; 32];
+            s.notes.push(cb);
+        }
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.immature, b.spendable), (625_000, 100_000 + 3_000 + 60_000 + 312_500));
+        assert_eq!(b.total(), 100_000 + 3_000 + 60_000 + 312_500 + 625_000 + 20_000 + 7_000 + 44_000 + 11_000 + 2_500);
+        s.notes.truncate(6);
         // The mempool payment and an unrelated spend hold vanish when the
         // transactions leave the mempool unmined; our own send stays.
         s.notes[1].pending = Some(([5; 32], 1_040));

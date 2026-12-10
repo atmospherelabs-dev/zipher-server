@@ -20,10 +20,11 @@ use zcash_client_sqlite::util::SystemClock;
 use zcash_client_sqlite::wallet::init::WalletMigrator;
 use zcash_client_sqlite::{AccountUuid, WalletDb, WalletHandleModes};
 
+use crate::net::Network;
 use zcash_client_backend::wallet::TransparentAddressSource;
 use zcash_keys::keys::transparent::gap_limits::GapLimits;
 use zcash_keys::keys::{ReceiverRequirement, UnifiedAddressRequest};
-use zcash_protocol::consensus::{BlockHeight, Network};
+use zcash_protocol::consensus::BlockHeight;
 use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
@@ -274,10 +275,14 @@ pub fn summary(db: &Db, policy: ConfirmationsPolicy) -> Result<Option<WalletSumm
 pub struct Balances {
     pub spendable: Zatoshis,
     pub pending: Zatoshis,
+    /// Shielded coinbase not yet spendable (node store only; zero otherwise).
+    pub immature: Zatoshis,
     pub total: Zatoshis,
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
     pub transparent_pending: Zatoshis,
+    /// Transparent coinbase not yet spendable (node store only; zero otherwise).
+    pub transparent_immature: Zatoshis,
 }
 
 impl Default for Balances {
@@ -285,9 +290,11 @@ impl Default for Balances {
         Self {
             spendable: Zatoshis::ZERO,
             pending: Zatoshis::ZERO,
+            immature: Zatoshis::ZERO,
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
+            transparent_immature: Zatoshis::ZERO,
         }
     }
 }
@@ -308,9 +315,11 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
     Ok(Balances {
         spendable: b.spendable_value(),
         pending,
+        immature: Zatoshis::ZERO,
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,
+        transparent_immature: Zatoshis::ZERO,
     })
 }
 

@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 use std::convert::Infallible;
 use std::num::NonZeroU32;
 
+use crate::net::Network;
 use incrementalmerkletree::{Address, Level, Position, Retention};
 use secrecy::{ExposeSecret, SecretVec};
 use shardtree::error::ShardTreeError;
@@ -36,7 +37,7 @@ use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey, UnifiedInco
 use zcash_primitives::block::BlockHash;
 use zcash_primitives::merkle_tree::HashSer;
 use zcash_primitives::transaction::{Transaction, TxId};
-use zcash_protocol::consensus::{BlockHeight, BranchId, Network, Parameters};
+use zcash_protocol::consensus::{BlockHeight, BranchId, Parameters};
 use zcash_protocol::memo::Memo;
 use zcash_protocol::{PoolType, ShieldedPool};
 use zip32::{DiversifierIndex, Scope};
