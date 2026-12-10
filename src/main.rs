@@ -440,13 +440,24 @@ async fn lean_bench(
             })
             .buffered(crate::tune::compact_inflight());
         let mut blocks = 0usize;
+        // A digest of every compact block in order: equal digests mean two
+        // runs (or two block sources) produced byte-identical blocks.
+        let mut digest = <sha2::Sha256 as sha2::Digest>::new();
         while let Some(part) = parts.next().await {
-            blocks += part?.len();
+            for b in &part? {
+                blocks += 1;
+                sha2::Digest::update(&mut digest, prost::Message::encode_to_vec(b));
+            }
         }
         println!(
-            "LEAN fetchonly from={from} to={to} blocks={blocks} secs={:.2} source={}",
+            "LEAN fetchonly from={from} to={to} blocks={blocks} secs={:.2} source={} digest={}",
             t.elapsed().as_secs_f64(),
-            if config.compact_blocks.is_some() { "compact" } else { "node" }
+            match (&config.compact_blocks, &config.node_indexer) {
+                (Some(_), _) => "compact",
+                (None, Some(_)) => "node-indexer",
+                (None, None) => "node",
+            },
+            hex::encode(sha2::Digest::finalize(digest)),
         );
         return Ok(());
     }
@@ -510,7 +521,11 @@ async fn lean_bench(
         std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
         crate::node_rpc::STAGE.download_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
         crate::node_rpc::STAGE.parse_us.load(std::sync::atomic::Ordering::Relaxed) / 1000,
-        if config.compact_blocks.is_some() { "compact" } else { "node" },
+        match (&config.compact_blocks, &config.node_indexer) {
+            (Some(_), _) => "compact",
+            (None, Some(_)) => "node-indexer",
+            (None, None) => "node",
+        },
     );
     if witness {
         for pool in lean::POOLS {
