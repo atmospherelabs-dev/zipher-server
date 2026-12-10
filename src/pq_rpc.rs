@@ -1,27 +1,58 @@
-//! `zipherd_pqsend "transparent"|"bonsai" "toaddress" amount|"max"`: a
-//! post-quantum transparent (Bonsai) payment. Test networks only (alpha):
-//! from legacy transparent coins into a Bonsai address, or from Bonsai coins
-//! to any transparent or Bonsai address, or into the wallet's own Ironwood
-//! pool with "shield" as the destination.
+//! `zipherd_pqsend "transparent"|"bonsai"|"external:<key_id>" "toaddress"
+//! amount|"max"`: a post-quantum transparent (Bonsai) payment. Test networks
+//! only (alpha): from legacy transparent coins into a Bonsai address, or from
+//! Bonsai coins to any transparent or Bonsai address, or into the wallet's own
+//! Ironwood pool with "shield" as the destination. "bonsai" spends the seed
+//! keys' coins; "external:<key_id>" spends one external key's coins, signed
+//! by `pq_external_signer`.
+//!
+//! `zipherd_pqimportkey "public_key_hex" "key_id" ( birthday )` registers an
+//! external key (see [`crate::pq_signer`]).
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::lean_pq::PqSource;
+use crate::pq_signer::PqSigner;
 use crate::rpc::{AppState, RpcError, code};
 use crate::send::BroadcastOutcome;
+use crate::send_rpc::Ctx;
 
 fn err(e: impl std::fmt::Display) -> RpcError {
     RpcError::new(code::WALLET_ERROR, e.to_string())
 }
 
-pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
-    let source = match params.first().and_then(Value::as_str) {
-        Some("transparent") => PqSource::Transparent,
-        Some("bonsai" | "pq" | "post_quantum") => PqSource::Bonsai,
-        _ => return Err(RpcError::new(code::INVALID_PARAMETER, "from must be \"transparent\" or \"bonsai\"")),
-    };
+fn err_chain(e: anyhow::Error) -> RpcError {
+    RpcError::new(code::WALLET_ERROR, format!("{e:#}"))
+}
+
+/// Where a payment comes from, as the request names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Source {
+    Transparent,
+    Bonsai,
+    External(String),
+}
+
+fn parse_from(v: Option<&Value>) -> Result<Source, RpcError> {
+    match v.and_then(Value::as_str) {
+        Some("transparent") => Ok(Source::Transparent),
+        Some("bonsai" | "pq" | "post_quantum") => Ok(Source::Bonsai),
+        Some(s) if s.starts_with("external:") => {
+            let id = &s["external:".len()..];
+            crate::lean_pq::check_key_id(id).map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
+            Ok(Source::External(id.to_string()))
+        }
+        _ => Err(RpcError::new(
+            code::INVALID_PARAMETER,
+            "from must be \"transparent\", \"bonsai\" or \"external:<key_id>\"",
+        )),
+    }
+}
+
+pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+    let from = parse_from(params.first())?;
     let to = params
         .get(1)
         .and_then(Value::as_str)
@@ -42,11 +73,18 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
     };
     let network = state.config.chain.network();
     crate::lean_pq::allowed(&network).map_err(err)?;
-    let Some(seed) = state.keystore.seed().await else {
-        return Err(RpcError::new(
-            code::UNLOCK_NEEDED,
-            "Error: Please enter the wallet passphrase with walletpassphrase first.",
-        ));
+    // What the request pays, not how its JSON is written: a retry with the
+    // same Idempotency-Key and the same payment returns the same transaction.
+    let request_hash =
+        format!("{from:?}|{to}|{}|{min_conf}", amount.map_or_else(|| "max".to_string(), |a| a.into_u64().to_string()));
+    let external_signer = match (&from, &state.config.pq_external_signer) {
+        (Source::External(_), None) => {
+            return Err(err("external keys are signed by pq_external_signer, which is not set in zipherd.toml"));
+        }
+        (Source::External(_), Some(c)) => {
+            Some(crate::pq_signer::ExternalSigner::new(c.clone(), state.config.proxy.as_deref()).map_err(err_chain)?)
+        }
+        _ => None,
     };
     let Some(h) = state.backend.handle() else {
         return Err(err("post-quantum payments need the node store"));
@@ -56,10 +94,47 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
     };
     // One send at a time, as for every other send.
     let _send = Arc::clone(&state.send_lock).lock_owned().await;
-    let (account, coins) = {
+    let (account, source, coins) = {
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store"))?;
-        (account, crate::lean_pq::select(&s, account, source, min_conf, amount.map(|a| a.into_u64())).map_err(err)?)
+        if let Some(key) = &ctx.idempotency_key
+            && let Some((txid, fee)) = s.pq_send_by_key(key, &request_hash).map_err(err)?
+        {
+            return Ok(json!({
+                "txid": crate::history::display_hex(&txid),
+                "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(fee)),
+            }));
+        }
+        let source = match &from {
+            Source::Transparent => PqSource::Transparent,
+            Source::Bonsai => PqSource::Bonsai,
+            Source::External(id) => PqSource::External {
+                key: s
+                    .pq_external_key(account, id)
+                    .ok_or_else(|| err(format!("no external post-quantum key {id:?} in this wallet")))?
+                    .index,
+            },
+        };
+        (
+            account,
+            source,
+            crate::lean_pq::select(&s, account, source, min_conf, amount.map(|a| a.into_u64())).map_err(err)?,
+        )
+    };
+    // Seed keys and legacy coins need the unlocked seed (checked after the
+    // idempotency lookup: returning a finished send needs none); an
+    // external key never does.
+    let seed = match from {
+        Source::External(_) => None,
+        _ => match state.keystore.seed().await {
+            Some(seed) => Some(seed),
+            None => {
+                return Err(RpcError::new(
+                    code::UNLOCK_NEEDED,
+                    "Error: Please enter the wallet passphrase with walletpassphrase first.",
+                ));
+            }
+        },
     };
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
@@ -78,11 +153,36 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
     .await?;
     let fetch_ms = ms(t0);
     let t1 = std::time::Instant::now();
-    let payment = {
+    let prepared = {
         let mut s = h.store.lock().await;
-        crate::lean_pq::pay(&mut s, network, &seed, account, source, &coins, &funding, &to, amount).map_err(err)?
+        crate::lean_pq::prepare(&mut s, network, seed.as_ref(), account, source, &coins, &funding, &to, amount)
+            .map_err(err)?
     };
     let build_ms = ms(t1);
+    // Signed without holding the store: an external signer may take a while.
+    let t_sign = std::time::Instant::now();
+    let signatures = match (&external_signer, &seed) {
+        (Some(signer), _) => crate::pq_signer::sign_verified(signer, &prepared.job).await,
+        (None, Some(seed)) => {
+            let signer = crate::pq_signer::SeedSigner {
+                seed,
+                network,
+                target: zcash_protocol::consensus::BlockHeight::from_u32(prepared.target),
+                origins: &prepared.seed_origins,
+            };
+            crate::pq_signer::sign_verified(&signer as &dyn PqSigner, &prepared.job).await
+        }
+        (None, None) => Err(anyhow::anyhow!("no signer for this payment")),
+    }
+    .map_err(|e| err(format!("post-quantum payment not sent: {e:#}")))?;
+    let sign_ms = ms(t_sign);
+    let t_store = std::time::Instant::now();
+    let payment = {
+        let mut s = h.store.lock().await;
+        let idempotency = ctx.idempotency_key.as_deref().map(|k| (k, request_hash.as_str()));
+        crate::lean_pq::finish(&mut s, network, prepared, &signatures, idempotency).map_err(err)?
+    };
+    let store_ms = ms(t_store);
     let t2 = std::time::Instant::now();
     let outcome = crate::chain::Backend::Node(client).broadcast(&payment.raw).await;
     tracing::info!(
@@ -93,9 +193,11 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
     );
     tracing::info!(
         target: "zipherd::timing",
-        "zipherd_pqsend {}: {} inputs, fetch funding {fetch_ms:.0} ms, build + prove + sign + store {build_ms:.0} ms, broadcast {:.0} ms",
+        "zipherd_pqsend {}: {} inputs, fetch funding {fetch_ms:.0} ms, build + prove {build_ms:.0} ms, sign \
+         ({}) {sign_ms:.0} ms, finish + store {store_ms:.0} ms, broadcast {:.0} ms",
         payment.txid,
         coins.len(),
+        if external_signer.is_some() { "external" } else { "seed" },
         ms(t2)
     );
     match outcome {
@@ -105,5 +207,67 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, params: &[Value]) -> Result<V
         _ => Ok(
             json!({ "txid": payment.txid, "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(payment.fee_zat)) }),
         ),
+    }
+}
+
+/// `zipherd_pqimportkey "public_key_hex" "key_id" ( birthday )`: register an
+/// external Bonsai key (no secret material) to this wallet's account. Returns
+/// its address, to compare with the signer's.
+pub async fn zipherd_pqimportkey(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    let public_key = params
+        .first()
+        .and_then(Value::as_str)
+        .and_then(|s| hex::decode(s).ok())
+        .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "public_key must be hex"))?;
+    let key_id = params
+        .get(1)
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "key_id must be a string"))?
+        .to_string();
+    let birthday = match params.get(2) {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "birthday must be a block height"))?,
+        ),
+    };
+    let network = state.config.chain.network();
+    crate::lean_pq::allowed(&network).map_err(err)?;
+    let Some(h) = state.backend.handle() else {
+        return Err(err("post-quantum keys need the node store"));
+    };
+    let key = {
+        let mut s = h.store.lock().await;
+        let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store"))?;
+        crate::lean_pq::import_external_key(&mut s, network, account, &public_key, &key_id, birthday).map_err(err)?
+    };
+    if state.config.pq_external_signer.is_none() {
+        tracing::warn!(
+            "external post-quantum key {key_id} registered, but pq_external_signer is not set: its coins are \
+             watched, and cannot be spent until it is"
+        );
+    }
+    Ok(json!({
+        "key_id": key_id,
+        "address": key.address,
+        "commitment": hex::encode(key.commitment),
+        "signer": key.signer(),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sources_parse() {
+        assert_eq!(parse_from(Some(&json!("transparent"))).unwrap(), Source::Transparent);
+        assert_eq!(parse_from(Some(&json!("bonsai"))).unwrap(), Source::Bonsai);
+        assert_eq!(parse_from(Some(&json!("external:vault-1"))).unwrap(), Source::External("vault-1".into()));
+        assert!(parse_from(Some(&json!("external:"))).is_err());
+        assert!(parse_from(Some(&json!("external:bad id"))).is_err());
+        assert!(parse_from(Some(&json!("sapling"))).is_err());
+        assert!(parse_from(None).is_err());
     }
 }

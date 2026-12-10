@@ -97,6 +97,17 @@ pub struct FileConfig {
     pub pq_profile: Option<String>,
     /// Unfunded Bonsai addresses in a row a restore checks (default 20).
     pub pq_gap_limit: Option<u32>,
+    /// External signer for Bonsai keys registered with `zipherd_pqimportkey`:
+    /// `http://127.0.0.1:PORT` (plain http on loopback only), or `https://…`
+    /// with `pq_external_signer_ca`.
+    pub pq_external_signer: Option<String>,
+    /// PEM certificate of the CA that issued an https external signer's
+    /// certificate (the system roots are not trusted for it).
+    pub pq_external_signer_ca: Option<PathBuf>,
+    /// File holding a bearer token for the external signer (mode 600).
+    pub pq_external_signer_token_file: Option<PathBuf>,
+    /// Seconds the external signer has to answer (default 120, at most 600).
+    pub pq_external_signer_timeout_secs: Option<u64>,
     /// Ready-note pool: keep up to this many spendable shielded notes by
     /// splitting change (1 to 100; default 1, no splitting). Back-to-back
     /// withdrawals then each spend their own note instead of waiting for the
@@ -160,6 +171,8 @@ pub struct Config {
     pub nu8_height: Option<u32>,
     pub pq_profile: zakura_pq_keys::PqProfile,
     pub pq_gap_limit: u32,
+    /// `pq_external_signer` and its options, validated.
+    pub pq_external_signer: Option<crate::pq_signer::ExternalSignerConfig>,
     /// Ready-note pool target and minimum note value (zatoshis).
     pub note_pool: (usize, u64),
     pub notify: crate::notify::NotifyConfig,
@@ -362,6 +375,12 @@ impl Config {
                 Some(n) if (1..=1_000).contains(&n) => n,
                 Some(n) => bail!("pq_gap_limit must be from 1 to 1000, not {n}"),
             },
+            pq_external_signer: crate::pq_signer::ExternalSignerConfig::from_file(
+                file.pq_external_signer.as_deref(),
+                file.pq_external_signer_ca.as_deref(),
+                file.pq_external_signer_token_file.as_deref(),
+                file.pq_external_signer_timeout_secs,
+            )?,
             pq_profile: match file.pq_profile.as_deref() {
                 None => zakura_pq_keys::PqProfile::HighVolume,
                 Some(s) => crate::lean_pq::parse_profile(s)
@@ -470,7 +489,7 @@ fn split_url_credentials(url: &str) -> Result<(String, Option<String>)> {
 }
 
 /// A file holding a secret must be readable by its owner only.
-fn check_secret_file(path: &Path) -> Result<()> {
+pub(crate) fn check_secret_file(path: &Path) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -639,6 +658,15 @@ mod tests {
         assert_eq!(load("pq_gap_limit = 5").unwrap().pq_gap_limit, 5);
         assert!(load("pq_gap_limit = 0").is_err());
         assert!(load("pq_gap_limit = 1001").is_err());
+        // External signer: off by default; loopback http, or https with a CA.
+        assert!(c.pq_external_signer.is_none());
+        let s = load("pq_external_signer = \"http://127.0.0.1:18299\"").unwrap().pq_external_signer.unwrap();
+        assert_eq!(s.sign_url(), "http://127.0.0.1:18299/v1/sign");
+        let e = load("pq_external_signer = \"http://signer.example:18299\"").unwrap_err().to_string();
+        assert!(e.contains("loopback"), "{e}");
+        let e = load("pq_external_signer = \"https://signer.example\"").unwrap_err().to_string();
+        assert!(e.contains("pq_external_signer_ca"), "{e}");
+        assert!(load("pq_external_signer_timeout_secs = 30").is_err(), "an option without the signer");
         assert!(load("pq_profile = \"fast\"").is_err());
     }
 

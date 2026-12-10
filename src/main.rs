@@ -31,7 +31,11 @@ mod offline_cli;
 mod parity_rpc;
 mod pczt_rpc;
 mod pczt_wallet;
+#[cfg(test)]
+mod pq_external_tests;
 mod pq_rpc;
+mod pq_signer;
+mod pq_signer_ref;
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]
@@ -147,6 +151,44 @@ enum Command {
     },
     /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
     FetchParams,
+    /// Reference external signer for post-quantum (Bonsai) spends, for tests
+    /// and demos: holds one seed-derived key and serves the signing protocol
+    /// on loopback, logging what it signs. Not a custody product. Test networks only.
+    PqSignerRef {
+        /// Loopback address to listen on
+        #[arg(long, default_value = "127.0.0.1:18299")]
+        listen: std::net::SocketAddr,
+        /// File (mode 600) holding the seed: a 24-word phrase or hex
+        #[arg(long)]
+        seed_file: PathBuf,
+        /// The key's identifier (what zipherd_pqimportkey registers)
+        #[arg(long)]
+        key_id: String,
+        /// ZIP 32 account the key derives from
+        #[arg(long, default_value_t = 0)]
+        account: u32,
+        /// Key index within the account
+        #[arg(long, default_value_t = 0)]
+        key_index: u32,
+        /// Key profile: custody (2^28 signatures) or regular (2^21)
+        #[arg(long, default_value = "custody")]
+        profile: String,
+        /// Regtest instead of testnet
+        #[arg(long)]
+        regtest: bool,
+        /// Simulated approval (NOT multi-party computation): this many local parties
+        #[arg(long, requires = "quorum")]
+        parties: Option<u32>,
+        /// ... of which this many must approve
+        #[arg(long, requires = "parties")]
+        quorum: Option<u32>,
+        /// The simulated parties that approve, e.g. "1,3" (default: all)
+        #[arg(long, requires = "parties")]
+        approve: Option<String>,
+        /// File (mode 600) with a bearer token requests must carry
+        #[arg(long)]
+        token_file: Option<PathBuf>,
+    },
     /// Print a salted `rpcauth` credential line (and a generated password if
     /// none is given) for zipherd.toml
     Rpcauth { user: String, password: Option<String> },
@@ -257,6 +299,48 @@ fn main() -> Result<()> {
         Some(d) => d,
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --datadir")?).join(".zipherd"),
     };
+    // The reference signer needs no wallet, node or configuration.
+    if let Some(Command::PqSignerRef {
+        listen,
+        seed_file,
+        key_id,
+        account,
+        key_index,
+        profile,
+        regtest,
+        parties,
+        quorum,
+        approve,
+        token_file,
+    }) = &cli.command
+    {
+        let quorum = match (parties, quorum) {
+            (Some(n), Some(k)) => {
+                let approving = match approve {
+                    None => (1..=*n).collect(),
+                    Some(list) => list
+                        .split(',')
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| p.trim().parse::<u32>().context("--approve takes party numbers, e.g. 1,3"))
+                        .collect::<Result<_>>()?,
+                };
+                Some(pq_signer_ref::Quorum::new(*n, *k, approving)?)
+            }
+            _ => None,
+        };
+        let rt = tokio::runtime::Runtime::new()?;
+        return rt.block_on(pq_signer_ref::run(
+            *listen,
+            *regtest,
+            seed_file,
+            key_id,
+            *account,
+            *key_index,
+            profile,
+            quorum,
+            token_file.as_deref(),
+        ));
+    }
     let chain = cli.testnet.then_some(Chain::Test);
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
@@ -291,6 +375,7 @@ fn main() -> Result<()> {
     create_private_dir(&config.datadir)?;
     match cli.command.unwrap_or(Command::Run) {
         Command::Run => rt.block_on(run(config)),
+        Command::PqSignerRef { .. } => unreachable!("handled before the configuration is loaded"),
         Command::FetchParams => rt.block_on(async {
             let dir = sapling_params::dir(config.sapling_params_dir.as_deref())?;
             let http = proxy::http_builder(config.proxy.as_deref())?

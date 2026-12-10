@@ -17,12 +17,19 @@
 //! (`pq_profile`). One seed gives different keys (and addresses) under each
 //! profile, and keys are numbered per profile, so an account keeps the
 //! profile of its first key; a restore finds which one was used.
+//!
+//! External keys: a key whose secret is held elsewhere (a remote or threshold
+//! signer) is registered from its public key and an identifier
+//! (`zipherd_pqimportkey`). It is watched like a seed key, and its coins are
+//! signed by `pq_external_signer` (see [`crate::pq_signer`]). External keys
+//! are numbered from [`EXTERNAL_BASE`], outside the seed's key indices, and
+//! take no part in seed discovery, hand-out or the gap.
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use anyhow::{Result, anyhow, bail};
 use secrecy::{ExposeSecret, SecretVec};
-use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqProfile, PqScheme, PqSigner, SeedPqSigner};
+use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqProfile, PqScheme, PqSigner as _, SeedPqSigner};
 use zcash_client_backend::pq_transparent::PqTransparentReceiver;
 use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
 
@@ -38,7 +45,16 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS pq_utxos(
       txid BLOB NOT NULL, idx INTEGER NOT NULL, value_zat INTEGER NOT NULL, height INTEGER NOT NULL,
       account INTEGER NOT NULL, key_idx INTEGER NOT NULL, pending_txid BLOB, pending_expiry INTEGER,
-      PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
+      PRIMARY KEY(txid, idx)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS pq_external_keys(
+      account INTEGER NOT NULL, idx INTEGER NOT NULL, key_id TEXT NOT NULL UNIQUE, birthday INTEGER,
+      PRIMARY KEY(account, idx)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS pq_sends(
+      key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, txid BLOB NOT NULL, fee_zat INTEGER NOT NULL) WITHOUT ROWID;";
+
+/// External keys are numbered from here: past every seed key index (seed
+/// indices are below 2^31, ZIP 32 hardened children).
+pub const EXTERNAL_BASE: u32 = 1 << 31;
 
 /// Keys in a row without funds that a restore checks before it stops (and the
 /// most unfunded addresses that may be handed out past the last funded one):
@@ -118,6 +134,20 @@ pub struct PqKey {
     pub exposed_at: Option<u32>,
     /// It has received funds.
     pub used: bool,
+    /// The key's identifier at the external signer; `None` for a seed key.
+    pub external: Option<String>,
+}
+
+impl PqKey {
+    /// Derived from the wallet's seed (not an external key).
+    pub fn is_seed(&self) -> bool {
+        self.external.is_none()
+    }
+
+    /// Which signer backs this key: "seed" or "external".
+    pub fn signer(&self) -> &'static str {
+        if self.is_seed() { "seed" } else { "external" }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -157,8 +187,9 @@ impl Store {
         let keys = self
             .conn
             .prepare(
-                "SELECT account, idx, public_key, commitment, address, exposed_at, used FROM pq_keys
-                 ORDER BY account, idx",
+                "SELECT k.account, k.idx, k.public_key, k.commitment, k.address, k.exposed_at, k.used, e.key_id
+                 FROM pq_keys k LEFT JOIN pq_external_keys e ON e.account = k.account AND e.idx = k.idx
+                 ORDER BY k.account, k.idx",
             )?
             .query_map([], |r| {
                 Ok((
@@ -169,13 +200,14 @@ impl Store {
                     r.get::<_, String>(4)?,
                     r.get::<_, Option<u32>>(5)?,
                     r.get::<_, bool>(6)?,
+                    r.get::<_, Option<String>>(7)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         self.pq_keys = keys
             .into_iter()
-            .map(|(account, index, public_key, c, address, exposed_at, used)| {
-                Ok(PqKey { account, index, public_key, commitment: arr(&c)?, address, exposed_at, used })
+            .map(|(account, index, public_key, c, address, exposed_at, used, external)| {
+                Ok(PqKey { account, index, public_key, commitment: arr(&c)?, address, exposed_at, used, external })
             })
             .collect::<Result<_>>()?;
         let utxos = self
@@ -218,13 +250,33 @@ impl Store {
     }
 
     pub(crate) fn insert_pq_key(&mut self, k: PqKey) -> Result<()> {
-        self.conn.execute(
+        self.insert_pq_key_with(k, None)
+    }
+
+    fn insert_pq_key_with(&mut self, k: PqKey, birthday: Option<u32>) -> Result<()> {
+        if k.external.is_some() != (k.index >= EXTERNAL_BASE) {
+            bail!("post-quantum key {} of account {} is in the wrong index range for its signer", k.index, k.account);
+        }
+        let t = self.conn.unchecked_transaction()?;
+        t.execute(
             "INSERT INTO pq_keys(account, idx, public_key, commitment, address, exposed_at, used)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             rusqlite::params![k.account, k.index, &k.public_key, &k.commitment[..], &k.address, k.exposed_at, k.used],
         )?;
+        if let Some(id) = &k.external {
+            t.execute(
+                "INSERT INTO pq_external_keys(account, idx, key_id, birthday) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![k.account, k.index, id, birthday],
+            )?;
+        }
+        t.commit()?;
         self.pq_keys.push(k);
         Ok(())
+    }
+
+    /// The external key of `account` registered as `key_id`.
+    pub fn pq_external_key(&self, account: u32, key_id: &str) -> Option<&PqKey> {
+        self.pq_keys.iter().find(|k| k.account == account && k.external.as_deref() == Some(key_id))
     }
 
     /// Record that the key behind `commitment` received funds.
@@ -318,7 +370,7 @@ impl Store {
     pub(crate) fn pq_profile_or(&self, account: u32, default: PqProfile) -> Result<PqProfile> {
         Ok(match self.pq_profile_recorded(account)? {
             Some(p) => p,
-            None if self.pq_keys.iter().any(|k| k.account == account) => PqProfile::Regular,
+            None if self.pq_keys.iter().any(|k| k.account == account && k.is_seed()) => PqProfile::Regular,
             None => default,
         })
     }
@@ -402,9 +454,42 @@ impl Store {
 
     /// PQ coins of `account` at `target`: (spendable, not deep enough or held).
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
-        self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
-            if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
-        })
+        self.pq_key_balance(account, None, target)
+    }
+
+    /// [`Store::pq_balance`] of one key (`Some(index)`) or of every key.
+    pub fn pq_key_balance(&self, account: u32, key: Option<u32>, target: u32) -> (u64, u64) {
+        self.pq_utxos.iter().filter(|u| u.account == account && key.is_none_or(|k| u.key == k)).fold(
+            (0, 0),
+            |(s, p), u| {
+                if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
+            },
+        )
+    }
+
+    /// An earlier `zipherd_pqsend` with Idempotency-Key `key`: `Some((txid,
+    /// fee))` when it was recorded for the same request (`request_hash`), an
+    /// error when the key was used for another request. A key whose
+    /// transaction never reached the store (interrupted before it was
+    /// recorded) is forgotten, so the request is built again.
+    pub fn pq_send_by_key(&self, key: &str, request_hash: &str) -> Result<Option<(Bytes32, u64)>> {
+        use rusqlite::OptionalExtension;
+        let row: Option<(String, Vec<u8>, i64)> = self
+            .conn
+            .query_row("SELECT request_hash, txid, fee_zat FROM pq_sends WHERE key = ?1", [key], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?;
+        let Some((hash, txid, fee)) = row else { return Ok(None) };
+        if hash != request_hash {
+            bail!("Idempotency-Key was already used for a different request");
+        }
+        let txid = arr(&txid)?;
+        if !self.conn.prepare("SELECT 1 FROM sent_txs WHERE txid = ?1")?.exists([&txid[..]])? {
+            self.conn.execute("DELETE FROM pq_sends WHERE key = ?1", [key])?;
+            return Ok(None);
+        }
+        Ok(Some((txid, u64::try_from(fee)?)))
     }
 }
 
@@ -477,6 +562,7 @@ fn derive_key(
         address: receiver.address(),
         exposed_at: None,
         used: false,
+        external: None,
     })
 }
 
@@ -495,13 +581,13 @@ pub(crate) fn other_profile(p: PqProfile) -> PqProfile {
 /// horizon (`gap` keys past the last funded one, or `gap` when none is). A
 /// restore from the seed finds every key below the horizon.
 pub(crate) fn frontier(keys: &[PqKey], account: u32, gap: u32) -> (u32, u32) {
-    let next = keys.iter().filter(|k| k.account == account).map(|k| k.index + 1).max().unwrap_or(0);
+    let next = keys.iter().filter(|k| k.account == account && k.is_seed()).map(|k| k.index + 1).max().unwrap_or(0);
     (next, last_funded(keys, account).map_or(gap, |u| u + 1 + gap))
 }
 
 /// The index of `account`'s last funded key.
 fn last_funded(keys: &[PqKey], account: u32) -> Option<u32> {
-    keys.iter().filter(|k| k.account == account && k.used).map(|k| k.index).max()
+    keys.iter().filter(|k| k.account == account && k.is_seed() && k.used).map(|k| k.index).max()
 }
 
 /// What [`new_address`] hands out.
@@ -516,7 +602,7 @@ pub(crate) enum HandOut {
 }
 
 pub(crate) fn hand_out(keys: &[PqKey], account: u32, gap: u32) -> HandOut {
-    let stored = keys.iter().filter(|k| k.account == account && k.exposed_at.is_none() && !k.used);
+    let stored = keys.iter().filter(|k| k.account == account && k.is_seed() && k.exposed_at.is_none() && !k.used);
     if let Some(k) = stored.min_by_key(|k| k.index) {
         return HandOut::Stored(k.index);
     }
@@ -723,7 +809,8 @@ where
 {
     let (ctx, fresh, configured) = {
         let store = shared.lock().await;
-        let fresh = !store.pq_keys.iter().any(|k| k.account == account) && !store.pq_profile_fixed(account)?;
+        let fresh =
+            !store.pq_keys.iter().any(|k| k.account == account && k.is_seed()) && !store.pq_profile_fixed(account)?;
         (key_ctx(&store, account)?, fresh, store.pq_profile_or(account, default)?)
     };
     let mut added = 0;
@@ -765,7 +852,7 @@ where
             let (next, horizon) = frontier(&store.pq_keys, account, store.pq_gap(account, gap)?);
             let last = last_funded(&store.pq_keys, account);
             let unsure: Vec<PqKey> = (store.pq_keys.iter())
-                .filter(|k| k.account == account && !k.used && last.is_none_or(|u| k.index > u))
+                .filter(|k| k.account == account && k.is_seed() && !k.used && last.is_none_or(|u| k.index > u))
                 .filter(|k| !asked.contains(&k.index))
                 .cloned()
                 .collect();
@@ -880,8 +967,18 @@ pub async fn refresh(client: &NodeClient, store: &mut Store) -> Result<usize> {
 pub enum PqSource {
     /// The account's legacy transparent coins (pays into a Bonsai address).
     Transparent,
-    /// The account's Bonsai coins.
+    /// The account's Bonsai coins at keys derived from the seed.
     Bonsai,
+    /// The Bonsai coins of one external key (its index), signed by the
+    /// external signer. Change goes back to that key.
+    External { key: u32 },
+}
+
+impl PqSource {
+    /// Whether it spends Bonsai coins (and so needs Bonsai signatures).
+    pub fn spends_bonsai(&self) -> bool {
+        !matches!(self, PqSource::Transparent)
+    }
 }
 
 /// A coin chosen for a payment, before its funding transaction is fetched.
@@ -924,10 +1021,14 @@ pub fn select(
             })
             .map(|u| (u.value_zat, CoinRef::Legacy { txid: u.txid, index: u.index, addr: u.addr }))
             .collect(),
-        PqSource::Bonsai => store
+        PqSource::Bonsai | PqSource::External { .. } => store
             .pq_utxos
             .iter()
             .filter(|u| u.account == account && u.spendable(target, min_conf))
+            .filter(|u| match source {
+                PqSource::External { key } => u.key == key,
+                _ => u.key < EXTERNAL_BASE,
+            })
             .map(|u| (u.value_zat, CoinRef::Pq { txid: u.txid, index: u.index, key: u.key }))
             .collect(),
     };
@@ -939,6 +1040,7 @@ pub fn select(
             match source {
                 PqSource::Transparent => "transparent",
                 PqSource::Bonsai => "post-quantum",
+                PqSource::External { .. } => "post-quantum (external key)",
             }
         );
     }
@@ -946,7 +1048,7 @@ pub fn select(
     // more for the payment and its change.
     let per_input = match source {
         PqSource::Transparent => (1, 150),
-        PqSource::Bonsai => (53, 8_000),
+        PqSource::Bonsai | PqSource::External { .. } => (53, 8_000),
     };
     let fee = |n: usize| 5_000 * (per_input.0 * n as u64 + 2).max(2);
     // Each Bonsai input is ~8 KB; keep room for the outputs and the shielded part.
@@ -989,20 +1091,117 @@ pub struct PqPayment {
     pub expiry: u32,
 }
 
-/// Build, sign and record a payment of `amount` (all coins when `None`) to
-/// `to` from `coins`. `funding` are the raw transactions the coins come from.
-#[allow(clippy::too_many_arguments)]
-pub fn pay(
+/// Check an external key's identifier: 1 to 64 letters, digits, `.`, `_`, `:` or `-`.
+pub fn check_key_id(id: &str) -> Result<()> {
+    let ok = (1..=64).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b));
+    if !ok {
+        bail!("a key id is 1 to 64 letters, digits, '.', '_', ':' or '-'");
+    }
+    Ok(())
+}
+
+/// The receiver of a single-key Bonsai output for `public_key` (the encoded
+/// public key, 40 bytes): its commitment and its `tu…` address.
+pub fn external_receiver(network: &Network, target: BlockHeight, public_key: &[u8]) -> Result<(Bytes32, String)> {
+    use zcash_transparent::pq::{ParameterSet, single_key};
+    let expected = ParameterSet::Bonsai.public_key_bytes();
+    if public_key.len() != expected {
+        bail!("a Bonsai public key is {expected} bytes, not {}", public_key.len());
+    }
+    zcash_client_backend::pq_transparent::check_activation(network, target)
+        .map_err(|e| anyhow!("post-quantum receiver: {e:?}"))?;
+    let commitment = single_key::commitment(ParameterSet::Bonsai, public_key)
+        .map_err(|e| anyhow!("post-quantum receiver: {e:?}"))?;
+    let receiver = PqTransparentReceiver::from_commitment(
+        network.network_type(),
+        ParameterSet::Bonsai.address_scheme(),
+        commitment,
+    );
+    Ok((*receiver.commitment(), receiver.address()))
+}
+
+/// Register an external key of `account` from its public key and its
+/// identifier at the external signer, with no secret material. Its address
+/// is computed from the public key, as for a seed key; its coins are found
+/// and counted like a seed key's. `birthday` is recorded for reference only:
+/// coins come from the node's address index, so nothing is rescanned.
+/// Registering the same key under the same id again returns it unchanged.
+pub fn import_external_key(
     store: &mut Store,
     network: Network,
-    seed: &SecretVec<u8>,
+    account: u32,
+    public_key: &[u8],
+    key_id: &str,
+    birthday: Option<u32>,
+) -> Result<PqKey> {
+    allowed(&network)?;
+    check_key_id(key_id)?;
+    if !store.accounts.iter().any(|a| a.id == account) {
+        bail!("no such account");
+    }
+    let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
+    let (commitment, address) = external_receiver(&network, BlockHeight::from_u32(tip + 1), public_key)?;
+    if let Some(k) = store.pq_keys.iter().find(|k| k.external.as_deref() == Some(key_id)) {
+        if k.account == account && k.public_key == public_key {
+            return Ok(k.clone());
+        }
+        bail!("key id {key_id:?} is already registered for another key");
+    }
+    if let Some(k) = store.pq_keys.iter().find(|k| k.commitment == commitment) {
+        bail!("this key is already in the wallet ({} key, address {})", k.signer(), k.address);
+    }
+    let index = (store.pq_keys.iter())
+        .filter(|k| k.account == account && !k.is_seed())
+        .map(|k| k.index + 1)
+        .max()
+        .unwrap_or(EXTERNAL_BASE);
+    let key = PqKey {
+        account,
+        index,
+        public_key: public_key.to_vec(),
+        commitment,
+        address,
+        exposed_at: Some(tip),
+        used: false,
+        external: Some(key_id.to_string()),
+    };
+    store.insert_pq_key_with(key.clone(), birthday)?;
+    Ok(key)
+}
+
+/// A post-quantum payment built and checked, waiting for its Bonsai
+/// signatures ([`Prepared::job`]); [`finish`] attaches them and records it.
+pub struct Prepared {
+    pczt: pczt::v3::Pczt,
+    funding: Vec<zcash_primitives::transaction::Transaction>,
+    /// What must be signed, and the context a signer reviews.
+    pub job: crate::pq_signer::SignJob,
+    /// Seed keys: each input key's origin, by public key.
+    pub seed_origins: std::collections::HashMap<Vec<u8>, zakura_pq_keys::PqKeyOrigin>,
+    pub fee_zat: u64,
+    /// The height the payment is built for.
+    pub target: u32,
+    account: u32,
+    prevouts: Vec<(Bytes32, u32)>,
+}
+
+/// Build a payment of `amount` (all coins when `None`) to `to` from `coins`
+/// and sign its legacy inputs, if any; the Bonsai inputs are left for a
+/// [`crate::pq_signer::PqSigner`]. `funding` are the raw transactions the
+/// coins come from. Coins of seed keys and legacy coins need the account's
+/// unlocked `seed`; an external key's coins need none.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare(
+    store: &mut Store,
+    network: Network,
+    seed: Option<&SecretVec<u8>>,
     account: u32,
     source: PqSource,
     coins: &[CoinRef],
-    funding: &[Vec<u8>],
+    funding_raw: &[Vec<u8>],
     to: &str,
     amount: Option<zcash_protocol::value::Zatoshis>,
-) -> Result<PqPayment> {
+) -> Result<Prepared> {
     use zcash_client_backend::pq_transparent::payment::{Change, Destination, PaymentAmount, SelectedCoin, propose};
     use zcash_primitives::transaction::Transaction;
     use zcash_primitives::transaction::fees::zip317::FeeRule;
@@ -1011,34 +1210,52 @@ pub fn pay(
 
     allowed(&network)?;
     let row = store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| anyhow!("no such account"))?;
-    let zip32_raw = row.zip32_index.ok_or_else(|| anyhow!("this account has no seed (watch-only)"))?;
-    let zip32_index = zip32::AccountId::try_from(zip32_raw).map_err(|_| anyhow!("bad account index"))?;
-    let profile = store.pq_profile(account)?;
-    let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), zip32_index)
-        .map_err(|e| anyhow!("key derivation failed: {e:?}"))?;
-    if crate::wallet::UfvkText::text(&usk.to_unified_full_viewing_key(), &network)? != row.ufvk {
-        bail!("the unlocked seed does not match this account");
+    // The account's spending key, for legacy coins, seed keys and their origins.
+    struct SeedKeys {
+        usk: zcash_keys::keys::UnifiedSpendingKey,
+        zip32_raw: u32,
+        zip32_index: zip32::AccountId,
+        fingerprint: [u8; 32],
     }
+    let seed_keys = match (source, seed) {
+        (PqSource::External { .. }, _) => None,
+        (_, None) => bail!("this payment needs the unlocked seed"),
+        (_, Some(seed)) => {
+            let zip32_raw = row.zip32_index.ok_or_else(|| anyhow!("this account has no seed (watch-only)"))?;
+            let zip32_index = zip32::AccountId::try_from(zip32_raw).map_err(|_| anyhow!("bad account index"))?;
+            let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), zip32_index)
+                .map_err(|e| anyhow!("key derivation failed: {e:?}"))?;
+            if crate::wallet::UfvkText::text(&usk.to_unified_full_viewing_key(), &network)? != row.ufvk {
+                bail!("the unlocked seed does not match this account");
+            }
+            let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
+                .ok_or_else(|| anyhow!("seed fingerprint"))?
+                .to_bytes();
+            Some(SeedKeys { usk, zip32_raw, zip32_index, fingerprint })
+        }
+    };
+    let need_seed = || seed_keys.as_ref().ok_or_else(|| anyhow!("this payment needs the unlocked seed"));
+    let profile = store.pq_profile(account)?;
     let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
     let target = BlockHeight::from_u32(tip + 1);
     let branch = BranchId::for_height(&network, target);
-    let funding: Vec<Transaction> = funding
+    let funding: Vec<Transaction> = funding_raw
         .iter()
         .map(|raw| Transaction::read(&raw[..], branch).map_err(|e| anyhow!("reading a funding transaction: {e}")))
         .collect::<Result<_>>()?;
     let tx_of = |txid: &Bytes32| {
         funding.iter().find(|t| t.txid().as_ref() == txid).ok_or_else(|| anyhow!("funding transaction missing"))
     };
-    let fingerprint = zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret())
-        .ok_or_else(|| anyhow!("seed fingerprint"))?
-        .to_bytes();
     let mut selected = vec![];
     let mut legacy_keys = vec![];
     let mut prevouts = vec![];
+    // The Bonsai keys spent from: (public key, commitment).
+    let mut spent_keys: Vec<(Vec<u8>, Bytes32)> = vec![];
     for c in coins {
         let tx = tx_of(c.txid())?;
         match c {
             CoinRef::Legacy { txid, index, addr } => {
+                let sk_ = need_seed()?;
                 let a = &store.taddrs[*addr];
                 let coin = tx
                     .transparent_bundle()
@@ -1047,7 +1264,8 @@ pub fn pay(
                     .ok_or_else(|| anyhow!("funding output {index} missing"))?;
                 let child = zcash_transparent::keys::NonHardenedChildIndex::from_index(a.index)
                     .ok_or_else(|| anyhow!("bad address index"))?;
-                let sk = usk
+                let sk = sk_
+                    .usk
                     .transparent()
                     .derive_secret_key(crate::lean_t::key_scope(a.scope), child)
                     .map_err(|e| anyhow!("transparent key derivation failed: {e:?}"))?;
@@ -1072,24 +1290,49 @@ pub fn pay(
                     .iter()
                     .find(|k| k.account == account && k.index == *key)
                     .ok_or_else(|| anyhow!("post-quantum key {key} missing"))?;
+                // One signer per payment: seed keys, or the one external key.
+                match source {
+                    PqSource::External { key: chosen } if k.index == chosen && !k.is_seed() => {}
+                    PqSource::Bonsai if k.is_seed() => {}
+                    _ => bail!("post-quantum key {key} is not signed by this payment's signer"),
+                }
                 let public_key: [u8; 40] = k
                     .public_key
                     .as_slice()
                     .try_into()
                     .map_err(|_| anyhow!("stored post-quantum key has a bad size"))?;
+                let origin = match &k.external {
+                    // Not derived from a seed: the origin only numbers the key
+                    // (change returns to the lowest-numbered key spent).
+                    Some(_) => KeyOrigin::new(
+                        [0; 32],
+                        0,
+                        zakura_pq_keys::PqKeyScope::External.code(),
+                        k.index - EXTERNAL_BASE,
+                        0,
+                        1,
+                    ),
+                    None => {
+                        let s = need_seed()?;
+                        KeyOrigin::new(
+                            s.fingerprint,
+                            s.zip32_raw,
+                            zakura_pq_keys::PqKeyScope::External.code(),
+                            *key,
+                            profile.code(),
+                            1,
+                        )
+                    }
+                };
+                if !spent_keys.iter().any(|(pk, _)| pk == &k.public_key) {
+                    spent_keys.push((k.public_key.clone(), k.commitment));
+                }
                 prevouts.push((*txid, *index));
                 selected.push(SelectedCoin::PqTransparent {
                     outpoint: zcash_transparent::bundle::OutPoint::new(*txid, *index),
                     coin,
                     public_key,
-                    origin: KeyOrigin::new(
-                        fingerprint,
-                        zip32_raw,
-                        zakura_pq_keys::PqKeyScope::External.code(),
-                        *key,
-                        profile.code(),
-                        1,
-                    ),
+                    origin,
                 });
             }
         }
@@ -1097,7 +1340,12 @@ pub fn pay(
     // "shield": into the account's own Ironwood pool (internal address).
     let shield = to == "shield";
     let destination = if shield {
-        let fvk = usk.to_unified_full_viewing_key().orchard().cloned().ok_or_else(|| anyhow!("no Orchard key"))?;
+        let ufvk = match &seed_keys {
+            Some(s) => s.usk.to_unified_full_viewing_key(),
+            None => zcash_keys::keys::UnifiedFullViewingKey::decode(&network, &row.ufvk)
+                .map_err(|e| anyhow!("the account's viewing key: {e}"))?,
+        };
+        let fvk = ufvk.orchard().cloned().ok_or_else(|| anyhow!("no Orchard key"))?;
         Destination::Ironwood {
             network: network.network_type(),
             address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
@@ -1114,7 +1362,7 @@ pub fn pay(
             let a = store.next_taddr(&network, account, crate::lean_t::INTERNAL)?;
             Some(Change::Legacy { network: network.network_type(), address: a.address })
         }
-        PqSource::Bonsai => None,
+        PqSource::Bonsai | PqSource::External { .. } => None,
     };
     let amount = amount.map_or(PaymentAmount::Max, PaymentAmount::Exact);
     let quoted = propose(&network, target, &selected, &destination, amount, change.as_ref(), &FeeRule::standard())
@@ -1134,49 +1382,133 @@ pub fn pay(
         pczt.sign_legacy_batch(legacy_keys.iter().enumerate(), &funding)
             .map_err(|e| anyhow!("signing transparent inputs: {e:?}"))?;
     }
-    if source == PqSource::Bonsai {
-        let mut signer =
-            SeedPqSigner::new(seed, &network, target).map_err(|e| anyhow!("post-quantum signer: {e:?}"))?;
-        // Each input's key, by public key: its stored key and its origin (no
-        // need to derive the key again just to find it).
-        let mut origins = std::collections::HashMap::new();
-        for c in coins {
-            if let CoinRef::Pq { key, .. } = c {
-                let k = store
-                    .pq_keys
-                    .iter()
-                    .find(|k| k.account == account && k.index == *key)
-                    .ok_or_else(|| anyhow!("post-quantum key {key} missing"))?;
-                let origin = zakura_pq_keys::PqKeyOrigin {
-                    network: network.network_type(),
-                    account: zip32_index,
-                    policy: policy(profile),
-                    scope: zakura_pq_keys::PqKeyScope::External,
-                    index: PqKeyIndex::new(*key).ok_or_else(|| anyhow!("bad key index"))?,
-                };
-                origins.insert(k.public_key.clone(), origin);
-            }
-        }
-        // A signature rebuilds its key from the seed, a custody key on every core.
-        pczt.sign_bonsai(&funding, |req| {
-            let Some(origin) = origins.get(req.public_key()) else { return Ok(None) };
-            signer
-                .sign(&[zakura_pq_keys::PqSignRequest {
-                    origin: *origin,
-                    message: req.digest().to_vec(),
-                    ctx: req.signing_context().to_vec(),
-                }])
-                .map(|mut s| Some(s.remove(0).0))
+    // The Bonsai signatures it needs: digests recomputed by the libraries from
+    // the payment's effects and the coins it spends. Nothing is signed here.
+    let mut requests = vec![];
+    if source.spends_bonsai() {
+        pczt.sign_bonsai(&funding, |r| {
+            requests.push(r.clone());
+            Ok::<_, std::convert::Infallible>(None)
         })
-        .map_err(|e| anyhow!("signing post-quantum inputs: {e:?}"))?;
+        .map_err(|e| anyhow!("preparing post-quantum signatures: {e:?}"))?;
+    }
+    let pq_inputs = pczt.pq_transparent().inputs();
+    let mut inputs = Vec::with_capacity(requests.len());
+    for r in &requests {
+        // Every input must be signed by a key this payment chose.
+        if !spent_keys.iter().any(|(pk, _)| pk.as_slice() == r.public_key()) {
+            bail!("post-quantum input {} names a key this payment did not select", r.pq_input());
+        }
+        if r.parameters() != zcash_transparent::pq::ParameterSet::Bonsai {
+            bail!("post-quantum input {} is not a Bonsai input", r.pq_input());
+        }
+        let input =
+            pq_inputs.get(r.pq_input()).ok_or_else(|| anyhow!("post-quantum input {} missing", r.pq_input()))?;
+        inputs.push(crate::pq_signer::SignInput {
+            index: r.pq_input(),
+            public_key: r.public_key().to_vec(),
+            digest: *r.digest(),
+            context: r.signing_context().to_vec(),
+            amount_zat: input.coin().value().into_u64(),
+            prevout: (*input.prevout_txid().as_ref(), input.prevout_index()),
+        });
+    }
+    let mut seed_origins = std::collections::HashMap::new();
+    let external = match source {
+        PqSource::External { key } => {
+            let k = store
+                .pq_keys
+                .iter()
+                .find(|k| k.account == account && k.index == key)
+                .ok_or_else(|| anyhow!("post-quantum key {key} missing"))?;
+            Some(crate::pq_signer::ExternalKey {
+                key_id: k.external.clone().ok_or_else(|| anyhow!("post-quantum key {key} is not external"))?,
+                public_key: k.public_key.clone(),
+                commitment: k.commitment,
+            })
+        }
+        PqSource::Bonsai => {
+            let s = need_seed()?;
+            for c in coins {
+                if let CoinRef::Pq { key, .. } = c {
+                    let k = store
+                        .pq_keys
+                        .iter()
+                        .find(|k| k.account == account && k.index == *key)
+                        .ok_or_else(|| anyhow!("post-quantum key {key} missing"))?;
+                    let origin = zakura_pq_keys::PqKeyOrigin {
+                        network: network.network_type(),
+                        account: s.zip32_index,
+                        policy: policy(profile),
+                        scope: zakura_pq_keys::PqKeyScope::External,
+                        index: PqKeyIndex::new(*key).ok_or_else(|| anyhow!("bad key index"))?,
+                    };
+                    seed_origins.insert(k.public_key.clone(), origin);
+                }
+            }
+            None
+        }
+        PqSource::Transparent => None,
+    };
+    let own: Vec<Bytes32> = spent_keys.iter().map(|(_, c)| *c).collect();
+    let outputs = crate::pq_signer::outputs_summary(&pczt, network.network_type(), &own)?;
+    let job = crate::pq_signer::SignJob {
+        network: network.network_type(),
+        target_height: tip + 1,
+        external,
+        inputs,
+        outputs,
+        fee_zat,
+        unsigned_pczt: pczt.serialize(),
+        funding: funding_raw.to_vec(),
+    };
+    Ok(Prepared { pczt, funding, job, seed_origins, fee_zat, target: tip + 1, account, prevouts })
+}
+
+/// Attach `signatures` (by post-quantum input; already checked with
+/// [`crate::pq_signer::verify`]) to a prepared payment, extract it (the
+/// libraries check every signature and script again) and record it as ours.
+/// With `idempotency` (Idempotency-Key, request hash) the key is recorded
+/// with the transaction, so a retry returns it ([`Store::pq_send_by_key`]).
+pub fn finish(
+    store: &mut Store,
+    network: Network,
+    prepared: Prepared,
+    signatures: &std::collections::BTreeMap<usize, Vec<u8>>,
+    idempotency: Option<(&str, &str)>,
+) -> Result<PqPayment> {
+    let Prepared { mut pczt, funding, job, fee_zat, target, account, prevouts, .. } = prepared;
+    if let Some(missing) = job.inputs.iter().find(|i| !signatures.contains_key(&i.index)) {
+        bail!("post-quantum input {} has no signature", missing.index);
+    }
+    if !job.inputs.is_empty() {
+        pczt.sign_bonsai(&funding, |r| Ok::<_, std::convert::Infallible>(signatures.get(&r.pq_input()).cloned()))
+            .map_err(|e| anyhow!("attaching post-quantum signatures: {e:?}"))?;
     }
     let pczt = pczt.finalize().map_err(|e| anyhow!("finalizing signatures: {e:?}"))?;
     let tx = pczt.extract(&funding).map_err(|e| anyhow!("extracting the transaction: {e:?}"))?;
     let mut raw = vec![];
     tx.write(&mut raw)?;
     let expiry = u32::from(tx.expiry_height());
-    let record = PqRecord { raw: raw.clone(), target: tip + 1, fee_zat, account, nullifiers: vec![], prevouts };
-    commit(store, network, &record)?;
+    let txid = *tx.txid().as_ref();
+    let record = PqRecord { raw: raw.clone(), target, fee_zat, account, nullifiers: vec![], prevouts };
+    if let Some((key, hash)) = idempotency {
+        store.conn.execute(
+            "INSERT INTO pq_sends(key, request_hash, txid, fee_zat) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![key, hash, &txid[..], i64::try_from(fee_zat)?],
+        )?;
+    }
+    if let Err(e) = commit(store, network, &record) {
+        // Not recorded at all: nothing will be sent, so the key is free again.
+        // Recorded in part: the send log has it (and rebroadcasts it), so the
+        // key keeps pointing at it.
+        if let Some((key, _)) = idempotency
+            && store.sent_raw(&txid).ok().flatten().is_none()
+        {
+            let _ = store.conn.execute("DELETE FROM pq_sends WHERE key = ?1", [key]);
+        }
+        return Err(e);
+    }
     Ok(PqPayment { txid: tx.txid().to_string(), raw, fee_zat, expiry })
 }
 
@@ -1226,6 +1558,7 @@ mod tests {
             address: format!("tutest-key-{index}"),
             exposed_at: exposed.then_some(100),
             used,
+            external: None,
         }
     }
 

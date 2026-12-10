@@ -183,6 +183,7 @@ impl Store {
             "DELETE FROM ua_addrs WHERE account = ?1",
             "DELETE FROM pq_keys WHERE account = ?1",
             "DELETE FROM pq_utxos WHERE account = ?1",
+            "DELETE FROM pq_external_keys WHERE account = ?1",
             "DELETE FROM accounts WHERE id = ?1",
         ] {
             t.execute(sql, [id])?;

@@ -76,8 +76,10 @@ work with few changes, and it is built directly on the
     from Ironwood notes (it must be the only recipient, with no memo).
     `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"` pays from
     transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
-    wallet's Ironwood pool. A Bonsai input is about 8 KB and costs 53 ZIP 317
-    actions (0.00265 ZEC at the standard rate).
+    wallet's Ironwood pool. Keys held by an external signer are spent with
+    `"external:<key_id>"` (see [External post-quantum signer](#external-post-quantum-signer)).
+    A Bonsai input is about 8 KB and costs 53 ZIP 317 actions (0.00265 ZEC at
+    the standard rate).
   - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
     `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
     2^21, which is what a server that signs often needs. Building one takes
@@ -218,6 +220,155 @@ commitment, and computes the fee from the transaction's own value balances.
 the wallet's own copy and must be the same transaction. Transparent and
 Orchard/Ironwood inputs and outputs are supported; Sapling and TEX recipients
 are not yet.
+
+## External post-quantum signer
+
+**Test networks only, like the rest of Bonsai.** A Bonsai key can be held
+outside zipherd: by a custody service where no single party holds the whole
+key (threshold or multi-party signing), a hardware module, or any signer that
+speaks the small HTTP protocol below. zipherd watches the key's address and
+builds its payments; the signer only signs.
+
+Register the key from its public key, with no secret material:
+
+```
+zipherd_pqimportkey "<public_key_hex>" "<key_id>" ( birthday )
+→ {"key_id": "…", "address": "tutest1…", "commitment": "…", "signer": "external"}
+```
+
+- `public_key_hex` is the key's encoded Bonsai public key (40 bytes, 80 hex
+  characters). A `tu…` receiver commits to the key's spending script (a
+  BLAKE2b commitment of the public key), and a spend reveals the public key,
+  so zipherd needs the key itself, not only the commitment or address: it
+  computes the commitment and address from it (compare the address with the
+  signer's) and checks every signature against it.
+- `key_id` (1-64 letters, digits, `.`, `_`, `:`, `-`) is the key's name at the
+  signer. `birthday` is recorded for reference only: coins are found through
+  the node's address index, so nothing is rescanned.
+- The key belongs to the wallet's account and is tracked exactly like a seed
+  key: its coins count in `getbalances` under `post_quantum`, which also lists
+  each external key's funds under `post_quantum.external_keys`.
+  `validateaddress` shows `pq_signer` (`"seed"` or `"external"`) and
+  `pq_key_id` for the wallet's Bonsai addresses. External keys take no part in
+  seed discovery, the gap or `getnewaddress`, and a watch-only wallet (no seed)
+  can hold them.
+
+Spend from it with `zipherd_pqsend "external:<key_id>" "to" amount|"max"`
+(`to` may be `"shield"`). A payment spends one external key's coins only and
+pays change back to that key; it needs no unlocked seed. The `Idempotency-Key`
+header works as for other sends: a retry with the same key and payment returns
+the same transaction without signing again, and the same key with another
+payment is refused (this applies to every `zipherd_pqsend`).
+
+Configuration (`zipherd.toml`):
+
+```toml
+pq_external_signer = "http://127.0.0.1:18299"      # plain http: loopback only
+# pq_external_signer = "https://signer.internal:8443"
+# pq_external_signer_ca = "/etc/zipherd/signer-ca.pem"   # required with https; system roots are not used
+# pq_external_signer_token_file = "/etc/zipherd/signer.token"  # bearer token, mode 600
+# pq_external_signer_timeout_secs = 120                # 1 to 600
+```
+
+Any other combination (http to another host, https without a CA, a URL with
+credentials) is refused at startup with the setting to fix.
+
+### Protocol
+
+One request per payment: `POST <pq_external_signer>/v1/sign`,
+`Content-Type: application/json` (plus `Authorization: Bearer <token>` when a
+token file is set):
+
+```json
+{
+  "version": 1,
+  "request_id": "<SHA-256 of the unsigned PCZT, hex>",
+  "network": "test",
+  "key_id": "vault-1",
+  "public_key": "<40-byte Bonsai public key, hex>",
+  "commitment": "<32-byte receiver commitment, hex>",
+  "target_height": 4715778,
+  "inputs": [
+    {
+      "index": 0,
+      "digest": "<32-byte signature digest, hex>",
+      "signing_context": "5a434153482f50512f4f55542f746573740001",
+      "amount_zat": 200000000,
+      "prevout": {"txid": "<funding txid, display hex>", "index": 1}
+    }
+  ],
+  "outputs": [
+    {"pool": "transparent", "recipient": "tm…", "amount_zat": 30000000, "change": false},
+    {"pool": "post_quantum", "recipient": "tutest1…", "amount_zat": 169735000, "change": true}
+  ],
+  "fee_zat": 265000,
+  "unsigned_pczt": "<the payment as a v3 PCZT without Bonsai signatures, hex>",
+  "funding_txs": ["<raw funding transaction, hex>"]
+}
+```
+
+- `index` is the input's position among the transaction's post-quantum inputs.
+- The signer signs the digest under the signing context the way
+  `transparent::pq` does: Bonsai over the context's length as one byte, the
+  context, then the digest. It returns the bare signature (7,812 bytes, no
+  hash-type byte).
+- `outputs` lists every output of the payment as the PCZT has it (an Ironwood
+  output's recipient is its raw address, hex). With `unsigned_pczt` and
+  `funding_txs` a signer's policy engine can recompute every digest, amount
+  and output itself instead of trusting the summary; the reference signer
+  does.
+- `request_id` is the same for a retry of the same payment, so a signer can
+  answer it with the signatures it already made.
+
+Reply, `200 OK`:
+
+```json
+{
+  "request_id": "<the request's>",
+  "signatures": [{"index": 0, "signature": "<7,812-byte signature, hex>"}]
+}
+```
+
+Any other status refuses the payment; a body `{"error": "…"}` is shown to the
+caller.
+
+What zipherd checks before anything is recorded or broadcast:
+
+1. The reply answers this `request_id`.
+2. There is exactly one signature per input: none missing, none extra or
+   repeated.
+3. Each is 7,812 bytes and verifies, with the wallet libraries'
+   `transparent::pq::verify`, against the public key registered for `key_id`,
+   the exact digest zipherd computed and the signing context.
+4. The libraries check each signature again as it is attached, and every
+   input script against its funding transaction when the transaction is
+   extracted.
+
+Any failure, an error reply, an unreachable signer or no answer within
+`pq_external_signer_timeout_secs` aborts the payment: nothing is recorded,
+nothing is broadcast, and the coins stay spendable. The seed signer goes
+through the same verification.
+
+### Reference signer
+
+`zipherd pq-signer-ref` is a reference signer for tests and demos: it holds
+one seed-derived Bonsai key (as zipherd derives its own) and serves the
+protocol on loopback, logging what it signs. It is not a custody product: one
+process holds the whole key.
+
+```bash
+zipherd pq-signer-ref --seed-file signer.seed --key-id vault-1 \
+  [--listen 127.0.0.1:18299] [--account 0 --key-index 0 --profile custody] \
+  [--token-file signer.token] [--parties 3 --quorum 2 --approve 1,3]
+```
+
+The seed file (mode 600) holds a 24-word phrase or hex; the signer prints the
+key's public key, address and the `zipherd_pqimportkey` line to register it.
+Before signing it recomputes every digest from `unsigned_pczt` and
+`funding_txs`, checks the request's inputs, outputs and fee against the
+payment, and refuses any mismatch. `--parties n --quorum k --approve …`
+simulates k-of-n approval by n local "parties" to show the shape of a quorum
+flow; it is clearly not multi-party computation (no key shares exist).
 
 ## Quick start (testnet)
 

@@ -362,6 +362,14 @@ const METHODS: &[(&str, &str)] = &[
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
     (
+        "zipherd_pqsend",
+        "zipherd_pqsend \"transparent\"|\"bonsai\"|\"external:<key_id>\" \"toaddress\"|\"shield\" amount|\"max\" ( minconf )  (post-quantum, test networks)",
+    ),
+    (
+        "zipherd_pqimportkey",
+        "zipherd_pqimportkey \"public_key_hex\" \"key_id\" ( birthday )  (watch an external post-quantum key, test networks)",
+    ),
+    (
         "walletcreatefundedpczt",
         "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks )  (unsigned, for an offline signer)",
     ),
@@ -489,7 +497,8 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
-        "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, params).await,
+        "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, ctx, params).await,
+        "zipherd_pqimportkey" => crate::pq_rpc::zipherd_pqimportkey(state, params).await,
         "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
         "listtransactions" => history_rpc::listtransactions(state, params).await,
         "gettransaction" => history_rpc::gettransaction(state, params).await,
@@ -553,7 +562,9 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             Ok(json!(wallet::zec_amount(b.spendable)))
         }
         "getbalances" => {
-            let b = with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
+            let (b, external) =
+                with_w(state, |w| Ok((w.balances(wallet::confirmations_policy(None)?)?, w.pq_external_balances()?)))
+                    .await?;
             Ok(json!({"mine": {
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
@@ -569,6 +580,13 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                 "key_profile": b.pq_profile,
                 "discovery": b.pq_discovery,
                 "other_profile_funded": b.pq_other_profile_funded,
+                "external_keys": external.iter().map(|k| json!({
+                    "key_id": k.key_id,
+                    "address": k.address,
+                    "signer": "external",
+                    "trusted": wallet::zec_amount(k.spendable),
+                    "untrusted_pending": wallet::zec_amount(k.pending),
+                })).collect::<Vec<_>>(),
             }}))
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),

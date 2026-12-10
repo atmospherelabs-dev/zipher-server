@@ -46,20 +46,29 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
     };
     let kind = address_type(&parsed);
     let owned = addr.to_string();
-    let ismine = crate::rpc::with_w(state, move |w| {
+    let (ismine, pq_signer) = crate::rpc::with_w(state, move |w| {
+        let pq_signer = if kind == "post_quantum" { w.pq_signer_of(&owned)? } else { None };
         Ok(match &parsed {
-            Address::Transparent(t) => w.transparent_receivers()?.contains_key(t),
-            _ => w.handed_out_addresses()?.contains(&owned),
+            Address::Transparent(t) => (w.transparent_receivers()?.contains_key(t), None),
+            _ => (w.handed_out_addresses()?.contains(&owned), pq_signer),
         })
     })
     .await?;
-    Ok(json!({
+    let mut out = json!({
         "isvalid": true,
         "address": addr,
         "address_type": kind,
         "isscript": kind == "p2sh",
         "ismine": ismine,
-    }))
+    });
+    // Which signer spends a post-quantum address of ours.
+    if let Some((signer, key_id)) = pq_signer {
+        out["pq_signer"] = json!(signer);
+        if let Some(id) = key_id {
+            out["pq_key_id"] = json!(id);
+        }
+    }
+    Ok(out)
 }
 
 fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<TransparentAddress>>, RpcError> {

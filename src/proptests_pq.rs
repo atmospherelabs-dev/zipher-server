@@ -47,6 +47,7 @@ fn fake_key(profile: PqProfile, index: u32) -> PqKey {
         address: format!("tutest{}", hex::encode(commitment)),
         exposed_at: None,
         used: false,
+        external: None,
     }
 }
 

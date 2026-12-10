@@ -78,6 +78,15 @@ pub trait WalletOps {
     ) -> Result<(String, u128, Vec<&'static str>)>;
     /// Shielded/Unified Addresses handed out (encoded).
     fn handed_out_addresses(&self) -> Result<Vec<String>>;
+    /// The signer behind a post-quantum address of this wallet: ("seed" or
+    /// "external", the external key's id). `None`: not one of ours.
+    fn pq_signer_of(&self, _address: &str) -> Result<Option<(&'static str, Option<String>)>> {
+        Ok(None)
+    }
+    /// The funds of each external post-quantum key.
+    fn pq_external_balances(&self) -> Result<Vec<wallet::ExternalKeyBalance>> {
+        Ok(vec![])
+    }
     fn transparent_receivers(&self) -> Result<Receivers>;
     fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>>;
     fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>>;
@@ -655,6 +664,19 @@ impl WalletOps for LeanOps<'_> {
             pq_other_profile_funded: self.store.pq_other_profile_funded(self.id()?)?,
         })
     }
+    fn pq_external_balances(&self) -> Result<Vec<wallet::ExternalKeyBalance>> {
+        let id = self.id()?;
+        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let z = |v: u64| Zatoshis::from_u64(v).map_err(|_| anyhow!("balance out of range"));
+        (self.store.pq_keys.iter())
+            .filter(|k| k.account == id)
+            .filter_map(|k| Some((k.external.clone()?, k)))
+            .map(|(key_id, k)| {
+                let (s, p) = self.store.pq_key_balance(id, Some(k.index), target);
+                Ok(wallet::ExternalKeyBalance { key_id, address: k.address.clone(), spendable: z(s)?, pending: z(p)? })
+            })
+            .collect()
+    }
     fn new_address(&mut self) -> Result<String> {
         self.store.new_shielded_ua(&self.network, self.id()?)
     }
@@ -704,6 +726,10 @@ impl WalletOps for LeanOps<'_> {
             .ok_or_else(|| anyhow!("account cannot generate a transparent address"))?;
         let t = ua.transparent().ok_or_else(|| anyhow!("generated address has no transparent receiver"))?;
         Ok(zcash_keys::address::Address::Transparent(*t).encode(&network))
+    }
+    fn pq_signer_of(&self, address: &str) -> Result<Option<(&'static str, Option<String>)>> {
+        let id = self.id()?;
+        Ok(self.store.pq_key_by_address(address).filter(|k| k.account == id).map(|k| (k.signer(), k.external.clone())))
     }
     /// Addresses handed out, plus those that received funds (a watch-only or
     /// restored wallet hands none out, as the SDK store records them on receipt).

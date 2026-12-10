@@ -302,6 +302,16 @@ pub struct Balances {
     pub pq_other_profile_funded: bool,
 }
 
+/// The funds of one external post-quantum key (part of
+/// [`Balances::pq_spendable`] and [`Balances::pq_pending`] too).
+#[derive(Clone, Debug)]
+pub struct ExternalKeyBalance {
+    pub key_id: String,
+    pub address: String,
+    pub spendable: Zatoshis,
+    pub pending: Zatoshis,
+}
+
 impl Default for Balances {
     fn default() -> Self {
         Self {
