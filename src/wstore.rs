@@ -113,6 +113,15 @@ pub trait WalletOps {
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         Err(anyhow!("offline signing needs the node store"))
     }
+    /// Unspent shielded notes (`z_listunspent`) and the height their
+    /// confirmations count from (node store).
+    fn unspent_notes(&mut self, _filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
+        Err(anyhow!("listing shielded notes needs the node store (wallet_store = \"sdk\" does not list them)"))
+    }
+    /// Aggregates over the unspent notes (`zipherd_notesummary`, node store).
+    fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
+        Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -788,6 +797,17 @@ impl WalletOps for LeanOps<'_> {
     }
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
+    }
+    fn unspent_notes(&mut self, filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
+        self.ready()?;
+        let id = self.id()?;
+        let rows = self.store.unspent_notes(id, filter)?;
+        Ok((self.store.census_tip(), rows))
+    }
+    fn note_summary(&mut self, policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
+        self.ready()?;
+        let id = self.id()?;
+        self.store.note_summary(id, policy)
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

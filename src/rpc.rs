@@ -353,6 +353,14 @@ const METHODS: &[(&str, &str)] = &[
     ("listtransactions", "listtransactions ( \"*\" count skip )"),
     ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
     ("listunspent", "listunspent ( minconf maxconf [\"address\",...] )  (transparent outputs)"),
+    (
+        "z_listunspent",
+        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] )  (unspent shielded notes, node store; only mined notes, notes held by an unmined spend left out, no asOfHeight)",
+    ),
+    (
+        "zipherd_notesummary",
+        "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held; node store)",
+    ),
     ("validateaddress", "validateaddress \"address\""),
     (
         "z_mergetoaddress",
@@ -463,6 +471,8 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "z_listoperationids" => send_rpc::z_listoperationids(state, params).await,
         "validateaddress" => transparent_rpc::validateaddress(state, params).await,
         "listunspent" => transparent_rpc::listunspent(state, params).await,
+        "z_listunspent" => crate::notes_rpc::z_listunspent(state, params).await,
+        "zipherd_notesummary" => crate::notes_rpc::zipherd_notesummary(state, params).await,
         "z_shieldcoinbase" => transparent_rpc::z_shieldcoinbase(state, ctx, params).await,
         "z_mergetoaddress" => send_rpc::z_mergetoaddress(state, ctx, params).await,
         "createwallet" => wallet_rpc::createwallet(state, params).await,
@@ -911,6 +921,112 @@ mod tests {
         let w = call(r#"{"method":"getwalletinfo","id":1}"#.into()).await;
         assert_eq!(w["result"]["balance"], json!(0.0));
         assert_eq!(w["result"]["immature_balance"], json!(0.0));
+    }
+
+    /// `z_listunspent` and `zipherd_notesummary` on the node store.
+    #[tokio::test]
+    async fn shielded_note_listing_on_the_lean_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: &str| {
+            let s = s.clone();
+            let body = body.to_string();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let ua = call(r#"{"method":"getnewaddress","id":1}"#).await["result"].as_str().unwrap().to_string();
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            let note = |i: u8, height: u32, value: u64, scope: u8, coinbase: bool| crate::lean::Note {
+                pool: crate::lean::Pool::Orchard,
+                txid: [i; 32],
+                index: 1,
+                height,
+                position: u64::from(i),
+                value_zat: value,
+                nf: [i; 32],
+                cm: [0; 32],
+                is_change: scope == 1,
+                coinbase,
+                spent: None,
+                path: None,
+                account: 0,
+                scope,
+                recipient: vec![],
+                rseed: [0; 32],
+                rho: [0; 32],
+                version: 2,
+                pending: None,
+            };
+            let mut spent = note(4, 800, 7, 0, false);
+            spent.spent = Some((900, [9; 32]));
+            lean.notes = vec![
+                note(1, 950, 26_000_000, 0, true), // coinbase, 51 deep: immature
+                note(2, 990, 150_000_000, 0, false),
+                note(3, 999, 500_000, 1, false), // change, 2 deep: pending
+                spent,
+            ];
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, 3, 1, 0, 0, ?2, 150000000, ?3)",
+                    rusqlite::params![vec![2u8; 32], ua, b"thanks".to_vec()],
+                )
+                .unwrap();
+        }
+        // Watch-only (no seed here): listed only with includeWatchonly, as in zcashd.
+        assert_eq!(call(r#"{"method":"z_listunspent","id":1}"#).await["result"], json!([]));
+        let l = call(r#"{"method":"z_listunspent","params":[1,9999999,true],"id":1}"#).await;
+        let rows = l["result"].as_array().unwrap();
+        assert_eq!(rows.len(), 3, "{l}");
+        let r = &rows[1];
+        assert_eq!(r["txid"], json!("02".repeat(32)));
+        assert_eq!(r["pool"], json!("orchard"));
+        assert_eq!(r["actionindex"], json!(1));
+        assert_eq!(r["confirmations"], json!(11));
+        assert_eq!(r["spendable"], json!(false));
+        assert_eq!(r["address"], json!(ua));
+        assert_eq!(r["amount"], json!(1.5));
+        assert_eq!(r["amountZat"], json!(150_000_000));
+        assert_eq!(r["memoStr"], json!("thanks"));
+        assert_eq!(r["memo"].as_str().unwrap().len(), 1024);
+        assert_eq!(r["change"], json!(false));
+        assert_eq!(rows[0]["generated"], json!(true));
+        assert_eq!(rows[2]["change"], json!(true));
+        assert!(rows[2].get("address").is_none());
+        let deep = call(r#"{"method":"z_listunspent","params":[10,9999999,true],"id":1}"#).await;
+        assert_eq!(deep["result"].as_array().unwrap().len(), 2);
+        let at = call(&format!(r#"{{"method":"z_listunspent","params":[1,9999999,true,["{ua}"]],"id":1}}"#)).await;
+        assert_eq!(at["result"].as_array().unwrap().len(), 1);
+        let dup =
+            call(&format!(r#"{{"method":"z_listunspent","params":[1,9999999,true,["{ua}","{ua}"]],"id":1}}"#)).await;
+        assert_eq!(dup["error"]["code"], json!(code::INVALID_PARAMETER));
+        let t = call(
+            r#"{"method":"z_listunspent","params":[1,9999999,true,["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]],"id":1}"#,
+        )
+        .await;
+        assert_eq!(t["error"]["code"], json!(code::INVALID_ADDRESS));
+        let bad = call(r#"{"method":"z_listunspent","params":[5,2],"id":1}"#).await;
+        assert_eq!(bad["error"]["code"], json!(code::INVALID_PARAMETER));
+
+        let sum = call(r#"{"method":"zipherd_notesummary","id":1}"#).await["result"].clone();
+        assert_eq!(sum["notes"]["count"], json!(3));
+        assert_eq!(sum["pools"]["orchard"]["count"], json!(3));
+        assert_eq!(sum["spendable"]["amount"], json!(1.5));
+        assert_eq!(sum["pending"]["amountZat"], json!(500_000));
+        assert_eq!(sum["immature"]["count"], json!(1));
+        assert_eq!(sum["dust"]["count"], json!(1));
+        assert_eq!(sum["largest"], json!(1.5));
+        assert_eq!(sum["transparent"]["amountZat"], json!(50_000));
+        assert_eq!(sum["sizes"].as_array().unwrap().len(), 6);
+        let b = call(r#"{"method":"getbalances","id":1}"#).await;
+        assert_eq!(b["result"]["mine"]["trusted"], sum["spendable"]["amount"]);
+        assert_eq!(b["result"]["mine"]["immature"], sum["immature"]["amount"]);
+        assert!(call(r#"{"method":"help","params":["z_listunspent"],"id":1}"#).await["result"].is_string());
+
+        // With a spending key the notes are listed by default, spendable.
+        std::fs::write(s.config.seed_path(), b"{}").unwrap();
+        let l = call(r#"{"method":"z_listunspent","id":1}"#).await;
+        assert_eq!(l["result"][0]["spendable"], json!(true));
     }
 
     /// A named wallet in the default wallet's node store: its own account

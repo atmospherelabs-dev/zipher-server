@@ -94,6 +94,30 @@ work with few changes, and it is built directly on the
   matched by script against the wallet's own addresses. Zero-confirmation
   outputs are never counted or shielded.
 
+- Shielded notes (node store): `z_listunspent ( minconf maxconf
+  includeWatchonly ["address",...] )` lists unspent notes in zcashd's shape
+  (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,
+  `address`, `amount`, `amountZat`, `memo`, `memoStr`, `change`), plus
+  `generated` (coinbase) and `blockheight`. Differences from zcashd: only mined
+  notes are listed (`minconf` 0 does not add mempool notes); notes held by an
+  unmined spend are left out; `change` means paid to the wallet's change key;
+  `address` and `memo` come from the transaction's history row, so they are
+  missing until the full transaction has been fetched after the scan;
+  `address` is omitted for change; a filter address that is not the
+  wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is not
+  supported. A wallet without spending keys lists notes only with
+  `includeWatchonly = true`, marked `spendable: false`.
+  `zipherd_notesummary` (extension) gives the census without the list: counts
+  and totals per pool, per size bucket (dust is below 0.01), the largest and
+  smallest note, the unspent transparent outputs, and the notes by state:
+  `spendable`, `pending` (mined, not yet 3 confirmations for change or 10 for
+  received funds), `immature` (coinbase under 100 blocks deep) and `held`
+  (spent by an unmined transaction). `spendable` and `immature` equal
+  `getbalances`' `mine.trusted` and `mine.immature`; `getbalances`' pending also
+  counts the change of unmined sends. Both are one SQL query over an index of
+  unspent notes, so they cost the same however many notes were spent before.
+  The SDK store (`wallet_store = "sdk"`) refuses both.
+
 - Exchange accounting: `listtransactions`, `gettransaction` (details and raw
   `hex`) and `listsinceblock` (with `lastblock` checkpoints) in Bitcoin Core's
   shapes, and `z_listtransactions` (per output, with pool, output index and

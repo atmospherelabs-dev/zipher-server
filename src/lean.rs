@@ -666,10 +666,10 @@ pub struct Store {
     /// Sends that reused a cached tree (for tests and stats).
     pub(crate) stats_tree_hits: std::sync::atomic::AtomicU64,
     pub(crate) tree_cache: std::sync::Mutex<[Option<Box<dyn std::any::Any + Send>>; 3]>,
-    new_from: usize,
-    spent_dirty: Vec<usize>,
+    pub(crate) new_from: usize,
+    pub(crate) spent_dirty: Vec<usize>,
     path_dirty: Vec<usize>,
-    rewrite_notes: bool,
+    pub(crate) rewrite_notes: bool,
 }
 
 impl Store {
@@ -711,6 +711,7 @@ impl Store {
         if !has_coinbase {
             conn.execute_batch("ALTER TABLE notes ADD COLUMN coinbase INTEGER NOT NULL DEFAULT 0")?;
         }
+        conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
