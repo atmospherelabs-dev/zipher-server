@@ -84,18 +84,27 @@ work with few changes, and it is built directly on the
 - Reorgs: shielded spends are anchored where the SDK anchors them, the tip
   less the trusted confirmations (3 by default, `minconf` when given), so a
   reorg of up to that depth leaves a send valid. A send mined and then
-  reorged out goes back to pending and is rebroadcast. With the node store,
-  a send the node rejects for an unknown anchor (a deeper reorg removed its
-  block) while holding it neither in its mempool nor its chain becomes
-  `invalid`: it is no longer rebroadcast and its inputs are spendable again,
-  but it stays `unresolved` until it expires, since a reorg back could still
-  mine it. A retry with the same Idempotency-Key builds a replacement that
-  must spend at least one of the same inputs (refused otherwise), so at most
-  one of the two can be mined; the key resolves with whichever is. A send
-  whose first broadcast hits this is replaced once automatically.
-  `zipherd_sendstatus` of the invalid send shows `replaced_by` (follow it),
-  and the outcome `replaced` once it has expired. TEX payments and PCZTs
-  signed elsewhere are not rebuilt.
+  reorged out goes back to pending and is rebroadcast. With the node store, a
+  send becomes `invalid` only when the node refused it for an unknown anchor
+  (Zakura/Zebra wording) on two separate broadcasts, the node is not behind
+  the wallet, holds it neither in its mempool nor its chain, and the block it
+  was anchored on is gone from the node's best chain. It is then no longer
+  rebroadcast and its inputs are spendable again; it stays in history and
+  `unresolved` until it expires, since a reorg back could still mine it (then
+  it is revived and its inputs held again). A retry with the same
+  Idempotency-Key checks every unexpired transaction of the payment with the
+  node again and builds a replacement that must spend an input of each of
+  them (refused otherwise), so at most one can be mined. Without a key, an
+  invalid send is not rebuilt. Outcomes are per payment: by key,
+  `zipherd_sendstatus` and the `withdrawal.final_*` events report `final_paid`
+  once any transaction of the key is 10 deep and `final_not_paid` only once all
+  of them expired; by txid it also shows `key_outcome`, `paid_txid` and
+  `replaced_by`, and an expired replaced transaction reads `replaced`. TEX
+  payments and PCZTs signed elsewhere are not rebuilt, and the SDK store keeps
+  inputs held until expiry. Downgrading: an older zipherd ignores the
+  `invalid` state and the `dropped` flag (it would treat the send as pending
+  and rebroadcast it until it expires); do not downgrade while a send is
+  `invalid`.
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
   transparent coinbase; until then it counts as pending.
 

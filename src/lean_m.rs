@@ -65,6 +65,16 @@ impl LeanBalances {
 }
 
 impl Store {
+    /// Our sends, without those dropped as invalid (`Store::drop_dead_send`)
+    /// unless `with_dropped`.
+    fn sent_txids_with(&self, with_dropped: bool) -> Result<HashSet<Bytes32>> {
+        self.conn
+            .prepare("SELECT txid FROM sent_txs WHERE dropped = 0 OR ?1")?
+            .query_map([with_dropped], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect()
+    }
+
     fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
         self.conn
             .prepare("SELECT txid FROM sent_txs WHERE dropped = 0")?
@@ -129,7 +139,8 @@ impl Store {
         let mut q = self.conn.prepare_cached(
             "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
-             WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)",
+             WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)
+               AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)",
         )?;
         let rows = q
             .query_map(rusqlite::params![target_h, account, RECEIVE, CHANGE], |r| {
@@ -181,7 +192,7 @@ impl Store {
     }
 
     /// Hold back our notes and UTXOs that `tx` (not ours) spends.
-    fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
+    pub(crate) fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
         let txid = *tx.txid().as_ref();
         let expiry = u32::from(tx.expiry_height());
         let mut keys: Vec<(Pool, Bytes32)> = vec![];
@@ -238,7 +249,10 @@ impl Store {
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
             .collect::<Result<_>>()?;
-        let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t)).collect();
+        // A send of ours dropped as invalid stays in history (unmined) while
+        // zipherd's send log still watches it; only its holds were released.
+        let all_sent = self.sent_txids_with(true)?;
+        let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t) && !all_sent.contains(t)).collect();
         let t = self.conn.unchecked_transaction()?;
         for id in &gone {
             t.execute("DELETE FROM tx_outputs WHERE txid = ?1", [&id[..]])?;

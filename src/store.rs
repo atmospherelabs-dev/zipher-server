@@ -20,15 +20,16 @@
 //! idempotency key resolve (`done` or `failed`), which is what tells a client
 //! it is safe to retry with a new key.
 //!
-//! One rejection is acted on: a node that does not know the transaction's
-//! anchor (its block was reorged away) and does not hold the transaction in
-//! its mempool. The send becomes `invalid`: it is no longer rebroadcast and its
-//! inputs are released, but it is still watched until it expires, because a
-//! reorg back could make it valid again. Its idempotency key stays in flight; a
-//! retry with the same key builds a replacement that must spend at least one of
-//! the same inputs, so at most one of the two can ever be mined. The key
-//! resolves with whichever is mined, or fails once every transaction of the key
-//! has expired.
+//! One rejection is acted on: a node, not behind us, that refused the
+//! transaction twice for an unknown anchor, does not hold it, and no longer has
+//! the block it was anchored on (`send_rpc::invalidate_if_dead`). The send
+//! becomes `invalid`: it is no longer rebroadcast and its inputs are released,
+//! but it is still watched until it expires, because a reorg back could make it
+//! valid again (it is then revived). Its idempotency key stays in flight; a
+//! retry with the same key builds a replacement that must spend an input of
+//! every unexpired transaction of the key, so at most one of them can ever be
+//! mined. Outcomes are per key ([`Store::key_outcome`]): paid by whichever is
+//! mined, not paid once every transaction of the key has expired.
 
 use std::path::Path;
 
@@ -66,6 +67,16 @@ pub enum KeyState {
     Building,
     /// The key was used for a different request.
     Conflict,
+}
+
+/// The outcome of a payment by idempotency key (see [`Store::key_outcome`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// This transaction of the key is mined deep enough.
+    Paid(String),
+    /// Every transaction of the key expired or was abandoned (the last that expired).
+    NotPaid(String),
+    Unresolved,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +226,18 @@ impl Store {
         if !has_replaces {
             conn.execute_batch("ALTER TABLE sends ADD COLUMN replaces TEXT")?;
         }
+        // The anchor a send was built on (height, display hash of that block)
+        // and how many broadcasts in a row the node refused it for an unknown
+        // anchor: what deciding it is invalid rests on.
+        let has_anchor: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'anchor_height'")?.exists([])?;
+        if !has_anchor {
+            conn.execute_batch(
+                "ALTER TABLE sends ADD COLUMN anchor_height INTEGER;
+                 ALTER TABLE sends ADD COLUMN anchor_hash TEXT;
+                 ALTER TABLE sends ADD COLUMN anchor_rejections INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
         // otherwise still open.
         conn.execute(
@@ -345,24 +368,27 @@ impl Store {
 
     /// A signed transaction about to be committed to the wallet.
     pub fn record_prepared(&mut self, key: Option<&str>, txid: &str, raw: &[u8], expiry_height: u32) -> Result<()> {
-        self.record_replacement(key, txid, raw, expiry_height, None)
+        self.record_send(key, txid, raw, expiry_height, None, None)
     }
 
-    /// [`Self::record_prepared`] for a transaction that replaces the invalid
-    /// send `replaces` (and spends one of its inputs).
-    pub fn record_replacement(
+    /// [`Self::record_prepared`] with the block the transaction is anchored on
+    /// (height, display hash), and the invalid send it replaces (it spends an
+    /// input of every live transaction of its key).
+    pub fn record_send(
         &mut self,
         key: Option<&str>,
         txid: &str,
         raw: &[u8],
         expiry_height: u32,
         replaces: Option<&str>,
+        anchor: Option<(u32, &str)>,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
         tx.execute(
-            "INSERT INTO sends (txid, raw, expiry_height, state, idempotency_key, replaces, created_at, updated_at)
-             VALUES (?1, ?2, ?3, 'prepared', ?4, ?5, unixepoch(), unixepoch())",
-            params![txid, raw, expiry_height, key, replaces],
+            "INSERT INTO sends (txid, raw, expiry_height, state, idempotency_key, replaces, anchor_height,
+                anchor_hash, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, ?5, ?6, ?7, unixepoch(), unixepoch())",
+            params![txid, raw, expiry_height, key, replaces, anchor.map(|a| a.0), anchor.map(|a| a.1)],
         )?;
         if let Some(k) = key {
             tx.execute(
@@ -435,6 +461,92 @@ impl Store {
         )? == 1)
     }
 
+    /// Count one more broadcast refused for an unknown anchor; returns how many
+    /// in a row (an accepted broadcast resets it).
+    pub fn note_anchor_rejection(&self, txid: &str) -> Result<u32> {
+        self.conn
+            .execute("UPDATE sends SET anchor_rejections = anchor_rejections + 1 WHERE txid = ?1", params![txid])?;
+        Ok(self
+            .conn
+            .query_row("SELECT anchor_rejections FROM sends WHERE txid = ?1", params![txid], |r| r.get(0))
+            .optional()?
+            .unwrap_or(0))
+    }
+
+    /// The block a send was anchored on: (height, display hash).
+    pub fn send_anchor(&self, txid: &str) -> Result<Option<(u32, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT anchor_height, anchor_hash FROM sends WHERE txid = ?1 AND anchor_height IS NOT NULL
+                    AND anchor_hash IS NOT NULL",
+                params![txid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    /// The transactions of `txid`'s payment that could still be mined, oldest
+    /// first: every send of its idempotency key (or `txid` alone) that is not
+    /// expired or abandoned, with state and raw bytes. A replacement must spend
+    /// an input of each.
+    pub fn family(&self, txid: &str) -> Result<Vec<(String, String, Vec<u8>)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT n.txid, n.state, n.raw FROM sends s JOIN sends n
+                ON n.txid = s.txid OR (s.idempotency_key IS NOT NULL AND n.idempotency_key = s.idempotency_key)
+             WHERE s.txid = ?1 AND n.state NOT IN ('expired','abandoned')
+             ORDER BY n.created_at, n.rowid",
+        )?;
+        let rows = stmt.query_map(params![txid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// An invalid send that can be mined again (back in the node's mempool, or
+    /// its anchor block is back): rebroadcast it again, and let its key follow
+    /// it. Returns whether it was invalid.
+    pub fn revive(&mut self, txid: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let changed = tx.execute(
+            "UPDATE sends SET state = 'pending', anchor_rejections = 0, updated_at = unixepoch()
+             WHERE txid = ?1 AND state = 'invalid'",
+            params![txid],
+        )? == 1;
+        if changed {
+            tx.execute(
+                "UPDATE idempotency_keys SET txid = ?1, updated_at = unixepoch()
+                 WHERE state = 'inflight' AND key = (SELECT idempotency_key FROM sends WHERE txid = ?1)",
+                params![txid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
+    }
+
+    /// The final outcome of a payment by idempotency key: paid once any of its
+    /// transactions is mined `margin` deep, not paid only once every one of them
+    /// has expired or was abandoned.
+    pub fn key_outcome(&self, key: &str, tip: u32, margin: u32) -> Result<KeyOutcome> {
+        let mut stmt = self.conn.prepare(
+            "SELECT txid, state, mined_height FROM sends WHERE idempotency_key = ?1 ORDER BY created_at, rowid",
+        )?;
+        let rows: Vec<(String, String, Option<u32>)> = stmt
+            .query_map(params![key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        if let Some((t, ..)) = rows.iter().find(|(_, st, h)| st == "mined" && h.is_some_and(|h| h + margin <= tip + 1))
+        {
+            return Ok(KeyOutcome::Paid(t.clone()));
+        }
+        // Not paid: name the last transaction that expired (one abandoned
+        // before commit never reached the network).
+        let last = rows.iter().rev().find(|(_, st, _)| st == "expired").or(rows.last());
+        match last {
+            Some((t, ..)) if rows.iter().all(|(_, st, _)| st == "expired" || st == "abandoned") => {
+                Ok(KeyOutcome::NotPaid(t.clone()))
+            }
+            _ => Ok(KeyOutcome::Unresolved),
+        }
+    }
+
     /// The raw bytes and state of a recorded send.
     pub fn send_raw(&self, txid: &str) -> Result<Option<(Vec<u8>, String)>> {
         Ok(self
@@ -463,7 +575,8 @@ impl Store {
         if accepted {
             self.conn.execute(
                 "UPDATE sends SET state = CASE WHEN state = 'pending' THEN 'accepted' ELSE state END,
-                    rejected_reason = NULL, last_error = NULL, attempts = attempts + 1, updated_at = unixepoch()
+                    rejected_reason = NULL, last_error = NULL, anchor_rejections = 0, attempts = attempts + 1,
+                    updated_at = unixepoch()
                  WHERE txid = ?1",
                 params![txid],
             )?;
@@ -583,14 +696,13 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Sends whose outcome is final: mined at least `margin` deep (paid), or
-    /// expired/abandoned (not paid).
+    /// Payments whose outcome is final: mined at least `margin` deep (paid), or
+    /// expired/abandoned (not paid). A send without a key is its own payment; the
+    /// sends of one idempotency key (an invalid send and its replacements) are
+    /// one payment, reported once by [`Self::key_outcome`], with the
+    /// transaction that paid or the last one that did not.
     pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
-             WHERE (state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned')",
-        )?;
-        let rows = stmt.query_map(params![margin, tip], |r| {
+        let row = |r: &rusqlite::Row<'_>| {
             let state: String = r.get(1)?;
             Ok(Settled {
                 txid: r.get(0)?,
@@ -600,8 +712,36 @@ impl Store {
                 expiry_height: r.get(3)?,
                 idempotency_key: r.get(4)?,
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        };
+        let mut out: Vec<Settled> = self
+            .conn
+            .prepare(
+                "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
+                 WHERE idempotency_key IS NULL
+                   AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))",
+            )?
+            .query_map(params![margin, tip], row)?
+            .collect::<rusqlite::Result<_>>()?;
+        let keys: Vec<String> = self
+            .conn
+            .prepare(
+                "SELECT DISTINCT idempotency_key FROM sends WHERE idempotency_key IS NOT NULL
+                   AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))",
+            )?
+            .query_map(params![margin, tip], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for k in keys {
+            let txid = match self.key_outcome(&k, tip, margin)? {
+                KeyOutcome::Paid(t) | KeyOutcome::NotPaid(t) => t,
+                KeyOutcome::Unresolved => continue,
+            };
+            out.push(self.conn.query_row(
+                "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends WHERE txid = ?1",
+                params![txid],
+                row,
+            )?);
+        }
+        Ok(out)
     }
 
     /// Status by txid or by idempotency key.
@@ -805,7 +945,7 @@ mod tests {
         assert_eq!((st.txid.as_str(), st.state.as_str()), ("old", "invalid"));
 
         // The replacement takes the key over.
-        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.record_send(Some("k"), "new", b"r2", 120, Some("old"), None).unwrap();
         s.mark_committed("new").unwrap();
         assert_eq!(s.claim("k", "m", "h").unwrap(), inflight_until("new", 120));
         assert_eq!(s.status("old").unwrap().unwrap().replaced_by.as_deref(), Some("new"));
@@ -825,7 +965,7 @@ mod tests {
         s.record_prepared(Some("k"), "old", b"r1", 100).unwrap();
         s.mark_committed("old").unwrap();
         assert!(s.mark_invalid("old", "unknown Orchard anchor").unwrap());
-        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.record_send(Some("k"), "new", b"r2", 120, Some("old"), None).unwrap();
         s.mark_committed("new").unwrap();
         // A reorg back made the original valid and it was mined: it is the
         // payment; the replacement (spending one of its inputs) never can be.
@@ -844,10 +984,10 @@ mod tests {
         s.mark_invalid("old", "unknown Ironwood anchor").unwrap();
         // A replacement recorded but never committed is abandoned: the key
         // follows the invalid send again instead of being released.
-        s.record_replacement(Some("k"), "new", b"r2", 120, Some("old")).unwrap();
+        s.record_send(Some("k"), "new", b"r2", 120, Some("old"), None).unwrap();
         s.abandon("new").unwrap();
         assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Replace { txid: "old".into() });
-        s.record_replacement(Some("k"), "new2", b"r3", 130, Some("old")).unwrap();
+        s.record_send(Some("k"), "new2", b"r3", 130, Some("old"), None).unwrap();
         s.mark_committed("new2").unwrap();
         s.observe("old", None, 100 + FINALITY_MARGIN + 1).unwrap();
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
@@ -873,6 +1013,107 @@ mod tests {
         let s = Store::open(&path).unwrap();
         assert!(s.mark_invalid("tx", "unknown Sapling anchor").unwrap(), "the old row is kept");
         assert_eq!(s.status("tx").unwrap().unwrap().state, "invalid");
+    }
+
+    /// O invalid, R its replacement (key k).
+    fn invalid_and_replaced(s: &mut Store) {
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+        s.mark_committed("O").unwrap();
+        assert!(s.mark_invalid("O", "unknown Ironwood anchor").unwrap());
+        s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+        s.mark_committed("R").unwrap();
+    }
+
+    fn settled_keys(s: &Store, tip: u32) -> Vec<(String, bool)> {
+        s.settled(tip, FINALITY_MARGIN)
+            .unwrap()
+            .into_iter()
+            .filter(|x| x.idempotency_key.is_some())
+            .map(|x| (x.txid, x.paid))
+            .collect()
+    }
+
+    /// (a) The original is mined after all (a reorg back): the payment is paid
+    /// by it, even once its replacement expires.
+    #[test]
+    fn a_payment_paid_by_its_original_stays_paid_when_the_replacement_expires() {
+        let (_d, mut s) = store();
+        invalid_and_replaced(&mut s);
+        s.observe("O", Some(95), 96).unwrap();
+        assert_eq!(s.key_outcome("k", 96, FINALITY_MARGIN).unwrap(), KeyOutcome::Unresolved);
+        let late = 120 + FINALITY_MARGIN + 1;
+        s.observe("R", None, late).unwrap();
+        assert_eq!(s.key_outcome("k", late, FINALITY_MARGIN).unwrap(), KeyOutcome::Paid("O".into()));
+        assert_eq!(settled_keys(&s, late), vec![("O".to_string(), true)], "one outcome for the key: paid");
+    }
+
+    /// (b) The replacement is mined: the original's expiry reports nothing for
+    /// the key; the key reports paid once, with the replacement.
+    #[test]
+    fn an_expired_original_is_not_reported_unpaid_when_its_replacement_paid() {
+        let (_d, mut s) = store();
+        invalid_and_replaced(&mut s);
+        s.observe("R", Some(105), 106).unwrap();
+        let t = 100 + FINALITY_MARGIN + 1;
+        s.observe("O", None, t).unwrap();
+        assert_eq!(s.status("O").unwrap().unwrap().state, "expired");
+        assert_eq!(settled_keys(&s, 106), vec![], "R not final yet, O's expiry says nothing");
+        assert_eq!(settled_keys(&s, t), vec![], "R mined, not final yet");
+        assert_eq!(settled_keys(&s, 105 + FINALITY_MARGIN - 1), vec![("R".to_string(), true)]);
+    }
+
+    /// (c) A replacement abandoned before commit, while the original is live
+    /// (invalid, not expired): nothing final for the key.
+    #[test]
+    fn an_abandoned_replacement_reports_nothing_while_the_original_is_live() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+        s.mark_committed("O").unwrap();
+        s.mark_invalid("O", "unknown Ironwood anchor").unwrap();
+        s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+        s.abandon("R").unwrap();
+        assert_eq!(settled_keys(&s, 50), vec![]);
+        assert_eq!(s.key_outcome("k", 50, FINALITY_MARGIN).unwrap(), KeyOutcome::Unresolved);
+        let late = 100 + FINALITY_MARGIN + 1;
+        s.observe("O", None, late).unwrap();
+        assert_eq!(settled_keys(&s, late), vec![("O".to_string(), false)], "all gone: not paid, once");
+    }
+
+    #[test]
+    fn the_family_is_every_live_send_of_the_key() {
+        let (_d, mut s) = store();
+        invalid_and_replaced(&mut s);
+        let txids = |s: &Store| s.family("R").unwrap().into_iter().map(|f| f.0).collect::<Vec<_>>();
+        assert_eq!(txids(&s), vec!["O", "R"]);
+        s.observe("O", None, 100 + FINALITY_MARGIN + 1).unwrap();
+        assert_eq!(txids(&s), vec!["R"], "an expired one can no longer be mined");
+        s.record_prepared(None, "alone", b"r", 100).unwrap();
+        assert_eq!(s.family("alone").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn anchor_rejections_count_in_a_row_and_an_acceptance_resets_them() {
+        let (_d, mut s) = store();
+        s.record_send(None, "tx", b"r", 100, None, Some((90, "ab"))).unwrap();
+        s.mark_committed("tx").unwrap();
+        assert_eq!(s.send_anchor("tx").unwrap(), Some((90, "ab".to_string())));
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 1);
+        s.record_broadcast("tx", true, None, None).unwrap();
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 1, "reset by the acceptance");
+        assert_eq!(s.note_anchor_rejection("tx").unwrap(), 2);
+    }
+
+    #[test]
+    fn a_revived_send_is_rebroadcast_and_followed_by_its_key() {
+        let (_d, mut s) = store();
+        invalid_and_replaced(&mut s);
+        s.mark_invalid("R", "unknown Ironwood anchor").unwrap();
+        assert!(s.revive("O").unwrap());
+        assert!(!s.revive("O").unwrap(), "only an invalid send");
+        assert_eq!(s.status("O").unwrap().unwrap().state, "pending");
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { txid, .. } if txid == "O"));
     }
 
     fn inflight_until(txid: &str, expiry_height: u32) -> KeyState {

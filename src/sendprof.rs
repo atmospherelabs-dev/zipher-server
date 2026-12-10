@@ -307,18 +307,25 @@ fn an_invalid_send_is_replaced_from_its_own_inputs() {
     };
     assert!(held(ops.store, &txid1) > 0, "the send holds its inputs");
 
-    let second = ops.build_replacement(&seed, params, pay_job(&keys, 20_000), (&txid1, &raw1[..])).unwrap();
+    let second = ops.build_replacement(&seed, params, pay_job(&keys, 20_000), &[(txid1, raw1.clone())]).unwrap();
     assert_ne!(second.txid, txid1);
     let branch = zcash_protocol::consensus::BranchId::for_height(
         &NET,
         zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
     );
-    assert!(crate::send::conflicts(&raw1, &second.raw, branch).unwrap(), "shares an input");
+    let spent = |raw: &[u8]| crate::send::spent_inputs(raw, branch).unwrap();
+    assert!(crate::send::shares_an_input_with_each(&[spent(&raw1)], &spent(&second.raw)), "shares an input");
     assert!(ops.store.prefer_spends.is_empty(), "the preference lasts one build");
     assert_eq!(held(ops.store, &txid1), 0, "the invalid send's inputs are released");
-    let txid2 = second.txid;
+    let (txid2, raw2) = (second.txid, second.raw.clone());
     ops.commit(second).unwrap();
     assert!(held(ops.store, &txid2) > 0, "the replacement holds them");
+
+    // The replacement became invalid too: the next one must conflict with both.
+    let family = [(txid1, raw1.clone()), (txid2, raw2.clone())];
+    let third = ops.build_replacement(&seed, params, pay_job(&keys, 20_000), &family).unwrap();
+    assert!(crate::send::shares_an_input_with_each(&[spent(&raw1), spent(&raw2)], &spent(&third.raw)));
+    assert_eq!(held(ops.store, &txid2), 0, "the second one's inputs are released too");
 
     // The invalid send is neither rebroadcast nor kept as ours.
     let dropped: u32 = ops
@@ -327,4 +334,47 @@ fn an_invalid_send_is_replaced_from_its_own_inputs() {
         .query_row("SELECT dropped FROM sent_txs WHERE txid = ?1", [&txid1.as_ref()[..]], |r| r.get(0))
         .unwrap();
     assert_eq!(dropped, 1);
+}
+
+/// A send dropped as invalid frees its inputs (the balance is what it was
+/// before the send), stays in history while zipherd watches it, and a second
+/// drop never releases inputs the mempool scan held again.
+#[test]
+fn a_dropped_send_frees_its_inputs_once_and_stays_in_history() {
+    use crate::wstore::WalletOps;
+    use zcash_primitives::transaction::Transaction;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    let tip = store.scanned_height().unwrap();
+    store.chain_tip = Some(tip);
+    let total = |s: &crate::lean::Store| s.balances(0, crate::wallet::default_policy()).unwrap().total();
+    let before = total(&store);
+    let seed = fixture_seed();
+    let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
+    let sent = ops.build_signed(&seed, std::path::Path::new("/nonexistent"), pay_job(&keys, 20_000)).unwrap();
+    let (txid, raw) = (sent.txid, sent.raw.clone());
+    ops.commit(sent).unwrap();
+    assert!(total(&store) < before, "the payment and fee are gone");
+
+    assert!(store.drop_dead_send(*txid.as_ref()).unwrap() > 0);
+    assert_eq!(total(&store), before, "inputs spendable again; its change is not counted too");
+    let empty = std::collections::HashSet::new();
+    store.drop_gone(&empty, &empty).unwrap();
+    let h = store.history(0, crate::history::Filter::All).unwrap();
+    assert!(h.iter().any(|e| e.txid == txid.to_string()), "still in history");
+
+    // It came back to the mempool: the scan holds its inputs again; a second
+    // drop leaves them held.
+    let branch = zcash_protocol::consensus::BranchId::for_height(
+        &NET,
+        zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
+    );
+    let tx = Transaction::read(&raw[..], branch).unwrap();
+    let held = store.hold_spent_by(&tx).unwrap();
+    assert!(held > 0);
+    assert_eq!(store.drop_dead_send(*txid.as_ref()).unwrap(), 0, "already dropped");
+    assert!(store.notes.iter().any(|n| n.pending.is_some_and(|(p, _)| p == *txid.as_ref())), "still held");
 }

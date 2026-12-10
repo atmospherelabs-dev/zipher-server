@@ -659,75 +659,148 @@ async fn execute_inner(
             KeyState::Conflict => return Err(param_err("Idempotency-Key was already used for a different request")),
         }
     }
-    // A transaction signed elsewhere or paying through a TEX hop is not rebuilt.
-    let replaceable = matches!(job, send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. });
-    if let Some(old) = &replacing
-        && !replaceable
-    {
-        tracing::warn!("{method}: invalid send {old} cannot be rebuilt here; it stays unresolved until it expires");
-        return Ok(old.clone());
-    }
-    // The first broadcast found the transaction invalid (its anchor was reorged
-    // away): build one replacement and send that instead.
-    let mut auto_replaced = false;
-    loop {
-        let attempt = build_and_broadcast(state, key.clone(), method, job.clone(), replacing.clone()).await;
-        let (txid, outcome) = match (attempt, &replacing) {
-            (Ok(sent), _) => sent,
-            (Err(e), None) => {
-                if let Some(k) = &key
-                    && let Ok(s) = state.store.lock()
-                {
-                    let _ = s.release_key(k);
-                }
-                return Err(e);
-            }
-            // The invalid send stays this key's transaction (and the caller's
-            // answer): never an error that could invite a retry with a new key.
-            (Err(e), Some(old)) => {
-                tracing::warn!("{method}: could not replace invalid send {old}: {}", e.message);
+    // The invalid transactions of this payment, checked again now; the
+    // replacement must spend an input of every one of them. Any answer below
+    // is a txid of the key, never an error that could invite a new key.
+    let family = match &replacing {
+        None => None,
+        Some(old) => {
+            // A transaction signed elsewhere or paying through a TEX hop is not rebuilt.
+            if !matches!(job, send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. }) {
+                tracing::warn!("{method}: invalid send {old} cannot be rebuilt; it stays unresolved until it expires");
                 return Ok(old.clone());
             }
-        };
-        // The transaction is committed and will be rebroadcast until mined or expired,
-        // so the caller always gets its txid (Bitcoin Core does the same). Returning an
-        // error here would invite a retry that pays twice.
-        match outcome {
-            BroadcastOutcome::Accepted => {
-                let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, true, None, None);
-            }
-            BroadcastOutcome::Unreachable(e) => {
-                tracing::warn!("broadcast of {txid} failed ({e}); it will be retried");
-                let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, None, Some(&e));
-            }
-            BroadcastOutcome::Rejected(reason) => {
-                tracing::warn!("broadcast of {txid} rejected ({reason}); rebroadcasting until mined or expired");
-                let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, Some(&reason), None);
-                if replaceable
-                    && !auto_replaced
-                    && invalidate_if_dead(&state.config, &state.backend, &state.store, &txid, &reason)
-                        .await
-                        .unwrap_or_else(|e| {
-                            tracing::warn!("could not check whether {txid} is invalid: {e:#}");
-                            false
-                        })
-                {
-                    auto_replaced = true;
-                    replacing = Some(txid);
-                    continue;
+            match replacement_family(&state.config, &state.backend, &state.store, old).await {
+                Ok(Ok(family)) => Some((old.clone(), family)),
+                Ok(Err(keep)) => return Ok(keep),
+                Err(e) => {
+                    tracing::warn!("{method}: could not check invalid send {old} again: {e:#}");
+                    return Ok(old.clone());
                 }
             }
         }
-        return Ok(txid);
+    };
+    let (txid, outcome) = match (build_and_broadcast(state, key.clone(), method, job, family).await, &replacing) {
+        (Ok(sent), _) => sent,
+        (Err(e), None) => {
+            if let Some(k) = &key
+                && let Ok(s) = state.store.lock()
+            {
+                let _ = s.release_key(k);
+            }
+            return Err(e);
+        }
+        (Err(e), Some(old)) => {
+            tracing::warn!("{method}: could not replace invalid send {old}: {}", e.message);
+            return Ok(old.clone());
+        }
+    };
+    // The transaction is committed and will be rebroadcast until mined or expired,
+    // so the caller always gets its txid (Bitcoin Core does the same). Returning an
+    // error here would invite a retry that pays twice.
+    match outcome {
+        BroadcastOutcome::Accepted => {
+            let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, true, None, None);
+        }
+        BroadcastOutcome::Unreachable(e) => {
+            tracing::warn!("broadcast of {txid} failed ({e}); it will be retried");
+            let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, None, Some(&e));
+        }
+        BroadcastOutcome::Rejected(reason) => {
+            tracing::warn!("broadcast of {txid} rejected ({reason}); rebroadcasting until mined or expired");
+            let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, Some(&reason), None);
+            // Counts as the first of the rejections an invalid verdict needs.
+            if let Err(e) = invalidate_if_dead(&state.config, &state.backend, &state.store, &txid, &reason).await {
+                tracing::warn!("could not check whether {txid} is invalid: {e:#}");
+            }
+        }
     }
+    Ok(txid)
+}
+
+/// Broadcasts in a row the node must refuse for an unknown anchor, on separate
+/// passes, before a send is found invalid.
+pub const ANCHOR_REJECTIONS: u32 = 2;
+
+/// What the node says about a send of ours that it refused for an unknown anchor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Liveness {
+    /// It can still be mined: the node holds it (mempool or chain), or the
+    /// block it is anchored on is on the node's best chain.
+    Alive,
+    /// The node is at or past our tip, does not hold it, and the block it is
+    /// anchored on is gone from its best chain.
+    Dead,
+    /// Cannot tell (no node, a node behind us, an anchor we did not record).
+    Unknown,
+}
+
+/// Ask the node whether `txid` can still be mined (see [`Liveness`]).
+pub(crate) async fn liveness(
+    config: &crate::config::Config,
+    backend: &crate::wstore::Backend,
+    store: &std::sync::Mutex<crate::store::Store>,
+    txid: &str,
+) -> anyhow::Result<Liveness> {
+    if backend.lean().is_none() {
+        return Ok(Liveness::Unknown);
+    }
+    let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(config)? else {
+        return Ok(Liveness::Unknown);
+    };
+    let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?.unwrap_or(0);
+    let anchor = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.send_anchor(txid)?;
+    node_liveness(&client, scanned, anchor, txid).await
+}
+
+/// [`liveness`] against `client`, for a wallet scanned to `scanned` and a send
+/// anchored on `anchor` (height, display hash).
+pub(crate) async fn node_liveness(
+    client: &crate::node_rpc::NodeClient,
+    scanned: u32,
+    anchor: Option<(u32, String)>,
+    txid: &str,
+) -> anyhow::Result<Liveness> {
+    let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
+    // A node behind us (restarted, or another one behind a load balancer) does
+    // not know recent blocks: its "unknown anchor" means nothing.
+    if client.tip().await? < scanned {
+        return Ok(Liveness::Unknown);
+    }
+    if crate::lean_m::mempool_ids(client).await?.contains(id.as_ref()) || client.fetch_tx(txid).await?.is_some() {
+        return Ok(Liveness::Alive);
+    }
+    let Some((height, ours)) = anchor else { return Ok(Liveness::Unknown) };
+    let node = crate::history::display_hex(&client.block_hash(height).await?);
+    Ok(if node.eq_ignore_ascii_case(&ours) { Liveness::Alive } else { Liveness::Dead })
+}
+
+/// The verdict of [`invalidate_if_dead`] once the node was asked: after
+/// `seen` rejections in a row for an unknown anchor and the node's `live`
+/// answer, mark the send `invalid`. Returns whether it did; only then may its
+/// inputs be released (after the mark, so a failed mark never frees the
+/// inputs of a send that stays live).
+pub(crate) fn invalidate_step(
+    store: &crate::store::Store,
+    txid: &str,
+    reason: &str,
+    seen: u32,
+    live: Liveness,
+) -> anyhow::Result<bool> {
+    if seen < ANCHOR_REJECTIONS || live != Liveness::Dead {
+        return Ok(false);
+    }
+    store.mark_invalid(txid, reason)
 }
 
 /// Act on a rejection that says the transaction's anchor is unknown to the
-/// node (its block was reorged away): if the node holds it neither in its
-/// mempool nor in its chain, mark the send `invalid` and release its inputs.
-/// Only the node store can release them; with the SDK store, or behind
-/// lightwalletd (whose mempool cannot be checked), the send is left as it was.
-/// Returns whether the send is now invalid.
+/// node. After [`ANCHOR_REJECTIONS`] such rejections in a row, if the node is
+/// not behind us, holds the transaction neither in its mempool nor its chain,
+/// and the block it is anchored on is gone from its best chain, the send is
+/// marked `invalid` first and its inputs are released after (the settle loop
+/// redoes an interrupted release). Only the node store can release them; with
+/// the SDK store or behind lightwalletd the send is left as it was. Returns
+/// whether the send is now invalid.
 pub(crate) async fn invalidate_if_dead(
     config: &crate::config::Config,
     backend: &crate::wstore::Backend,
@@ -738,34 +811,104 @@ pub(crate) async fn invalidate_if_dead(
     if !send::is_anchor_rejection(reason) || backend.lean().is_none() {
         return Ok(false);
     }
-    let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(config)? else { return Ok(false) };
+    let seen = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.note_anchor_rejection(txid)?;
+    let live =
+        if seen < ANCHOR_REJECTIONS { Liveness::Unknown } else { liveness(config, backend, store, txid).await? };
+    if !invalidate_step(&*store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?, txid, reason, seen, live)? {
+        return Ok(false);
+    }
     let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
-    if crate::lean_m::mempool_ids(&client).await?.contains(id.as_ref()) || client.fetch_tx(txid).await?.is_some() {
-        return Ok(false);
+    crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id)).await?;
+    tracing::warn!(
+        "send {txid} is invalid on the node's chain ({reason}) and in no mempool: inputs released; a retry \
+         with its Idempotency-Key builds a replacement spending the same inputs"
+    );
+    Ok(true)
+}
+
+/// An invalid send seen again by the settle loop: revived if it can be mined
+/// again, its inputs released if that was interrupted.
+pub(crate) async fn recheck_invalid(
+    config: &crate::config::Config,
+    backend: &crate::wstore::Backend,
+    store: &std::sync::Mutex<crate::store::Store>,
+    txid: &str,
+) -> anyhow::Result<()> {
+    match liveness(config, backend, store, txid).await? {
+        Liveness::Alive => revive(config, backend, store, txid).await,
+        Liveness::Dead => {
+            let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
+            // A no-op once dropped: inputs held again since are kept.
+            crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id)).await?;
+            Ok(())
+        }
+        Liveness::Unknown => Ok(()),
     }
-    if !crate::wstore::with_once(config, backend, move |w| w.drop_dead_send(&id)).await? {
-        return Ok(false);
+}
+
+/// An invalid send can be mined after all: rebroadcast it and hold its inputs again.
+async fn revive(
+    config: &crate::config::Config,
+    backend: &crate::wstore::Backend,
+    store: &std::sync::Mutex<crate::store::Store>,
+    txid: &str,
+) -> anyhow::Result<()> {
+    let raw = {
+        let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        if !s.revive(txid)? {
+            return Ok(());
+        }
+        s.send_raw(txid)?.map(|(raw, _)| raw)
+    };
+    if let Some(raw) = raw {
+        crate::wstore::with_once(config, backend, move |w| w.revive_send(&raw)).await?;
     }
-    let marked = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.mark_invalid(txid, reason)?;
-    if marked {
-        tracing::warn!(
-            "send {txid} is invalid on the node's chain ({reason}) and in no mempool: inputs released; a retry \
-             with its Idempotency-Key builds a replacement spending the same inputs"
-        );
+    tracing::warn!("invalid send {txid} can be mined again; rebroadcasting it");
+    Ok(())
+}
+
+/// The transactions a replacement for the invalid send `old` must conflict
+/// with: every unexpired transaction of its payment, each checked with the
+/// node again now. `Err(txid)` when no replacement may be built: one of them
+/// is not invalid or can be mined again (revived, and its txid is the answer),
+/// or the node cannot tell.
+type Family = Vec<(zcash_protocol::TxId, Vec<u8>)>;
+async fn replacement_family(
+    config: &crate::config::Config,
+    backend: &crate::wstore::Backend,
+    store: &std::sync::Mutex<crate::store::Store>,
+    old: &str,
+) -> anyhow::Result<Result<Family, String>> {
+    let members = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.family(old)?;
+    if let Some((t, ..)) = members.iter().find(|(_, st, _)| st != "invalid") {
+        return Ok(Err(t.clone()));
     }
-    Ok(marked)
+    let mut family = Vec::with_capacity(members.len());
+    for (txid, _, raw) in members {
+        match liveness(config, backend, store, &txid).await? {
+            Liveness::Dead => {}
+            Liveness::Alive => {
+                revive(config, backend, store, &txid).await?;
+                return Ok(Err(txid));
+            }
+            Liveness::Unknown => return Ok(Err(old.to_string())),
+        }
+        let id = zcash_protocol::TxId::from_hex(&txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
+        family.push((id, raw));
+    }
+    Ok(Ok(family))
 }
 
 /// Build, sign, record and commit one transaction for `job`, then broadcast it
-/// (after its TEX hop, if any). With `replacing`, the transaction replaces that
-/// invalid send: it is built from the same inputs first and refused unless it
-/// spends at least one of them.
+/// (after its TEX hop, if any). With `replacing` (an invalid send and every
+/// unexpired transaction of its payment), it replaces them: it is built from
+/// their inputs first and refused unless it spends an input of each.
 async fn build_and_broadcast(
     state: &Arc<AppState>,
     key: Option<String>,
     method: &str,
     job: send::Job,
-    replacing: Option<String>,
+    replacing: Option<(String, Family)>,
 ) -> Result<(String, BroadcastOutcome), RpcError> {
     let network = state.config.chain.network();
     let t0 = std::time::Instant::now();
@@ -782,23 +925,14 @@ async fn build_and_broadcast(
         };
         seed
     };
-    let original = match &replacing {
-        None => None,
-        Some(old) => {
-            let (raw, st) = state
-                .store
-                .lock()
-                .map_err(poisoned)?
-                .send_raw(old)
-                .map_err(RpcError::from)?
-                .ok_or_else(|| RpcError::new(code::WALLET_ERROR, format!("send {old} is not recorded")))?;
-            if st != "invalid" {
-                return Err(RpcError::new(code::WALLET_ERROR, format!("send {old} is {st}, not invalid")));
-            }
-            let id = zcash_protocol::TxId::from_hex(old)
-                .ok_or_else(|| RpcError::new(code::WALLET_ERROR, format!("bad txid {old}")))?;
-            Some((id, raw))
+    // The anchor depth of the proposal (`lean_db::anchor_height`), to record
+    // the block the transaction is anchored on.
+    let trusted = match &job {
+        send::Job::Pay { policy, .. } | send::Job::SendMax { policy, .. } | send::Job::PayTex { policy, .. } => {
+            Some(policy.trusted().get())
         }
+        send::Job::Shield { .. } => Some(wallet::default_policy().trusted().get()),
+        send::Job::Presigned(_) => None,
     };
 
     // Unresolvable (no home directory): the prover reports the files missing.
@@ -832,6 +966,7 @@ async fn build_and_broadcast(
     let tree_ms = ms(t_prep) - lock_ms;
     let store = Arc::clone(&state.store);
     let key_for_store = key.clone();
+    let replaced = replacing.as_ref().map(|(old, _)| old.clone());
     let t_build = std::time::Instant::now();
     let built = crate::wstore::with_once(&state.config, &state.backend, move |w| {
         let werr = |e: String| SendError { code: code::WALLET_ERROR, message: e };
@@ -846,20 +981,31 @@ async fn build_and_broadcast(
             // Nothing is stored until the build succeeds.
             let anchor_ms = ms(lap);
             let lap = std::time::Instant::now();
-            let mut signed = match &original {
+            let tip = w.scanned_height().map_err(|e| werr(format!("{e:#}")))?;
+            let anchored = match (trusted, tip) {
+                (Some(t), Some(tip)) => {
+                    let h = crate::lean_db::anchor_height(tip + 1, t);
+                    w.block_hash_hex(h).ok().flatten().map(|hash| (h, hash))
+                }
+                _ => None,
+            };
+            let mut signed = match &replacing {
                 None => w.build_signed(&seed, &sapling_params, job)?,
-                Some((id, raw)) => {
-                    let signed = w.build_replacement(&seed, &sapling_params, job, (id, raw))?;
-                    // At most one of the two may ever be mined.
-                    let tip = w.scanned_height().map_err(|e| werr(format!("{e:#}")))?.unwrap_or(0);
+                Some((old, family)) => {
+                    let signed = w.build_replacement(&seed, &sapling_params, job, family)?;
+                    // Of the payment's transactions, at most one may ever be mined.
                     let branch = zcash_protocol::consensus::BranchId::for_height(
                         &network,
-                        zcash_protocol::consensus::BlockHeight::from_u32(tip + 1),
+                        zcash_protocol::consensus::BlockHeight::from_u32(tip.unwrap_or(0) + 1),
                     );
-                    if signed.parent.is_some() || !send::conflicts(raw, &signed.raw, branch)? {
+                    let spent: Vec<Vec<Vec<u8>>> =
+                        family.iter().map(|(_, raw)| send::spent_inputs(raw, branch)).collect::<Result<_, _>>()?;
+                    if signed.parent.is_some()
+                        || !send::shares_an_input_with_each(&spent, &send::spent_inputs(&signed.raw, branch)?)
+                    {
                         return Err(werr(format!(
-                            "the rebuilt transaction does not spend any input of {id}, so both could be mined; \
-                             {id} stays unresolved until it expires"
+                            "the rebuilt transaction does not spend an input of every transaction of this payment, \
+                             so two of them could be mined; {old} stays unresolved until it expires"
                         )));
                     }
                     signed
@@ -879,9 +1025,9 @@ async fn build_and_broadcast(
                     s.record_prepared(None, ptxid, praw, *pexp)
                         .map_err(|e| werr(format!("recording transaction {ptxid} failed, nothing was sent: {e}")))?;
                 }
-                let replaces = original.as_ref().map(|(id, _)| id.to_string());
-                if let Err(e) = s.record_replacement(key_for_store.as_deref(), &txid, &raw, expiry, replaces.as_deref())
-                {
+                let replaces = replacing.as_ref().map(|(old, _)| old.as_str());
+                let anchor = anchored.as_ref().map(|(h, hash)| (*h, hash.as_str()));
+                if let Err(e) = s.record_send(key_for_store.as_deref(), &txid, &raw, expiry, replaces, anchor) {
                     if let Some((ptxid, ..)) = &parent_ids {
                         let _ = s.abandon(ptxid);
                     }
@@ -949,7 +1095,7 @@ async fn build_and_broadcast(
 
     let (txid, raw, expiry, stages, parent, inside_ms) = built?;
     let build_wait_ms = ms(t_build) - inside_ms;
-    match &replacing {
+    match &replaced {
         None => tracing::info!("{method}: created {txid} (expires at height {expiry})"),
         Some(old) => tracing::info!("{method}: created {txid} (expires at height {expiry}), replacing invalid {old}"),
     }
@@ -995,30 +1141,70 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
         .first()
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid or key required"))?;
-    let status = state
-        .store
-        .lock()
-        .map_err(poisoned)?
-        .status(id)
-        .map_err(RpcError::from)?
-        .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No send with that txid or idempotency key"))?;
     let tip = state.status.read().await.node_tip.map(u32::from);
+    let report = send_report(&*state.store.lock().map_err(poisoned)?, id, tip).map_err(RpcError::from)?;
+    report.ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No send with that txid or idempotency key"))
+}
+
+/// `zipherd_sendstatus` from the send log at node tip `tip`. A payment is one
+/// idempotency key, which may have several transactions (an invalid send and
+/// its replacements): by key, `outcome` is the payment's (paid if any of them
+/// is mined 10 deep, not paid only once all expired) and the transaction shown
+/// is the one that paid, else the newest. By txid, `outcome` is that
+/// transaction's own (`replaced` for an expired one that was replaced), and
+/// `key_outcome` the payment's.
+pub(crate) fn send_report(store: &crate::store::Store, id: &str, tip: Option<u32>) -> anyhow::Result<Option<Value>> {
+    let fin = crate::store::FINALITY_MARGIN;
+    let Some(mut status) = store.status(id)? else { return Ok(None) };
+    let by_key = status.txid != id && status.idempotency_key.as_deref() == Some(id);
+    let key_outcome = match (&status.idempotency_key, tip) {
+        (Some(k), Some(t)) => Some(store.key_outcome(k, t, fin)?),
+        (Some(_), None) => Some(crate::store::KeyOutcome::Unresolved),
+        (None, _) => None,
+    };
+    if by_key
+        && let Some(crate::store::KeyOutcome::Paid(t)) = &key_outcome
+        && let Some(paid) = store.status(t)?
+    {
+        status = paid;
+    }
     let confirmations = match (status.mined_height, tip) {
         (Some(h), Some(t)) => t.saturating_sub(h) + 1,
         _ => 0,
     };
-    let fin = crate::store::FINALITY_MARGIN;
-    let final_state = match status.state.as_str() {
+    let own = match status.state.as_str() {
         "mined" if confirmations >= fin => "final_paid",
         // Its replacement (zipherd_sendstatus of `replaced_by`) may have paid.
         "expired" if status.replaced_by.is_some() => "replaced",
         "expired" | "abandoned" => "final_not_paid",
         _ => "unresolved",
     };
-    Ok(json!({
+    let key_word = key_outcome.as_ref().map(|o| match o {
+        crate::store::KeyOutcome::Paid(_) => "final_paid",
+        crate::store::KeyOutcome::NotPaid(_) => "final_not_paid",
+        crate::store::KeyOutcome::Unresolved => "unresolved",
+    });
+    // A transaction of a key that is not final yet never reads as safe to retry.
+    let own = match key_word {
+        Some(k) if own == "final_not_paid" && k != "final_not_paid" => {
+            if status.replaced_by.is_some() {
+                "replaced"
+            } else {
+                "unresolved"
+            }
+        }
+        _ => own,
+    };
+    let outcome = if by_key { key_word.unwrap_or(own) } else { own };
+    Ok(Some(json!({
         "txid": status.txid,
         "state": status.state,
-        "outcome": final_state,
+        "outcome": outcome,
+        "key_outcome": key_word,
+        "paid_txid": match &key_outcome {
+            Some(crate::store::KeyOutcome::Paid(t)) => Some(t.clone()),
+            _ => None,
+        },
         "confirmations": confirmations,
         "expiry_height": status.expiry_height,
         "broadcast_attempts": status.attempts,
@@ -1026,7 +1212,7 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
         "last_error": status.last_error,
         "idempotency_key": status.idempotency_key,
         "replaced_by": status.replaced_by,
-    }))
+    })))
 }
 
 fn new_opid() -> String {
@@ -1186,6 +1372,150 @@ pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::store::{FINALITY_MARGIN, Store};
+
+    fn store() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("z.sqlite")).unwrap();
+        (dir, s)
+    }
+
+    /// O (key k) found invalid, R built to replace it.
+    fn replaced(s: &mut Store) {
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+        s.mark_committed("O").unwrap();
+        s.mark_invalid("O", "unknown Ironwood anchor").unwrap();
+        s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+        s.mark_committed("R").unwrap();
+    }
+
+    fn report(s: &Store, id: &str, tip: u32) -> Value {
+        send_report(s, id, Some(tip)).unwrap().unwrap()
+    }
+
+    /// (a) The original was mined after all; its replacement expired. By key
+    /// the payment is paid (with the original), never "not paid".
+    #[test]
+    fn sendstatus_by_key_is_the_payments_outcome() {
+        let (_d, mut s) = store();
+        replaced(&mut s);
+        s.observe("O", Some(95), 96).unwrap();
+        let late = 120 + FINALITY_MARGIN + 1;
+        s.observe("R", None, late).unwrap();
+        let r = report(&s, "k", late);
+        assert_eq!((r["outcome"].as_str(), r["txid"].as_str()), (Some("final_paid"), Some("O")));
+        let r = report(&s, "R", late);
+        assert_eq!(r["state"], "expired");
+        assert_ne!(r["outcome"], "final_not_paid", "{r}");
+        assert_eq!((r["key_outcome"].as_str(), r["paid_txid"].as_str()), (Some("final_paid"), Some("O")));
+    }
+
+    /// (b) The replacement paid; the original expired. By txid the original
+    /// is "replaced" and the key's outcome is shown; by key, paid.
+    #[test]
+    fn an_expired_original_reads_replaced_not_unpaid() {
+        let (_d, mut s) = store();
+        replaced(&mut s);
+        s.observe("R", Some(105), 106).unwrap();
+        let t = 105 + FINALITY_MARGIN + 1;
+        s.observe("O", None, t).unwrap();
+        let r = report(&s, "O", t);
+        assert_eq!(
+            (r["outcome"].as_str(), r["replaced_by"].as_str(), r["key_outcome"].as_str()),
+            (Some("replaced"), Some("R"), Some("final_paid"))
+        );
+        assert_eq!(report(&s, "k", t)["outcome"], "final_paid");
+    }
+
+    /// (c) An abandoned replacement while the original is live: unresolved.
+    #[test]
+    fn an_abandoned_replacement_leaves_the_payment_unresolved() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+        s.mark_committed("O").unwrap();
+        s.mark_invalid("O", "unknown Ironwood anchor").unwrap();
+        s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+        s.abandon("R").unwrap();
+        assert_eq!(report(&s, "R", 50)["outcome"], "unresolved", "never safe to retry while O is live");
+        assert_eq!(report(&s, "k", 50)["outcome"], "unresolved");
+        let late = 100 + FINALITY_MARGIN + 1;
+        s.observe("O", None, late).unwrap();
+        assert_eq!(report(&s, "k", late)["outcome"], "final_not_paid");
+    }
+
+    /// One rejection, a node that cannot tell, or a send not committed yet:
+    /// never invalid, so its inputs are never released.
+    #[test]
+    fn a_send_is_invalid_only_after_repeated_rejections_from_a_node_that_knows() {
+        let (_d, mut s) = store();
+        s.record_prepared(None, "tx", b"r", 100).unwrap();
+        let reason = "unknown Ironwood anchor";
+        assert!(!invalidate_step(&s, "tx", reason, 2, Liveness::Dead).unwrap(), "prepared: the mark fails");
+        s.mark_committed("tx").unwrap();
+        assert!(!invalidate_step(&s, "tx", reason, 1, Liveness::Dead).unwrap(), "one pass");
+        assert!(!invalidate_step(&s, "tx", reason, 2, Liveness::Unknown).unwrap(), "lagging node");
+        assert!(!invalidate_step(&s, "tx", reason, 2, Liveness::Alive).unwrap(), "anchor block still there");
+        assert_eq!(s.status("tx").unwrap().unwrap().state, "pending");
+        assert!(invalidate_step(&s, "tx", reason, 2, Liveness::Dead).unwrap());
+        assert_eq!(s.status("tx").unwrap().unwrap().state, "invalid");
+    }
+
+    /// A fake node: tip, mempool, getrawtransaction's answer and block hash.
+    async fn node(tip: u32, mempool: Vec<String>, rawtx_error: (i64, &'static str), hash: &'static str) -> String {
+        use axum::{Json, Router, routing::post};
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let mempool = mempool.clone();
+                async move {
+                    let id = v["id"].clone();
+                    Json(match v["method"].as_str().unwrap_or_default() {
+                        "getblockchaininfo" => json!({"jsonrpc":"2.0","id":id,"result":{"blocks":tip}}),
+                        "getrawmempool" => json!({"jsonrpc":"2.0","id":id,"result":mempool}),
+                        "getrawtransaction" => json!({"jsonrpc":"2.0","id":id,
+                            "error":{"code":rawtx_error.0,"message":rawtx_error.1}}),
+                        "getblockhash" => json!({"jsonrpc":"2.0","id":id,"result":hash}),
+                        _ => json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"no"}}),
+                    })
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    #[tokio::test]
+    async fn a_lagging_or_unsure_node_never_declares_a_send_dead() {
+        let txid = "11".repeat(32);
+        let ours = "aa".repeat(32);
+        let gone = "bb".repeat(32);
+        let not_found = (-5, "Transaction not found in mempool or best chain");
+        let client = |url: String| {
+            crate::node_rpc::NodeClient::new(&url, None, zcash_protocol::consensus::Network::TestNetwork).unwrap()
+        };
+        let anchor = Some((90, ours.clone()));
+        let at =
+            |url| async move { node_liveness(&client(url), 100, Some((90, "aa".repeat(32))), &"11".repeat(32)).await };
+
+        // Behind our tip: its "unknown anchor" means nothing.
+        assert_eq!(at(node(99, vec![], not_found, "bb").await).await.unwrap(), Liveness::Unknown);
+        // Holds it, or our anchor block is still on its chain.
+        assert_eq!(at(node(100, vec![txid.clone()], not_found, "bb").await).await.unwrap(), Liveness::Alive);
+        let same = node(100, vec![], not_found, Box::leak(ours.clone().into_boxed_str())).await;
+        assert_eq!(at(same).await.unwrap(), Liveness::Alive);
+        // Any other getrawtransaction error is not "absent".
+        assert!(at(node(100, vec![], (-5, "Invalid parameter"), "bb").await).await.is_err());
+        // No recorded anchor: cannot tell.
+        let url = node(100, vec![], not_found, Box::leak(gone.clone().into_boxed_str())).await;
+        assert_eq!(node_liveness(&client(url.clone()), 100, None, &txid).await.unwrap(), Liveness::Unknown);
+        // Caught up, does not hold it, and our anchor block is gone.
+        assert_eq!(node_liveness(&client(url), 100, anchor, &txid).await.unwrap(), Liveness::Dead);
+    }
 
     fn pay(zats: u64) -> Work {
         Work::Pay {

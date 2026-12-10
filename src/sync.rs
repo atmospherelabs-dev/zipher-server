@@ -478,6 +478,14 @@ async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: 
 
     for (p, mined) in pending.iter().zip(heights) {
         store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, tip)?;
+        // An invalid send: revived if it can be mined again, an interrupted
+        // release of its inputs redone.
+        if p.state == "invalid" && mined.is_none() && p.expiry_height > tip {
+            if let Err(e) = crate::send_rpc::recheck_invalid(config, backend, store, &p.txid).await {
+                tracing::warn!("could not check invalid send {} again: {e:#}", p.txid);
+            }
+            continue;
+        }
         if mined.is_some() || !store::due_for_broadcast(p) {
             continue;
         }
@@ -494,8 +502,8 @@ async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: 
                 }
             }
         };
-        // Its anchor was reorged away and the node does not hold it: stop
-        // rebroadcasting it and release its inputs (see store.rs).
+        // Refused again for an unknown anchor: invalid once that repeats, the node
+        // is not behind us and the anchor block is gone (send_rpc::invalidate_if_dead).
         if let Some(e) = rejected
             && let Err(err) = crate::send_rpc::invalidate_if_dead(config, backend, store, &p.txid, &e).await
         {

@@ -893,16 +893,24 @@ impl LeanDb<'_> {
         v
     }
 
-    /// Whether a send being built should spend this note first (see
-    /// `Store::prefer_spends`).
-    fn preferred_note(&self, n: &lean::Note) -> bool {
-        !self.store.prefer_spends.is_empty()
-            && self.store.prefer_spends.contains(&[&[n.pool as u8][..], &n.nf[..]].concat())
+    /// How strongly a send being built should spend this note first: how many
+    /// of the transactions it replaces spend it (`Store::prefer_spends`; 0: none).
+    fn preferred_note(&self, n: &lean::Note) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store.prefer_spends.get(&[&[n.pool as u8][..], &n.nf[..]].concat()).copied().unwrap_or(0)
     }
 
-    fn preferred_utxo(&self, u: &lean_t::TUtxo) -> bool {
-        !self.store.prefer_spends.is_empty()
-            && self.store.prefer_spends.contains(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
+    fn preferred_utxo(&self, u: &lean_t::TUtxo) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store
+            .prefer_spends
+            .get(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
+            .copied()
+            .unwrap_or(0)
     }
 
     fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
