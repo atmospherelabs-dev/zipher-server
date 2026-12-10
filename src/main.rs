@@ -4,6 +4,7 @@ mod amount;
 mod auth;
 mod chain;
 mod config;
+mod config_doc;
 #[cfg(test)]
 mod difftest;
 mod enhance;
@@ -56,7 +57,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bip0039::{English, Mnemonic};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use secrecy::SecretVec;
 use tokio::sync::watch;
 use zcash_protocol::consensus::BlockHeight;
@@ -142,6 +143,15 @@ enum Command {
     },
     /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
     FetchParams,
+    /// Print a commented zipherd.toml with every key and its default
+    ExampleConfig {
+        /// Print the Markdown reference (docs/config.md) instead
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Print the settings in effect and where each comes from (file,
+    /// environment, flag or default); secrets show only as (set)
+    Config,
     /// Print a salted `rpcauth` credential line (and a generated password if
     /// none is given) for zipherd.toml
     Rpcauth { user: String, password: Option<String> },
@@ -247,12 +257,41 @@ fn main() -> Result<()> {
             tracing_subscriber::fmt::format::FmtSpan::NONE
         })
         .init();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let datadir_source = match matches.value_source("datadir") {
+        Some(clap::parser::ValueSource::CommandLine) => "flag --datadir",
+        Some(clap::parser::ValueSource::EnvVariable) => "environment ZIPHERD_DATADIR",
+        _ => "default",
+    };
+    let cli = Cli::from_arg_matches(&matches)?;
+    let chain = cli.testnet.then_some(Chain::Test);
+    if let Some(Command::ExampleConfig { markdown }) = &cli.command {
+        print!(
+            "{}",
+            if *markdown {
+                config_doc::markdown()
+            } else {
+                config_doc::example_toml(config_doc::Required::Set(chain.unwrap_or(Chain::Main)))
+            }
+        );
+        return Ok(());
+    }
     let datadir = match cli.datadir {
         Some(d) => d,
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --datadir")?).join(".zipherd"),
     };
-    let chain = cli.testnet.then_some(Chain::Test);
+    if let Some(Command::Config) = &cli.command {
+        let flags = config_doc::Flags {
+            datadir,
+            datadir_source,
+            testnet: cli.testnet,
+            node_rpc: cli.node_rpc,
+            lightwalletd: cli.lightwalletd,
+        };
+        let (text, refused) = config_doc::describe(&flags)?;
+        print!("{text}");
+        return refused.map_or(Ok(()), Err);
+    }
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
@@ -275,6 +314,7 @@ fn main() -> Result<()> {
     }
     match command {
         Command::Run => rt.block_on(run(config)),
+        Command::ExampleConfig { .. } | Command::Config => unreachable!("handled before the config is loaded"),
         Command::FetchParams => rt.block_on(async {
             let dir = sapling_params::dir(config.sapling_params_dir.as_deref())?;
             let http = proxy::http_builder(config.proxy.as_deref())?
@@ -374,10 +414,16 @@ fn main() -> Result<()> {
                     ))
                 }
             };
-            rt.block_on(init_watch_only(config, birthday.expect("required by clap"), derivation))
+            rt.block_on(init_watch_only(config.clone(), birthday.expect("required by clap"), derivation))?;
+            write_initial_config(&datadir, &config);
+            Ok(())
         }
         Command::Init { offline: true, restore, .. } => offline_cli::init(&config, restore),
-        Command::Init { restore, birthday, .. } => rt.block_on(init(config, restore, birthday)),
+        Command::Init { restore, birthday, .. } => {
+            rt.block_on(init(config.clone(), restore, birthday))?;
+            write_initial_config(&datadir, &config);
+            Ok(())
+        }
         Command::ExportWatch { account } => offline_cli::export_watch(&config, account),
         Command::Signpczt { input, output, yes, account, allowlist } => {
             offline_cli::sign(&config, &input, &output, yes, account, allowlist.as_deref())
@@ -891,6 +937,19 @@ async fn lean_act(
     bail!("{txid} not mined within 15 minutes")
 }
 
+/// After `init`: a commented zipherd.toml in the data directory, unless one
+/// is there. Failing to write it does not undo the wallet.
+fn write_initial_config(datadir: &Path, config: &Config) {
+    match config_doc::write_initial(datadir, config) {
+        Ok(Some(path)) => eprintln!(
+            "Wrote a commented {} with every setting and its default; `zipherd config` shows what is in effect.",
+            path.display()
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("could not write an example zipherd.toml: {e:#}"),
+    }
+}
+
 /// The data directory holds wallet history and the sealed seed: owner-only.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1085,6 +1144,19 @@ async fn run(config: Config) -> Result<()> {
             config::BackendConfig::Lightwalletd(url) => format!("lightwalletd {url}"),
         }
     );
+    // Which block path is in use. On getblock next to a loopback node, look
+    // once (in the background, about a second at most) for the node's indexer
+    // listener and suggest it; never switch to it.
+    let blocks = config.block_path();
+    match config.indexer_probe_addr() {
+        Some(addr) => {
+            tokio::spawn(async move {
+                let hint = config_doc::indexer_hint(addr).await;
+                tracing::info!("blocks: {blocks}{hint}");
+            });
+        }
+        None => tracing::info!("blocks: {blocks}"),
+    }
     if let Some(p) = &config.proxy {
         tracing::info!("outbound connections to other hosts go through SOCKS5 proxy {p} (no direct fallback)");
     }
