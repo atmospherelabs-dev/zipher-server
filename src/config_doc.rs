@@ -296,6 +296,15 @@ pub const KEYS: &[Key] = &[
         "Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.",
     ),
     key(
+        "notify_networks",
+        DepositsEvents,
+        Common,
+        Some("[]"),
+        "",
+        "Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. [\"test\"], so a test \
+         wallet sharing this file never notifies a production endpoint; Mainnet always delivers.",
+    ),
+    key(
         "walletnotify",
         DepositsEvents,
         Common,

@@ -152,6 +152,10 @@ pub struct FileConfig {
     /// Wallet storage next to a node: "node" (default; "lean" is accepted as
     /// an alias) or "sdk".
     pub wallet_store: Option<String>,
+    /// Networks besides Mainnet whose webhooks and walletnotify fire
+    /// ("test", "regtest"). Mainnet always delivers.
+    #[serde(default)]
+    pub notify_networks: Vec<String>,
     /// Also emit `deposit.pending`/`deposit.dropped` for mempool deposits (default false).
     #[serde(default)]
     pub notify_mempool: bool,
@@ -443,7 +447,8 @@ impl Config {
                 .unwrap_or(crate::wallet::DEFAULT_DEPOSIT_GAP_LIMIT)
                 .clamp(10, 100_000),
             notify: {
-                let n = crate::notify::NotifyConfig {
+                crate::notify::check_notify_networks(&file.notify_networks)?;
+                let mut n = crate::notify::NotifyConfig {
                     webhook_url: file.webhook_url,
                     webhook_secret: file.webhook_secret,
                     include_memos: file.webhook_include_memos,
@@ -453,8 +458,17 @@ impl Config {
                     walletnotify: file.walletnotify,
                     wallet: None,
                     mempool_events: file.notify_mempool,
+                    network: chain.bitcoind_name(),
+                    suppressed_on: None,
                 };
                 n.validate()?;
+                if !crate::notify::delivers_on(n.network, &file.notify_networks)
+                    && (n.webhook_url.is_some() || n.walletnotify.is_some())
+                {
+                    n.webhook_url = None;
+                    n.walletnotify = None;
+                    n.suppressed_on = Some(n.network);
+                }
                 n
             },
         })
@@ -929,6 +943,36 @@ mod tests {
                 .unwrap();
         assert_eq!(c.rpc_addr.port(), 18282);
         assert_eq!(c.datadir, Path::new("/d/test"));
+    }
+
+    #[test]
+    fn test_networks_notify_only_when_opted_in() {
+        let hook = "webhook_url = \"https://h.example/x\"\nwebhook_secret = \"0123456789abcdef0123456789abcdef\"\n\
+                    walletnotify = \"/bin/notify %s\"\n";
+        let load = |extra: &str, chain: Option<Chain>| {
+            Config::load_from(Path::new("/d"), file(&format!("{hook}{extra}")), chain, None).unwrap().notify
+        };
+        // Mainnet: unchanged, whatever notify_networks says.
+        for extra in ["", "notify_networks = [\"test\"]"] {
+            let n = load(extra, None);
+            assert!(n.webhook_url.is_some() && n.walletnotify.is_some() && n.suppressed_on.is_none());
+            assert_eq!(n.network, "main");
+        }
+        // Testnet and regtest: off unless listed.
+        for (chain, name) in [(Chain::Test, "test"), (Chain::regtest_default(), "regtest")] {
+            let n = load("", Some(chain));
+            assert!(n.webhook_url.is_none() && n.walletnotify.is_none(), "{name}");
+            assert_eq!((n.network, n.suppressed_on), (name, Some(name)));
+            let n = load(&format!("notify_networks = [\"{name}\"]"), Some(chain));
+            assert!(n.webhook_url.is_some() && n.walletnotify.is_some() && n.suppressed_on.is_none(), "{name}");
+        }
+        let n = load("notify_networks = [\"test\"]", Some(Chain::regtest_default()));
+        assert!(n.webhook_url.is_none(), "opting in testnet does not opt in regtest");
+        // Nothing configured: nothing suppressed.
+        let n = Config::load_from(Path::new("/d"), file(""), Some(Chain::Test), None).unwrap().notify;
+        assert!(n.suppressed_on.is_none());
+        let e = Config::load_from(Path::new("/d"), file("notify_networks = [\"testnet\"]"), None, None).unwrap_err();
+        assert!(e.to_string().contains("notify_networks"), "{e}");
     }
 
     #[test]

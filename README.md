@@ -120,10 +120,29 @@ work with few changes, and it is built directly on the
     (no shell; arguments split on spaces), 30 s timeout, fired once.
   - `zipherd_listevents ( after_id limit )`: pull the log and delivery status,
     to catch up after downtime or instead of webhooks.
+  - Every webhook body and `zipherd_listevents` event carries `"network"`
+    (`"main"`, `"test"` or `"regtest"`). On testnet and regtest, webhooks and
+    `walletnotify` stay off unless `notify_networks` lists that network (e.g.
+    `notify_networks = ["test"]`), so a test wallet sharing a production
+    `zipherd.toml` never notifies the production endpoint of free coins.
+    Events are still recorded there; mainnet always delivers.
   - Memos are left out of events unless `webhook_include_memos = true`. Events
     contain addresses, amounts and txids and go only to your own endpoint.
     `walletnotify` puts the txid on a command line (visible to local users in
     `ps`), as Bitcoin Core does.
+
+- Balances: `getbalances` reports `mine` (shielded) and `transparent`, each
+  with `trusted`, `untrusted_pending` and `immature` (coinbase less than 100
+  blocks deep); `getwalletinfo` has `balance`, `unconfirmed_balance` and
+  `immature_balance` (shielded).
+
+  **Behaviour change for mining pools (node store):** immature coinbase used
+  to be counted in `untrusted_pending` (and so in `getunconfirmedbalance` and
+  `getwalletinfo.unconfirmed_balance`), with `immature` always 0. It is now
+  reported only under `immature` (`mine.immature`, `transparent.immature`,
+  `getwalletinfo.immature_balance`), as Bitcoin Core does; totals are
+  unchanged. Read `immature` if you tracked coinbase through the pending
+  fields. The SDK store (`wallet_store = "sdk"`) still reports 0 there.
 
 Current send limits: shielded inputs are Orchard/Ironwood notes only;
 Sapling-only and TEX recipients and fee overrides are refused with clear errors.
@@ -220,7 +239,10 @@ node (`node_rpc`, not `lightwalletd`).
 
 Activation heights come from the `[regtest]` table in `zipherd.toml`; without
 it every upgrade zipherd knows (Overwinter to NU7) is active from height 1.
-At startup zipherd checks the node: regtest genesis block (Zebra's regtest
+At startup zipherd checks the node (`zipherd run` starts anyway when the node
+does not answer, and sync checks it before scanning, again after a failed pass
+and every 30 passes; a node on another network stops sync until restart):
+regtest genesis block (Zebra's regtest
 reports `chain = "test"`, so the genesis block is what tells it apart) and
 exactly the same activation heights, from `getblockchaininfo.upgrades`. On any
 difference it refuses to start and prints the node's heights as a `[regtest]`
@@ -261,7 +283,8 @@ the node the heights explicitly:
 
 2. Start it: `zebrad -c zebrad-regtest.toml start`.
 3. Create the wallet and start zipherd (the default regtest `node_rpc` is
-   `http://127.0.0.1:18232`):
+   `http://127.0.0.1:18232`). Webhooks and `walletnotify` stay off on regtest
+   unless `notify_networks = ["regtest"]`:
 
    ```sh
    export ZIPHERD_PASSPHRASE='regtest only'
@@ -274,7 +297,10 @@ the node the heights explicitly:
 
 4. Put that address in `miner_address` and restart zebrad: coinbase then pays
    the wallet's Orchard receiver. A regtest transparent address (`tm...`, the
-   same prefix as testnet) works too.
+   same prefix as testnet) works too. Regtest and testnet share the `tm`
+   transparent prefix and the coin type (1), so a `tm` address and keys
+   derived from one seed look the same on both; Unified and Sapling addresses
+   differ (`uregtest`, `zregtestsapling`).
 5. Mine with the node's `generate`:
 
    ```sh

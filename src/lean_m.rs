@@ -48,9 +48,11 @@ pub struct LeanBalances {
     /// Shielded payments to us still in the mempool.
     pub incoming: u64,
     pub transparent_spendable: u64,
-    /// Mined UTXOs not deep enough yet (or immature coinbase), plus
-    /// transparent outputs to us from our own unmined transactions.
+    /// Mined UTXOs not deep enough yet, plus transparent outputs to us from
+    /// our own unmined transactions.
     pub transparent_pending: u64,
+    /// Transparent coinbase outputs not yet 100 blocks deep.
+    pub transparent_immature: u64,
     /// Transparent payments to us still in the mempool.
     pub transparent_incoming: u64,
 }
@@ -64,6 +66,7 @@ impl LeanBalances {
             + self.incoming
             + self.transparent_spendable
             + self.transparent_pending
+            + self.transparent_immature
             + self.transparent_incoming
     }
 }
@@ -122,7 +125,9 @@ impl Store {
             if u.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
                 continue;
             }
-            if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
+            if u.coinbase && target_h.saturating_sub(u.height) < crate::lean_t::COINBASE_MATURITY {
+                b.transparent_immature += u.value_zat;
+            } else if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
                 b.transparent_spendable += u.value_zat;
             } else {
                 b.transparent_pending += u.value_zat;
@@ -474,6 +479,7 @@ mod tests {
                 incoming: 11_000,
                 transparent_spendable: 0,
                 transparent_pending: 0,
+                transparent_immature: 0,
                 transparent_incoming: 2_500,
             }
         );

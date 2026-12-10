@@ -281,6 +281,8 @@ pub struct Balances {
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
     pub transparent_pending: Zatoshis,
+    /// Transparent coinbase not yet spendable (node store only; zero otherwise).
+    pub transparent_immature: Zatoshis,
 }
 
 impl Default for Balances {
@@ -292,6 +294,7 @@ impl Default for Balances {
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
+            transparent_immature: Zatoshis::ZERO,
         }
     }
 }
@@ -316,6 +319,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,
+        transparent_immature: Zatoshis::ZERO,
     })
 }
 

@@ -83,6 +83,7 @@ must be readable by its owner only (`chmod 600`).
 | `webhook_secret` | unset | common | HMAC-SHA256 key for webhook signatures, 32 characters or more. |
 | `webhook_include_memos` | `false` | expert | Set true to include shielded memos in webhook events. |
 | `notify_mempool` | `false` | expert | Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool. |
+| `notify_networks` | `[]` | common | Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers. |
 | `walletnotify` | unset | common | Set to run a command per event, as in Bitcoin Core; %s is replaced by the txid. |
 
 ## RPC access
@@ -217,6 +218,8 @@ node_rpc = "http://127.0.0.1:8232"
 # webhook_include_memos = false
 # [expert] Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.
 # notify_mempool = false
+# [common] Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers.
+# notify_networks = []
 # [common] Set to run a command per event, as in Bitcoin Core; %s is replaced by the txid. (Unset by default.)
 # walletnotify = "/usr/local/bin/on-deposit %s"
 

@@ -642,6 +642,7 @@ impl WalletOps for LeanOps<'_> {
             total: z(b.spendable + b.pending + b.immature)?,
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
+            transparent_immature: z(b.transparent_immature)?,
         })
     }
     fn new_address(&mut self) -> Result<String> {

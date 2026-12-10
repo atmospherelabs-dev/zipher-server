@@ -412,28 +412,12 @@ impl NodeClient {
     pub async fn node_chain(&self) -> Result<crate::net::NodeChain> {
         let info = self.call("getblockchaininfo", json!([])).await?;
         let genesis = self.call("getblockhash", json!([0])).await?;
-        let mut upgrades = std::collections::BTreeMap::new();
-        if let Some(map) = info["upgrades"].as_object() {
-            for (id, u) in map {
-                let branch = u32::from_str_radix(id, 16).map_err(|_| anyhow!("getblockchaininfo upgrade {id:?}"))?;
-                let height = u["activationheight"]
-                    .as_u64()
-                    .and_then(|h| u32::try_from(h).ok())
-                    .ok_or_else(|| anyhow!("getblockchaininfo upgrade {id} without activationheight"))?;
-                upgrades.insert(branch, height);
-            }
-        }
+        let upgrades = parse_upgrades(&info["upgrades"], matches!(self.network, Network::Regtest(_)))?;
         Ok(crate::net::NodeChain {
             chain: info["chain"].as_str().unwrap_or_default().to_string(),
             genesis: genesis.as_str().unwrap_or_default().to_string(),
             upgrades,
         })
-    }
-
-    /// Refuse a node on another network than this client's wallet
-    /// ([`crate::net::check_node`]).
-    pub async fn check_network(&self) -> Result<()> {
-        crate::net::check_node(&self.network, &self.node_chain().await?)
     }
 
     pub async fn tree_state(&self, height: u32) -> Result<TreeState> {
@@ -886,6 +870,25 @@ fn thread_sizes(blocks: &mut [pb::CompactBlock], sizes: (u32, u32, u32)) {
 /// Parse a raw block and build its compact form. `sizes` are the commitment
 /// tree sizes at the end of the previous block; the returned sizes are at the
 /// end of this one.
+/// `getblockchaininfo.upgrades`: activation height by branch ID. Only a
+/// regtest wallet compares them, so only there is an entry it cannot read an
+/// error; elsewhere such entries are skipped.
+fn parse_upgrades(v: &Value, strict: bool) -> Result<std::collections::BTreeMap<u32, u32>> {
+    let mut upgrades = std::collections::BTreeMap::new();
+    for (id, u) in v.as_object().into_iter().flatten() {
+        let branch = u32::from_str_radix(id, 16).ok();
+        let height = u["activationheight"].as_u64().and_then(|h| u32::try_from(h).ok());
+        match (branch, height) {
+            (Some(b), Some(h)) => {
+                upgrades.insert(b, h);
+            }
+            _ if strict => bail!("getblockchaininfo.upgrades has an entry zipherd cannot read: {id:?}: {u}"),
+            _ => {}
+        }
+    }
+    Ok(upgrades)
+}
+
 pub fn compact_from_raw(
     raw: &[u8],
     network: &Network,
@@ -1075,6 +1078,21 @@ mod tests {
         assert_eq!(sizes, (7, 8, 9));
         assert!(compact_from_raw(&raw, &Network::MainNetwork, 415_001, (0, 0, 0)).is_err());
         assert!(compact_from_raw(&raw[..raw.len() / 2], &Network::MainNetwork, 415_000, (0, 0, 0)).is_err());
+    }
+
+    #[test]
+    fn upgrades_parse_strictly_only_for_regtest() {
+        let v = json!({
+            "c2d6d0b4": {"name": "NU5", "activationheight": 1, "status": "active"},
+            "nothex": {"name": "?", "activationheight": 5},
+            "c8e71055": {"name": "NU6", "status": "pending"},
+        });
+        let lenient = parse_upgrades(&v, false).unwrap();
+        assert_eq!(lenient.into_iter().collect::<Vec<_>>(), vec![(0xc2d6_d0b4, 1)]);
+        assert!(parse_upgrades(&v, true).is_err());
+        let clean = json!({"c2d6d0b4": {"activationheight": 1}});
+        assert_eq!(parse_upgrades(&clean, true).unwrap().len(), 1);
+        assert!(parse_upgrades(&Value::Null, true).unwrap().is_empty());
     }
 
     /// A block with only a v5 coinbase transaction, committing to `branch`,

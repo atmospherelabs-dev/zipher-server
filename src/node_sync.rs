@@ -57,8 +57,8 @@ fn roots<H: HashSer>(raw: Vec<(Vec<u8>, u32)>) -> Result<Vec<CommitmentTreeRoot<
 
 /// Run one sync pass to the node's tip.
 pub async fn pass(path: &std::path::Path, network: Network, client: &NodeClient, batch: u32) -> Result<PassStats> {
-    // A wallet must never scan another network's chain.
-    client.check_network().await?;
+    // A wallet must never scan another network's chain: `sync::NetworkGuard`
+    // checked the node before this pass.
     let mut stats = PassStats { tip: client.tip().await?, ..Default::default() };
 
     let sapling = client.subtree_roots(ShieldedPool::Sapling).await?;

@@ -315,7 +315,7 @@ fn main() -> Result<()> {
         command,
         Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
     ) {
-        rt.block_on(chain::Backend::check_network(&config))?;
+        rt.block_on(chain::Backend::check_network(&config, matches!(command, Command::Run)))?;
         rt.block_on(chain::Backend::check_node_indexer(&config))?;
     }
     match command {
