@@ -168,17 +168,10 @@ impl NodeClient {
     /// Raw blocks `[a, b)` from the indexer listener, in height order. Stops
     /// early, without error, where the node's finalized chain ends.
     async fn indexer_raw_blocks(channel: tonic::transport::Channel, a: u32, b: u32) -> Result<Vec<Vec<u8>>> {
-        let mut grpc = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_INDEXER_MESSAGE);
-        grpc.ready().await.context("node indexer listener")?;
-        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/zebra.indexer.rpc.Indexer/GetBlockRange");
-        let request = tonic::Request::new(IndexerBlockRange { start_height: a, end_height: b - 1 });
-        let mut stream = grpc
-            .server_streaming(request, path, tonic_prost::ProstCodec::<IndexerBlockRange, IndexerBlock>::default())
-            .await
-            .with_context(|| format!("indexer GetBlockRange {a}..{b}"))?
-            .into_inner();
+        let failed = |status: tonic::Status| anyhow!("indexer GetBlockRange {a}..{b}: {}", describe_status(&status));
+        let mut stream = indexer_stream(channel, a, b).await.map_err(failed)?;
         let mut raws = Vec::with_capacity((b - a) as usize);
-        while let Some(block) = stream.message().await.with_context(|| format!("indexer GetBlockRange {a}..{b}"))? {
+        while let Some(block) = stream.message().await.map_err(failed)? {
             let want = a + raws.len() as u32;
             if block.height != want || want >= b {
                 bail!("node indexer sent block {} where {want} was due", block.height);
@@ -186,6 +179,66 @@ impl NodeClient {
             raws.push(block.data);
         }
         Ok(raws)
+    }
+
+    /// Check once, at startup, that the indexer listener at `url` serves
+    /// `GetBlockRange`: ask for one block a little below the node's tip. Fails
+    /// only when the listener is missing or lacks the method (Zebra's indexer
+    /// listener has no `GetBlockRange`); anything else is logged and left to
+    /// the scan, so a slow or restarting node does not block startup.
+    pub async fn probe_indexer(&self, url: &str) -> Result<()> {
+        let Some(outcome) = self.try_indexer(INDEXER_PROBE_TIMEOUT).await else { return Ok(()) };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(IndexerProbeError::Status(status)) => match classify_indexer_status(&status) {
+                IndexerFailure::NoMethod => bail!(
+                    "node_indexer: the node at {url} does not offer the GetBlockRange stream ({}). The indexer \
+                     stream is Zakura only; Zebra's indexer listener does not have this method. Remove \
+                     `node_indexer` from the config to read blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::NotListening => bail!(
+                    "node_indexer: nothing is listening at {url} ({}). Check the address and that the node's \
+                     indexer listener is enabled (Zakura `indexer_listen_addr`), or remove `node_indexer` to read \
+                     blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::Transient => {
+                    tracing::warn!(
+                        "node_indexer {url}: startup check failed: {}; continuing",
+                        describe_status(&status)
+                    );
+                    Ok(())
+                }
+            },
+            Err(IndexerProbeError::Other(e)) => {
+                tracing::warn!("node_indexer {url}: startup check failed: {e:#}; continuing");
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the indexer listener (`with_indexer`) answers a one-block
+    /// `GetBlockRange` within `limit`. For the startup hint: never an error.
+    pub async fn indexer_serves_block_range(&self, limit: Duration) -> bool {
+        matches!(self.try_indexer(limit).await, Some(Ok(())))
+    }
+
+    /// Ask the indexer listener for the block [`INDEXER_PROBE_DEPTH`] below
+    /// the node's tip, within `limit` in all; `None` without a listener.
+    async fn try_indexer(&self, limit: Duration) -> Option<std::result::Result<(), IndexerProbeError>> {
+        let channel = self.indexer.as_deref().cloned()?;
+        let probe = async {
+            let tip = self.tip().await?;
+            let a = tip.saturating_sub(INDEXER_PROBE_DEPTH);
+            let mut stream = indexer_stream(channel, a, a + 1).await.map_err(IndexerProbeError::Status)?;
+            stream.message().await.map_err(IndexerProbeError::Status)?;
+            Ok::<_, IndexerProbeError>(())
+        };
+        Some(match tokio::time::timeout(limit, probe).await {
+            Ok(r) => r,
+            Err(_) => Err(IndexerProbeError::Other(anyhow!("no answer within {limit:?}"))),
+        })
     }
 
     /// Compact blocks `[start, end)` from the node's indexer listener: raw
@@ -677,6 +730,85 @@ type Anchor = (Vec<u8>, (u32, u32, u32));
 /// Largest indexer message accepted: a block is at most 2 MB.
 const MAX_INDEXER_MESSAGE: usize = 8 << 20;
 
+/// The startup indexer check asks for the block this far below the tip.
+const INDEXER_PROBE_DEPTH: u32 = 5;
+/// How long the startup indexer check may take in all.
+const INDEXER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const GET_BLOCK_RANGE: &str = "/zebra.indexer.rpc.Indexer/GetBlockRange";
+
+/// Open a `GetBlockRange` stream for blocks `[a, b)`.
+async fn indexer_stream(
+    channel: tonic::transport::Channel,
+    a: u32,
+    b: u32,
+) -> std::result::Result<tonic::Streaming<IndexerBlock>, tonic::Status> {
+    let mut grpc = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_INDEXER_MESSAGE);
+    grpc.ready().await.map_err(|e| tonic::Status::from_error(e.into()))?;
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static(GET_BLOCK_RANGE);
+    let request = tonic::Request::new(IndexerBlockRange { start_height: a, end_height: b - 1 });
+    let codec = tonic_prost::ProstCodec::<IndexerBlockRange, IndexerBlock>::default();
+    Ok(grpc.server_streaming(request, path, codec).await?.into_inner())
+}
+
+enum IndexerProbeError {
+    Status(tonic::Status),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for IndexerProbeError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// What a failed `GetBlockRange` says about the listener.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexerFailure {
+    /// The method is unimplemented (Zebra's indexer listener).
+    NoMethod,
+    /// Nothing listens at the address (connection refused).
+    NotListening,
+    /// Anything else: timeouts, restarts, other statuses.
+    Transient,
+}
+
+fn classify_indexer_status(status: &tonic::Status) -> IndexerFailure {
+    if status.code() == tonic::Code::Unimplemented {
+        return IndexerFailure::NoMethod;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return IndexerFailure::NotListening;
+        }
+        source = e.source();
+    }
+    IndexerFailure::Transient
+}
+
+/// A gRPC status as `gRPC <code>: <message>`, with the transport cause when
+/// there is one.
+fn describe_status(status: &tonic::Status) -> String {
+    let mut out = format!("gRPC {:?}", status.code());
+    if !status.message().is_empty() {
+        out.push_str(": ");
+        out.push_str(status.message());
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = source {
+        let text = e.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = e.source();
+    }
+    out
+}
+
 /// Check compact blocks `[start, end)` from a compact block source against the
 /// node: one block per height in order, each linked to the one before by
 /// hash, the first to the node's block `start - 1` and the last equal to the
@@ -935,6 +1067,122 @@ mod tests {
         let wire = [vec![0x08], varint(415_000), vec![0x12, 3], vec![1, 2, 3]].concat();
         let b = IndexerBlock::decode(wire.as_slice()).unwrap();
         assert_eq!((b.height, b.data), (415_000, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn indexer_status_classification() {
+        use tonic::{Code, Status};
+        assert_eq!(classify_indexer_status(&Status::unimplemented("")), IndexerFailure::NoMethod);
+        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal, Code::Unknown, Code::NotFound] {
+            assert_eq!(classify_indexer_status(&Status::new(code, "x")), IndexerFailure::Transient, "{code:?}");
+        }
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(refused))), IndexerFailure::NotListening);
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(reset))), IndexerFailure::Transient);
+        assert_eq!(describe_status(&Status::unimplemented("no such method")), "gRPC Unimplemented: no such method");
+        assert_eq!(describe_status(&Status::unimplemented("")), "gRPC Unimplemented");
+    }
+
+    /// A node answering `getblockchaininfo` only, for the indexer checks.
+    async fn tip_only_node() -> String {
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"blocks":1000}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    /// An in-process gRPC server with `routes`.
+    async fn grpc_server(routes: tonic::service::Routes) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(routes)
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .await
+                .unwrap()
+        });
+        addr
+    }
+
+    /// A Zakura-like listener: `GetBlockRange` answers with an empty, OK
+    /// stream (the block is past its finalized chain).
+    fn zakura_like_routes() -> tonic::service::Routes {
+        let ok = || async { ([("content-type", "application/grpc"), ("grpc-status", "0")], axum::body::Body::empty()) };
+        tonic::service::Routes::from(Router::new().route(GET_BLOCK_RANGE, post(ok)))
+    }
+
+    /// The startup hint suggests `node_indexer` only where `GetBlockRange`
+    /// works, so it never suggests what the startup check would refuse.
+    #[tokio::test]
+    async fn indexer_hint_only_where_get_block_range_works() {
+        let node = NodeClient::new(&tip_only_node().await, None, Network::MainNetwork).unwrap();
+        let zakura = grpc_server(zakura_like_routes()).await;
+        let hint = crate::config_doc::indexer_hint(&node, zakura).await;
+        assert!(hint.contains(&format!("set node_indexer = \"http://{zakura}\"")), "{hint}");
+        // ... and the startup check passes for that listener.
+        let url = format!("http://{zakura}");
+        node.clone().with_indexer(&url).unwrap().probe_indexer(&url).await.unwrap();
+
+        let zebra = grpc_server(tonic::service::Routes::default()).await;
+        assert_eq!(crate::config_doc::indexer_hint(&node, zebra).await, "");
+        // Something that accepts TCP but never speaks gRPC.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(crate::config_doc::indexer_hint(&node, silent.local_addr().unwrap()).await, "");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(crate::config_doc::indexer_hint(&node, closed).await, "");
+    }
+
+    /// A gRPC server without `GetBlockRange` (like Zebra's indexer listener)
+    /// fails the startup check; so does a closed port, with its own message.
+    #[tokio::test]
+    async fn indexer_probe_refuses_a_listener_without_get_block_range() {
+        let grpc = format!("http://{}", grpc_server(tonic::service::Routes::default()).await);
+        let node = tip_only_node().await;
+        let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&grpc).unwrap();
+        let e = format!("{:#}", c.probe_indexer(&grpc).await.unwrap_err());
+        assert!(e.contains("does not offer the GetBlockRange stream") && e.contains("Unimplemented"), "{e}");
+        assert!(e.contains(&grpc) && e.contains("Remove `node_indexer`"), "{e}");
+        // The scan path names the status too.
+        let channel = c.indexer.as_deref().cloned().unwrap();
+        let e = format!("{:#}", NodeClient::indexer_raw_blocks(channel, 990, 995).await.unwrap_err());
+        assert!(e.contains("GetBlockRange 990..995: gRPC Unimplemented"), "{e}");
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&closed).unwrap();
+        let e = format!("{:#}", c.probe_indexer(&closed).await.unwrap_err());
+        assert!(e.contains(&format!("nothing is listening at {closed}")) && e.contains("indexer_listen_addr"), "{e}");
+        assert!(e.contains("Remove `node_indexer`") || e.contains("remove `node_indexer`"), "{e}");
+        assert!(!e.contains("GetBlockRange stream") && !e.contains("Zebra"), "{e}");
+    }
+
+    /// A node that does not answer JSON-RPC is not a reason to refuse: the
+    /// check warns and startup goes on.
+    #[tokio::test]
+    async fn indexer_probe_lets_transient_failures_through() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let c = NodeClient::new(&format!("{closed}/"), None, Network::MainNetwork)
+            .unwrap()
+            .with_indexer("http://127.0.0.1:1")
+            .unwrap();
+        c.probe_indexer("http://127.0.0.1:1").await.unwrap();
+        // No indexer configured: nothing to check.
+        NodeClient::new(&format!("{closed}/"), None, Network::MainNetwork).unwrap().probe_indexer("").await.unwrap();
     }
 
     fn varint(mut v: u64) -> Vec<u8> {
