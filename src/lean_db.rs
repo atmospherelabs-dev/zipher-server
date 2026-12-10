@@ -86,6 +86,41 @@ impl From<std::io::Error> for LeanError {
 
 type R<T> = Result<T, LeanError>;
 
+/// One of our unspent notes in a completed shard, with its stored path.
+struct PathNote<'a> {
+    position: u64,
+    cm: &'a Bytes32,
+    path: &'a [Bytes32],
+}
+
+/// The subtree at (`level`, `index`) holding `notes` (sorted by position, all
+/// inside the subtree, at least one): our notes' leaves are marked, every
+/// subtree without one of our notes is a single hash taken from the path of a
+/// note beside it. Linear in notes × level, and it hashes nothing.
+fn path_subtree<H: HashSer>(level: u8, index: u64, notes: &[PathNote<'_>]) -> R<PrunableTree<H>> {
+    let read = |b: &Bytes32| -> R<H> { Ok(H::read(&b[..])?) };
+    if level == 0 {
+        let [n] = notes else {
+            return Err(LeanError::Other(format!("{} notes at leaf {index}", notes.len())));
+        };
+        return Ok(shardtree::Tree::leaf((read(n.cm)?, RetentionFlags::MARKED)));
+    }
+    let child = level - 1;
+    let right_start = ((index << 1) | 1) << child;
+    let split = notes.partition_point(|n| n.position < right_start);
+    let (left, right) = notes.split_at(split);
+    // A side without notes is the hash its neighbour's path holds at `child`.
+    let side = |mine: &[PathNote<'_>], other: &[PathNote<'_>], i: u64| -> R<PrunableTree<H>> {
+        if mine.is_empty() {
+            let n = other.first().ok_or_else(|| LeanError::Other("empty path subtree".into()))?;
+            Ok(shardtree::Tree::leaf((read(&n.path[child as usize])?, RetentionFlags::EPHEMERAL)))
+        } else {
+            path_subtree::<H>(child, i, mine)
+        }
+    };
+    Ok(shardtree::Tree::parent(None, side(left, right, index << 1)?, side(right, left, (index << 1) | 1)?))
+}
+
 /// A witness tree kept between sends (see `LeanDb::with_tree`).
 struct CachedTree<H: Clone + incrementalmerkletree::Hashable + PartialEq> {
     generation: u64,
@@ -215,8 +250,6 @@ impl<'a> LeanDb<'a> {
         let segments: Vec<&lean::ShardState> = s.retired[p].iter().chain(std::iter::once(&s.shards[p])).collect();
         let first_start = segments[0].start;
         let first_shard = first_start >> SHARD_HEIGHT;
-        let mine: HashSet<u64> =
-            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none()).map(|n| n.position).collect();
 
         // Completed shards before the ones we hold commitments for: the
         // node's roots, plus our stored paths for notes in them.
@@ -236,32 +269,31 @@ impl<'a> LeanDb<'a> {
                 tree.insert(Address::from_parts(Level::from(SHARD_HEIGHT), i as u64), read(root)?).map_err(err)?;
             }
         }
+        // Each such shard is built in one pass from the paths of all our notes
+        // in it, then inserted once. Inserting one path per note made every
+        // insert merge into (and re-hash) the paths already there, which grew
+        // with the square of the notes per shard: hours for a mining wallet.
+        let mut by_shard: std::collections::BTreeMap<u64, Vec<PathNote<'_>>> = Default::default();
         for n in
             s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none() && n.position >> SHARD_HEIGHT < first_shard)
         {
             let path = n.path.as_ref().ok_or_else(|| {
                 LeanError::Other(format!("{} note at {} has no stored path", pool.name(), n.position))
             })?;
-            // The note's leaf is marked (unmarked subtrees collapse to a hash),
-            // with its siblings as hashes up to the shard root.
-            let mut node: PrunableTree<H> = shardtree::Tree::leaf((read(&n.cm)?, RetentionFlags::MARKED));
-            for (l, sib) in path.iter().enumerate() {
-                let index = (n.position >> l) ^ 1;
-                // A sibling holding another of our notes is built from that
-                // note's own path; its hash here would hide that detail.
-                let sib: PrunableTree<H> = if mine.iter().any(|&q| q >> l == index) {
-                    shardtree::Tree::empty()
-                } else {
-                    shardtree::Tree::leaf((read(sib)?, RetentionFlags::EPHEMERAL))
-                };
-                node = if (n.position >> l) & 1 == 0 {
-                    shardtree::Tree::parent(None, node, sib)
-                } else {
-                    shardtree::Tree::parent(None, sib, node)
-                };
+            if path.len() != SHARD_HEIGHT as usize {
+                return Err(LeanError::Other(format!("{} note at {} has a bad path", pool.name(), n.position)));
             }
-            let shard = Address::from_parts(Level::from(SHARD_HEIGHT), n.position >> SHARD_HEIGHT);
-            let located = LocatedTree::from_parts(shard, node)
+            by_shard.entry(n.position >> SHARD_HEIGHT).or_default().push(PathNote {
+                position: n.position,
+                cm: &n.cm,
+                path,
+            });
+        }
+        for (shard, mut notes) in by_shard {
+            notes.sort_unstable_by_key(|n| n.position);
+            notes.dedup_by_key(|n| n.position);
+            let node = path_subtree::<H>(SHARD_HEIGHT, shard, &notes)?;
+            let located = LocatedTree::from_parts(Address::from_parts(Level::from(SHARD_HEIGHT), shard), node)
                 .map_err(|a| LeanError::Other(format!("bad path tree at {a:?}")))?;
             tree.insert_tree(located, Default::default()).map_err(err)?;
         }
@@ -1825,4 +1857,96 @@ where
         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
     )
     .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
+}
+
+#[cfg(test)]
+mod path_subtree_tests {
+    use super::{PathNote, path_subtree};
+    use crate::lean::Bytes32;
+    use incrementalmerkletree::{Address, Hashable, Level, Position};
+    use shardtree::LocatedTree;
+    use zcash_primitives::merkle_tree::HashSer;
+
+    type H = sapling::Node;
+
+    fn bytes(h: &H) -> Bytes32 {
+        let mut v = Vec::new();
+        h.write(&mut v).unwrap();
+        v.try_into().unwrap()
+    }
+
+    /// Builds a full subtree of `2^level` distinct leaves, picks `ours`
+    /// positions, and checks the one-pass tree built from only their paths
+    /// gives the full tree's root and each note's exact path.
+    fn check(level: u8, ours: &[u64]) {
+        let size = 1u64 << level;
+        let mut leaf = H::empty_leaf();
+        let mut levels: Vec<Vec<H>> = vec![
+            (0..size)
+                .map(|_| {
+                    leaf = H::combine(Level::from(31), &leaf, &H::empty_leaf());
+                    leaf.clone()
+                })
+                .collect(),
+        ];
+        for l in 0..level {
+            let below = &levels[l as usize];
+            let up = below.chunks(2).map(|p| H::combine(Level::from(l), &p[0], &p[1])).collect();
+            levels.push(up);
+        }
+        let root = levels[level as usize][0].clone();
+
+        let cms: Vec<Bytes32> = ours.iter().map(|&p| bytes(&levels[0][p as usize])).collect();
+        let paths: Vec<Vec<Bytes32>> = ours
+            .iter()
+            .map(|&p| (0..level).map(|l| bytes(&levels[l as usize][((p >> l) ^ 1) as usize])).collect())
+            .collect();
+        let mut notes: Vec<PathNote<'_>> =
+            ours.iter().enumerate().map(|(i, &p)| PathNote { position: p, cm: &cms[i], path: &paths[i] }).collect();
+        notes.sort_unstable_by_key(|n| n.position);
+
+        let t = std::time::Instant::now();
+        let node = path_subtree::<H>(level, 0, &notes).unwrap();
+        let built = t.elapsed();
+        let located = LocatedTree::from_parts(Address::from_parts(Level::from(level), 0), node).unwrap();
+        let end = Position::from(size);
+        assert_eq!(located.root_hash(end).unwrap(), root, "root");
+        for &p in ours {
+            let w = located.witness(Position::from(p), end).unwrap();
+            let want: Vec<H> = (0..level).map(|l| levels[l as usize][((p >> l) ^ 1) as usize].clone()).collect();
+            assert_eq!(w, want, "path of {p}");
+        }
+        assert_eq!(
+            located.marked_positions().into_iter().map(u64::from).collect::<Vec<_>>(),
+            {
+                let mut o = ours.to_vec();
+                o.sort_unstable();
+                o
+            },
+            "marks"
+        );
+        assert!(built.as_millis() < 2_000, "building took {built:?}");
+    }
+
+    #[test]
+    fn one_note_and_neighbours() {
+        check(4, &[0]);
+        check(4, &[15]);
+        check(4, &[6, 7]);
+        check(4, &(0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn thousands_of_notes_in_one_shard() {
+        // A mining wallet: most leaves of a shard are ours, packed and spread.
+        let mut ours: Vec<u64> = (0..1024).collect();
+        let mut x = 7u64;
+        for _ in 0..2_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ours.push(1024 + (x >> 33) % 3072);
+        }
+        ours.sort_unstable();
+        ours.dedup();
+        check(12, &ours);
+    }
 }
