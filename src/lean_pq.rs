@@ -911,6 +911,7 @@ impl CoinRef {
 /// `pay` computes the exact fee; the estimate only keeps the selection small.
 pub fn select(
     store: &Store,
+    network: &Network,
     account: u32,
     source: PqSource,
     min_conf: u32,
@@ -947,22 +948,15 @@ pub fn select(
             }
         );
     }
-    // ZIP 317: a Bonsai input is 53 logical actions, a P2PKH input one; two
-    // more for the payment and its change.
-    let per_input = match source {
-        PqSource::Transparent => (1, 150),
-        PqSource::Bonsai => (53, 8_000),
-    };
-    let fee = |n: usize| 5_000 * (per_input.0 * n as u64 + 2).max(2);
-    // Each Bonsai input is ~8 KB; keep room for the outputs and the shielded part.
-    let fits = (crate::tx_size::max_tx_bytes().saturating_sub(12_000) / per_input.1).max(1);
+    let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(target), source, n);
+    let fits = max_inputs(source);
     let Some(amount) = amount else {
         return Ok(coins.into_iter().take(fits).map(|(_, c)| c).collect());
     };
     let mut total = 0u64;
     let mut chosen = vec![];
     for (value, coin) in coins {
-        if total >= amount + fee(chosen.len()) {
+        if total >= amount + fee(chosen.len())? {
             break;
         }
         total += value;
@@ -976,6 +970,48 @@ pub fn select(
         );
     }
     Ok(chosen)
+}
+
+/// The serialized size of a single-key Bonsai input as ZIP 317 counts it: the
+/// previous output (36), sequence number (4), `sighashInfo` (2) and the
+/// `scriptSig` (a 7,812-byte signature push and the 42-byte single-key body,
+/// 7,858 bytes behind a 3-byte length). The wallet libraries' builder sizes
+/// its fee with the same figure.
+pub const BONSAI_INPUT_BYTES: usize = 36 + 4 + 2 + 3 + (3 + 7_812) + (1 + 42);
+/// A P2PKH input as ZIP 317 counts it (in v7 with its 2-byte `sighashInfo`).
+const P2PKH_INPUT_BYTES: usize = 150 + 2;
+/// Room left for everything but the inputs: outputs and an Ironwood bundle
+/// with its proof when the payment shields.
+const NON_INPUT_ROOM: usize = 12_000;
+
+/// The fee a payment spending `n` coins of `source` can need, by the
+/// libraries' ZIP 317 rule at `target` (from NU8, 160 aggregate transparent
+/// input bytes per logical action): two transparent or Bonsai outputs, and
+/// two Ironwood actions in case the payment shields. The payment's real fee
+/// comes from the libraries' proposal; this only decides how many coins to
+/// take.
+pub(crate) fn selection_fee(network: &Network, target: BlockHeight, source: PqSource, n: usize) -> Result<u64> {
+    use zcash_primitives::transaction::fees::{FeeRule as _, transparent::InputSize, zip317::FeeRule};
+    let size = match source {
+        PqSource::Transparent => P2PKH_INPUT_BYTES,
+        PqSource::Bonsai => BONSAI_INPUT_BYTES,
+    };
+    let fee = FeeRule::standard()
+        .fee_required(network, target, std::iter::repeat_n(InputSize::Known(size), n), [42, 42], 0, 0, 0, 2)
+        .map_err(|e| anyhow!("estimating the fee: {e:?}"))?;
+    Ok(fee.into_u64())
+}
+
+/// The most coins of `source` one payment can spend under `max_tx_bytes`.
+pub(crate) fn max_inputs(source: PqSource) -> usize {
+    let size = match source {
+        PqSource::Transparent => P2PKH_INPUT_BYTES,
+        PqSource::Bonsai => BONSAI_INPUT_BYTES,
+    };
+    match crate::tx_size::max_tx_bytes() {
+        0 => usize::MAX,
+        max => (max.saturating_sub(NON_INPUT_ROOM) / size).max(1),
+    }
 }
 
 /// The transactions (display txids) whose outputs `coins` spend.
@@ -1322,16 +1358,17 @@ mod tests {
             .collect();
         s.replace_pq_utxos(&reported).unwrap();
         // Largest first, and only as many as the amount plus the fee estimate needs.
-        let one = select(&s, 0, PqSource::Bonsai, 1, Some(10_000_000)).unwrap();
+        let one = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(10_000_000)).unwrap();
         assert_eq!(one.len(), 1, "the 0.40 coin covers 0.10 and its fee");
-        let two = select(&s, 0, PqSource::Bonsai, 1, Some(40_000_000)).unwrap();
+        let two = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(40_000_000)).unwrap();
         assert_eq!(two.len(), 2, "0.40 alone does not cover 0.40 plus the fee");
-        // "max": never more inputs than one transaction holds (~8 KB each).
-        let fits = (crate::tx_size::max_tx_bytes() - 12_000) / 8_000;
-        assert_eq!(select(&s, 0, PqSource::Bonsai, 1, None).unwrap().len(), fits.min(40));
+        // "max": never more inputs than one transaction holds (7,903 bytes each).
+        let fits = max_inputs(PqSource::Bonsai);
+        assert_eq!(fits, (crate::tx_size::max_tx_bytes() - 12_000) / 7_903);
+        assert_eq!(select(&s, &NET, 0, PqSource::Bonsai, 1, None).unwrap().len(), fits.min(40));
         // A payment needing more than fits is refused with a way out.
         let all: u64 = (1..=40).map(|v| v * 1_000_000).sum();
-        let e = select(&s, 0, PqSource::Bonsai, 1, Some(all - 1)).unwrap_err().to_string();
+        let e = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(all - 1)).unwrap_err().to_string();
         assert!(e.contains("more than one transaction holds"), "{e}");
     }
 
@@ -1381,7 +1418,7 @@ mod tests {
         assert!(s.pq_keys[0].used);
     }
 
-    // Bonsai as Common 38ce631 and wallet-libraries 3277adf define it:
+    // Bonsai as Common 6fb8499 and wallet-libraries 4991bd1 define it:
     // zpq-blake2-160 0.4.0-rc.2, signatures under the fixed `ZcashT` context.
 
     /// Testnet, well past its NU8 height (Common's, or one a test pins).
@@ -1528,7 +1565,7 @@ mod tests {
             zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
         };
 
-        let coins = select(&s, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
         let paid =
             pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
                 .unwrap();
@@ -1545,8 +1582,14 @@ mod tests {
         let prepared = tx.prepare_pq_inputs(&[], &[coin]).unwrap();
         prepared.verify(0).unwrap();
         assert_eq!(zcash_transparent::pq::output::SIGNING_CONTEXT, b"ZcashT");
-        // One Bonsai input of about 8 KB: 53 ZIP 317 actions, as documented.
-        assert_eq!(paid.fee_zat, 53 * 5_000);
+        // One Bonsai input of 7,903 bytes: from NU8 ZIP 317 counts transparent
+        // inputs in 160-byte units, so 50 logical actions (53 at 150 bytes).
+        assert_eq!(BONSAI_INPUT_BYTES, 7_903);
+        assert_eq!(paid.fee_zat, BONSAI_INPUT_BYTES.div_ceil(160) as u64 * 5_000);
+        assert_eq!(paid.fee_zat, 250_000);
+        // The selection estimate covers it.
+        let target = BlockHeight::from_u32(TIP + 1);
+        assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= paid.fee_zat);
         assert!(s.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held");
     }
 }

@@ -39,6 +39,8 @@ mod pczt_rpc;
 mod pczt_wallet;
 mod pq_rpc;
 #[cfg(test)]
+mod pq_vectors;
+#[cfg(test)]
 mod proptests;
 #[cfg(test)]
 mod proptests_pq;

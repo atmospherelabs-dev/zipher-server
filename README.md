@@ -82,8 +82,10 @@ work with few changes, and it is built directly on the
     from Ironwood notes (it must be the only recipient, with no memo).
     `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"` pays from
     transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
-    wallet's Ironwood pool. A Bonsai input is about 8 KB and costs 53 ZIP 317
-    actions (0.00265 ZEC at the standard rate).
+    wallet's Ironwood pool. A single-key Bonsai input is 7,903 bytes. From NU8,
+    ZIP 317 counts transparent inputs in 160-byte units (150 before), so one
+    input costs 50 logical actions (0.0025 ZEC at the standard rate; 53 under
+    the old rule).
   - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
     `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
     2^21, which is what a server that signs often needs. Building one takes
@@ -108,15 +110,23 @@ work with few changes, and it is built directly on the
     the first unpaid one, so restore such a seed in zipherd, not elsewhere.
     `walletlock` stops a running discovery.
   - Payments spend the largest coins first, only as many as the amount and fee
-    need, and at most what fits in one transaction (~29 Bonsai inputs at the
-    default `max_tx_bytes`); `"max"` sends that many.
+    need, and at most what fits in one transaction under `max_tx_bytes`,
+    keeping 12,000 bytes for outputs and a shielding bundle: 30 Bonsai inputs
+    at the default 250,000, 38 at 320,000; `"max"` sends that many. Zakura
+    nodes from v1.9.2 relay up to 320,000 bytes by default (ZIP 273's limit);
+    v1.9.1 and earlier relay 250,000, so the default stays there and a wallet
+    whose node relays more can raise `max_tx_bytes`.
   - NU8 height: read from the node at startup and on every sync pass, so the
     wallet follows a test network that moves its fork (`nu8_height` pins it;
     a node that disagrees is then an error).
   - Mainnet is refused: the key derivation is not final, and funds sent to
     keys derived today could become unrecoverable from the seed.
-  - Versions: wallet-libraries `3277adf` with Common `38ce631`, Bonsai
-    `zpq-blake2-160` 0.4.0-rc.2. Spends are signed under the fixed context
+  - Versions: wallet-libraries `4991bd1` with the Common it pins, `6fb8499`
+    (Common `38ce631` plus the 160-byte transparent input fee rule from NU8),
+    Bonsai `zpq-blake2-160` 0.4.0-rc.2. Common's newer releases (7.0.0-alpha.6
+    to alpha.8) wait for the wallet libraries to adopt them; see the pull
+    request. Addresses are checked against Common's published post-quantum
+    receiver vectors (`testdata/pq_receiver_vectors.json`). Spends are signed under the fixed context
     `ZcashT`, the same on every network. This follows the Bonsai test network
     reset: the same seed now gives different Bonsai keys and addresses than
     builds on earlier versions, and their signatures no longer verify, so
