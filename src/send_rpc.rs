@@ -333,6 +333,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
         _ => {}
     }
     let network = state.config.chain.network();
+    refuse_pq_source(network, from)?;
     if let Some(zcash_keys::address::Address::Transparent(t)) = zcash_keys::address::Address::decode(&network, from) {
         let mine = crate::rpc::with_w(state, move |w| Ok(w.transparent_receivers()?.contains_key(&t))).await?;
         return if mine {
@@ -349,6 +350,18 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
             "fromaddress must be ANY_ORCHARD, ANY_TADDR or an address of this wallet",
         ))
     }
+}
+
+/// A post-quantum (Bonsai) address names coins these sends cannot spend:
+/// refuse it rather than spend the wallet's shielded notes in its name.
+pub(crate) fn refuse_pq_source(network: crate::net::Network, from: &str) -> Result<(), RpcError> {
+    if is_pq_only(network, from) {
+        return Err(RpcError::new(
+            code::INVALID_ADDRESS,
+            "fromaddress is a post-quantum (Bonsai) address: spend its coins with zipherd_pqsend \"bonsai\"",
+        ));
+    }
+    Ok(())
 }
 
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
@@ -1800,6 +1813,21 @@ mod tests {
     use super::*;
 
     use crate::store::{FINALITY_MARGIN, Store};
+
+    /// A Bonsai address as z_sendmany's source is refused (it used to count
+    /// as "an address of this wallet" and spend shielded notes instead).
+    #[test]
+    fn a_bonsai_source_address_is_refused() {
+        use crate::difftest::NET;
+        let v: serde_json::Value = serde_json::from_str(include_str!("../testdata/pq_receiver_vectors.json")).unwrap();
+        let pq = v["probe"]["test"].as_str().unwrap();
+        assert!(is_pq_only(NET, pq));
+        let e = refuse_pq_source(NET, pq).unwrap_err();
+        assert!(e.message.contains("zipherd_pqsend"), "{}", e.message);
+        for ok in ["ANY_ORCHARD", "ANY_TADDR", "tmNAYYsWFyzHMBTbWzhyd6PBzK93ERWDzk4"] {
+            assert!(refuse_pq_source(NET, ok).is_ok(), "{ok}");
+        }
+    }
 
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
