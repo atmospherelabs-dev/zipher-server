@@ -46,7 +46,9 @@ pub fn owner(db: &LeanDb<'_>, account: u32) -> Result<Owner, SendError> {
 }
 
 /// Build, prove and hold an unsigned PCZT for `job`, expiring `expiry_blocks`
-/// after the next block.
+/// after the next block. [`prepare_unsigned`], [`prove_unsigned`] and
+/// [`hold`]: callers that share the store release it while proving.
+#[cfg(test)]
 pub fn build_unsigned(
     db: &mut LeanDb<'_>,
     account: u32,
@@ -54,10 +56,32 @@ pub fn build_unsigned(
     job: Job,
     expiry_blocks: u32,
 ) -> Result<Unsigned, SendError> {
+    let network = db.network;
+    let p = prepare_unsigned(db, account, job, expiry_blocks)?;
+    let u = prove_unsigned(p, sapling_params, &network)?;
+    hold(db.store, &u.pczt, *u.txid.as_ref(), u.expiry)
+        .map_err(|e| wallet_err(format!("holding the inputs: {e:#}")))?;
+    Ok(u)
+}
+
+/// An unsigned transaction before proving.
+pub struct Unproved {
+    pub pczt: pczt::Pczt,
+    pub expiry: u32,
+    pub owner: Owner,
+}
+
+/// The half of [`build_unsigned`] that needs the store: proposal, size
+/// check, witnesses, the unproved PCZT with its change paths named.
+pub fn prepare_unsigned(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    job: Job,
+    expiry_blocks: u32,
+) -> Result<Unproved, SendError> {
     if matches!(job, Job::PayTex { .. } | Job::Presigned(_)) {
         return Err(SendError::new(code::INVALID_PARAMETER, "This payment cannot be created for offline signing"));
     }
-    let network = db.network;
     let owner = owner(db, account)?;
     if owner.derivation.is_none() {
         return Err(SendError::new(
@@ -75,11 +99,19 @@ pub fn build_unsigned(
     let pczt = crate::lean_db::propose_pczt(db, account, job, Some(BlockHeight::from_u32(expiry)))?;
     let pczt = add_change_paths(db, account, &owner, pczt)?;
     crate::tx_size::check(&pczt)?;
-    let (pczt, _) = crate::send::prove_pczt(pczt, sapling_params)?;
-    let summary = offline::summarize(&pczt, &network, Some(&owner), false).map_err(wallet_err)?;
+    Ok(Unproved { pczt, expiry, owner })
+}
+
+/// Prove an unsigned PCZT and summarize it (needs no store).
+pub fn prove_unsigned(
+    p: Unproved,
+    sapling_params: &std::path::Path,
+    network: &crate::net::Network,
+) -> Result<Unsigned, SendError> {
+    let (pczt, _) = crate::send::prove_pczt(p.pczt, sapling_params)?;
+    let summary = offline::summarize(&pczt, network, Some(&p.owner), false).map_err(wallet_err)?;
     let txid = offline::txid(&pczt).map_err(wallet_err)?;
-    hold(db.store, &pczt, *txid.as_ref(), expiry).map_err(|e| wallet_err(format!("holding the inputs: {e:#}")))?;
-    Ok(Unsigned { pczt, txid, expiry, summary })
+    Ok(Unsigned { pczt, txid, expiry: p.expiry, summary })
 }
 
 /// Name the key path of every transparent output that pays one of our
@@ -129,7 +161,7 @@ fn add_change_paths(db: &LeanDb<'_>, account: u32, owner: &Owner, pczt: pczt::Pc
 type Spends = (Vec<(Pool, Bytes32)>, Vec<(Bytes32, u32)>);
 
 /// What `pczt` spends.
-fn spends(pczt: &pczt::Pczt) -> anyhow::Result<Spends> {
+pub(crate) fn spends(pczt: &pczt::Pczt) -> anyhow::Result<Spends> {
     let mut nfs = vec![];
     let mut prevouts = vec![];
     Verifier::new(pczt.clone())

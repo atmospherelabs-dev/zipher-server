@@ -2,8 +2,13 @@
 //!
 //! Every send goes through a PCZT, even with a local seed, so an offline,
 //! HSM or FROST signer can later replace [`sign_pczt`] without touching
-//! proposal, storage or broadcast. Sends are serialized by the caller, so no
-//! input locking is needed.
+//! proposal, storage or broadcast. Sends of one wallet are serialized by the
+//! caller (its send lock), so two of them never select the same notes.
+//!
+//! A build is two halves: [`Prepared`] (proposal, size check, witnesses and
+//! the unproved PCZT) needs the wallet store; [`Prepared::finish`] (proving,
+//! signing, extraction: seconds to minutes) needs nothing from it, so the
+//! node store's lock is not held while it runs.
 //!
 //! Inputs come from Orchard and Ironwood notes, or (when the caller opts in
 //! with a revealing privacy policy) from the wallet's transparent UTXOs.
@@ -280,6 +285,46 @@ pub fn build_signed(
     finish(pczt, &usk, &keys, sapling_params)
 }
 
+/// A transaction built as far as the wallet store is needed.
+pub enum Prepared {
+    /// Built completely (the SDK store).
+    Signed(Box<Signed>),
+    /// Still to be proved and signed; the store is not needed for that.
+    Unproved(Box<Unproved>),
+    /// Signed elsewhere: only finalized and checked (its proofs verified).
+    Presigned(Box<pczt::Pczt>),
+}
+
+/// An unproved PCZT (anchors and witnesses included) and what signs it.
+pub struct Unproved {
+    pub pczt: pczt::Pczt,
+    pub usk: UnifiedSpendingKey,
+    /// Secret keys of its transparent inputs, by input index.
+    pub keys: Vec<(usize, secp256k1::SecretKey)>,
+    /// A transaction this one spends from, sent first (the hop of a TEX payment).
+    pub parent: Option<Box<Unproved>>,
+}
+
+impl Prepared {
+    /// Prove, sign and extract (the slow half). Blocking; needs no store.
+    pub fn finish(self, sapling_params: &std::path::Path) -> Result<Signed, SendError> {
+        match self {
+            Prepared::Signed(s) => Ok(*s),
+            Prepared::Unproved(u) => u.finish(sapling_params),
+            Prepared::Presigned(p) => finish_presigned(*p, sapling_params),
+        }
+    }
+}
+
+impl Unproved {
+    pub fn finish(self, sapling_params: &std::path::Path) -> Result<Signed, SendError> {
+        let parent = self.parent.map(|p| p.finish(sapling_params)).transpose()?;
+        let mut signed = finish(self.pczt, &self.usk, &self.keys, sapling_params)?;
+        signed.parent = parent.map(Box::new);
+        Ok(signed)
+    }
+}
+
 /// Prove, sign and extract a PCZT into a [`Signed`] transaction.
 pub(crate) fn finish(
     pczt: pczt::Pczt,
@@ -400,6 +445,10 @@ where
             code::WALLET_ERROR,
             "This payment needs a multi-step transaction, which is not supported yet",
         ));
+    }
+    // Before any witness is computed: refuse what nodes would not relay.
+    if let Ok(shape) = crate::tx_size::Shape::of_proposal(proposal, &network) {
+        crate::tx_size::check_shape(&shape, None)?;
     }
     create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,

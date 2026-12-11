@@ -670,9 +670,252 @@ impl Work {
     }
 }
 
-/// A built and committed send: txid, raw bytes, expiry height, stage timings
-/// (ms) and the TEX hop sent before it (txid, raw bytes).
-type Built = (String, Vec<u8>, u32, [f64; 4], Option<(String, Vec<u8>)>);
+/// A built, recorded and committed send.
+pub(crate) struct Built {
+    pub txid: String,
+    pub raw: Vec<u8>,
+    pub expiry: u32,
+    /// The TEX hop sent before it (txid, raw bytes).
+    pub parent: Option<(String, Vec<u8>)>,
+    /// Where the time went, for the timing log.
+    pub timing: String,
+}
+
+/// Times a build prepares again after the wallet changed under it.
+const BUILD_ATTEMPTS: u32 = 3;
+
+/// Build `job`, then record it under `key` and commit it to the wallet. The
+/// node store's lock is held to prepare the transaction (proposal, size
+/// check, witnesses) and to record and commit it, not while it is proved and
+/// signed. When the wallet changed in between (a note spent or held, a
+/// reorganization), nothing is recorded and the build starts again from the
+/// new state, up to [`BUILD_ATTEMPTS`] times. The caller holds the send lock
+/// and has claimed `key`; on error nothing was recorded or committed.
+pub(crate) async fn build_and_record(
+    state: &Arc<AppState>,
+    key: Option<String>,
+    job: send::Job,
+    seed: secrecy::SecretVec<u8>,
+    sapling_params: std::path::PathBuf,
+) -> Result<Built, RpcError> {
+    let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
+    let seed = Arc::new(seed);
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        // Lean store: the node's tree state at our scanned height, to check our
+        // commitment-tree roots against before signing.
+        let t_anchor = std::time::Instant::now();
+        let anchor = match &state.backend {
+            crate::wstore::Backend::Lean(handle) => {
+                let h = handle.store.lock().await.scanned_height();
+                let node = crate::chain::Backend::from_config(&state.config);
+                match (h, node) {
+                    (Some(h), Ok(crate::chain::Backend::Node(client))) => {
+                        match client.tree_state(h).await.and_then(|t| Ok(t.to_chain_state()?)) {
+                            Ok(cs) => Some((h, cs)),
+                            Err(e) => {
+                                return Err(RpcError::new(
+                                    code::WALLET_ERROR,
+                                    format!("Could not read the node's tree state to check the wallet: {e:#}"),
+                                ));
+                            }
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            crate::wstore::Backend::Sdk => None,
+        };
+        let anchor_ms = ms(t_anchor);
+
+        // 1. Under the store's lock: everything that reads the wallet.
+        let t_wait = std::time::Instant::now();
+        let (job, seed2, params) = (job.clone(), Arc::clone(&seed), sapling_params.clone());
+        let prepared = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+            let entered = std::time::Instant::now();
+            let run = || -> Result<(send::Prepared, u64), SendError> {
+                if let Some((h, cs)) = &anchor {
+                    w.check_anchor(*h, cs).map_err(|e| {
+                        SendError::new(
+                            code::WALLET_ERROR,
+                            format!("The wallet's view of the chain differs from the node's; refusing to sign: {e:#}"),
+                        )
+                    })?;
+                }
+                let generation = w.generation();
+                Ok((w.prepare(&seed2, &params, job)?, generation))
+            };
+            Ok((run(), ms(entered)))
+        })
+        .await
+        .map_err(|e| RpcError::new(code::MISC_ERROR, format!("send task failed: {e:#}")))?;
+        let (prepared, prepare_ms) = prepared;
+        let wait_ms = ms(t_wait) - prepare_ms;
+        let (prepared, generation) = prepared?;
+
+        // 2. Without it: proving and signing.
+        let t_prove = std::time::Instant::now();
+        let params = sapling_params.clone();
+        #[cfg(test)]
+        let proving = hooks::Proving::start(state);
+        let signed = tokio::task::spawn_blocking(move || prepared.finish(&params))
+            .await
+            .map_err(|e| RpcError::new(code::MISC_ERROR, format!("proving task failed: {e}")))??;
+        #[cfg(test)]
+        drop(proving);
+        let prove_ms = ms(t_prove);
+
+        // 3. Under the lock again: check nothing changed, record, commit.
+        let t_wait2 = std::time::Instant::now();
+        let (store, key) = (Arc::clone(&state.store), key.clone());
+        let recorded = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+            let entered = std::time::Instant::now();
+            Ok(record_and_commit(w, &store, key.as_deref(), generation, signed).map(|b| (b, ms(entered))))
+        })
+        .await
+        .map_err(|e| RpcError::new(code::MISC_ERROR, format!("send task failed: {e:#}")))?;
+        match recorded {
+            Ok((mut built, commit_ms)) => {
+                let wait2_ms = ms(t_wait2) - commit_ms;
+                built.timing = format!(
+                    "node tree state {anchor_ms:.0} ms + wait for store {:.0} + store locked to prepare \
+                     {prepare_ms:.0} + prove/sign (store free) {prove_ms:.0} + store locked to record and commit \
+                     {commit_ms:.0}{}",
+                    wait_ms + wait2_ms,
+                    if attempt > 1 { format!(" (attempt {attempt})") } else { String::new() }
+                );
+                return Ok(built);
+            }
+            Err(e) if crate::spend_guard::is_changed(&e) && attempt < BUILD_ATTEMPTS => {
+                tracing::info!("{}; building it again", e.message);
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Tests watch a wallet's builds: how many are proving now, how many started.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    use crate::rpc::AppState;
+
+    static BUILDS: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+
+    fn key(state: &AppState) -> usize {
+        std::sync::Arc::as_ptr(&state.store) as usize
+    }
+
+    fn update<T>(state: &AppState, f: impl FnOnce(&mut (usize, usize)) -> T) -> T {
+        let mut g = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+        f(g.get_or_insert_with(HashMap::new).entry(key(state)).or_default())
+    }
+
+    /// Proofs of `state`'s builds running now, and started so far.
+    pub fn proving(state: &AppState) -> usize {
+        update(state, |c| c.0)
+    }
+    pub fn started(state: &AppState) -> usize {
+        update(state, |c| c.1)
+    }
+
+    pub struct Proving(usize);
+    impl Proving {
+        pub fn start(state: &AppState) -> Self {
+            update(state, |c| {
+                c.0 += 1;
+                c.1 += 1;
+            });
+            Proving(key(state))
+        }
+    }
+    impl Drop for Proving {
+        fn drop(&mut self) {
+            let mut g = BUILDS.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(c) = g.get_or_insert_with(HashMap::new).get_mut(&self.0) {
+                c.0 -= 1;
+            }
+        }
+    }
+}
+
+/// Record a signed transaction in the send log, then commit it to the
+/// wallet, after checking that it can still be (see [`crate::wstore::WalletOps::still_valid`]).
+pub(crate) fn record_and_commit(
+    w: &mut dyn crate::wstore::WalletOps,
+    store: &std::sync::Mutex<crate::store::Store>,
+    key: Option<&str>,
+    generation: u64,
+    mut signed: send::Signed,
+) -> Result<Built, SendError> {
+    let werr = |e: String| SendError { code: code::WALLET_ERROR, message: e };
+    // Nothing is stored unless what it spends is still ours to spend.
+    w.still_valid(generation, &signed)?;
+    let (txid, raw, expiry) = (signed.txid.to_string(), signed.raw.clone(), signed.expiry_height);
+    // A TEX payment's hop: recorded, committed and broadcast first. The
+    // key and the reported txid are the payment's.
+    let parent = signed.parent.take().map(|p| *p);
+    let parent_ids = parent.as_ref().map(|p| (p.txid.to_string(), p.raw.clone(), p.expiry_height));
+    // Record before the wallet commits: if this fails, nothing is committed or sent.
+    {
+        let mut s = store.lock().map_err(|_| werr("internal state lock poisoned".into()))?;
+        if let Some((ptxid, praw, pexp)) = &parent_ids {
+            s.record_prepared(None, ptxid, praw, *pexp)
+                .map_err(|e| werr(format!("recording transaction {ptxid} failed, nothing was sent: {e}")))?;
+        }
+        if let Err(e) = s.record_prepared(key, &txid, &raw, expiry) {
+            if let Some((ptxid, ..)) = &parent_ids {
+                let _ = s.abandon(ptxid);
+            }
+            return Err(werr(format!("recording transaction {txid} failed, nothing was sent: {e}")));
+        }
+    }
+    if let (Some(p), Some((ptxid, _, _))) = (parent, &parent_ids) {
+        if let Err(e) = w.commit(p) {
+            // Neither is in the wallet or sent: nothing was paid.
+            if let Ok(mut s) = store.lock() {
+                let _ = s.abandon(ptxid);
+                let _ = s.abandon(&txid);
+            }
+            return Err(e);
+        }
+        if let Ok(s) = store.lock()
+            && let Err(e) = s.mark_committed(ptxid)
+        {
+            tracing::error!("send {ptxid} is committed but marking it failed ({e:#}); broadcasting anyway");
+        }
+    }
+    match w.commit(signed) {
+        Ok(()) => {
+            // Committed: from here the send is real and must be broadcast and
+            // reported by txid. A failed bookkeeping write is reconciled at the
+            // next start (the wallet has the transaction).
+            match store.lock() {
+                Ok(s) => {
+                    if let Err(e) = s.mark_committed(&txid) {
+                        tracing::error!("send {txid} is committed but marking it failed ({e:#}); broadcasting anyway");
+                    }
+                }
+                Err(_) => {
+                    tracing::error!("send {txid} is committed but the send store is poisoned; broadcasting anyway")
+                }
+            }
+            Ok(Built { txid, raw, expiry, parent: parent_ids.map(|(t, r, _)| (t, r)), timing: String::new() })
+        }
+        Err(e) => {
+            // Not in the wallet and never broadcast: nothing was paid. A
+            // committed hop stays ours: it is broadcast and its output is
+            // the wallet's transparent funds.
+            if let Ok(mut s) = store.lock() {
+                let _ = s.abandon(&txid);
+            }
+            Err(e)
+        }
+    }
+}
 
 /// Build, sign, record, commit and broadcast one transaction, honouring the
 /// idempotency key.
@@ -751,139 +994,14 @@ async fn execute_inner(
 
     // Unresolvable (no home directory): the prover reports the files missing.
     let sapling_params = crate::sapling_params::dir(state.config.sapling_params_dir.as_deref()).unwrap_or_default();
-    // Lean store: the node's tree state at our scanned height, to check our
-    // commitment-tree roots against before signing.
-    let t_prep = std::time::Instant::now();
-    let mut lock_ms = 0.0;
-    let anchor = match &state.backend {
-        crate::wstore::Backend::Lean(handle) => {
-            let h = handle.store.lock().await.scanned_height();
-            lock_ms = ms(t_prep);
-            let node = crate::chain::Backend::from_config(&state.config);
-            match (h, node) {
-                (Some(h), Ok(crate::chain::Backend::Node(client))) => {
-                    match client.tree_state(h).await.and_then(|t| Ok(t.to_chain_state()?)) {
-                        Ok(cs) => Some((h, cs)),
-                        Err(e) => {
-                            release(state);
-                            return Err(RpcError::new(
-                                code::WALLET_ERROR,
-                                format!("Could not read the node's tree state to check the wallet: {e:#}"),
-                            ));
-                        }
-                    }
-                }
-                _ => None,
-            }
-        }
-        crate::wstore::Backend::Sdk => None,
-    };
-    let tree_ms = ms(t_prep) - lock_ms;
-    let store = Arc::clone(&state.store);
-    let key_for_store = key.clone();
-    let t_build = std::time::Instant::now();
-    let built = crate::wstore::with_once(&state.config, &state.backend, move |w| {
-        let werr = |e: String| SendError { code: code::WALLET_ERROR, message: e };
-        let entered = std::time::Instant::now();
-        let run = || -> Result<Built, SendError> {
-            let lap = std::time::Instant::now();
-            if let Some((h, cs)) = &anchor {
-                w.check_anchor(*h, cs).map_err(|e| {
-                    werr(format!("The wallet's view of the chain differs from the node's; refusing to sign: {e:#}"))
-                })?;
-            }
-            // Nothing is stored until the build succeeds.
-            let anchor_ms = ms(lap);
-            let lap = std::time::Instant::now();
-            let mut signed = w.build_signed(&seed, &sapling_params, job)?;
-            let sign_ms = ms(lap);
-            let lap = std::time::Instant::now();
-            let (txid, raw, expiry) = (signed.txid.to_string(), signed.raw.clone(), signed.expiry_height);
-            // A TEX payment's hop: recorded, committed and broadcast first. The
-            // key and the reported txid are the payment's.
-            let parent = signed.parent.take().map(|p| *p);
-            let parent_ids = parent.as_ref().map(|p| (p.txid.to_string(), p.raw.clone(), p.expiry_height));
-            // Record before the wallet commits: if this fails, nothing is committed or sent.
-            {
-                let mut s = store.lock().map_err(|_| werr("internal state lock poisoned".into()))?;
-                if let Some((ptxid, praw, pexp)) = &parent_ids {
-                    s.record_prepared(None, ptxid, praw, *pexp)
-                        .map_err(|e| werr(format!("recording transaction {ptxid} failed, nothing was sent: {e}")))?;
-                }
-                if let Err(e) = s.record_prepared(key_for_store.as_deref(), &txid, &raw, expiry) {
-                    if let Some((ptxid, ..)) = &parent_ids {
-                        let _ = s.abandon(ptxid);
-                    }
-                    return Err(werr(format!("recording transaction {txid} failed, nothing was sent: {e}")));
-                }
-            }
-            let record_ms = ms(lap);
-            let lap = std::time::Instant::now();
-            if let (Some(p), Some((ptxid, praw, _))) = (parent, &parent_ids) {
-                if let Err(e) = w.commit(p) {
-                    // Neither is in the wallet or sent: nothing was paid.
-                    if let Ok(mut s) = store.lock() {
-                        let _ = s.abandon(ptxid);
-                        let _ = s.abandon(&txid);
-                    }
-                    return Err(e);
-                }
-                if let Ok(s) = store.lock()
-                    && let Err(e) = s.mark_committed(ptxid)
-                {
-                    tracing::error!("send {ptxid} is committed but marking it failed ({e:#}); broadcasting anyway");
-                }
-                let _ = praw;
-            }
-            match w.commit(signed) {
-                Ok(()) => {
-                    // Committed: from here the send is real and must be broadcast and
-                    // reported by txid. A failed bookkeeping write is reconciled at the
-                    // next start (the wallet has the transaction).
-                    match store.lock() {
-                        Ok(s) => {
-                            if let Err(e) = s.mark_committed(&txid) {
-                                tracing::error!(
-                                    "send {txid} is committed but marking it failed ({e:#}); broadcasting anyway"
-                                );
-                            }
-                        }
-                        Err(_) => tracing::error!(
-                            "send {txid} is committed but the send store is poisoned; broadcasting anyway"
-                        ),
-                    }
-                    Ok((
-                        txid,
-                        raw,
-                        expiry,
-                        [anchor_ms, sign_ms, record_ms, ms(lap)],
-                        parent_ids.map(|(t, r, _)| (t, r)),
-                    ))
-                }
-                Err(e) => {
-                    // Not in the wallet and never broadcast: nothing was paid. A
-                    // committed hop stays ours: it is broadcast and its output is
-                    // the wallet's transparent funds.
-                    if let Ok(mut s) = store.lock() {
-                        let _ = s.abandon(&txid);
-                    }
-                    Err(e)
-                }
-            }
-        };
-        Ok(run().map(|(t, r, e, stages, parent)| (t, r, e, stages, parent, ms(entered))))
-    })
-    .await
-    .map_err(|e| RpcError::new(code::MISC_ERROR, format!("send task failed: {e}")))?;
-
-    let (txid, raw, expiry, stages, parent, inside_ms) = match built {
+    let built = build_and_record(state, key.clone(), job, seed, sapling_params).await;
+    let Built { txid, raw, expiry, parent, timing } = match built {
         Ok(b) => b,
         Err(e) => {
             release(state);
-            return Err(e.into());
+            return Err(e);
         }
     };
-    let build_wait_ms = ms(t_build) - inside_ms;
     tracing::info!("{method}: created {txid} (expires at height {expiry})");
 
     let t_bc = std::time::Instant::now();
@@ -905,15 +1023,7 @@ async fn execute_inner(
         Ok(b) => b.broadcast(&raw).await,
         Err(e) => BroadcastOutcome::Unreachable(format!("{e:#}")),
     };
-    let [anchor_ms, sign_ms, record_ms, commit_ms] = stages;
-    tracing::info!(
-        target: "zipherd::timing",
-        "{method} {txid}: total {:.0} ms = store lock {lock_ms:.0} + node tree state {tree_ms:.0} + wait for store {build_wait_ms:.0} \
-         + anchor check {anchor_ms:.0} + build/prove/sign {sign_ms:.0} + record {record_ms:.0} + commit {commit_ms:.0} \
-         + broadcast {:.0}",
-        ms(t0),
-        ms(t_bc)
-    );
+    tracing::info!(target: "zipherd::timing", "{method} {txid}: total {:.0} ms = {timing} + broadcast {:.0} ms", ms(t0), ms(t_bc));
     // The transaction is committed and will be rebroadcast until mined or expired,
     // so the caller always gets its txid (Bitcoin Core does the same). Returning an
     // error here would invite a retry that pays twice.

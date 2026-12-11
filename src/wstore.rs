@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::history::{Entry, Filter};
 use crate::lean::{SharedStore, Store};
 use crate::lean_db::{LeanAccountId, LeanDb, LeanNoteRef};
-use crate::send::{Job, SendError, Signed};
+use crate::send::{Job, Prepared, SendError, Signed};
 use crate::wallet;
 
 /// The default wallet's account in a node store it created.
@@ -84,25 +84,37 @@ pub trait WalletOps {
     fn has_tx(&self, txid: &TxId) -> Result<bool>;
     /// Mined transparent outputs at `addrs` with at least `minconf` confirmations.
     fn spendable_utxos(&mut self, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>>;
-    fn build_signed(
+    /// Build `job` as far as the store is needed ([`Prepared::finish`] proves
+    /// and signs it without the store).
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
         sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError>;
+    ) -> Result<Prepared, SendError>;
+    /// What [`Self::still_valid`] compares against, taken when preparing.
+    fn generation(&self) -> u64 {
+        0
+    }
+    /// Whether a transaction prepared at `generation` can still be recorded:
+    /// nothing it spends was spent or held meanwhile, its anchor still stands
+    /// (node store, whose lock is released while proving; see `spend_guard`).
+    fn still_valid(&self, _generation: u64, _signed: &Signed) -> Result<(), SendError> {
+        Ok(())
+    }
     /// Check the store's tree roots at `height` against the node's (lean store;
     /// the SDK store checks its own anchors).
     fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()>;
     /// Record a signed transaction as ours (before it is broadcast).
     fn commit(&mut self, signed: Signed) -> Result<(), SendError>;
-    /// Build a proved, unsigned PCZT for an external signer and hold its
-    /// inputs (node store).
-    fn build_unsigned(
-        &mut self,
-        _sapling_params: &std::path::Path,
-        _job: Job,
-        _expiry_blocks: u32,
-    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
+    /// Prepare an unsigned PCZT for an external signer (node store); it is
+    /// proved without the store ([`crate::pczt_wallet::prove_unsigned`]).
+    fn prepare_unsigned(&mut self, _job: Job, _expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
+    }
+    /// Hold the inputs of a proved unsigned PCZT prepared at `generation`,
+    /// once nothing it spends was spent or held meanwhile (node store).
+    fn hold_unsigned(&mut self, _generation: u64, _u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
         Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
     }
     /// Release the inputs an unsent PCZT held.
@@ -520,17 +532,20 @@ impl WalletOps for SdkOps {
         let Some(tip) = self.db.chain_height()? else { return Ok(vec![]) };
         utxo_rows(&self.db, u32::from(tip), addrs, minconf)
     }
-    fn build_signed(
+    /// The SDK store is opened per call and holds no lock across calls: the
+    /// whole build runs here.
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
         sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError> {
+    ) -> Result<Prepared, SendError> {
         let network = self.network;
         wallet::retry_busy(
             |e: &SendError| e.message.clone(),
             || crate::send::build_signed(&mut self.db, network, seed, sapling_params, job.clone()),
         )
+        .map(|s| Prepared::Signed(Box::new(s)))
     }
     fn check_anchor(&mut self, _: u32, _: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
         Ok(())
@@ -757,15 +772,21 @@ impl WalletOps for LeanOps<'_> {
         let db = LeanDb::new(self.store, network);
         utxo_rows(&db, tip, &addrs, minconf)
     }
-    fn build_signed(
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
-        sapling_params: &std::path::Path,
+        _sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError> {
+    ) -> Result<Prepared, SendError> {
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
-        crate::lean_db::build_signed(&mut LeanDb::new(self.store, network), account, seed, sapling_params, job)
+        crate::lean_db::prepare(&mut LeanDb::new(self.store, network), account, seed, job)
+    }
+    fn generation(&self) -> u64 {
+        crate::spend_guard::generation(self.store)
+    }
+    fn still_valid(&self, generation: u64, signed: &Signed) -> Result<(), SendError> {
+        crate::spend_guard::still_valid(self.store, generation, signed)
     }
     fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
         let network = self.network;
@@ -775,21 +796,20 @@ impl WalletOps for LeanOps<'_> {
         let network = self.network;
         crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
     }
-    fn build_unsigned(
-        &mut self,
-        sapling_params: &std::path::Path,
-        job: Job,
-        expiry_blocks: u32,
-    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
+    fn prepare_unsigned(&mut self, job: Job, expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
-        crate::pczt_wallet::build_unsigned(
-            &mut LeanDb::new(self.store, network),
-            account,
-            sapling_params,
-            job,
-            expiry_blocks,
-        )
+        crate::pczt_wallet::prepare_unsigned(&mut LeanDb::new(self.store, network), account, job, expiry_blocks)
+    }
+    fn hold_unsigned(&mut self, generation: u64, u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
+        let txid = *u.txid.as_ref();
+        if self.store.tree_gen != generation {
+            return Err(crate::spend_guard::changed("the chain was reorganized, so its anchor may be gone"));
+        }
+        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        crate::spend_guard::unspent(self.store, &u.pczt, &[txid], target)?;
+        crate::pczt_wallet::hold(self.store, &u.pczt, txid, u.expiry)
+            .map_err(|e| crate::send::wallet_err(format!("holding the inputs: {e:#}")))
     }
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
