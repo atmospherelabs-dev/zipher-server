@@ -666,6 +666,8 @@ pub struct Store {
     /// Sends that reused a cached tree (for tests and stats).
     pub(crate) stats_tree_hits: std::sync::atomic::AtomicU64,
     pub(crate) tree_cache: std::sync::Mutex<[Option<Box<dyn std::any::Any + Send>>; 3]>,
+    /// Prepared viewing keys for full transactions (see `Store::tx_keys`).
+    pub(crate) tx_keys: std::sync::Mutex<Option<std::sync::Arc<crate::lean_h::TxKeys>>>,
     new_from: usize,
     spent_dirty: Vec<usize>,
     path_dirty: Vec<usize>,
@@ -736,6 +738,7 @@ impl Store {
             tree_gen: 0,
             stats_tree_hits: Default::default(),
             tree_cache: Default::default(),
+            tx_keys: Default::default(),
             new_from: 0,
             spent_dirty: vec![],
             path_dirty: vec![],
@@ -1303,6 +1306,8 @@ pub struct ScanStats {
     pub utxo_ms: u128,
     pub hist_ms: u128,
     pub hist_fetched: usize,
+    /// The longest a history chunk held the store's lock.
+    pub hist_max_hold_ms: u128,
     pub mempool_ms: u128,
     /// Extending the cached witness trees to the new tip.
     pub tree_ms: u128,
@@ -1532,16 +1537,20 @@ pub async fn scan_shared(
     if !store.post_scan {
         return Ok(stats);
     }
-    let t = Instant::now();
-    crate::lean_t::refresh(client, network, &mut store).await?;
-    stats.utxo_ms = t.elapsed().as_millis();
     let rebroadcast = store.rebroadcast;
-    // History and mempool fetch many transactions: RPCs must not wait on
-    // them, so each step takes the lock only to plan and to apply.
+    // UTXOs, history and the mempool ask the node: RPCs must not wait on
+    // that, so each step takes the lock only to plan and to apply.
     drop(store);
     let t = Instant::now();
-    stats.hist_fetched = crate::lean_h::enhance_shared(client, network, shared).await?.fetched;
+    crate::lean_t::refresh_shared(client, network, shared).await?;
+    stats.utxo_ms = t.elapsed().as_millis();
+    let t = Instant::now();
+    let h = crate::lean_h::enhance_shared(client, network, shared).await?;
+    stats.hist_fetched = h.fetched;
+    stats.hist_max_hold_ms = h.max_hold_ms;
     stats.hist_ms = t.elapsed().as_millis();
+    // The pass's buffers (compact blocks, full transactions) are free now.
+    release_memory();
     let t = Instant::now();
     let m = crate::lean_m::refresh_mempool(client, network, shared).await?;
     stats.mempool = (m.in_mempool, m.fetched);
@@ -1654,6 +1663,20 @@ fn witnesses_with<H: Hashable + HashSer + Clone + PartialEq + Send + Sync>(
         }
     }
     Ok(stats)
+}
+
+/// Give heap memory freed by a pass back to the system. glibc keeps freed
+/// memory in its per-thread arenas, so after a burst of allocations (a long
+/// sync, a history pass over many transactions) the process stays at its peak
+/// size although the memory is free; `malloc_trim` releases it. Elsewhere a
+/// no-op.
+pub fn release_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: malloc_trim only returns free pages to the kernel; glibc makes
+    // it safe to call from any thread at any time.
+    unsafe {
+        libc::malloc_trim(0);
+    }
 }
 
 /// Peak resident memory of this process in KiB (Linux), if known.
@@ -1998,3 +2021,7 @@ mod tests {
         assert!(s.rewind(s.scanned_height().unwrap() - 50).is_ok());
     }
 }
+
+#[cfg(test)]
+#[path = "lean_big.rs"]
+pub(crate) mod big;

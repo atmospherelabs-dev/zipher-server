@@ -73,6 +73,10 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 tower = { version = "0.5", features = ["util"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# malloc_trim: hand the heap freed after a large sync back to the system.
+libc = "0.2"
+
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"

@@ -49,6 +49,8 @@ knobs! {
         "`GetBlockRange` streams open at once to a compact block source.";
     decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 64, 65_536,
         "Outputs per batched trial decryption call.";
+    enhance_chunk, "ZIPHERD_ENHANCE_CHUNK", 256, 100_000,
+        "Full transactions per history chunk (each applied under the store lock).";
 }
 
 /// Batched trial decryption over a whole scan batch before the per-block

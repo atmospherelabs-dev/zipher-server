@@ -557,6 +557,55 @@ pub async fn refresh(client: &NodeClient, network: Network, store: &mut Store) -
     Ok(stats)
 }
 
+/// As [`refresh`], on a store other tasks also use: the lock is held to read
+/// the addresses and to apply the node's answer, not while the node is asked.
+pub async fn refresh_shared(
+    client: &NodeClient,
+    network: Network,
+    shared: &crate::lean::SharedStore,
+) -> Result<RefreshStats> {
+    let mut stats = RefreshStats::default();
+    for _ in 0..16 {
+        let (addrs, known) = {
+            let mut store = shared.lock().await;
+            stats.derived += store.ensure_gap(&network)?;
+            let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
+            let known: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
+            (addrs, known)
+        };
+        stats.addresses = addrs.len();
+        let reported = client.address_utxos(&addrs).await?;
+        stats.queries += 1;
+        let fresh: HashSet<Bytes32> =
+            reported.iter().filter(|u| !known.contains(&(u.txid, u.index))).map(|u| u.txid).collect();
+        stats.coinbase_checks += fresh.len();
+        let checks: Vec<(Bytes32, Result<bool>)> = futures_util::stream::iter(fresh)
+            .map(|txid| async move { (txid, is_coinbase(client, txid).await) })
+            .buffer_unordered(16)
+            .collect()
+            .await;
+        let mut cb_tx = HashMap::new();
+        for (txid, r) in checks {
+            cb_tx.insert(txid, r?);
+        }
+        let coinbase: HashMap<(Bytes32, u32), bool> =
+            reported.iter().filter_map(|u| cb_tx.get(&u.txid).map(|&c| ((u.txid, u.index), c))).collect();
+        let mut store = shared.lock().await;
+        // The UTXOs changed while the node was asked (an account removed):
+        // ask again rather than guess a coinbase flag.
+        let now: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
+        if reported.iter().any(|u| !now.contains(&(u.txid, u.index)) && !coinbase.contains_key(&(u.txid, u.index))) {
+            continue;
+        }
+        if !store.replace_utxos(&reported, &coinbase)? {
+            stats.utxos = store.utxos.len();
+            return Ok(stats);
+        }
+    }
+    stats.utxos = shared.lock().await.utxos.len();
+    Ok(stats)
+}
+
 #[derive(Debug, Default)]
 pub struct RefreshStats {
     pub addresses: usize,

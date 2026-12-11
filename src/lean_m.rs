@@ -72,7 +72,7 @@ impl LeanBalances {
 }
 
 impl Store {
-    fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
+    pub(crate) fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
         self.conn
             .prepare("SELECT txid FROM sent_txs")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
