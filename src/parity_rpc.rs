@@ -170,6 +170,36 @@ pub fn parse_receiver_types(v: Option<&Value>) -> Result<AddressKind, RpcError> 
     })
 }
 
+/// ZIP 219: from NU8 no new value may enter the Sapling pool, and wallets
+/// SHOULD NOT create new addresses with a Sapling receiver. When NU8 is
+/// active at `height` (the next block) on `network`, a request that merely
+/// allows Sapling (the default) gets none, and one that requires it is
+/// refused; before NU8 the request is unchanged.
+pub fn zip219<P: zcash_protocol::consensus::Parameters>(
+    network: &P,
+    height: u32,
+    request: UnifiedAddressRequest,
+) -> anyhow::Result<UnifiedAddressRequest> {
+    use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade};
+    if !network.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(height)) {
+        return Ok(request);
+    }
+    match request {
+        UnifiedAddressRequest::Custom(r) if r.sapling() == ReceiverRequirement::Require => anyhow::bail!(
+            "NU8 is active: new addresses carry no Sapling receiver (ZIP 219, the Sapling pool takes no new \
+             funds); ask for \"orchard\" instead"
+        ),
+        UnifiedAddressRequest::Custom(r) => {
+            Ok(UnifiedAddressRequest::unsafe_custom(r.orchard(), ReceiverRequirement::Omit, r.p2pkh()))
+        }
+        UnifiedAddressRequest::AllAvailableKeys => Ok(UnifiedAddressRequest::unsafe_custom(
+            ReceiverRequirement::Allow,
+            ReceiverRequirement::Omit,
+            ReceiverRequirement::Allow,
+        )),
+    }
+}
+
 /// The default: what `getnewaddress` hands out.
 const SHIELDED: AddressKind = AddressKind::Unified { request: UnifiedAddressRequest::SHIELDED, transparent: false };
 

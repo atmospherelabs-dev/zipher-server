@@ -550,6 +550,7 @@ impl WalletOps for SdkOps {
             AddressKind::Transparent => (wallet::TRANSPARENT_REQUEST, true),
             AddressKind::Unified { request, .. } => (request, false),
         };
+        let request = crate::parity_rpc::zip219(&self.network, wallet::next_height(&self.db)?, request)?;
         let (ua, j) = match index {
             None => self
                 .db
@@ -817,6 +818,8 @@ impl WalletOps for LeanOps<'_> {
                 (a.encoded, u128::from(a.index))
             }
             AddressKind::Unified { request, transparent: true } => {
+                let next_height = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+                let request = crate::parity_rpc::zip219(&network, next_height, request)?;
                 let ufvk = self.ufvk()?.ok_or_else(|| anyhow!("account has no viewing key"))?;
                 let a = self.store.transparent_at(&network, self.id()?, index)?;
                 let j = zip32::DiversifierIndex::from(a.index);

@@ -208,3 +208,69 @@ fn a_real_v7_coinbase_is_recognized() {
     assert_eq!(verbose["vin"], json!([]));
     assert!(crate::lean_t::verbose_is_coinbase(verbose).unwrap());
 }
+
+/// Regtest with every upgrade from height 1 and NU8 at 1,000: its own
+/// heights, untouched by tests that move Testnet's NU8.
+fn reg() -> Network {
+    let mut l = crate::net::all_at_1();
+    l.nu8 = Some(BlockHeight::from_u32(1_000));
+    Network::Regtest(l)
+}
+
+fn reg_store(dir: &tempfile::TempDir, tip: u32) -> Store {
+    let net = reg();
+    let usk = UnifiedSpendingKey::from_seed(&net, &[7u8; 32], zip32::AccountId::ZERO).unwrap();
+    let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+    s.add_account(AccountRow {
+        id: 0,
+        name: None,
+        ufvk: usk.to_unified_full_viewing_key().encode(&net).unwrap(),
+        birthday: 1,
+        seed_fingerprint: None,
+        zip32_index: Some(0),
+    })
+    .unwrap();
+    s.chain_tip = Some(tip);
+    s
+}
+
+fn has_sapling(address: &str) -> bool {
+    let Some(zcash_keys::address::Address::Unified(ua)) = zcash_keys::address::Address::decode(&reg(), address) else {
+        panic!("not a UA: {address}")
+    };
+    ua.sapling().is_some()
+}
+
+/// ZIP 219: from NU8 a wallet SHOULD NOT create new addresses with a Sapling
+/// receiver. Before NU8 the default address carries one, as it always has.
+#[test]
+fn new_addresses_carry_no_sapling_receiver_from_nu8() {
+    use crate::parity_rpc::{AddressKind, parse_receiver_types};
+    let net = reg();
+    let dir = tempfile::tempdir().unwrap();
+    let mut before = reg_store(&dir, 990);
+    // Sapling is allowed, so an index whose diversifier is valid for Sapling carries one.
+    let with_sapling = (0..8).filter(|_| has_sapling(&before.new_shielded_ua(&net, 0).unwrap())).count();
+    assert!(with_sapling > 0, "before NU8: unchanged");
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reg_store(&dir, 2_000);
+    for _ in 0..8 {
+        assert!(!has_sapling(&s.new_shielded_ua(&net, 0).unwrap()));
+    }
+    // The tip right below NU8: the next block is the activation block.
+    let dir = tempfile::tempdir().unwrap();
+    let mut edge = reg_store(&dir, 999);
+    assert!((0..8).all(|_| !has_sapling(&edge.new_shielded_ua(&net, 0).unwrap())));
+    // Asked for explicitly: refused with a clear error; Orchard alone is fine.
+    let kind = |types: serde_json::Value| match parse_receiver_types(Some(&types)).unwrap() {
+        AddressKind::Unified { request, .. } => request,
+        AddressKind::Transparent => panic!("transparent"),
+    };
+    for types in [json!(["sapling"]), json!(["orchard", "sapling"])] {
+        let e = s.shielded_ua_at(&net, 0, kind(types.clone()), None).unwrap_err().to_string();
+        assert!(e.contains("ZIP 219") && e.contains("orchard"), "{types}: {e}");
+        before.shielded_ua_at(&net, 0, kind(types), None).unwrap();
+    }
+    let (orchard, _) = s.shielded_ua_at(&net, 0, kind(json!(["orchard"])), None).unwrap();
+    assert!(!has_sapling(&orchard));
+}
