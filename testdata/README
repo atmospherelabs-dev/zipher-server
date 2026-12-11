@@ -7,3 +7,10 @@ common b8eb58fa, 7.0.0-alpha.8, #885), copied unchanged. An independent
 encoder wrote them from the specifications; the PQ typecode (0x04) is
 provisional, so refresh the file from Common when it changes. Checked by
 src/pq_vectors.rs.
+
+pq_signing_vectors.json: post-quantum signing request (ZPQR) and signature
+(ZPQG) batches, made with Zakura Common's own encoder and decoder
+(zcash_primitives::transaction::builder::pq_signing_encoding at common
+b8eb58fa, 7.0.0-alpha.8): three requests for Bonsai keys from seeds 3, 6 and
+7 (regular mode), their Bonsai signatures under ZcashT, and malformed batches
+with the error Common's decoder gives each. Checked by src/pq_wire.rs.
