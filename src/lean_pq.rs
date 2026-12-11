@@ -1351,6 +1351,45 @@ mod tests {
         assert!(new_address(&mut s, Network::MainNetwork, &seed, 0).unwrap_err().to_string().contains("test networks"));
     }
 
+    /// The wallet libraries no longer refuse Mainnet themselves (wallet-libraries
+    /// derives PQ keys on Mainnet since 4991bd1), so zipherd's own guard is the
+    /// only one: every way into a post-quantum key or payment refuses Mainnet.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mainnet_is_refused_at_every_post_quantum_entry_point() {
+        let main = Network::MainNetwork;
+        let refused = |e: anyhow::Error| assert!(e.to_string().contains("test networks"), "{e:#}");
+        refused(allowed(&main).unwrap_err());
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let seed = fixture_seed();
+        // Addresses (getnewaddress "" "bonsai") and the key derivation under them.
+        refused(new_address(&mut s, main, &seed, 0).unwrap_err());
+        let ctx = key_ctx(&s, 0).unwrap();
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            refused(derive_key(&ctx, main, &seed, 0, 0, profile).unwrap_err());
+        }
+        // Payments from Bonsai or transparent coins (zipherd_pqsend).
+        for source in [PqSource::Bonsai, PqSource::Transparent] {
+            refused(pay(&mut s, main, &seed, 0, source, &[], &[], "shield", None).err().expect("refused"));
+        }
+        // Discovery after walletpassphrase: refused before the node is asked.
+        let client = crate::node_rpc::NodeClient::new("http://127.0.0.1:9/", None, main).unwrap();
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(Store::open(&dir.path().join("d.sqlite")).unwrap()));
+        refused(discover(&client, main, &shared, &seed, 0).await.unwrap_err());
+        // Shielded funds into a Bonsai address (sendtoaddress, z_sendmany).
+        let mut db = crate::lean_db::LeanDb::new(&mut s, main);
+        let job = crate::send::Job::PayPq {
+            to: "tu1any".into(),
+            amount: zcash_protocol::value::Zatoshis::const_from_u64(1),
+            policy: crate::wallet::default_policy(),
+        };
+        let e = crate::lean_db::prepare(&mut db, 0, &seed, job).err().expect("refused");
+        assert!(e.message.contains("test networks"), "{}", e.message);
+        // Every test network is allowed.
+        allowed(&Network::TestNetwork).unwrap();
+        allowed(&Network::regtest_default()).unwrap();
+    }
+
     #[test]
     fn an_account_keeps_the_profile_of_its_first_key() {
         let dir = tempfile::tempdir().unwrap();
