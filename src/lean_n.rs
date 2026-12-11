@@ -87,12 +87,14 @@ pub struct NoteSummary {
 }
 
 /// The state of a note as SQL, given `?2` = target height (tip + 1), `?3` /
-/// `?4` = confirmations needed for change / received notes: 0 spendable,
-/// 1 pending, 2 immature, 3 held.
+/// `?4` = confirmations needed for change / received notes, `?5` = coinbase
+/// maturity and `?6` = the anchor height a send would use: 0 spendable,
+/// 1 pending, 2 immature, 3 held. As in `Store::balances`, a note mined above
+/// the anchor is not in the anchor's tree, so it is pending until it is.
 const STATE: &str = "CASE
       WHEN pending_expiry IS NOT NULL AND (pending_expiry = 0 OR pending_expiry >= ?2) THEN 3
       WHEN coinbase != 0 AND ?2 < height + ?5 THEN 2
-      WHEN ?2 - height >= CASE WHEN scope = 1 THEN ?3 ELSE ?4 END THEN 0
+      WHEN ?2 - height >= CASE WHEN scope = 1 THEN ?3 ELSE ?4 END AND height <= ?6 THEN 0
       ELSE 1 END";
 
 fn tally(count: i64, value: i64) -> Result<Tally> {
@@ -208,8 +210,9 @@ impl Store {
         let untrusted = u32::from(policy.untrusted());
         // TOTAL() is a float; exact for any sum below 2^53 zatoshis (90
         // million ZEC), which the supply cap keeps every sum under.
+        let anchor = crate::lean_db::anchor_height(u32::try_from(target)?, trusted);
         let cols: Vec<(i64, i64)> =
-            q.query_row(rusqlite::params![account, target, trusted, untrusted, COINBASE_MATURITY], |r| {
+            q.query_row(rusqlite::params![account, target, trusted, untrusted, COINBASE_MATURITY, anchor], |r| {
                 let int = |i: usize| -> rusqlite::Result<i64> { Ok(r.get::<_, Option<i64>>(i)?.unwrap_or(0)) };
                 let zat = |i: usize| -> rusqlite::Result<i64> { Ok(r.get::<_, f64>(i)? as i64) };
                 let mut out = vec![(int(0)?, zat(1)?)];
@@ -295,7 +298,7 @@ mod tests {
         let mut notes = vec![
             note(1, Pool::Orchard, 980, 100_000, 0),       // 21 confirmations: spendable
             note(2, Pool::Orchard, 995, 20_000, 0),        // 6, received: pending
-            note(3, Pool::Ironwood, 998, 3_000, 1),        // 3, change: spendable
+            note(3, Pool::Ironwood, 998, 3_000, 1),        // 3, change: above the anchor (tip - 3), pending
             note(4, Pool::Ironwood, 999, 7_000, 1),        // 2, change: pending
             note(5, Pool::Sapling, 991, 500_000_000, 0),   // 10, received: spendable
             note(6, Pool::Orchard, 992, 1_200_000_000, 0), // 9: pending
@@ -333,8 +336,8 @@ mod tests {
         assert_eq!(sum.spendable.value_zat, b.spendable);
         assert_eq!(sum.immature.value_zat, b.immature);
         assert_eq!(sum.pending.value_zat, b.pending, "no unmined change here, so pending is notes only");
-        assert_eq!(sum.spendable.count, 5);
-        assert_eq!(sum.pending.count, 3);
+        assert_eq!(sum.spendable.count, 4);
+        assert_eq!(sum.pending.count, 4);
         assert_eq!(sum.immature.count, 1);
         assert_eq!(sum.held, Tally { count: 1, value_zat: 50_000 });
         assert_eq!(sum.total.count, 10);
