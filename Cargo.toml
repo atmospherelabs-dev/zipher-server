@@ -8,11 +8,11 @@ description = "Shielded Zcash wallet server for exchanges and mining pools, spea
 publish = false
 
 [dependencies]
-# Zakura wallet stack (one Common family: 5.4)
+# Zakura wallet stack (one Common family: 7.0 alpha, test-network Bonsai)
 zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "3277adfcf587b73cd1184030dc5f19deb48d8c12", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
 zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "3277adfcf587b73cd1184030dc5f19deb48d8c12", features = ["orchard", "transparent-inputs", "serde"] }
 zcash_keys = { package = "zakura-keys", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
-zcash_protocol = { package = "zakura-protocol", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
+zcash_protocol = { package = "zakura-protocol", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2", features = ["local-consensus"] }
 zcash_address = { package = "zakura-address", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
 zcash_primitives = { package = "zakura-primitives", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
 zip321 = { package = "zakura-zip321", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "38ce631413d609bbd5878c7c848d622db301ddf2" }
@@ -73,6 +73,10 @@ tokio-socks = "0.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
 tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+# malloc_trim: hand the heap freed after a large sync back to the system.
+libc = "0.2"
 
 [dev-dependencies]
 proptest = "1"

@@ -4035,6 +4035,7 @@ dependencies = [
  "http-body-util",
  "hyper-util",
  "incrementalmerkletree",
+ "libc",
  "nonempty",
  "proptest",
  "prost",

@@ -95,6 +95,13 @@ impl Keystore {
         Ok(())
     }
 
+    /// Unlock with `seed` directly (tests).
+    #[cfg(test)]
+    pub async fn unlock_with_seed(&self, seed: SecretVec<u8>) {
+        let until = Instant::now() + Duration::from_secs(3600);
+        *self.inner.lock().await = Some(Unlocked { seed, until, until_unix: 0, generation: 0 });
+    }
+
     pub async fn lock(&self) {
         let mut slot = self.inner.lock().await;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -109,6 +116,13 @@ impl Keystore {
     }
 
     /// A copy of the seed if unlocked. The copy is zeroized on drop.
+    /// Whether a seed is unlocked now (without copying it).
+    pub async fn is_unlocked(&self) -> bool {
+        let mut guard = self.inner.lock().await;
+        expire(&mut guard);
+        guard.is_some()
+    }
+
     pub async fn seed(&self) -> Option<SecretVec<u8>> {
         let mut guard = self.inner.lock().await;
         expire(&mut guard);

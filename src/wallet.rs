@@ -287,6 +287,8 @@ pub fn summary(db: &Db, policy: ConfirmationsPolicy) -> Result<Option<WalletSumm
 pub struct Balances {
     pub spendable: Zatoshis,
     pub pending: Zatoshis,
+    /// Shielded coinbase not yet spendable (node store only; zero otherwise).
+    pub immature: Zatoshis,
     pub total: Zatoshis,
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
@@ -300,6 +302,8 @@ pub struct Balances {
     pub pq_discovery: Option<&'static str>,
     /// A restore found funds under the other key profile too (not shown).
     pub pq_other_profile_funded: bool,
+    /// Transparent coinbase not yet spendable (node store only; zero otherwise).
+    pub transparent_immature: Zatoshis,
 }
 
 impl Default for Balances {
@@ -307,6 +311,7 @@ impl Default for Balances {
         Self {
             spendable: Zatoshis::ZERO,
             pending: Zatoshis::ZERO,
+            immature: Zatoshis::ZERO,
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
@@ -315,6 +320,7 @@ impl Default for Balances {
             pq_profile: None,
             pq_discovery: None,
             pq_other_profile_funded: false,
+            transparent_immature: Zatoshis::ZERO,
         }
     }
 }
@@ -335,6 +341,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
     Ok(Balances {
         spendable: b.spendable_value(),
         pending,
+        immature: Zatoshis::ZERO,
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,
@@ -343,6 +350,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         pq_profile: None,
         pq_discovery: None,
         pq_other_profile_funded: false,
+        transparent_immature: Zatoshis::ZERO,
     })
 }
 

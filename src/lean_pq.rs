@@ -865,13 +865,18 @@ pub(crate) async fn supervise_discovery(
     });
 }
 
-/// Refresh PQ coins from the node's address index.
-pub async fn refresh(client: &NodeClient, store: &mut Store) -> Result<usize> {
-    let addrs: Vec<String> = store.pq_keys.iter().map(|k| k.address.clone()).collect();
+/// Refresh our Bonsai coins from the node (`getaddressutxos`). The lock is
+/// held to read the addresses and to apply the node's answer, not while the
+/// node is asked.
+pub async fn refresh_shared(client: &NodeClient, shared: &crate::lean::SharedStore) -> Result<usize> {
+    let addrs: Vec<String> = shared.lock().await.pq_keys.iter().map(|k| k.address.clone()).collect();
     if addrs.is_empty() {
         return Ok(0);
     }
     let reported = client.address_utxos(&addrs).await?;
+    let mut store = shared.lock().await;
+    // Keys handed out meanwhile are asked about on the next pass; coins of
+    // keys still known are replaced as reported.
     store.replace_pq_utxos(&reported)
 }
 

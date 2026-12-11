@@ -15,7 +15,12 @@
 //!   mempool without being mined. A pending deposit that is mined continues as
 //!   `deposit.detected`;
 //! - `withdrawal.final_paid` / `withdrawal.final_not_paid`: a send settled
-//!   (see `zipherd_sendstatus`).
+//!   (see `zipherd_sendstatus`);
+//! - `coinbase.found` / `coinbase.matured` / `coinbase.orphaned`: a block
+//!   reward of this wallet was mined (immature), reached 100 confirmations
+//!   (spendable), or left the chain with its block. A reward mined again in
+//!   another block is found again. Coinbase at the miner address gets only
+//!   these; coinbase at any other wallet address also gets `deposit.*` events.
 //!
 //! Events are written before delivery, numbered in order, and never deleted,
 //! so a receiver that was down catches up from its last id.
@@ -35,6 +40,21 @@ const COINBASE_MATURITY: u32 = 100;
 pub struct EventDb {
     conn: Connection,
 }
+
+/// Where the last event scan left off (see `EventDb::scan_start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStart {
+    /// The last height the scan covered.
+    pub cursor: u32,
+    /// Which wallet store it read (`WalletOps::scan_token`).
+    pub token: i64,
+    /// The lowest height of a deposit not confirmed yet or a coinbase not
+    /// matured yet, which the next scan must read however deep it is.
+    pub open_from: Option<u32>,
+}
+
+/// Tracked deposits by key.
+pub type TrackedDeposits = HashMap<DepositKey, DepositState>;
 
 /// What the tracker remembers about one deposit output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +157,60 @@ pub fn diff_deposits_with(
     changes
 }
 
+/// What the tracker remembers about one coinbase output of the wallet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoinbaseRow {
+    pub key: DepositKey,
+    pub height: u32,
+    pub amount_zat: i64,
+    pub address: Option<String>,
+    pub block_time: Option<i64>,
+    /// `immature`, `matured` or `orphaned`.
+    pub state: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum CoinbaseChange {
+    /// Mined, not spendable yet.
+    Found(Entry),
+    /// 100 confirmations: spendable.
+    Matured(Entry),
+    /// Its block left the chain.
+    Orphaned(DepositKey),
+}
+
+/// Compare the coinbase outputs the wallet shows now with what was reported.
+///
+/// A tracked reward that is no longer mined was orphaned with its block; it
+/// stays in the tracker (for reports) as orphaned, and is found again if it is
+/// mined again. A reward first seen already 100 deep is found and matured in
+/// the same pass.
+pub fn diff_coinbase(tracked: &HashMap<DepositKey, CoinbaseRow>, current: &[Entry], tip: u32) -> Vec<CoinbaseChange> {
+    let mut changes = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for e in current.iter().filter(|e| e.category == "generate" && e.coinbase) {
+        let Some(h) = e.mined_height else { continue };
+        let key = DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout };
+        seen.insert(key.clone());
+        let mature = tip.saturating_sub(h) + 1 >= COINBASE_MATURITY;
+        match tracked.get(&key).map(|r| r.state.as_str()) {
+            None | Some("orphaned") => {
+                changes.push(CoinbaseChange::Found(e.clone()));
+                if mature {
+                    changes.push(CoinbaseChange::Matured(e.clone()));
+                }
+            }
+            Some("immature") if mature => changes.push(CoinbaseChange::Matured(e.clone())),
+            Some(_) => {}
+        }
+    }
+    let mut gone: Vec<&DepositKey> =
+        tracked.values().filter(|r| r.state != "orphaned" && !seen.contains(&r.key)).map(|r| &r.key).collect();
+    gone.sort();
+    changes.extend(gone.into_iter().map(|k| CoinbaseChange::Orphaned(k.clone())));
+    changes
+}
+
 impl EventDb {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
@@ -163,6 +237,17 @@ impl EventDb {
                 vout INTEGER NOT NULL,
                 PRIMARY KEY (txid, pool, vout)
              );
+             CREATE TABLE IF NOT EXISTS coinbase_tracker (
+                txid TEXT NOT NULL,
+                pool TEXT NOT NULL,
+                vout INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                amount_zat INTEGER NOT NULL,
+                address TEXT,
+                block_time INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('immature','matured','orphaned')),
+                PRIMARY KEY (txid, pool, vout)
+             );
              CREATE TABLE IF NOT EXISTS withdrawal_tracker (
                 txid TEXT PRIMARY KEY,
                 outcome TEXT NOT NULL
@@ -173,9 +258,115 @@ impl EventDb {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS scan_state (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS coinbase_tracker_height ON coinbase_tracker(height);",
+        )?;
+        // Trackers made before incremental scans: deposits get the height
+        // they were mined at (filled in by the next full scan, which runs
+        // because such a database has no scan cursor yet).
+        let has_height: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('deposit_tracker') WHERE name = 'height'")?.exists([])?;
+        if !has_height
+            && let Err(e) = conn.execute_batch("ALTER TABLE deposit_tracker ADD COLUMN height INTEGER")
+            // Another process opening the same log added it first.
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS deposit_tracker_height ON deposit_tracker(height);
+             CREATE INDEX IF NOT EXISTS deposit_tracker_open ON deposit_tracker(height) WHERE confirmed = 0;
+             CREATE INDEX IF NOT EXISTS coinbase_tracker_open ON coinbase_tracker(height) WHERE state = 'immature';",
         )?;
         Ok(Self { conn })
+    }
+
+    #[cfg(test)]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Where the last event scan left off, or `None` when the next scan must
+    /// read the whole history: no scan recorded yet, or deposits tracked
+    /// before heights were recorded (an event log from an older zipherd).
+    pub fn scan_start(&self) -> Result<Option<ScanStart>> {
+        let unknown: bool =
+            self.conn.prepare("SELECT 1 FROM deposit_tracker WHERE height IS NULL LIMIT 1")?.exists([])?;
+        if unknown {
+            return Ok(None);
+        }
+        let get = |key: &str| -> Result<Option<i64>> {
+            Ok(self.conn.query_row("SELECT value FROM scan_state WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        };
+        let (Some(cursor), Some(token)) = (get("cursor")?, get("token")?) else { return Ok(None) };
+        // Both use the partial indexes on open rows.
+        let deposit: Option<u32> =
+            self.conn.query_row("SELECT MIN(height) FROM deposit_tracker WHERE confirmed = 0", [], |r| r.get(0))?;
+        let coinbase: Option<u32> =
+            self.conn
+                .query_row("SELECT MIN(height) FROM coinbase_tracker WHERE state = 'immature'", [], |r| r.get(0))?;
+        let open_from = match (deposit, coinbase) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Ok(Some(ScanStart { cursor: u32::try_from(cursor)?, token, open_from }))
+    }
+
+    /// Record where an event scan left off, and the wallet store it read.
+    pub fn set_scan_cursor(&self, height: u32, token: i64) -> Result<()> {
+        let mut set = self.conn.prepare_cached(
+            "INSERT INTO scan_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?;
+        set.execute(params!["cursor", height])?;
+        set.execute(params!["token", token])?;
+        Ok(())
+    }
+
+    /// Tracked deposits that a scan of the history above `floor` must see:
+    /// those mined above `floor`, and those with a key in `keys` (outputs
+    /// the scan sees, wherever the tracker last saw them mined). With the
+    /// height each was last seen mined at.
+    pub fn tracked_deposits_above(
+        &self,
+        floor: u32,
+        keys: &[DepositKey],
+    ) -> Result<(TrackedDeposits, HashMap<DepositKey, Option<u32>>)> {
+        let mut tracked = HashMap::new();
+        let mut heights = HashMap::new();
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(DepositKey, bool, Option<u32>)> {
+            Ok((DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? }, r.get(3)?, r.get(4)?))
+        };
+        let mut add = |(key, confirmed, height): (DepositKey, bool, Option<u32>)| {
+            heights.insert(key.clone(), height);
+            tracked.insert(key.clone(), DepositState { key, confirmed });
+        };
+        let mut above =
+            self.conn.prepare("SELECT txid, pool, vout, confirmed, height FROM deposit_tracker WHERE height > ?1")?;
+        for r in above.query_map(params![floor], row)? {
+            add(r?);
+        }
+        let mut one = self.conn.prepare_cached(
+            "SELECT txid, pool, vout, confirmed, height FROM deposit_tracker WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+        )?;
+        for k in keys {
+            if let Some(r) = one.query_row(params![k.txid, k.pool, k.vout], row).optional()? {
+                add(r);
+            }
+        }
+        Ok((tracked, heights))
+    }
+
+    /// Every tracked deposit with the height it was last seen mined at.
+    pub fn tracked_deposit_heights(&self) -> Result<HashMap<DepositKey, Option<u32>>> {
+        let mut stmt = self.conn.prepare("SELECT txid, pool, vout, height FROM deposit_tracker")?;
+        let rows =
+            stmt.query_map([], |r| Ok((DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? }, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn tracked_deposits(&self) -> Result<HashMap<DepositKey, DepositState>> {
@@ -195,8 +386,27 @@ impl EventDb {
     }
 
     /// Apply deposit changes and append their events atomically.
+    #[cfg(test)]
     pub fn apply_deposits(&mut self, changes: &[(DepositChange, Value)]) -> Result<Vec<i64>> {
+        self.apply_deposits_moved(changes, &[])
+    }
+
+    /// As [`Self::apply_deposits`], also recording, in the same transaction,
+    /// the height tracked deposits are now mined at (`moved`), so scans of
+    /// recent history find them.
+    pub fn apply_deposits_moved(
+        &mut self,
+        changes: &[(DepositChange, Value)],
+        moved: &[(DepositKey, u32)],
+    ) -> Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE deposit_tracker SET height = ?4 WHERE txid = ?1 AND pool = ?2 AND vout = ?3")?;
+            for (k, h) in moved {
+                upd.execute(params![k.txid, k.pool, k.vout, h])?;
+            }
+        }
         let mut ids = Vec::new();
         for (change, payload) in changes {
             let (kind, txid) = match change {
@@ -206,8 +416,9 @@ impl EventDb {
                         params![e.txid, e.pool, e.vout],
                     )?;
                     tx.execute(
-                        "INSERT OR IGNORE INTO deposit_tracker (txid, pool, vout, confirmed) VALUES (?1, ?2, ?3, 0)",
-                        params![e.txid, e.pool, e.vout],
+                        "INSERT INTO deposit_tracker (txid, pool, vout, confirmed, height) VALUES (?1, ?2, ?3, 0, ?4)
+                         ON CONFLICT(txid, pool, vout) DO UPDATE SET height = excluded.height",
+                        params![e.txid, e.pool, e.vout, e.mined_height],
                     )?;
                     ("deposit.detected", e.txid.clone())
                 }
@@ -238,6 +449,96 @@ impl EventDb {
                         params![k.txid, k.pool, k.vout],
                     )?;
                     ("deposit.reversed", k.txid.clone())
+                }
+            };
+            ids.push(insert_event(&tx, kind, &txid, payload)?);
+        }
+        tx.commit()?;
+        Ok(ids)
+    }
+
+    /// Every coinbase output reported so far, orphaned ones included.
+    pub fn tracked_coinbase(&self) -> Result<HashMap<DepositKey, CoinbaseRow>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT txid, pool, vout, height, amount_zat, address, block_time, state FROM coinbase_tracker")?;
+        let rows = stmt.query_map([], |r| {
+            let key = DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? };
+            Ok((
+                key.clone(),
+                CoinbaseRow {
+                    key,
+                    height: r.get(3)?,
+                    amount_zat: r.get(4)?,
+                    address: r.get(5)?,
+                    block_time: r.get(6)?,
+                    state: r.get(7)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tracked coinbase outputs a scan of the history above `floor` must
+    /// see: those mined above `floor`, and those with a key in `keys`.
+    pub fn tracked_coinbase_above(&self, floor: u32, keys: &[DepositKey]) -> Result<HashMap<DepositKey, CoinbaseRow>> {
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CoinbaseRow> {
+            Ok(CoinbaseRow {
+                key: DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? },
+                height: r.get(3)?,
+                amount_zat: r.get(4)?,
+                address: r.get(5)?,
+                block_time: r.get(6)?,
+                state: r.get(7)?,
+            })
+        };
+        const COLS: &str =
+            "SELECT txid, pool, vout, height, amount_zat, address, block_time, state FROM coinbase_tracker";
+        let mut out = HashMap::new();
+        let mut above = self.conn.prepare(&format!("{COLS} WHERE height > ?1"))?;
+        for r in above.query_map(params![floor], row)? {
+            let r = r?;
+            out.insert(r.key.clone(), r);
+        }
+        let mut one = self.conn.prepare_cached(&format!("{COLS} WHERE txid = ?1 AND pool = ?2 AND vout = ?3"))?;
+        for k in keys {
+            if let Some(r) = one.query_row(params![k.txid, k.pool, k.vout], row).optional()? {
+                out.insert(r.key.clone(), r);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Apply coinbase changes and append their events atomically.
+    pub fn apply_coinbase(&mut self, changes: &[(CoinbaseChange, Value)]) -> Result<Vec<i64>> {
+        let tx = self.conn.transaction()?;
+        let mut ids = Vec::new();
+        for (change, payload) in changes {
+            let (kind, txid) = match change {
+                CoinbaseChange::Found(e) => {
+                    tx.execute(
+                        "INSERT INTO coinbase_tracker (txid, pool, vout, height, amount_zat, address, block_time, state)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'immature')
+                         ON CONFLICT(txid, pool, vout) DO UPDATE SET height = excluded.height,
+                            amount_zat = excluded.amount_zat, address = excluded.address,
+                            block_time = excluded.block_time, state = 'immature'",
+                        params![e.txid, e.pool, e.vout, e.mined_height, e.amount_zat, e.address, e.block_time],
+                    )?;
+                    ("coinbase.found", e.txid.clone())
+                }
+                CoinbaseChange::Matured(e) => {
+                    tx.execute(
+                        "UPDATE coinbase_tracker SET state = 'matured' WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![e.txid, e.pool, e.vout],
+                    )?;
+                    ("coinbase.matured", e.txid.clone())
+                }
+                CoinbaseChange::Orphaned(k) => {
+                    tx.execute(
+                        "UPDATE coinbase_tracker SET state = 'orphaned' WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+                        params![k.txid, k.pool, k.vout],
+                    )?;
+                    ("coinbase.orphaned", k.txid.clone())
                 }
             };
             ids.push(insert_event(&tx, kind, &txid, payload)?);
@@ -480,6 +781,41 @@ mod tests {
         assert_eq!(
             diff_deposits(&tracked(&[("c", false)]), &cur, 199, 10),
             vec![DepositChange::Confirmed(cur[0].clone())]
+        );
+    }
+
+    #[test]
+    fn coinbase_is_found_matures_and_can_be_orphaned_and_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = EventDb::open(&dir.path().join("e.sqlite")).unwrap();
+        let cb = entry("c", Some(100), true);
+        let pass = |db: &mut EventDb, cur: &[Entry], tip: u32| {
+            let changes = diff_coinbase(&db.tracked_coinbase().unwrap(), cur, tip);
+            let p: Vec<_> = changes.iter().cloned().map(|c| (c, json!({}))).collect();
+            db.apply_coinbase(&p).unwrap();
+            changes
+        };
+        assert_eq!(pass(&mut db, std::slice::from_ref(&cb), 100), vec![CoinbaseChange::Found(cb.clone())]);
+        assert!(pass(&mut db, std::slice::from_ref(&cb), 198).is_empty());
+        assert_eq!(pass(&mut db, std::slice::from_ref(&cb), 199), vec![CoinbaseChange::Matured(cb.clone())]);
+        assert!(pass(&mut db, std::slice::from_ref(&cb), 300).is_empty());
+        // Deposits and sends are not coinbase.
+        assert!(pass(&mut db, &[cb.clone(), entry("d", Some(150), false)], 300).is_empty());
+        // Its block leaves the chain: orphaned once, kept for reports.
+        assert_eq!(pass(&mut db, &[], 300), vec![CoinbaseChange::Orphaned(key("c"))]);
+        assert!(pass(&mut db, &[], 301).is_empty());
+        assert_eq!(db.tracked_coinbase().unwrap()[&key("c")].state, "orphaned");
+        // Mined again (deep at once): found and matured in one pass.
+        let again = entry("c", Some(150), true);
+        assert_eq!(
+            pass(&mut db, std::slice::from_ref(&again), 400),
+            vec![CoinbaseChange::Found(again.clone()), CoinbaseChange::Matured(again)]
+        );
+        let kinds: Vec<String> =
+            db.list(0, 10).unwrap().into_iter().map(|(_, p)| p["type"].as_str().unwrap().to_string()).collect();
+        assert_eq!(
+            kinds,
+            ["coinbase.found", "coinbase.matured", "coinbase.orphaned", "coinbase.found", "coinbase.matured"]
         );
     }
 

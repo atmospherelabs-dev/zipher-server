@@ -1,16 +1,48 @@
-//! zipherd's consensus parameters: Mainnet or Testnet as Common defines them,
-//! plus an NU8 activation height. Common sets NU8 only on Testnet, and a
-//! test network can move it (the post-quantum transparent upgrade is still a
-//! draft). On test networks with a
-//! node backend zipherd reads it from the node (`getblockchaininfo`) at startup
-//! and on every sync pass, so it follows a test network that moves its fork.
-//! `nu8_height` in the configuration pins it instead. Mainnet never takes it
-//! from the node.
+//! zipherd's consensus parameters: Mainnet and Testnet as Common defines
+//! them, plus a local regtest network whose upgrade activation heights come
+//! from the configuration (`[regtest]`). Regtest is never chosen implicitly:
+//! it takes `--regtest` or `chain = "regtest"`, and at startup the node must
+//! have the regtest genesis block and the same activation heights
+//! ([`check_node`]).
+//!
+//! On Testnet the NU8 activation height can move: Common sets one, but the
+//! post-quantum transparent upgrade is still a draft and a test network can
+//! fork at another height. With a node backend zipherd reads it from the node
+//! (`getblockchaininfo`) at startup and on every sync pass, so it follows a
+//! test network that moves its fork; `nu8_height` in the configuration pins
+//! it instead. Mainnet never takes it from the node, and regtest takes it
+//! from `[regtest] nu8` like every other upgrade.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
-use zcash_protocol::consensus::{self, BlockHeight, NetworkType, NetworkUpgrade, Parameters};
+use serde::Deserialize;
+use zcash_protocol::consensus::{self, BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters};
+use zcash_protocol::local_consensus::LocalNetwork;
+
+/// Genesis block hashes (display order), as `getblockhash 0` returns them.
+pub const MAIN_GENESIS: &str = "00040fe8ec8471911baa1db1266ea15dd06b4a8a5c453883c000b031973dce08";
+#[cfg(test)]
+pub const TEST_GENESIS: &str = "05a60a92d99d85997cce3b87616c089f6124d7342af37106edc76126334a2c38";
+pub const REGTEST_GENESIS: &str = "029f11d80ef9765602235e1bc9727e3eb6ba20839319f761fee920d63401e327";
+
+/// The network upgrades a regtest configuration can activate, in order, with
+/// their `[regtest]` key.
+pub const UPGRADES: [(NetworkUpgrade, &str); 12] = [
+    (NetworkUpgrade::Overwinter, "overwinter"),
+    (NetworkUpgrade::Sapling, "sapling"),
+    (NetworkUpgrade::Blossom, "blossom"),
+    (NetworkUpgrade::Heartwood, "heartwood"),
+    (NetworkUpgrade::Canopy, "canopy"),
+    (NetworkUpgrade::Nu5, "nu5"),
+    (NetworkUpgrade::Nu6, "nu6"),
+    (NetworkUpgrade::Nu6_1, "nu6_1"),
+    (NetworkUpgrade::Nu6_2, "nu6_2"),
+    (NetworkUpgrade::Nu6_3, "nu6_3"),
+    (NetworkUpgrade::Nu7, "nu7"),
+    (NetworkUpgrade::Nu8, "nu8"),
+];
 
 /// 0 = not set.
 static NU8_HEIGHT: AtomicU32 = AtomicU32::new(0);
@@ -62,41 +94,387 @@ fn next_height(current: u32, pinned: bool, node: Option<u32>) -> Result<Option<u
     Ok(Some(node))
 }
 
-/// Read NU8 from `client` when `network` is a test network.
+/// Read NU8 from `client` when `network` is Testnet (regtest heights are
+/// configured and checked against the node in [`check_node`]).
 pub async fn follow_node_client(network: Network, client: &crate::node_rpc::NodeClient) -> Result<()> {
-    if network.network_type() == NetworkType::Main {
+    if network != Network::TestNetwork {
         return Ok(());
     }
     follow_node(client.activation_height("NU8").await?)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Network {
-    base: consensus::Network,
+/// The variant names are Common's `consensus::Network`'s, so code written
+/// against it reads the same.
+#[allow(clippy::enum_variant_names)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Network {
+    MainNetwork,
+    TestNetwork,
+    /// A local regtest chain with these activation heights.
+    Regtest(LocalNetwork),
 }
 
-#[allow(non_upper_case_globals)]
 impl Network {
-    pub const MainNetwork: Self = Self { base: consensus::Network::MainNetwork };
-    pub const TestNetwork: Self = Self { base: consensus::Network::TestNetwork };
-}
-
-impl Parameters for Network {
-    fn network_type(&self) -> NetworkType {
-        self.base.network_type()
+    /// Regtest with every upgrade zipherd knows active from height 1.
+    #[cfg(test)]
+    pub fn regtest_default() -> Self {
+        Network::Regtest(all_at_1())
     }
 
-    fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
-        match nu {
-            NetworkUpgrade::Nu8 => nu8_height().or_else(|| self.base.activation_height(nu)),
-            _ => self.base.activation_height(nu),
+    /// The node's `getblockchaininfo.chain` (and Bitcoin Core's) name for it.
+    pub fn bitcoind_name(&self) -> &'static str {
+        match self {
+            Network::MainNetwork => "main",
+            Network::TestNetwork => "test",
+            Network::Regtest(_) => "regtest",
         }
     }
 }
 
+/// Every upgrade zipherd knows, active from height 1.
+pub fn all_at_1() -> LocalNetwork {
+    heights(|_| Some(BlockHeight::from_u32(1)))
+}
+
+fn heights(f: impl Fn(NetworkUpgrade) -> Option<BlockHeight>) -> LocalNetwork {
+    LocalNetwork {
+        overwinter: f(NetworkUpgrade::Overwinter),
+        sapling: f(NetworkUpgrade::Sapling),
+        blossom: f(NetworkUpgrade::Blossom),
+        heartwood: f(NetworkUpgrade::Heartwood),
+        canopy: f(NetworkUpgrade::Canopy),
+        nu5: f(NetworkUpgrade::Nu5),
+        nu6: f(NetworkUpgrade::Nu6),
+        nu6_1: f(NetworkUpgrade::Nu6_1),
+        nu6_2: f(NetworkUpgrade::Nu6_2),
+        nu6_3: f(NetworkUpgrade::Nu6_3),
+        nu7: f(NetworkUpgrade::Nu7),
+        nu8: f(NetworkUpgrade::Nu8),
+    }
+}
+
+impl Parameters for Network {
+    fn network_type(&self) -> NetworkType {
+        match self {
+            Network::MainNetwork => NetworkType::Main,
+            Network::TestNetwork => NetworkType::Test,
+            Network::Regtest(_) => NetworkType::Regtest,
+        }
+    }
+
+    fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
+        match self {
+            Network::MainNetwork => consensus::Network::MainNetwork.activation_height(nu),
+            Network::TestNetwork if nu == NetworkUpgrade::Nu8 => {
+                nu8_height().or_else(|| consensus::Network::TestNetwork.activation_height(nu))
+            }
+            Network::TestNetwork => consensus::Network::TestNetwork.activation_height(nu),
+            Network::Regtest(l) => l.activation_height(nu),
+        }
+    }
+}
+
+/// The `[regtest]` table: activation heights by upgrade. Only the upgrades
+/// listed are active, as in zebrad's `activation_heights`; without the table
+/// every upgrade is active from height 1.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegtestHeights {
+    pub overwinter: Option<u32>,
+    pub sapling: Option<u32>,
+    pub blossom: Option<u32>,
+    pub heartwood: Option<u32>,
+    pub canopy: Option<u32>,
+    pub nu5: Option<u32>,
+    pub nu6: Option<u32>,
+    pub nu6_1: Option<u32>,
+    pub nu6_2: Option<u32>,
+    pub nu6_3: Option<u32>,
+    pub nu7: Option<u32>,
+    pub nu8: Option<u32>,
+}
+
+impl RegtestHeights {
+    fn get(&self, nu: NetworkUpgrade) -> Option<u32> {
+        match nu {
+            NetworkUpgrade::Overwinter => self.overwinter,
+            NetworkUpgrade::Sapling => self.sapling,
+            NetworkUpgrade::Blossom => self.blossom,
+            NetworkUpgrade::Heartwood => self.heartwood,
+            NetworkUpgrade::Canopy => self.canopy,
+            NetworkUpgrade::Nu5 => self.nu5,
+            NetworkUpgrade::Nu6 => self.nu6,
+            NetworkUpgrade::Nu6_1 => self.nu6_1,
+            NetworkUpgrade::Nu6_2 => self.nu6_2,
+            NetworkUpgrade::Nu6_3 => self.nu6_3,
+            NetworkUpgrade::Nu7 => self.nu7,
+            NetworkUpgrade::Nu8 => self.nu8,
+        }
+    }
+
+    /// The regtest network these heights describe. Heights start at 1 (the
+    /// genesis block has no upgrade) and never decrease from one upgrade to
+    /// a later one.
+    pub fn local(&self) -> Result<LocalNetwork> {
+        let mut prev: Option<(&str, u32)> = None;
+        for (nu, key) in UPGRADES {
+            let Some(h) = self.get(nu) else { continue };
+            if h == 0 {
+                bail!("[regtest] {key} = 0: activation heights start at 1");
+            }
+            if let Some((pk, ph)) = prev
+                && h < ph
+            {
+                bail!("[regtest] {key} = {h} is below {pk} = {ph}: upgrades activate in order");
+            }
+            prev = Some((key, h));
+        }
+        Ok(heights(|nu| self.get(nu).map(BlockHeight::from_u32)))
+    }
+
+    #[cfg(test)]
+    pub fn network(&self) -> Result<Network> {
+        Ok(Network::Regtest(self.local()?))
+    }
+}
+
+/// The `[regtest]` table that describes `network`, for error messages.
+pub fn regtest_table(network: &Network) -> String {
+    let mut out = String::from("[regtest]\n");
+    for (nu, key) in UPGRADES {
+        if let Some(h) = network.activation_height(nu) {
+            out.push_str(&format!("{key} = {}\n", u32::from(h)));
+        }
+    }
+    out
+}
+
+/// What the node says about itself: `getblockchaininfo.chain`, the hash of
+/// block 0 and (`getblockchaininfo.upgrades`) activation heights by branch ID.
+#[derive(Debug, Clone)]
+pub struct NodeChain {
+    pub chain: String,
+    pub genesis: String,
+    pub upgrades: BTreeMap<u32, u32>,
+}
+
+/// Refuse a node on another network than the wallet's. Mainnet and Testnet
+/// wallets need the node's `chain` to match and no other network's genesis
+/// block (a Testnet reset keeps `chain = "test"`, so Testnet's genesis is not
+/// pinned). A regtest wallet needs the regtest genesis block (Zebra's regtest
+/// reports `chain = "test"`, zcashd's `"regtest"`) and exactly the activation
+/// heights it was configured with: the same blocks parse differently under
+/// other heights.
+pub fn check_node(network: &Network, node: &NodeChain) -> Result<()> {
+    let ours = network.bitcoind_name();
+    let genesis = node.genesis.to_ascii_lowercase();
+    let theirs = match genesis.as_str() {
+        MAIN_GENESIS => "main",
+        REGTEST_GENESIS => "regtest",
+        _ => node.chain.as_str(),
+    };
+    match network {
+        Network::MainNetwork if node.chain == "main" && genesis == MAIN_GENESIS => return Ok(()),
+        Network::TestNetwork if node.chain == "test" && theirs == "test" => return Ok(()),
+        Network::Regtest(_) if matches!(node.chain.as_str(), "test" | "regtest") && theirs == "regtest" => {}
+        _ => bail!(
+            "the node is on {theirs:?} (chain {:?}, genesis {genesis}) but this wallet is for {ours:?}; \
+             point node_rpc at a {ours} node",
+            node.chain
+        ),
+    }
+    let mut node_net = BTreeMap::new();
+    for (&branch, &height) in &node.upgrades {
+        let Some((nu, key)) =
+            BranchId::try_from(branch).ok().and_then(|b| UPGRADES.iter().find(|(nu, _)| nu.branch_id() == b)).copied()
+        else {
+            bail!(
+                "the regtest node activates an upgrade zipherd does not know (branch ID {branch:08x}) at \
+                 height {height}; remove it from the node's activation_heights"
+            );
+        };
+        node_net.insert(key, (nu, height));
+    }
+    let as_node = heights(|nu| node_net.values().find(|(n, _)| *n == nu).map(|(_, h)| BlockHeight::from_u32(*h)));
+    if Network::Regtest(as_node) != *network {
+        bail!(
+            "the regtest node's activation heights differ from this wallet's; blocks would not parse.\n\
+             The node's, for zipherd.toml:\n{}\nThis wallet's:\n{}",
+            regtest_table(&Network::Regtest(as_node)),
+            regtest_table(network)
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::next_height;
+    use super::*;
+    use zcash_address::ZcashAddress;
+
+    fn h(n: u32) -> Option<BlockHeight> {
+        Some(BlockHeight::from_u32(n))
+    }
+
+    #[test]
+    fn regtest_heights_from_config() {
+        // No table: everything from height 1.
+        let all = Network::regtest_default();
+        for (nu, _) in UPGRADES {
+            assert_eq!(all.activation_height(nu), h(1), "{nu}");
+        }
+        assert_eq!(all.network_type(), NetworkType::Regtest);
+        // An empty table activates nothing (zebrad's default regtest stops at Canopy).
+        let none = RegtestHeights::default().network().unwrap();
+        assert_eq!(none.activation_height(NetworkUpgrade::Overwinter), None);
+        let zebra_default = RegtestHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            ..Default::default()
+        };
+        let n = zebra_default.network().unwrap();
+        assert_eq!(n.activation_height(NetworkUpgrade::Canopy), h(1));
+        assert_eq!(n.activation_height(NetworkUpgrade::Nu5), None);
+        assert!(!n.is_nu_active(NetworkUpgrade::Nu5, BlockHeight::from_u32(1000)));
+        // Later upgrades at later heights.
+        let staged = RegtestHeights { nu5: Some(5), nu6: Some(10), ..zebra_default.clone() }.network().unwrap();
+        assert_eq!(staged.activation_height(NetworkUpgrade::Nu6), h(10));
+        assert_eq!(BranchId::for_height(&staged, BlockHeight::from_u32(7)), BranchId::Nu5);
+        assert_eq!(BranchId::for_height(&staged, BlockHeight::from_u32(10)), BranchId::Nu6);
+        // Refused: zero, out of order, a gap.
+        let e = |r: RegtestHeights| r.network().unwrap_err().to_string();
+        assert!(e(RegtestHeights { overwinter: Some(0), ..Default::default() }).contains("start at 1"));
+        assert!(e(RegtestHeights { nu5: Some(3), nu6: Some(2), ..zebra_default.clone() }).contains("in order"));
+        // A gap is allowed (later upgrades still activate in order).
+        let gap = RegtestHeights { nu6: Some(3), ..zebra_default.clone() }.network().unwrap();
+        assert_eq!(gap.activation_height(NetworkUpgrade::Nu5), None);
+        assert_eq!(BranchId::for_height(&gap, BlockHeight::from_u32(3)), BranchId::Nu6);
+        // The table round-trips.
+        let table = regtest_table(&staged);
+        let back: RegtestHeights =
+            toml::from_str::<toml::Table>(&table).unwrap()["regtest"].clone().try_into().unwrap();
+        assert_eq!(back.network().unwrap(), staged);
+    }
+
+    #[test]
+    fn mainnet_and_testnet_unchanged() {
+        for (ours, theirs) in [
+            (Network::MainNetwork, consensus::Network::MainNetwork),
+            (Network::TestNetwork, consensus::Network::TestNetwork),
+        ] {
+            assert_eq!(ours.network_type(), theirs.network_type());
+            for (nu, _) in UPGRADES {
+                // Testnet's NU8 follows the node (other tests move it).
+                if nu == NetworkUpgrade::Nu8 && ours == Network::TestNetwork {
+                    continue;
+                }
+                assert_eq!(ours.activation_height(nu), theirs.activation_height(nu));
+            }
+        }
+        assert_eq!(Network::MainNetwork.bitcoind_name(), "main");
+        assert_eq!(Network::TestNetwork.bitcoind_name(), "test");
+        assert_eq!(Network::regtest_default().bitcoind_name(), "regtest");
+    }
+
+    #[test]
+    fn regtest_addresses_round_trip_and_stay_on_their_network() {
+        use zcash_keys::address::Address;
+        use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+        let reg = Network::regtest_default();
+        let usk = UnifiedSpendingKey::from_seed(&reg, &[7u8; 32], zip32::AccountId::ZERO).unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let (ua, _) = ufvk.default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap();
+        let encoded = ua.encode(&reg);
+        assert!(encoded.starts_with("uregtest1"), "{encoded}");
+        assert!(ufvk.encode(&reg).unwrap().starts_with("uviewregtest1"));
+        assert_eq!(Address::decode(&reg, &encoded), Some(Address::Unified(Box::new(ua.clone()))));
+        // Not a Mainnet or Testnet address, and theirs are not regtest's.
+        assert_eq!(Address::decode(&Network::TestNetwork, &encoded), None);
+        assert_eq!(Address::decode(&Network::MainNetwork, &encoded), None);
+        let test_ua = ua.encode(&Network::TestNetwork);
+        assert!(test_ua.starts_with("utest1"));
+        assert_eq!(Address::decode(&reg, &test_ua), None);
+        // Sapling and transparent receivers.
+        let sapling = Address::Sapling(Box::new(*ua.sapling().unwrap())).encode(&reg);
+        assert!(sapling.starts_with("zregtestsapling1"), "{sapling}");
+        assert!(Address::decode(&reg, &sapling).is_some());
+        assert_eq!(Address::decode(&Network::TestNetwork, &sapling), None);
+        let t = Address::Transparent(*ua.transparent().unwrap());
+        let taddr = t.encode(&reg);
+        // Regtest transparent addresses share Testnet's Base58 prefix (`tm`),
+        // as in zcashd: they decode on both, and never on Mainnet.
+        assert!(taddr.starts_with("tm"), "{taddr}");
+        assert_eq!(Address::decode(&reg, &taddr), Some(t.clone()));
+        assert_eq!(Address::decode(&Network::MainNetwork, &taddr), None);
+        // The generic address type agrees.
+        let z: ZcashAddress = ua.to_zcash_address(reg.network_type());
+        assert_eq!(z.encode(), encoded);
+    }
+
+    fn node(chain: &str, genesis: &str, upgrades: &[(BranchId, u32)]) -> NodeChain {
+        NodeChain {
+            chain: chain.into(),
+            genesis: genesis.into(),
+            upgrades: upgrades.iter().map(|(b, h)| (u32::from(*b), *h)).collect(),
+        }
+    }
+
+    #[test]
+    fn node_on_another_network_is_refused() {
+        let reg = Network::regtest_default();
+        let all: Vec<(BranchId, u32)> = UPGRADES.iter().map(|(nu, _)| (nu.branch_id(), 1)).collect();
+        // Zebra's regtest says "test"; zcashd's says "regtest".
+        check_node(&reg, &node("test", REGTEST_GENESIS, &all)).unwrap();
+        check_node(&reg, &node("regtest", REGTEST_GENESIS, &all)).unwrap();
+        // A regtest wallet against Mainnet or Testnet nodes, and the reverse.
+        for (chain, genesis) in [("main", MAIN_GENESIS), ("test", TEST_GENESIS)] {
+            let e = check_node(&reg, &node(chain, genesis, &[])).unwrap_err().to_string();
+            assert!(e.contains("this wallet is for \"regtest\""), "{e}");
+        }
+        for ours in [Network::MainNetwork, Network::TestNetwork] {
+            let e = check_node(&ours, &node("test", REGTEST_GENESIS, &all)).unwrap_err().to_string();
+            assert!(e.contains("the node is on \"regtest\""), "{e}");
+        }
+        // Mainnet needs Mainnet's chain name and genesis.
+        check_node(&Network::MainNetwork, &node("main", MAIN_GENESIS, &[])).unwrap();
+        assert!(check_node(&Network::MainNetwork, &node("main", TEST_GENESIS, &[])).is_err());
+        assert!(check_node(&Network::MainNetwork, &node("test", TEST_GENESIS, &[])).is_err());
+        assert!(check_node(&Network::TestNetwork, &node("main", MAIN_GENESIS, &[])).is_err());
+        assert!(check_node(&Network::TestNetwork, &node("test", MAIN_GENESIS, &[])).is_err());
+        check_node(&Network::TestNetwork, &node("test", TEST_GENESIS, &[])).unwrap();
+    }
+
+    #[test]
+    fn regtest_node_with_other_heights_is_refused() {
+        let reg = Network::regtest_default();
+        // zebrad's default regtest: Overwinter to Canopy at 1, no NU5.
+        let zebra_default: Vec<(BranchId, u32)> = UPGRADES[..5].iter().map(|(nu, _)| (nu.branch_id(), 1)).collect();
+        let e = check_node(&reg, &node("test", REGTEST_GENESIS, &zebra_default)).unwrap_err().to_string();
+        let (node_part, ours) = e.split_once("This wallet's:").unwrap();
+        assert!(node_part.contains("canopy = 1\n") && !node_part.contains("nu5"), "{e}");
+        assert!(ours.contains("nu7 = 1"), "{e}");
+        // The same heights configured: accepted.
+        let configured = RegtestHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            ..Default::default()
+        };
+        check_node(&configured.network().unwrap(), &node("test", REGTEST_GENESIS, &zebra_default)).unwrap();
+        // One height off.
+        let mut moved: Vec<(BranchId, u32)> = UPGRADES.iter().map(|(nu, _)| (nu.branch_id(), 1)).collect();
+        moved[6].1 = 2;
+        assert!(check_node(&reg, &node("test", REGTEST_GENESIS, &moved)).unwrap_err().to_string().contains("nu6 = 2"));
+        // An upgrade zipherd does not know.
+        let mut unknown = node("test", REGTEST_GENESIS, &[]);
+        unknown.upgrades.insert(0x1234_5678, 1);
+        assert!(check_node(&reg, &unknown).unwrap_err().to_string().contains("12345678"));
+    }
 
     #[test]
     fn nu8_follows_the_node_unless_pinned() {
@@ -117,9 +495,9 @@ mod tests {
     fn bonsai_key_and_signature_timing() {
         use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqProfile, PqScheme, PqSignRequest, PqSigner, SeedPqSigner};
         use zcash_protocol::consensus::BlockHeight;
-        super::set_nu8_height(100);
+        set_nu8_height(100);
         let seed = secrecy::SecretVec::new(vec![7u8; 32]);
-        let net = super::Network::TestNetwork;
+        let net = Network::TestNetwork;
         for profile in [PqProfile::Regular, PqProfile::HighVolume] {
             let policy = PqKeyPolicy { scheme: PqScheme::Bonsai, profile };
             let mut signer = SeedPqSigner::new(&seed, &net, BlockHeight::from_u32(200)).unwrap();

@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use sha2::Sha256;
 
 use crate::config::Config;
-use crate::events::{DepositChange, EventDb};
+use crate::events::{CoinbaseChange, DepositChange, DepositKey, EventDb, ScanStart};
 use crate::history::{Entry, Filter};
 use crate::store::{FINALITY_MARGIN, Store};
 
@@ -42,6 +42,12 @@ pub struct NotifyConfig {
     /// Also report deposits seen in the mempool (`deposit.pending`) and those
     /// that left it unmined (`deposit.dropped`). Off by default.
     pub mempool_events: bool,
+    /// The wallet's network ("main", "test" or "regtest"), in every payload.
+    pub network: &'static str,
+    /// Set when webhook_url or walletnotify were configured but are off on
+    /// this network (testnet and regtest need `notify_networks`): the
+    /// network's name, for the startup warning. Events are still recorded.
+    pub suppressed_on: Option<&'static str>,
 }
 
 impl NotifyConfig {
@@ -69,6 +75,33 @@ impl NotifyConfig {
         }
         Ok(())
     }
+}
+
+/// Whether webhooks and `walletnotify` may fire on `network`: always on
+/// Mainnet; on Testnet and regtest only when `notify_networks` lists it, so a
+/// test wallet sharing a production `zipherd.toml` never notifies the
+/// production endpoint of coins that cost nothing.
+pub fn delivers_on(network: &str, notify_networks: &[String]) -> bool {
+    network == "main" || notify_networks.iter().any(|n| n == network)
+}
+
+/// Check `notify_networks` values.
+pub fn check_notify_networks(list: &[String]) -> Result<()> {
+    for n in list {
+        if !matches!(n.as_str(), "main" | "test" | "regtest") {
+            bail!("notify_networks: {n:?} is not a network; use \"main\", \"test\" or \"regtest\"");
+        }
+    }
+    Ok(())
+}
+
+/// `payload` with the wallet's network, as webhooks and `zipherd_listevents`
+/// return it.
+pub fn with_network(mut payload: Value, network: &str) -> Value {
+    if let Some(o) = payload.as_object_mut() {
+        o.insert("network".into(), json!(network));
+    }
+    payload
 }
 
 fn host_is_local(host: &str) -> bool {
@@ -132,7 +165,45 @@ pub fn record_deposits(
     notify: &NotifyConfig,
     account_of: &dyn Fn(&Entry) -> Option<u32>,
 ) -> Result<usize> {
-    let tracked = ev.tracked_deposits()?;
+    record_deposits_above(ev, entries, None, tip, notify, account_of)
+}
+
+/// The key a deposit or coinbase output is tracked by.
+fn key_of(e: &Entry) -> DepositKey {
+    DepositKey { txid: e.txid.clone(), pool: e.pool.to_string(), vout: e.vout }
+}
+
+/// As [`record_deposits`], over the history above `floor` only when it is
+/// set (see [`scan_floor`]): `entries` then hold what is mined above `floor`
+/// or not mined, and only tracked deposits mined above `floor`, or among
+/// `entries`, can be reported reversed. `None` is a full scan.
+pub fn record_deposits_above(
+    ev: &mut EventDb,
+    entries: &[Entry],
+    floor: Option<u32>,
+    tip: u32,
+    notify: &NotifyConfig,
+    account_of: &dyn Fn(&Entry) -> Option<u32>,
+) -> Result<usize> {
+    let deposits = || entries.iter().filter(|e| matches!(e.category, "receive" | "generate"));
+    let (tracked, heights) = match floor {
+        Some(f) => {
+            let keys: Vec<DepositKey> = deposits().map(key_of).collect();
+            ev.tracked_deposits_above(f, &keys)?
+        }
+        None => (ev.tracked_deposits()?, ev.tracked_deposit_heights()?),
+    };
+    // Tracked deposits now mined at another height than recorded (or
+    // tracked before heights were): keep the tracker's height current.
+    let mut moved: Vec<(DepositKey, u32)> = deposits()
+        .filter_map(|e| {
+            let h = e.mined_height?;
+            let k = key_of(e);
+            (tracked.contains_key(&k) && heights.get(&k).copied().flatten() != Some(h)).then_some((k, h))
+        })
+        .collect();
+    moved.sort();
+    moved.dedup();
     let pending = ev.pending_deposits()?;
     let changes = crate::events::diff_deposits_with(
         &tracked,
@@ -142,7 +213,7 @@ pub fn record_deposits(
         notify.deposit_confirmations,
         notify.mempool_events,
     );
-    if changes.is_empty() {
+    if changes.is_empty() && moved.is_empty() {
         return Ok(0);
     }
     let with_payloads: Vec<(DepositChange, Value)> = changes
@@ -163,7 +234,161 @@ pub fn record_deposits(
             (c, p)
         })
         .collect();
-    Ok(ev.apply_deposits(&with_payloads)?.len())
+    Ok(ev.apply_deposits_moved(&with_payloads, &moved)?.len())
+}
+
+/// A coinbase event's payload: the reward, where it was mined, and from
+/// which height it is spendable.
+fn coinbase_payload(e: &Entry, tip: u32) -> Value {
+    let mut p = deposit_payload(e, tip, false);
+    if let (Some(h), Some(o)) = (e.mined_height, p.as_object_mut()) {
+        o.insert("maturity_height".into(), json!(h + crate::lean::COINBASE_MATURITY));
+    }
+    p
+}
+
+/// Record coinbase lifecycle events (`coinbase.found`, `.matured`,
+/// `.orphaned`) for `entries` at `tip`. As with deposits, `entries` must be
+/// the whole history the tracker covers.
+#[cfg(test)]
+pub fn record_coinbase(ev: &mut EventDb, entries: &[Entry], tip: u32) -> Result<usize> {
+    record_coinbase_above(ev, entries, None, tip)
+}
+
+/// As [`record_coinbase`], over the history above `floor` when it is set
+/// (as [`record_deposits_above`]).
+pub fn record_coinbase_above(ev: &mut EventDb, entries: &[Entry], floor: Option<u32>, tip: u32) -> Result<usize> {
+    let tracked = match floor {
+        Some(f) => {
+            let keys: Vec<DepositKey> =
+                entries.iter().filter(|e| e.category == "generate" && e.coinbase).map(key_of).collect();
+            ev.tracked_coinbase_above(f, &keys)?
+        }
+        None => ev.tracked_coinbase()?,
+    };
+    let changes = crate::events::diff_coinbase(&tracked, entries, tip);
+    if changes.is_empty() {
+        return Ok(0);
+    }
+    let with_payloads: Vec<(CoinbaseChange, Value)> = changes
+        .into_iter()
+        .map(|c| {
+            let p = match &c {
+                CoinbaseChange::Found(e) | CoinbaseChange::Matured(e) => coinbase_payload(e, tip),
+                CoinbaseChange::Orphaned(k) => {
+                    let row = tracked.get(k);
+                    json!({
+                        "txid": k.txid,
+                        "vout": k.vout,
+                        "pool": k.pool,
+                        "coinbase": true,
+                        "amount_zat": row.map(|r| r.amount_zat),
+                        "blockheight": row.map(|r| r.height),
+                    })
+                }
+            };
+            (c, p)
+        })
+        .collect();
+    Ok(ev.apply_coinbase(&with_payloads)?.len())
+}
+
+/// How far below the last scanned height an event scan reads history again:
+/// far enough for every entry whose events can still change. A deposit
+/// confirms (a coinbase matures) within `max(deposit_confirmations, 100)`
+/// blocks of being mined, and the wallet store rewinds at most
+/// [`crate::lean::REORG_DEPTH`] blocks below a height it has scanned (the
+/// SDK store's pruning depth is the same 100).
+pub fn scan_margin(deposit_confirmations: u32) -> u32 {
+    deposit_confirmations.max(crate::lean::COINBASE_MATURITY) + crate::lean::REORG_DEPTH
+}
+
+/// The height an event scan reads history above (`Filter::Since`), or
+/// `None` for a full scan. `start` is where the last scan left off
+/// ([`EventDb::scan_start`]), so a scan after zipherd or the node was down
+/// for a while reads everything since; `token` identifies the wallet store
+/// read now ([`crate::wstore::WalletOps::scan_token`]).
+///
+/// A full scan, as before incremental scans, when there is no cursor (the
+/// first scan, or the first after an upgrade), when the store is not the one
+/// the cursor was recorded against (rebuilt, synced again, moved to the node
+/// store, another account), or when the store is more than a reorg's depth
+/// below the cursor (rescanning from further back than a reorg can reach).
+///
+/// Otherwise the floor sees every change: when the scan at `cursor` ran,
+/// every deposit mined at or below `cursor - needed + 1` was confirmed and
+/// every coinbase that deep matured, so with the same settings what can
+/// still confirm or mature is above `cursor - max(depth, 100)`; a deposit
+/// still open from deeper (`deposit_confirmations` was lowered since) keeps
+/// the floor below it (`open_from`); anything a reorg removes or re-mines is
+/// above `cursor - REORG_DEPTH`; new history is above `cursor` (the cursor
+/// never passes the height history is complete to). Mempool entries are
+/// always read.
+pub fn scan_floor(start: Option<ScanStart>, token: i64, tip: u32, deposit_confirmations: u32) -> Option<u32> {
+    let s = start.filter(|s| s.token == token)?;
+    if tip.saturating_add(crate::lean::REORG_DEPTH) < s.cursor {
+        return None;
+    }
+    let floor = s.cursor.min(tip).saturating_sub(scan_margin(deposit_confirmations));
+    Some(s.open_from.map_or(floor, |o| floor.min(o.saturating_sub(1))))
+}
+
+/// What an event scan reads from the wallet, under the wallet's lock.
+pub struct HistoryRead {
+    /// The history above `floor`, or all of it when `floor` is `None`.
+    pub entries: Vec<Entry>,
+    pub floor: Option<u32>,
+    /// The wallet's scanned height: confirmations are counted from here.
+    pub tip: u32,
+    /// The height the wallet's history is complete to.
+    pub complete: Option<u32>,
+    pub miner: Option<String>,
+    /// The wallet store read ([`crate::wstore::WalletOps::scan_token`]).
+    pub token: i64,
+}
+
+/// Record deposit and coinbase events from what `read` holds, and move the
+/// scan cursor to the height the wallet's history is complete to (not past
+/// the tip).
+///
+/// The miner address is derived from the wallet's viewing key, so it does
+/// not change for a wallet; if it did (another key, which also changes the
+/// scan token and so forces a full scan), entries below the window would
+/// keep the classification they were reported with.
+pub fn record_history(ev: &mut EventDb, read: &HistoryRead, notify: &NotifyConfig) -> Result<usize> {
+    let (entries, floor, tip) = (&read.entries, read.floor, read.tip);
+    // What arrives at the miner address (coinbase, or anything else paid
+    // there) is the wallet's own: coinbase events, never deposit events.
+    let miner = read.miner.as_deref();
+    let deposits: Vec<Entry> = entries.iter().filter(|e| crate::mining::not_at_miner(e, miner)).cloned().collect();
+    let created = record_deposits_above(ev, &deposits, floor, tip, notify, &|_| None)?
+        + record_coinbase_above(ev, entries, floor, tip)?;
+    if let Some(c) = read.complete {
+        ev.set_scan_cursor(c.min(tip), read.token)?;
+    }
+    Ok(created)
+}
+
+/// Read the history an event scan needs: above [`scan_floor`], or all of
+/// it. `None` before the wallet has scanned anything.
+pub fn read_history(
+    w: &dyn crate::wstore::WalletOps,
+    start: Option<ScanStart>,
+    deposit_confirmations: u32,
+    network: crate::net::Network,
+) -> Result<Option<HistoryRead>> {
+    let Some(tip) = w.scanned_height()? else { return Ok(None) };
+    let token = w.scan_token()?;
+    let floor = scan_floor(start, token, tip, deposit_confirmations);
+    let entries = w.history(floor.map_or(Filter::All, Filter::Since))?;
+    Ok(Some(HistoryRead {
+        entries,
+        floor,
+        tip,
+        complete: w.history_height()?,
+        miner: w.miner_address(network)?,
+        token,
+    }))
 }
 
 /// Record new events from the wallet and zipherd's send log.
@@ -174,24 +399,34 @@ pub async fn scan(
     store: &Arc<Mutex<Store>>,
     events: &Arc<Mutex<EventDb>>,
 ) -> Result<usize> {
-    let (entries, tip) = crate::wstore::with(config, backend, |w| {
-        let Some(tip) = w.scanned_height()? else { return Ok((vec![], 0)) };
-        Ok((w.history(Filter::All)?, tip))
-    })
-    .await?;
-    if tip == 0 {
-        return Ok(0);
-    }
+    let network = config.chain.network();
+    let start = events.lock().map_err(|_| anyhow!("event log poisoned"))?.scan_start()?;
+    let depth = notify.deposit_confirmations;
+    // Only the recent window is read under the wallet's lock (a full read
+    // happens once, on the first scan), so RPCs do not queue behind it.
+    let read = crate::wstore::with(config, backend, move |w| read_history(w, start, depth, network)).await?;
+    let Some(read) = read.filter(|r| r.tip > 0) else { return Ok(0) };
 
     let mut created = {
         let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-        record_deposits(&mut ev, &entries, tip, notify, &|_| None)?
+        record_history(&mut ev, &read, notify)?
     };
+    let tip = read.tip;
 
-    // Withdrawals that reached a final outcome.
-    let settled = store.lock().map_err(|_| anyhow!("store poisoned"))?.settled(tip, FINALITY_MARGIN)?;
+    // Withdrawals that reached a final outcome, and any reported paid that a
+    // reorg deeper than the finality margin undid.
+    let (settled, reorged) = {
+        let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
+        (st.settled(tip, FINALITY_MARGIN)?, st.reorged()?)
+    };
     let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-    for s in settled {
+    for (txid, key) in &reorged {
+        let payload = json!({"txid": txid, "idempotency_key": key, "state": "reorged"});
+        if ev.withdrawal_outcome(txid, "withdrawal.reorged", &payload)?.is_some() {
+            created += 1;
+        }
+    }
+    for s in &settled {
         let kind = if s.paid { "withdrawal.final_paid" } else { "withdrawal.final_not_paid" };
         let payload = json!({
             "txid": s.txid,
@@ -204,6 +439,11 @@ pub async fn scan(
             created += 1;
         }
     }
+    drop(ev);
+    // Recorded (or already were): later passes skip these payments; one
+    // transaction for the pass.
+    let reorged: Vec<String> = reorged.into_iter().map(|(t, _)| t).collect();
+    store.lock().map_err(|_| anyhow!("store poisoned"))?.mark_reported_all(&settled, &reorged)?;
     Ok(created)
 }
 
@@ -211,7 +451,7 @@ pub async fn scan(
 pub async fn deliver(notify: &NotifyConfig, events: &Arc<Mutex<EventDb>>, http: &reqwest::Client) -> Result<usize> {
     let mut delivered = 0;
     if let (Some(url), Some(secret)) = (&notify.webhook_url, &notify.webhook_secret) {
-        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), events, http).await?;
+        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), notify.network, events, http).await?;
     }
     if let Some(template) = &notify.walletnotify {
         let wallet = notify.wallet.as_deref().unwrap_or(crate::wallet::DEFAULT_ACCOUNT);
@@ -228,6 +468,7 @@ async fn deliver_webhooks(
     url: &str,
     secret: &str,
     wallet: Option<&str>,
+    network: &str,
     events: &Arc<Mutex<EventDb>>,
     http: &reqwest::Client,
 ) -> Result<usize> {
@@ -240,7 +481,8 @@ async fn deliver_webhooks(
         ev.list(cursor, 50)?
     };
     let mut sent = 0;
-    for (id, mut payload) in pending {
+    for (id, payload) in pending {
+        let mut payload = with_network(payload, network);
         if let (Some(w), Some(o)) = (wallet, payload.as_object_mut()) {
             o.insert("wallet".into(), json!(w));
         }
@@ -429,5 +671,674 @@ mod tests {
         assert_eq!(p["amount"], json!("1.50000000"));
         assert_eq!(p["confirmations"], json!(10));
         assert_eq!(deposit_payload(&e, 19, true)["memo"], json!(hex::encode(b"customer 42")));
+    }
+
+    #[test]
+    fn only_mainnet_delivers_without_opting_in() {
+        assert!(delivers_on("main", &[]));
+        assert!(!delivers_on("test", &[]) && !delivers_on("regtest", &[]));
+        assert!(delivers_on("test", &["test".into()]) && !delivers_on("regtest", &["test".into()]));
+        assert!(delivers_on("regtest", &["regtest".into()]));
+        assert!(check_notify_networks(&["main".into(), "test".into(), "regtest".into()]).is_ok());
+        assert!(check_notify_networks(&["testnet".into()]).is_err());
+        assert_eq!(with_network(json!({"txid": "a"}), "regtest"), json!({"txid": "a", "network": "regtest"}));
+    }
+
+    /// Every webhook body names the wallet's network.
+    #[tokio::test]
+    async fn webhooks_carry_the_network() {
+        use axum::{Router, routing::post};
+        let bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = bodies.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |body: String| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(serde_json::from_str(&body).unwrap());
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        ev.cursor("webhook").unwrap();
+        ev.withdrawal_outcome(&"ab".repeat(32), "withdrawal.final_paid", &json!({"txid": "ab".repeat(32)})).unwrap();
+        let reorged = json!({"txid": "cd".repeat(32), "idempotency_key": "k", "state": "reorged"});
+        ev.withdrawal_outcome(&"cd".repeat(32), "withdrawal.reorged", &reorged).unwrap();
+        let events = Arc::new(Mutex::new(ev));
+        let notify = NotifyConfig {
+            webhook_url: Some(format!("http://{addr}/")),
+            webhook_secret: Some("s".repeat(32)),
+            deposit_confirmations: 10,
+            network: "test",
+            ..Default::default()
+        };
+        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), 2);
+        let got = bodies.lock().unwrap().clone();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["network"], json!("test"));
+        assert_eq!(got[0]["txid"], json!("ab".repeat(32)));
+        assert_eq!(got[1]["type"], json!("withdrawal.reorged"));
+        assert_eq!(got[1]["network"], json!("test"));
+        assert_eq!(got[1]["idempotency_key"], json!("k"));
+    }
+
+    // --- Incremental event scans -------------------------------------------
+
+    /// A wallet's history over a chain that grows, reorgs and has a mempool.
+    struct Sim {
+        blocks: std::collections::BTreeMap<u32, Vec<Entry>>,
+        mempool: Vec<Entry>,
+        tip: u32,
+        /// History is complete to this height (full transactions are
+        /// fetched after the scan); above it, mined entries are not listed.
+        complete: u32,
+        /// The lowest height the store can rewind to.
+        oldest: u32,
+        next: u32,
+        /// The wallet store's scan token.
+        token: i64,
+    }
+
+    const MINER: &str = "MINER";
+
+    fn entry(txid: String, h: Option<u32>, coinbase: bool, address: &str, vout: u32) -> Entry {
+        Entry {
+            txid,
+            mined_height: h,
+            block_time: h.map(|h| 1_700_000_000 + i64::from(h)),
+            expired: false,
+            coinbase,
+            category: if coinbase { "generate" } else { "receive" },
+            address: Some(address.into()),
+            amount_zat: 1_000 + i64::from(vout),
+            fee_zat: None,
+            vout,
+            pool: if vout.is_multiple_of(2) { "orchard" } else { "transparent" },
+            memo: None,
+        }
+    }
+
+    impl Sim {
+        fn new(tip: u32) -> Self {
+            Sim {
+                blocks: Default::default(),
+                mempool: vec![],
+                tip,
+                complete: tip,
+                oldest: tip.saturating_sub(crate::lean::REORG_DEPTH),
+                next: 0,
+                token: 7,
+            }
+        }
+        fn txid(&mut self) -> String {
+            self.next += 1;
+            format!("{:064x}", self.next)
+        }
+        /// Mine the next block: what is in the mempool, plus `deposits`
+        /// new deposits and optionally a coinbase output (at `to`).
+        fn mine(&mut self, deposits: usize, coinbase: Option<&str>) {
+            self.tip += 1;
+            let h = self.tip;
+            let mut b: Vec<Entry> = std::mem::take(&mut self.mempool)
+                .into_iter()
+                .map(|e| Entry { mined_height: Some(h), block_time: Some(1_700_000_000 + i64::from(h)), ..e })
+                .collect();
+            for i in 0..deposits {
+                let t = self.txid();
+                b.push(entry(t, Some(h), false, "customer", i as u32));
+            }
+            if let Some(to) = coinbase {
+                let t = self.txid();
+                b.push(entry(t, Some(h), true, to, 0));
+            }
+            self.blocks.insert(h, b);
+            self.complete = h;
+            self.oldest = self.oldest.max(h.saturating_sub(crate::lean::REORG_DEPTH));
+        }
+        fn mine_n(&mut self, n: u32) {
+            for _ in 0..n {
+                self.mine(0, None);
+            }
+        }
+        fn send_to_mempool(&mut self, n: usize) {
+            for i in 0..n {
+                let t = self.txid();
+                self.mempool.push(entry(t, None, false, "customer", i as u32));
+            }
+        }
+        /// A reorg back to `to`: blocks above it leave the chain; their
+        /// deposits go back to the mempool when `back` is set, coinbase
+        /// never does.
+        fn rewind(&mut self, to: u32, back: bool) {
+            assert!(to >= self.oldest, "the store cannot rewind below {}", self.oldest);
+            let gone: Vec<u32> = self.blocks.range(to + 1..).map(|(h, _)| *h).collect();
+            for h in gone {
+                for e in self.blocks.remove(&h).unwrap() {
+                    if back && !e.coinbase {
+                        self.mempool.push(Entry { mined_height: None, block_time: None, ..e });
+                    }
+                }
+            }
+            self.tip = to;
+            self.complete = self.complete.min(to);
+        }
+        /// The wallet store is rebuilt (`new_store`: a new token) or rescanned
+        /// in place, from a fork at `to` deeper than a reorg can reach: what
+        /// was mined above `to` is gone from the new chain.
+        fn deep_rescan(&mut self, to: u32, new_store: bool) {
+            self.oldest = to;
+            self.rewind(to, false);
+            if new_store {
+                self.token += 1;
+            }
+        }
+        /// What an event scan reads at `floor`.
+        fn read(&self, floor: Option<u32>) -> HistoryRead {
+            HistoryRead {
+                entries: self.history(floor),
+                floor,
+                tip: self.tip,
+                complete: Some(self.complete),
+                miner: Some(MINER.into()),
+                token: self.token,
+            }
+        }
+        /// The wallet's history above `floor` (all of it for `None`), in
+        /// the store's order.
+        fn history(&self, floor: Option<u32>) -> Vec<Entry> {
+            let from = floor.map_or(0, |f| f + 1);
+            let mut out: Vec<Entry> =
+                self.blocks.range(from..=self.complete).flat_map(|(_, b)| b.iter().cloned()).collect();
+            out.extend(self.mempool.iter().cloned());
+            out.sort_by(|a, b| {
+                (a.mined_height.unwrap_or(u32::MAX), &a.txid, a.pool, a.vout).cmp(&(
+                    b.mined_height.unwrap_or(u32::MAX),
+                    &b.txid,
+                    b.pool,
+                    b.vout,
+                ))
+            });
+            out
+        }
+    }
+
+    /// The same passes recorded twice: by full scans of the whole history
+    /// (as before) and incrementally (as now).
+    struct Pair {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        full: EventDb,
+        incr: EventDb,
+        notify: NotifyConfig,
+        /// Entries the last incremental pass read.
+        read: usize,
+        last_floor: Option<u32>,
+        /// Events compared so far.
+        checked: i64,
+    }
+
+    impl Pair {
+        fn new(depth: u32, mempool_events: bool) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("incr.sqlite");
+            Pair {
+                full: EventDb::open(&dir.path().join("full.sqlite")).unwrap(),
+                incr: EventDb::open(&path).unwrap(),
+                path,
+                _dir: dir,
+                notify: NotifyConfig { deposit_confirmations: depth, mempool_events, ..Default::default() },
+                read: 0,
+                last_floor: None,
+                checked: 0,
+            }
+        }
+        fn pass(&mut self, sim: &Sim) -> usize {
+            let n = record_history(&mut self.full, &sim.read(None), &self.notify).unwrap();
+            let start = self.incr.scan_start().unwrap();
+            let floor = scan_floor(start, sim.token, sim.tip, self.notify.deposit_confirmations);
+            let window = sim.read(floor);
+            self.read = window.entries.len();
+            self.last_floor = floor;
+            let m = record_history(&mut self.incr, &window, &self.notify).unwrap();
+            assert_eq!(n, m, "events created at tip {}", sim.tip);
+            self.assert_same();
+            n
+        }
+        /// The events since the last check are the same (ids, types and
+        /// payloads), and so are the logs' ends.
+        fn assert_same(&mut self) {
+            let a = self.full.list(self.checked, 1_000_000).unwrap();
+            let b = self.incr.list(self.checked, 1_000_000).unwrap();
+            assert_eq!(a, b, "full and incremental event logs differ");
+            assert_eq!(self.full.last_id().unwrap(), self.incr.last_id().unwrap());
+            self.checked = self.incr.last_id().unwrap();
+        }
+        fn kinds(&self) -> Vec<String> {
+            self.incr.list(0, 1_000_000).unwrap().into_iter().map(|(_, p)| p["type"].as_str().unwrap().into()).collect()
+        }
+        fn reopen(&mut self) {
+            self.incr = EventDb::open(&self.path).unwrap();
+        }
+        /// Restart with another `deposit_confirmations` (both logs).
+        fn restart_with_depth(&mut self, depth: u32) {
+            self.reopen();
+            self.notify.deposit_confirmations = depth;
+        }
+        fn cursor(&self) -> Option<u32> {
+            self.incr.scan_start().unwrap().map(|s| s.cursor)
+        }
+    }
+
+    #[test]
+    fn deposits_reaching_confirmations_are_the_same_incrementally() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, false);
+        for i in 0..40u32 {
+            sim.mine(if i.is_multiple_of(3) { 2 } else { 0 }, None);
+            p.pass(&sim);
+        }
+        let k = p.kinds();
+        assert_eq!(k.iter().filter(|k| *k == "deposit.detected").count(), 28);
+        // Mined at 1001..=1031 and 10 deep by 1040: all but the last block's.
+        assert_eq!(k.iter().filter(|k| *k == "deposit.confirmed").count(), 22);
+        assert!(p.last_floor.is_some(), "later passes read only a window");
+    }
+
+    #[test]
+    fn a_reorg_in_the_window_reverses_and_orphans_the_same_way() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, true);
+        sim.mine_n(4);
+        p.pass(&sim);
+        sim.mine(1, None); // a deposit at 1005
+        sim.mine(0, Some(MINER)); // our coinbase at 1006
+        sim.mine(1, Some("customer")); // a deposit and a coinbase to a customer address at 1007
+        p.pass(&sim);
+        sim.mine_n(13);
+        p.pass(&sim);
+        // Reorg to 1004: the deposits go back to the mempool, the coinbase
+        // outputs are gone (the customer's was also a deposit).
+        sim.rewind(1_004, true);
+        assert_eq!(p.pass(&sim), 3 + 2 + 2, "three reversed, two pending again, two orphaned");
+        let k = p.kinds();
+        for kind in ["deposit.reversed", "coinbase.orphaned", "deposit.pending"] {
+            assert!(k.iter().any(|x| x == kind), "{kind} in {k:?}");
+        }
+        // Mined again: detected again.
+        sim.mine(0, None);
+        p.pass(&sim);
+        sim.mine_n(20);
+        p.pass(&sim);
+        assert_eq!(p.kinds().iter().filter(|k| *k == "deposit.detected").count(), 5);
+    }
+
+    #[test]
+    fn coinbase_matures_at_exactly_100_confirmations_incrementally() {
+        let mut sim = Sim::new(999);
+        let mut p = Pair::new(10, false);
+        sim.mine(0, Some(MINER)); // mined at 1000
+        p.pass(&sim);
+        sim.mine_n(97); // 1097
+        p.pass(&sim);
+        sim.mine(0, None); // 1098: 99 confirmations
+        assert_eq!(p.pass(&sim), 0);
+        sim.mine(0, None); // 1099: 100 confirmations
+        assert_eq!(p.pass(&sim), 1);
+        assert_eq!(p.kinds(), ["coinbase.found", "coinbase.matured"]);
+        assert!(p.last_floor.is_some_and(|f| f < 1_000), "the window still holds the coinbase");
+    }
+
+    #[test]
+    fn a_restart_continues_from_the_stored_cursor() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, true);
+        for i in 0..30u32 {
+            sim.mine(usize::from(i.is_multiple_of(4)), if i.is_multiple_of(7) { Some(MINER) } else { None });
+            if i.is_multiple_of(5) {
+                sim.send_to_mempool(1);
+            }
+            p.pass(&sim);
+        }
+        p.reopen();
+        assert_eq!(p.cursor(), Some(sim.tip), "the cursor survives a restart");
+        for _ in 0..30 {
+            sim.mine(1, None);
+            p.pass(&sim);
+            assert!(p.last_floor.is_some(), "no full scan after a restart");
+        }
+    }
+
+    #[test]
+    fn a_long_gap_is_caught_up_from_the_cursor() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, true);
+        for i in 0..100u32 {
+            sim.mine(usize::from(i.is_multiple_of(9)), if i.is_multiple_of(11) { Some(MINER) } else { None });
+            p.pass(&sim);
+        }
+        sim.send_to_mempool(2);
+        sim.mine_n(1);
+        p.pass(&sim);
+        let cursor = sim.tip;
+        // zipherd is down for 500 blocks: deposits and rewards arrive, a
+        // reorg happens, the mempool changes.
+        for i in 0..500u32 {
+            sim.mine(usize::from(i.is_multiple_of(13)), if i.is_multiple_of(17) { Some(MINER) } else { None });
+            if i == 250 {
+                sim.rewind(sim.tip - 30, true);
+            }
+            if i == 400 {
+                sim.send_to_mempool(3);
+            }
+        }
+        assert!(p.pass(&sim) > 50, "the gap's deposits and rewards are reported");
+        assert_eq!(p.last_floor, Some(cursor - scan_margin(10)), "read from the old cursor, not the tip");
+        for _ in 0..120 {
+            sim.mine_n(1);
+            p.pass(&sim);
+        }
+        let k = p.kinds();
+        assert!(k.iter().filter(|k| *k == "coinbase.matured").count() > 30);
+    }
+
+    /// Random chains (growth, reorgs, mempool, lagging history, gaps):
+    /// every pass records exactly what a full scan records.
+    #[test]
+    fn incremental_scans_match_full_scans_on_random_chains() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rnd = move |n: u32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % u64::from(n)) as u32
+        };
+        for (depth, mempool) in [(10, true), (3, false), (150, true)] {
+            let mut sim = Sim::new(5_000);
+            let mut p = Pair::new(depth, mempool);
+            let mut total = 0;
+            for _ in 0..700 {
+                let deposits = if rnd(4) == 0 { rnd(3) as usize } else { 0 };
+                let cb = match rnd(6) {
+                    0 => Some(MINER),
+                    1 => Some("customer"),
+                    _ => None,
+                };
+                sim.mine(deposits, cb);
+                if rnd(5) == 0 {
+                    sim.send_to_mempool(1 + rnd(2) as usize);
+                }
+                if rnd(40) == 0 {
+                    // Any reorg the store can follow.
+                    let deepest = sim.tip - sim.oldest;
+                    let to = sim.tip - rnd(deepest.min(100) + 1);
+                    sim.rewind(to.max(sim.oldest), rnd(2) == 0);
+                    sim.mine(0, None);
+                }
+                if rnd(25) == 0 {
+                    // History lags the scan by a few blocks.
+                    sim.complete = sim.tip.saturating_sub(1 + rnd(4)).max(sim.oldest);
+                }
+                if rnd(30) == 0 {
+                    // zipherd down for a while.
+                    for _ in 0..rnd(300) {
+                        sim.mine(usize::from(rnd(10) == 0), None);
+                    }
+                }
+                if rnd(60) == 0 {
+                    // A restart, sometimes with another confirmation depth.
+                    match rnd(3) {
+                        0 => p.restart_with_depth(depth),
+                        1 => p.restart_with_depth(1 + rnd(400)),
+                        _ => p.reopen(),
+                    }
+                }
+                total += p.pass(&sim);
+            }
+            assert!(total > 200, "the scenario exercised events ({total})");
+            assert!(p.read < sim.history(None).len() / 4, "passes read a window ({})", p.read);
+        }
+    }
+
+    /// Lowering `deposit_confirmations` across a restart: a deposit still
+    /// unconfirmed from before, now deeper than the new window, confirms in
+    /// the next scan as a full scan would confirm it.
+    #[test]
+    fn a_lower_confirmation_depth_after_a_restart_still_confirms_open_deposits() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(300, false);
+        sim.mine(1, None); // a deposit at 1001
+        p.pass(&sim);
+        for _ in 0..250 {
+            sim.mine(0, None);
+            p.pass(&sim);
+        }
+        assert_eq!(p.kinds(), ["deposit.detected"], "251 of 300 confirmations");
+        p.restart_with_depth(10);
+        sim.mine(0, None); // 1252: the window alone would start at 1052
+        assert_eq!(p.pass(&sim), 1);
+        assert_eq!(p.kinds(), ["deposit.detected", "deposit.confirmed"]);
+        assert_eq!(p.last_floor, Some(1_000), "read down to the open deposit");
+        // Nothing open any more: back to the plain window.
+        sim.mine(0, None);
+        p.pass(&sim);
+        assert_eq!(p.last_floor, Some(1_252 - scan_margin(10)));
+    }
+
+    /// The wallet store is rebuilt (deleted and synced again, or moved to the
+    /// node store) after a fork deeper than any window: deposits the new
+    /// chain no longer has are reversed, as a full scan reports them.
+    #[test]
+    fn a_rebuilt_store_gets_a_full_scan() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, false);
+        for i in 0..600u32 {
+            sim.mine(usize::from(i.is_multiple_of(50)), None);
+            p.pass(&sim);
+        }
+        sim.deep_rescan(1_000, true);
+        sim.mine_n(700);
+        p.pass(&sim);
+        assert_eq!(p.last_floor, None, "a new store token: full scan");
+        let k = p.kinds();
+        // All twelve, eight of them below where the old cursor's window starts.
+        assert_eq!(k.iter().filter(|k| *k == "deposit.reversed").count(), 12);
+        sim.mine_n(1);
+        p.pass(&sim);
+        assert!(p.last_floor.is_some(), "incremental again");
+    }
+
+    /// The same store rescanned from further back than a reorg reaches
+    /// (same token): the store is far below the cursor, so a full scan.
+    #[test]
+    fn a_store_far_below_the_cursor_gets_a_full_scan() {
+        let mut sim = Sim::new(1_000);
+        let mut p = Pair::new(10, false);
+        for i in 0..600u32 {
+            sim.mine(usize::from(i.is_multiple_of(50)), None);
+            p.pass(&sim);
+        }
+        sim.deep_rescan(1_000, false);
+        sim.mine_n(300); // catching up, 1,300 < 1,600 - 100
+        p.pass(&sim);
+        assert_eq!(p.last_floor, None);
+        assert_eq!(p.kinds().iter().filter(|k| *k == "deposit.reversed").count(), 12);
+        for _ in 0..400 {
+            sim.mine_n(1);
+            p.pass(&sim);
+        }
+        assert!(p.last_floor.is_some());
+    }
+
+    /// Two processes opening an event log from before the height column.
+    #[test]
+    fn the_height_migration_tolerates_a_concurrent_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE deposit_tracker (txid TEXT NOT NULL, pool TEXT NOT NULL, vout INTEGER NOT NULL,
+                    confirmed INTEGER NOT NULL, PRIMARY KEY (txid, pool, vout));",
+            )
+            .unwrap();
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let path = path.clone();
+                std::thread::spawn(move || EventDb::open(&path).map(|_| ()))
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+    }
+
+    /// An event log from before incremental scans (no heights, no cursor):
+    /// one full scan fills the heights in, then scans are incremental.
+    #[test]
+    fn an_upgraded_event_log_scans_fully_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("old.sqlite");
+        {
+            let c = rusqlite::Connection::open(&path).unwrap();
+            c.execute_batch(
+                "CREATE TABLE deposit_tracker (txid TEXT NOT NULL, pool TEXT NOT NULL, vout INTEGER NOT NULL,
+                    confirmed INTEGER NOT NULL, PRIMARY KEY (txid, pool, vout));",
+            )
+            .unwrap();
+        }
+        let mut sim = Sim::new(1_000);
+        for _ in 0..30 {
+            sim.mine(1, None);
+        }
+        let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        let mut ev = EventDb::open(&path).unwrap();
+        // The old tracker already reported these (no heights).
+        for e in sim.history(None) {
+            ev.conn()
+                .execute(
+                    "INSERT INTO deposit_tracker (txid, pool, vout, confirmed) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![e.txid, e.pool, e.vout, e.mined_height.unwrap() + 10 <= 1_031],
+                )
+                .unwrap();
+        }
+        assert_eq!(ev.scan_start().unwrap(), None);
+        let created = record_history(&mut ev, &sim.read(None), &n).unwrap();
+        assert_eq!(created, 0, "nothing new to report");
+        assert_eq!(ev.scan_start().unwrap().map(|s| (s.cursor, s.token)), Some((1_030, sim.token)));
+        let missing: i64 =
+            ev.conn().query_row("SELECT COUNT(*) FROM deposit_tracker WHERE height IS NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!(missing, 0);
+        // Incremental from here: one block confirms one more deposit.
+        sim.mine(0, None);
+        let floor = scan_floor(ev.scan_start().unwrap(), sim.token, sim.tip, 10);
+        assert!(floor.is_some());
+        assert_eq!(record_history(&mut ev, &sim.read(floor), &n).unwrap(), 1);
+    }
+
+    /// A lean store of 200,000 history entries and an event log tracking
+    /// all of them: one block's event scan reads only the recent window,
+    /// and holds the wallet's lock (the history read) for a few ms. Times
+    /// are printed (`--nocapture`) next to a full read's.
+    #[test]
+    fn one_block_scan_of_a_large_wallet_reads_only_the_window() {
+        const N: u32 = 200_000;
+        const TIP: u32 = 1_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        let height = |i: u32| TIP - N + 1 + i;
+        {
+            let t = store.conn.transaction().unwrap();
+            let mut tx = t
+                .prepare(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, ?2, ?3, ?4, 0, NULL, 0, x'00')",
+                )
+                .unwrap();
+            let mut out = t
+                .prepare(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, 3, 0, 0, 0, 'utest1customer', 1000, NULL)",
+                )
+                .unwrap();
+            for i in 0..N {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                tx.execute(rusqlite::params![&id[..], height(i), &id[..], 1_700_000_000 + i64::from(i)]).unwrap();
+                out.execute([&id[..]]).unwrap();
+            }
+            drop((tx, out));
+            t.execute("INSERT INTO meta(key, value) VALUES ('hist_height', ?1)", [TIP]).unwrap();
+            t.commit().unwrap();
+        }
+        // The event log already tracks all of them, as after earlier scans.
+        {
+            let c = ev.conn();
+            c.execute_batch("BEGIN").unwrap();
+            let mut ins = c
+                .prepare(
+                    "INSERT INTO deposit_tracker (txid, pool, vout, confirmed, height) VALUES (?1, 'orchard', 0, ?2, ?3)",
+                )
+                .unwrap();
+            for i in 0..N {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                ins.execute(rusqlite::params![crate::history::display_hex(&id), height(i) + 9 <= TIP, height(i)])
+                    .unwrap();
+            }
+            drop(ins);
+            c.execute_batch("COMMIT").unwrap();
+        }
+        let token = crate::wstore::WalletOps::scan_token(&crate::wstore::LeanOps {
+            store: &mut store,
+            network: crate::net::Network::TestNetwork,
+            account: Some(0),
+        })
+        .unwrap();
+        ev.set_scan_cursor(TIP, token).unwrap();
+        // The next block arrives.
+        store.blocks.push_back((TIP + 1, vec![1; 32], [0; 3]));
+        store.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height'", [TIP + 1]).unwrap();
+        let net = crate::net::Network::TestNetwork;
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let notify = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+
+        let t = std::time::Instant::now();
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        let lock_held = t.elapsed();
+        let margin = scan_margin(10);
+        assert_eq!(read.floor, Some(TIP - margin));
+        assert_eq!(read.entries.len(), margin as usize, "only the window's rows");
+        let t = std::time::Instant::now();
+        let created = record_history(&mut ev, &read, &notify).unwrap();
+        let record = t.elapsed();
+        assert_eq!(created, 1, "the deposit 10 deep confirms");
+        assert_eq!(ev.scan_start().unwrap().map(|s| s.cursor), Some(TIP + 1));
+
+        // The same block scanned in full, as before: all 200,000 entries.
+        let t = std::time::Instant::now();
+        let full = read_history(&ops, None, 10, net).unwrap().unwrap();
+        let full_lock_held = t.elapsed();
+        assert_eq!(full.entries.len(), N as usize);
+        let t = std::time::Instant::now();
+        assert_eq!(record_history(&mut ev, &full, &notify).unwrap(), 0);
+        let full_record = t.elapsed();
+        // Not this scan's: the history pass after each block plans under the
+        // same lock and still reads every stored transaction (reported, not
+        // asserted).
+        let t = std::time::Instant::now();
+        crate::lean_h::enhance_plan(ops.store, &net).unwrap();
+        println!("200k-entry wallet, one block: history-pass planning holds the wallet lock {:?}", t.elapsed());
+        println!(
+            "200k-entry wallet, one block: incremental holds the wallet lock {lock_held:?} and records in {record:?}; \
+             a full scan held it {full_lock_held:?} and recorded in {full_record:?}"
+        );
+        assert!(lock_held < std::time::Duration::from_millis(50), "history read held the lock {lock_held:?}");
+        assert!(record < std::time::Duration::from_millis(50), "recording took {record:?}");
     }
 }

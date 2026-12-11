@@ -87,6 +87,65 @@ impl From<std::io::Error> for LeanError {
 
 type R<T> = Result<T, LeanError>;
 
+/// The anchor height of a transaction targeting `target` that needs `trusted`
+/// confirmations: the chain tip (`target - 1`) less `trusted` blocks, as the
+/// SDK store chooses it (`ConfirmationsPolicy::anchor_height`, and
+/// `get_max_checkpointed_height`: "ZIP 218 measures anchor depth behind the
+/// chain tip"). With the default policy that is three blocks below the tip, so
+/// a reorg of up to three blocks leaves the anchor on the chain. Notes mined
+/// above it are not selected (they are not in the anchor's tree).
+pub(crate) fn anchor_height(target: u32, trusted: u32) -> u32 {
+    target.saturating_sub(1).saturating_sub(trusted)
+}
+
+/// One of our unspent notes in a completed shard, with its stored path.
+struct PathNote<'a> {
+    position: u64,
+    cm: &'a Bytes32,
+    path: &'a [Bytes32],
+}
+
+/// The subtree at (`level`, `index`) holding `notes` (sorted by position, all
+/// inside the subtree, at least one): our notes' leaves are marked, every
+/// subtree without one of our notes is a single hash taken from the path of a
+/// note beside it. Linear in notes × level, and it hashes nothing.
+///
+/// Each parent also carries its hash where one is known without hashing:
+/// `known` for this subtree (the shard root from the node, or the hash a note
+/// on the other side holds in its path), and for each child that has notes on
+/// both sides. A subtree left without a hash is never a sibling on any of our
+/// notes' paths, so witnesses and roots read stored hashes instead of
+/// re-hashing every path in the shard on each send.
+fn path_subtree<H: HashSer>(level: u8, index: u64, notes: &[PathNote<'_>], known: Option<H>) -> R<PrunableTree<H>> {
+    let read = |b: &Bytes32| -> R<H> { Ok(H::read(&b[..])?) };
+    if level == 0 {
+        let [n] = notes else {
+            return Err(LeanError::Other(format!("{} notes at leaf {index}", notes.len())));
+        };
+        return Ok(shardtree::Tree::leaf((read(n.cm)?, RetentionFlags::MARKED)));
+    }
+    let child = level - 1;
+    let right_start = ((index << 1) | 1) << child;
+    let split = notes.partition_point(|n| n.position < right_start);
+    let (left, right) = notes.split_at(split);
+    // A side without notes is the hash its neighbour's path holds at `child`.
+    let side = |mine: &[PathNote<'_>], other: &[PathNote<'_>], i: u64| -> R<PrunableTree<H>> {
+        if mine.is_empty() {
+            let n = other.first().ok_or_else(|| LeanError::Other("empty path subtree".into()))?;
+            Ok(shardtree::Tree::leaf((read(&n.path[child as usize])?, RetentionFlags::EPHEMERAL)))
+        } else {
+            // Its hash is what a note on the other side holds at `child`.
+            let known = other.first().map(|n| read(&n.path[child as usize])).transpose()?;
+            path_subtree::<H>(child, i, mine, known)
+        }
+    };
+    Ok(shardtree::Tree::parent(
+        known.map(std::sync::Arc::new),
+        side(left, right, index << 1)?,
+        side(right, left, (index << 1) | 1)?,
+    ))
+}
+
 /// A witness tree kept between sends (see `LeanDb::with_tree`).
 struct CachedTree<H: Clone + incrementalmerkletree::Hashable + PartialEq> {
     generation: u64,
@@ -157,11 +216,74 @@ type WitnessTree<H> = ShardTree<MemoryShardStore<H, BlockHeight>, 32, 16>;
 pub struct LeanDb<'a> {
     pub store: &'a mut Store,
     pub network: Network,
+    /// Notes proposals may not select, on top of the SDK's own exclusions
+    /// (a payout dry run excludes what its earlier transactions selected).
+    pub exclude: HashSet<LeanNoteRef>,
+    /// When set, the only notes proposals may select (consolidation and
+    /// sweeps spend exactly the notes they picked).
+    pub only: Option<HashSet<LeanNoteRef>>,
+    /// Set when a selection needed more notes than any transaction under the
+    /// size limit can spend (the proposal then fails at once; see
+    /// [`proposal_err`]).
+    too_many: std::cell::Cell<Option<TooMany>>,
+}
+
+/// A selection over the size limit: `needed` notes, when one transaction
+/// can spend at most `cap`, which hold `cap_zat` (the largest).
+#[derive(Clone, Copy, Debug)]
+struct TooMany {
+    needed: usize,
+    cap: usize,
+    cap_zat: u64,
+}
+
+/// Indices of notes (`masks[i]`: which transactions being replaced spend note
+/// `i`, as bits) that together include an input of each of them, picked
+/// greedily (the note covering the most uncovered ones, the earliest on a
+/// tie). Empty when nothing is being replaced.
+pub(crate) fn cover_first(masks: &[usize]) -> Vec<usize> {
+    let mut uncovered = masks.iter().fold(0usize, |a, m| a | m);
+    let mut out = vec![];
+    while uncovered != 0 {
+        let best = masks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .map(|(i, m)| (i, (m & uncovered).count_ones()))
+            .filter(|(_, n)| *n > 0)
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+        let Some((i, _)) = best else { break };
+        uncovered &= !masks[i];
+        out.push(i);
+    }
+    out
+}
+
+/// A proposal's error, or the size error when selection stopped because
+/// one transaction cannot spend that many notes.
+fn proposal_err(db: &LeanDb<'_>, e: impl std::fmt::Display) -> crate::send::SendError {
+    match db.too_many.take() {
+        Some(t) => {
+            let shape = crate::tx_size::Shape { ironwood_actions: t.needed, ..Default::default() };
+            let hint = format!(
+                "it needs at least {} notes; the {} largest notes one transaction can spend hold {}.{:08} ZEC",
+                t.needed,
+                t.cap,
+                t.cap_zat / 100_000_000,
+                t.cap_zat % 100_000_000
+            );
+            match crate::tx_size::check_shape(&shape, Some(&hint)) {
+                Err(e) => e,
+                Ok(_) => crate::send::classify(e.to_string()),
+            }
+        }
+        None => crate::send::classify(e.to_string()),
+    }
 }
 
 impl<'a> LeanDb<'a> {
     pub fn new(store: &'a mut Store, network: Network) -> Self {
-        LeanDb { store, network }
+        LeanDb { store, network, exclude: HashSet::new(), only: None, too_many: Default::default() }
     }
 
     fn account_row(&self, id: LeanAccountId) -> Option<&lean::AccountRow> {
@@ -210,8 +332,6 @@ impl<'a> LeanDb<'a> {
         let segments: Vec<&lean::ShardState> = s.retired[p].iter().chain(std::iter::once(&s.shards[p])).collect();
         let first_start = segments[0].start;
         let first_shard = first_start >> SHARD_HEIGHT;
-        let mine: HashSet<u64> =
-            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none()).map(|n| n.position).collect();
 
         // Completed shards before the ones we hold commitments for: the
         // node's roots, plus our stored paths for notes in them.
@@ -231,32 +351,32 @@ impl<'a> LeanDb<'a> {
                 tree.insert(Address::from_parts(Level::from(SHARD_HEIGHT), i as u64), read(root)?).map_err(err)?;
             }
         }
+        // Each such shard is built in one pass from the paths of all our notes
+        // in it, then inserted once. Inserting one path per note made every
+        // insert merge into (and re-hash) the paths already there, which grew
+        // with the square of the notes per shard: hours for a mining wallet.
+        let mut by_shard: std::collections::BTreeMap<u64, Vec<PathNote<'_>>> = Default::default();
         for n in
             s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none() && n.position >> SHARD_HEIGHT < first_shard)
         {
             let path = n.path.as_ref().ok_or_else(|| {
                 LeanError::Other(format!("{} note at {} has no stored path", pool.name(), n.position))
             })?;
-            // The note's leaf is marked (unmarked subtrees collapse to a hash),
-            // with its siblings as hashes up to the shard root.
-            let mut node: PrunableTree<H> = shardtree::Tree::leaf((read(&n.cm)?, RetentionFlags::MARKED));
-            for (l, sib) in path.iter().enumerate() {
-                let index = (n.position >> l) ^ 1;
-                // A sibling holding another of our notes is built from that
-                // note's own path; its hash here would hide that detail.
-                let sib: PrunableTree<H> = if mine.iter().any(|&q| q >> l == index) {
-                    shardtree::Tree::empty()
-                } else {
-                    shardtree::Tree::leaf((read(sib)?, RetentionFlags::EPHEMERAL))
-                };
-                node = if (n.position >> l) & 1 == 0 {
-                    shardtree::Tree::parent(None, node, sib)
-                } else {
-                    shardtree::Tree::parent(None, sib, node)
-                };
+            if path.len() != SHARD_HEIGHT as usize {
+                return Err(LeanError::Other(format!("{} note at {} has a bad path", pool.name(), n.position)));
             }
-            let shard = Address::from_parts(Level::from(SHARD_HEIGHT), n.position >> SHARD_HEIGHT);
-            let located = LocatedTree::from_parts(shard, node)
+            by_shard.entry(n.position >> SHARD_HEIGHT).or_default().push(PathNote {
+                position: n.position,
+                cm: &n.cm,
+                path,
+            });
+        }
+        for (shard, mut notes) in by_shard {
+            notes.sort_unstable_by_key(|n| n.position);
+            notes.dedup_by_key(|n| n.position);
+            let root = s.node_roots[p].get(shard as usize).map(read).transpose()?;
+            let node = path_subtree::<H>(SHARD_HEIGHT, shard, &notes, root)?;
+            let located = LocatedTree::from_parts(Address::from_parts(Level::from(SHARD_HEIGHT), shard), node)
                 .map_err(|a| LeanError::Other(format!("bad path tree at {a:?}")))?;
             tree.insert_tree(located, Default::default()).map_err(err)?;
         }
@@ -497,6 +617,13 @@ impl<'a> LeanDb<'a> {
             .spendable(target_u)
             .filter(|n| n.account == account.0 && pools.contains(&n.pool))
             .filter(|n| !exclude.contains(&LeanNoteRef { pool: n.pool as u8, position: n.position }))
+            // Only notes the anchor's tree contains can be witnessed (the SDK
+            // store's `mined_at_anchor`).
+            .filter(|n| policy.is_none_or(|p| n.height <= anchor_height(target_u, p.trusted().get())))
+            .filter(|n| {
+                let r = LeanNoteRef { pool: n.pool as u8, position: n.position };
+                !self.exclude.contains(&r) && self.only.as_ref().is_none_or(|o| o.contains(&r))
+            })
             .filter(|n| {
                 policy.is_none_or(|p| {
                     p.confirmations_until_spendable(
@@ -667,7 +794,7 @@ impl WalletRead for LeanDb<'_> {
     fn get_target_and_anchor_heights(&self, min_confirmations: NonZeroU32) -> R<Option<(TargetHeight, BlockHeight)>> {
         let Some(h) = self.store.scanned_height() else { return Ok(None) };
         let target = h + 1;
-        let anchor = target.saturating_sub(u32::from(min_confirmations));
+        let anchor = anchor_height(target, min_confirmations.get());
         let oldest = self.store.blocks.front().map_or(h, |b| b.0);
         if anchor < oldest {
             return Err(LeanError::Other(format!("anchor {anchor} is older than the kept history")));
@@ -873,9 +1000,31 @@ impl LeanDb<'_> {
             .filter(|u| keep(&self.store.taddrs[u.addr]) && u.spendable(u32::from(target), min_conf, filter))
             .collect();
         v.sort_by(|a, b| {
-            b.value_zat.cmp(&a.value_zat).then((a.height, a.txid, a.index).cmp(&(b.height, b.txid, b.index)))
+            self.preferred_utxo(b)
+                .cmp(&self.preferred_utxo(a))
+                .then(b.value_zat.cmp(&a.value_zat))
+                .then((a.height, a.txid, a.index).cmp(&(b.height, b.txid, b.index)))
         });
         v
+    }
+
+    /// Which of the transactions a send being built replaces spend this note,
+    /// as a bit set (`Store::prefer_spends`; 0: none).
+    fn preferred_note(&self, n: &lean::Note) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store.prefer_spends.get(&[&[n.pool as u8][..], &n.nf[..]].concat()).copied().unwrap_or(0)
+    }
+
+    fn preferred_utxo(&self, u: &lean_t::TUtxo) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store
+            .prefer_spends
+            .get(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
+            .map_or(0, |m| m.count_ones() as usize)
     }
 
     fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
@@ -994,20 +1143,59 @@ impl InputSource for LeanDb<'_> {
         _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
     ) -> R<ReceivedNotes<LeanNoteRef>> {
         let mut notes = self.eligible(account, sources, target, Some(policy), exclude);
-        if let TargetValue::AtLeast(want) = target_value {
-            // Largest first, skipping notes worth no more than the marginal fee.
-            notes.retain(|n| n.value_zat > 5_000);
-            notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
-            let mut sum = 0u64;
-            let mut take = 0;
-            for n in &notes {
-                if sum >= u64::from(want) {
-                    break;
+        // More notes than any transaction under the size limit can spend:
+        // stop before turning them into notes the SDK can spend (each is
+        // checked against its commitment), and say so (`proposal_err`). The
+        // hint names what the largest notes hold, whatever order selection used.
+        let cap = crate::tx_size::max_spends();
+        let too_many = |needed: usize, notes: &[&lean::Note], cap: usize| {
+            let mut values: Vec<u64> = notes.iter().map(|n| n.value_zat).collect();
+            values.sort_unstable_by_key(|v| std::cmp::Reverse(*v));
+            let cap_zat = values.iter().take(cap).sum();
+            self.too_many.set(Some(TooMany { needed, cap, cap_zat }));
+            Err(LeanError::Other(format!("{needed} notes are more than one transaction can spend")))
+        };
+        match target_value {
+            TargetValue::AtLeast(want) => {
+                // Largest first (the fewest notes, so the smallest transaction),
+                // skipping notes worth no more than the marginal fee. A
+                // replacement first takes, for each transaction it replaces,
+                // one note that transaction spends (as few as cover them all),
+                // then the largest notes: taking all their inputs first could
+                // make it too large to ever build.
+                notes.retain(|n| n.value_zat > 5_000);
+                notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
+                let masks: Vec<usize> = notes.iter().map(|n| self.preferred_note(n)).collect();
+                let first = cover_first(&masks);
+                if !first.is_empty() {
+                    let mut ordered: Vec<&lean::Note> = first.iter().map(|&i| notes[i]).collect();
+                    ordered.extend(notes.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, n)| *n));
+                    notes = ordered;
                 }
-                sum += n.value_zat;
-                take += 1;
+                let mut sum = 0u64;
+                let mut take = 0;
+                for n in &notes {
+                    if sum >= u64::from(want) {
+                        break;
+                    }
+                    sum += n.value_zat;
+                    take += 1;
+                }
+                if let Some(cap) = cap
+                    && take > cap
+                    && sum >= u64::from(want)
+                {
+                    return too_many(take, &notes, cap);
+                }
+                notes.truncate(take);
             }
-            notes.truncate(take);
+            TargetValue::AllFunds(_) => {
+                if let Some(cap) = cap
+                    && notes.len() > cap
+                {
+                    return too_many(notes.len(), &notes, cap);
+                }
+            }
         }
         self.to_received_notes(notes)
     }
@@ -1230,6 +1418,15 @@ impl WalletWrite for LeanDb<'_> {
                 .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
                 .unwrap_or_default();
             self.store.mark_utxos_pending(*tx.txid().as_ref(), u32::from(tx.expiry_height()), &prevouts)?;
+            // Our own consolidation address (internal): a merge into change,
+            // recorded like change (see `apply_tx`), not as a send.
+            let consolidation = self
+                .store
+                .accounts
+                .iter()
+                .find(|a| a.id == sent.funding_account().0)
+                .and_then(|a| UnifiedFullViewingKey::decode(&self.network, &a.ufvk).ok())
+                .and_then(|k| crate::mining::consolidation_ua(&k, self.network));
             // Send rows with the exact addresses that were requested.
             let sent_rows: Vec<lean_h::OutRow> = sent
                 .outputs()
@@ -1248,6 +1445,11 @@ impl WalletWrite for LeanDb<'_> {
                             })
                             .and_then(|t| self.store.taddr_by_script(&crate::wallet::script_bytes(&t)))
                             .is_some_and(|a| a.scope == lean_t::EPHEMERAL) =>
+                    {
+                        None
+                    }
+                    zcash_client_backend::wallet::Recipient::External { recipient_address, .. }
+                        if consolidation.as_deref() == Some(recipient_address.encode().as_str()) =>
                     {
                         None
                     }
@@ -1411,7 +1613,8 @@ fn tree_err<E: From<ShardTreeError<Infallible>>>(e: LeanError) -> E {
 /// Build, prove and sign a transaction for `job` from `account` in the lean
 /// store. Proposals, change, fees and PCZT creation are the SDK's (the same
 /// rules as `send::build_signed`); this store supplies notes, UTXOs, witnesses
-/// and addresses.
+/// and addresses. [`prepare`] then [`crate::send::Prepared::finish`]: callers
+/// that share the store call them apart and release it in between.
 pub fn build_signed(
     db: &mut LeanDb<'_>,
     account: u32,
@@ -1419,15 +1622,57 @@ pub fn build_signed(
     sapling_params: &std::path::Path,
     job: crate::send::Job,
 ) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{Job, wallet_err};
+    prepare(db, account, seed, job)?.finish(sapling_params)
+}
+
+/// The half of a build that needs the store: the proposal, the size check,
+/// witnesses and the unproved PCZT, and the keys that will sign it. Proving
+/// and signing ([`crate::send::Prepared::finish`]) need nothing from the store.
+pub fn prepare(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+    job: crate::send::Job,
+) -> Result<crate::send::Prepared, crate::send::SendError> {
+    use crate::send::{Job, Prepared, Unproved};
 
     // Signed elsewhere: only finalized here; the seed is not used.
     let job = match job {
-        Job::Presigned(p) => return crate::send::finish_presigned(*p, sapling_params),
+        Job::Presigned(p) => return Ok(Prepared::Presigned(p)),
+        // Ironwood into a Bonsai address: built, proved and signed in one go
+        // (test networks only).
+        Job::PayPq { to, amount, policy } => {
+            return Ok(Prepared::Signed(Box::new(pay_pq(db, account, seed, &to, amount, policy)?)));
+        }
         job => job,
     };
-    let row =
-        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
+    let usk = account_usk(db, account, seed)?;
+    let started = std::time::Instant::now();
+    let unproved = match job {
+        Job::PayTex { tex, amount, policy } => pay_tex(db, account, usk, tex, amount, policy)?,
+        job => {
+            let pczt = propose_pczt(db, account, job, None)?;
+            let keys = signing_keys(db, account, &usk, &pczt)?;
+            Unproved { pczt, usk, keys, parent: None }
+        }
+    };
+    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
+    tracing::info!(
+        target: "zipherd::timing",
+        "build: propose + witnesses + pczt {:.0} ms ({leaves} current-shard leaves); proving follows",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(Prepared::Unproved(Box::new(unproved)))
+}
+
+/// The spending key of `account`, which must match its stored viewing key.
+fn account_usk(
+    db: &LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+) -> Result<UnifiedSpendingKey, crate::send::SendError> {
+    use crate::send::wallet_err;
+    let row = db.store.accounts.iter().find(|a| a.id == account).ok_or_else(|| wallet_err("no such account"))?;
     let index =
         zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
     let usk = UnifiedSpendingKey::from_seed(&db.network, seed.expose_secret(), index)
@@ -1435,26 +1680,7 @@ pub fn build_signed(
     if usk.to_unified_full_viewing_key().text(&db.network).map_err(wallet_err)? != row.ufvk {
         return Err(wallet_err("the unlocked seed does not match this account"));
     }
-    let started = std::time::Instant::now();
-    let pczt = match job {
-        Job::PayTex { tex, amount, policy } => {
-            return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
-        }
-        Job::PayPq { to, amount, policy } => {
-            return pay_pq(db, account, seed, &to, amount, policy);
-        }
-        job => propose_pczt(db, account, job, None)?,
-    };
-    let pczt_ms = started.elapsed().as_secs_f64() * 1e3;
-    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
-    let proving = std::time::Instant::now();
-    let signed = sign(db, account, &usk, pczt, sapling_params);
-    tracing::info!(
-        target: "zipherd::timing",
-        "build: propose + witnesses + pczt {pczt_ms:.0} ms ({leaves} current-shard leaves), prove + sign + extract {:.0} ms",
-        proving.elapsed().as_secs_f64() * 1e3
-    );
-    signed
+    Ok(usk)
 }
 
 /// Propose `job` and turn it into an unproved, unsigned PCZT (`expiry`:
@@ -1484,6 +1710,16 @@ pub(crate) fn propose_pczt(
             return Err(SendError::new(code::INVALID_PARAMETER, "A post-quantum payment cannot be built as one PCZT"));
         }
         Job::Presigned(_) => return Err(wallet_err("a signed transaction is not built again")),
+        Job::Payout { request, policy, max_fee_zat } => {
+            let p = propose_payout(db, account, request, policy)?;
+            check_fee(proposal_fee(&p), max_fee_zat)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
+        Job::SpendNotes { notes, to, max_fee_zat } => {
+            let p = propose_notes(db, account, &notes, &to)?;
+            check_fee(proposal_fee(&p), max_fee_zat)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
                 Source::Shielded => {
@@ -1513,7 +1749,7 @@ pub(crate) fn propose_pczt(
                 None,
                 None,
             )
-            .map_err(|e| classify(e.to_string()))
+            .map_err(|e| proposal_err(db, e))
             .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
         Job::SendMax { to, pools, memo, policy } => propose_send_max_transfer::<_, _, _, Infallible>(
@@ -1529,7 +1765,7 @@ pub(crate) fn propose_pczt(
             &LockedInputPolicy::Exclude,
             None,
         )
-        .map_err(|e| classify(e.to_string()))
+        .map_err(|e| proposal_err(db, e))
         .and_then(|p| lean_pczt(db, id, &p, expiry))?,
         Job::Shield { from, filter, threshold } => {
             let from = match from {
@@ -1564,19 +1800,106 @@ pub(crate) fn propose_pczt(
     })
 }
 
-/// Prove and sign `pczt`. Each transparent input is signed with the key of the
-/// store address its script pays, so a PCZT cannot make the signer use an
-/// unrelated key.
-fn sign(
+/// A proposal over the lean store.
+pub(crate) type LeanProposal =
+    zcash_client_backend::proposal::Proposal<zcash_client_backend::fees::StandardFeeRule, LeanNoteRef>;
+
+/// The ZIP 317 fee a single-step proposal pays, in zatoshis.
+pub(crate) fn proposal_fee(p: &LeanProposal) -> u64 {
+    p.steps().iter().map(|s| u64::from(s.balance().fee_required())).sum()
+}
+
+/// The shielded notes a proposal spends.
+pub(crate) fn proposal_notes(p: &LeanProposal) -> Vec<LeanNoteRef> {
+    p.steps()
+        .iter()
+        .filter_map(|s| s.shielded_inputs())
+        .flat_map(|i| i.notes().iter().map(|n| *n.internal_note_id()))
+        .collect()
+}
+
+/// Refuse a fee over the cap, before anything is signed.
+fn check_fee(fee: u64, max: Option<u64>) -> Result<(), crate::send::SendError> {
+    match max {
+        Some(m) if fee > m => Err(crate::send::SendError::new(
+            crate::rpc::code::WALLET_ERROR,
+            format!("The fee would be {fee} zatoshis, over the cap of {m}; nothing was signed"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Propose one payout transaction: `request` from Orchard/Ironwood notes,
+/// one change output. A payout dry run calls exactly this, so its fees are
+/// the fees the real transactions pay.
+pub(crate) fn propose_payout(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    request: zip321::TransactionRequest,
+    policy: ConfirmationsPolicy,
+) -> Result<LeanProposal, crate::send::SendError> {
+    use zcash_client_backend::data_api::wallet::input_selection::{GreedyInputSelector, SpendPolicy};
+    let network = db.network;
+    zcash_client_backend::data_api::wallet::propose_transfer::<_, _, _, _, Infallible>(
+        db,
+        &network,
+        LeanAccountId(account),
+        &GreedyInputSelector::new(),
+        &crate::send::change_strategy_with(false),
+        request,
+        policy,
+        &SpendPolicy::shielded_pools([ShieldedPool::Orchard, ShieldedPool::Ironwood]),
+        None,
+        None,
+    )
+    .map_err(|e| proposal_err(db, e))
+}
+
+/// Propose spending exactly `notes` (those of them still spendable) to `to`,
+/// less the fee. Nothing else can be selected.
+pub(crate) fn propose_notes(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    notes: &[LeanNoteRef],
+    to: &zcash_keys::address::Address,
+) -> Result<LeanProposal, crate::send::SendError> {
+    use zcash_client_backend::data_api::MaxSpendMode;
+    use zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy;
+    let network = db.network;
+    let wanted: HashSet<LeanNoteRef> = notes.iter().copied().collect();
+    let saved = db.only.replace(wanted.clone());
+    let proposal = zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, Infallible>(
+        db,
+        &network,
+        LeanAccountId(account),
+        &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+        &zcash_client_backend::fees::StandardFeeRule::Zip317,
+        to.to_zcash_address(&network),
+        None,
+        MaxSpendMode::MaxSpendable,
+        crate::wallet::default_policy(),
+        &LockedInputPolicy::Exclude,
+        None,
+    );
+    db.only = saved;
+    let proposal = proposal.map_err(|e| proposal_err(db, e))?;
+    // The filter guarantees it; checked again because these spends are automatic.
+    if proposal_notes(&proposal).iter().any(|n| !wanted.contains(n)) {
+        return Err(crate::send::wallet_err("the proposal selected a note that was not asked for"));
+    }
+    Ok(proposal)
+}
+
+/// The key of each transparent input of `pczt`: the key of the store address
+/// its script pays, so a PCZT cannot make the signer use an unrelated key.
+fn signing_keys(
     db: &LeanDb<'_>,
     account: u32,
     usk: &UnifiedSpendingKey,
-    pczt: pczt::Pczt,
-    sapling_params: &std::path::Path,
-) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{SendError, finish, wallet_err};
-    let keys = pczt
-        .transparent()
+    pczt: &pczt::Pczt,
+) -> Result<Vec<(usize, secp256k1::SecretKey)>, crate::send::SendError> {
+    use crate::send::{SendError, wallet_err};
+    pczt.transparent()
         .inputs()
         .iter()
         .enumerate()
@@ -1593,13 +1916,12 @@ fn sign(
                 .map_err(|e| wallet_err(format!("transparent key derivation failed: {e:?}")))?;
             Ok((i, sk))
         })
-        .collect::<Result<Vec<_>, SendError>>()?;
-    finish(pczt, usk, &keys, sapling_params)
+        .collect::<Result<Vec<_>, SendError>>()
 }
 
 /// Pay a post-quantum (Bonsai) address from Ironwood notes ("unshielding"),
 /// through the post-quantum payment builder: notes with their paths to the
-/// anchor at the scanned tip, change to the account's internal Ironwood
+/// anchor `trusted` blocks below the tip ([`anchor_height`]), change to the account's internal Ironwood
 /// address. The notes are added largest first until they cover the amount
 /// and the fee.
 fn pay_pq(
@@ -1632,8 +1954,12 @@ fn pay_pq(
         return Err(wallet_err("the unlocked seed does not match this account"));
     }
     let fvk = ufvk.orchard().cloned().ok_or_else(|| wallet_err("this account has no Orchard key"))?;
-    let anchor = db.store.scanned_height().ok_or_else(|| wallet_err("the wallet has not scanned yet"))?;
-    let target = BlockHeight::from_u32(db.store.chain_tip.unwrap_or(anchor).max(anchor) + 1);
+    let scanned = db.store.scanned_height().ok_or_else(|| wallet_err("the wallet has not scanned yet"))?;
+    let target_u = db.store.chain_tip.unwrap_or(scanned).max(scanned) + 1;
+    let target = BlockHeight::from_u32(target_u);
+    // Reorg-safe, as every other send: the anchor sits `trusted` blocks below
+    // the tip, and only notes mined at or below it are eligible.
+    let anchor = anchor_height(target_u, policy.trusted().get());
     let destination = Destination::from_payment_address(&network, target, to)
         .map_err(|e| SendError::new(code::INVALID_ADDRESS, format!("{to}: {e:?}")))?
         .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("{to} is not a post-quantum address")))?;
@@ -1720,45 +2046,44 @@ pub const TEX_HOP_FEE: u64 = 10_000;
 /// transparent inputs, so this builds two transactions: the first pays
 /// `amount` plus the hop's fee from shielded funds to a fresh one-time
 /// address of the account, the second spends exactly that output to the TEX
-/// address. Both are signed before either is stored; the second is returned
-/// with the first as its `parent`.
+/// address. Both are prepared before either is proved; the second is returned
+/// with the first as its `parent`. (A transaction's id does not cover its
+/// proofs or signatures, so the second can name the first's output unproved.)
 fn pay_tex(
     db: &mut LeanDb<'_>,
     account: u32,
-    seed: &SecretVec<u8>,
-    sapling_params: &std::path::Path,
+    usk: UnifiedSpendingKey,
     tex: [u8; 20],
     amount: zcash_protocol::value::Zatoshis,
     policy: ConfirmationsPolicy,
-) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{Job, Recipient, SendError, Source, wallet_err};
+) -> Result<crate::send::Unproved, crate::send::SendError> {
+    use crate::send::{Job, Recipient, SendError, Source, Unproved, wallet_err};
     use zcash_client_backend::fees::{StandardFeeRule, TransactionBalance};
     use zcash_client_backend::proposal::Proposal;
     use zcash_protocol::value::Zatoshis;
+    use zcash_transparent::bundle::{OutPoint, TxOut};
     let network = db.network;
     let hop_fee = Zatoshis::const_from_u64(TEX_HOP_FEE);
     let funded = (amount + hop_fee).ok_or_else(|| wallet_err("amount out of range"))?;
     let hop = db.store.next_taddr(&network, account, lean_t::EPHEMERAL).map_err(|e| wallet_err(format!("{e:#}")))?;
     let request =
         crate::send::build_request(network, &[Recipient { address: hop.encoded.clone(), amount: funded, memo: None }])?;
-    let first =
-        build_signed(db, account, seed, sapling_params, Job::Pay { request, policy, source: Source::Shielded })?;
+    let pczt1 = propose_pczt(db, account, Job::Pay { request, policy, source: Source::Shielded }, None)?;
+    let keys1 = signing_keys(db, account, &usk, &pczt1)?;
+    let txid1 = crate::offline::txid(&pczt1).map_err(wallet_err)?;
 
     // The hop output of the first transaction.
     let tip = db.store.chain_tip.or(db.store.scanned_height()).unwrap_or(0);
     let target = BlockHeight::from_u32(tip + 1);
-    let tx1 = Transaction::read(&first.raw[..], BranchId::for_height(&network, target))
-        .map_err(|e| wallet_err(format!("reading the first transaction: {e}")))?;
-    let (vout, txout) = tx1
-        .transparent_bundle()
-        .and_then(|b| {
-            b.vout.iter().enumerate().find(|(_, o)| o.script_pubkey().0.0 == hop.script && o.value() == funded)
-        })
-        .map(|(i, o)| (i as u32, o.clone()))
+    let vout = pczt1
+        .transparent()
+        .outputs()
+        .iter()
+        .position(|o| *o.script_pubkey() == hop.script && *o.value() == u64::from(funded))
         .ok_or_else(|| wallet_err("the first transaction has no output to the one-time address"))?;
     let input = WalletTransparentOutput::from_parts(
-        zcash_transparent::bundle::OutPoint::new(*first.txid.as_ref(), vout),
-        txout,
+        OutPoint::new(*txid1.as_ref(), vout as u32),
+        TxOut::new(funded, zcash_transparent::address::Script(zcash_script::script::Code(hop.script.clone()))),
         None,
         None,
         None,
@@ -1786,16 +2111,64 @@ fn pay_tex(
         network.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, target),
     )
     .map_err(|e| wallet_err(format!("the TEX hop is not a valid transaction: {e}")))?;
-    let pczt = lean_pczt(db, LeanAccountId(account), &proposal, None)?;
-    let row =
-        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
-    let index =
-        zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
-    let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
-        .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
-    let mut second = sign(db, account, &usk, pczt, sapling_params)?;
-    second.parent = Some(Box::new(first));
-    Ok(second)
+    let pczt2 = lean_pczt(db, LeanAccountId(account), &proposal, None)?;
+    let keys2 = signing_keys(db, account, &usk, &pczt2)?;
+    let first = Unproved { pczt: pczt1, usk: usk.clone(), keys: keys1, parent: None };
+    Ok(Unproved { pczt: pczt2, usk, keys: keys2, parent: Some(Box::new(first)) })
+}
+
+/// For a refused oversized proposal: how much the largest notes one
+/// transaction can spend beside the same outputs would pay.
+fn size_hint<FeeRuleT, N>(
+    db: &LeanDb<'_>,
+    id: LeanAccountId,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+) -> Option<String> {
+    let step = proposal.steps().first();
+    step.shielded_inputs()?;
+    let outputs = step.payment_pools().len() + step.balance().proposed_change().len();
+    let inputs = max_inputs_beside(outputs);
+    if inputs == 0 {
+        return None;
+    }
+    let mut values: Vec<u64> = db
+        .eligible(
+            id,
+            &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+            proposal.min_target_height(),
+            Some(proposal.confirmations_policy()),
+            &[],
+        )
+        .into_iter()
+        .map(|n| n.value_zat)
+        .collect();
+    values.sort_unstable_by(|a, b| b.cmp(a));
+    let n = values.len().min(inputs);
+    let total: u64 = values.iter().take(n).sum();
+    Some(format!(
+        "it spends {} notes; the {n} largest notes one transaction can spend hold {}.{:08} ZEC",
+        step.shielded_inputs().map_or(0, |i| i.notes().len()),
+        total / 100_000_000,
+        total % 100_000_000
+    ))
+}
+
+/// How many notes one transaction can spend beside `outputs` shielded
+/// outputs under the size limit (in one Ironwood bundle, beside a padded
+/// second bundle).
+pub(crate) fn max_inputs_beside(outputs: usize) -> usize {
+    let fits = |n: usize| {
+        crate::tx_size::fits(&crate::tx_size::Shape {
+            orchard_actions: 2,
+            ironwood_actions: n.max(outputs).max(2),
+            ..Default::default()
+        })
+    };
+    let mut n = 0;
+    while n < 10_000 && fits(n + 1) {
+        n += 1;
+    }
+    n
 }
 
 pub(crate) fn lean_pczt<FeeRuleT, N>(
@@ -1815,6 +2188,13 @@ where
         return Err(SendError::new(code::WALLET_ERROR, "This payment needs a multi-step transaction"));
     }
     let network = db.network;
+    // Before any witness is computed or anything proved: a transaction nodes
+    // would not relay is refused at once, with what one could pay instead.
+    let shape = crate::tx_size::Shape::of_proposal(proposal, &network).map_err(crate::send::wallet_err)?;
+    if !crate::tx_size::fits(&shape) {
+        let hint = size_hint(db, id, proposal);
+        crate::tx_size::check_shape(&shape, hint.as_deref())?;
+    }
     zcash_client_backend::data_api::wallet::create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,
         &network,
@@ -1825,4 +2205,128 @@ where
         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
     )
     .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
+    .inspect(|pczt| {
+        let built = crate::tx_size::Shape::of(pczt);
+        if built != shape {
+            tracing::warn!("the proposal's shape {shape:?} differs from the built transaction's {built:?}");
+        }
+    })
+}
+
+#[cfg(test)]
+mod path_subtree_tests {
+    use super::{PathNote, path_subtree};
+    use crate::lean::Bytes32;
+    use incrementalmerkletree::{Address, Hashable, Level, Position};
+    use shardtree::LocatedTree;
+    use zcash_primitives::merkle_tree::HashSer;
+
+    type H = sapling::Node;
+
+    fn bytes(h: &H) -> Bytes32 {
+        let mut v = Vec::new();
+        h.write(&mut v).unwrap();
+        v.try_into().unwrap()
+    }
+
+    /// Builds a full subtree of `2^level` distinct leaves, picks `ours`
+    /// positions, and checks the one-pass tree built from only their paths
+    /// gives the full tree's root and each note's exact path.
+    fn check(level: u8, ours: &[u64]) -> usize {
+        let size = 1u64 << level;
+        let mut leaf = H::empty_leaf();
+        let mut levels: Vec<Vec<H>> = vec![
+            (0..size)
+                .map(|_| {
+                    leaf = H::combine(Level::from(31), &leaf, &H::empty_leaf());
+                    leaf
+                })
+                .collect(),
+        ];
+        for l in 0..level {
+            let below = &levels[l as usize];
+            let up = below.chunks(2).map(|p| H::combine(Level::from(l), &p[0], &p[1])).collect();
+            levels.push(up);
+        }
+        let root = levels[level as usize][0];
+
+        let cms: Vec<Bytes32> = ours.iter().map(|&p| bytes(&levels[0][p as usize])).collect();
+        let paths: Vec<Vec<Bytes32>> = ours
+            .iter()
+            .map(|&p| (0..level).map(|l| bytes(&levels[l as usize][((p >> l) ^ 1) as usize])).collect())
+            .collect();
+        let mut notes: Vec<PathNote<'_>> =
+            ours.iter().enumerate().map(|(i, &p)| PathNote { position: p, cm: &cms[i], path: &paths[i] }).collect();
+        notes.sort_unstable_by_key(|n| n.position);
+
+        // Every hash attached while building equals the hash computed from
+        // the full tree, and without the top hash the root is still exact.
+        let bare = path_subtree::<H>(level, 0, &notes, None).unwrap();
+        let checked = annotations_match(&bare, level, 0, &levels);
+        let bare = LocatedTree::from_parts(Address::from_parts(Level::from(level), 0), bare).unwrap();
+        assert_eq!(bare.root_hash(Position::from(1u64 << level)).unwrap(), root, "root without the top hash");
+
+        let t = std::time::Instant::now();
+        let node = path_subtree::<H>(level, 0, &notes, Some(root)).unwrap();
+        let built = t.elapsed();
+        let located = LocatedTree::from_parts(Address::from_parts(Level::from(level), 0), node).unwrap();
+        let end = Position::from(size);
+        assert_eq!(located.root_hash(end).unwrap(), root, "root");
+        for &p in ours {
+            let w = located.witness(Position::from(p), end).unwrap();
+            let want: Vec<H> = (0..level).map(|l| levels[l as usize][((p >> l) ^ 1) as usize]).collect();
+            assert_eq!(w, want, "path of {p}");
+        }
+        assert_eq!(
+            located.marked_positions().into_iter().map(u64::from).collect::<Vec<_>>(),
+            {
+                let mut o = ours.to_vec();
+                o.sort_unstable();
+                o
+            },
+            "marks"
+        );
+        assert!(built.as_millis() < 2_000, "building took {built:?}");
+        checked
+    }
+
+    /// Walks `t` (the subtree at `level`, `index`) and checks each parent's
+    /// attached hash against the reference levels; returns how many it checked.
+    fn annotations_match(t: &shardtree::PrunableTree<H>, level: u8, index: u64, levels: &[Vec<H>]) -> usize {
+        match &**t {
+            shardtree::Node::Parent { ann, left, right } => {
+                let mut n = 0;
+                if let Some(h) = ann {
+                    assert_eq!(**h, levels[level as usize][index as usize], "hash at level {level} index {index}");
+                    n += 1;
+                }
+                n + annotations_match(left, level - 1, index << 1, levels)
+                    + annotations_match(right, level - 1, (index << 1) | 1, levels)
+            }
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn one_note_and_neighbours() {
+        check(4, &[0]);
+        check(4, &[15]);
+        check(4, &[6, 7]);
+        check(4, &(0..16).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn thousands_of_notes_in_one_shard() {
+        // A mining wallet: most leaves of a shard are ours, packed and spread.
+        let mut ours: Vec<u64> = (0..1024).collect();
+        let mut x = 7u64;
+        for _ in 0..2_000 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ours.push(1024 + (x >> 33) % 3072);
+        }
+        ours.sort_unstable();
+        ours.dedup();
+        let attached = check(12, &ours);
+        assert!(attached > 100, "only {attached} hashes attached");
+    }
 }
