@@ -165,7 +165,7 @@ pub fn record_deposits(
     notify: &NotifyConfig,
     account_of: &dyn Fn(&Entry) -> Option<u32>,
 ) -> Result<usize> {
-    record_deposits_above(ev, entries, None, tip, notify, account_of)
+    record_deposits_above(ev, entries, None, tip, tip, notify, account_of)
 }
 
 /// The key a deposit or coinbase output is tracked by.
@@ -177,22 +177,31 @@ fn key_of(e: &Entry) -> DepositKey {
 /// set (see [`scan_floor`]): `entries` then hold what is mined above `floor`
 /// or not mined, and only tracked deposits mined above `floor`, or among
 /// `entries`, can be reported reversed. `None` is a full scan.
+///
+/// `known_to` is the height the wallet's history is complete to: a tracked
+/// deposit last seen mined above it, and missing from `entries`, is not
+/// reported reversed, since a wallet still catching up (a rescan from its
+/// birthday, a store rebuilt or moved, a named wallet joining a store) has
+/// not seen it yet.
 pub fn record_deposits_above(
     ev: &mut EventDb,
     entries: &[Entry],
     floor: Option<u32>,
     tip: u32,
+    known_to: u32,
     notify: &NotifyConfig,
     account_of: &dyn Fn(&Entry) -> Option<u32>,
 ) -> Result<usize> {
     let deposits = || entries.iter().filter(|e| matches!(e.category, "receive" | "generate"));
-    let (tracked, heights) = match floor {
+    let (mut tracked, heights) = match floor {
         Some(f) => {
             let keys: Vec<DepositKey> = deposits().map(key_of).collect();
             ev.tracked_deposits_above(f, &keys)?
         }
         None => (ev.tracked_deposits()?, ev.tracked_deposit_heights()?),
     };
+    let seen: std::collections::HashSet<DepositKey> = deposits().map(key_of).collect();
+    tracked.retain(|k, _| seen.contains(k) || heights.get(k).copied().flatten().is_none_or(|h| h <= known_to));
     // Tracked deposits now mined at another height than recorded (or
     // tracked before heights were): keep the tracker's height current.
     let mut moved: Vec<(DepositKey, u32)> = deposits()
@@ -342,6 +351,8 @@ pub struct HistoryRead {
     pub tip: u32,
     /// The height the wallet's history is complete to.
     pub complete: Option<u32>,
+    /// The node's tip as of the wallet's last sync pass, if known.
+    pub node_tip: Option<u32>,
     pub miner: Option<String>,
     /// The wallet store read ([`crate::wstore::WalletOps::scan_token`]).
     pub token: i64,
@@ -361,7 +372,16 @@ pub fn record_history(ev: &mut EventDb, read: &HistoryRead, notify: &NotifyConfi
     // there) is the wallet's own: coinbase events, never deposit events.
     let miner = read.miner.as_deref();
     let deposits: Vec<Entry> = entries.iter().filter(|e| crate::mining::not_at_miner(e, miner)).cloned().collect();
-    let created = record_deposits_above(ev, &deposits, floor, tip, notify, &|_| None)?
+    // A wallet below the node's tip is still catching up (a store rebuilt or
+    // moved, a named wallet joining, a rescan): a deposit it has not reached
+    // yet is not gone. One at the node's tip that misses a deposit above it
+    // was reorged onto a shorter chain.
+    let complete = read.complete.map_or(0, |c| c.min(tip));
+    let known_to = match read.node_tip {
+        Some(n) if complete < n => complete,
+        _ => u32::MAX,
+    };
+    let created = record_deposits_above(ev, &deposits, floor, tip, known_to, notify, &|_| None)?
         + record_coinbase_above(ev, entries, floor, tip)?;
     if let Some(c) = read.complete {
         ev.set_scan_cursor(c.min(tip), read.token)?;
@@ -386,6 +406,7 @@ pub fn read_history(
         floor,
         tip,
         complete: w.history_height()?,
+        node_tip: w.node_tip()?,
         miner: w.miner_address(network)?,
         token,
     }))
@@ -650,6 +671,55 @@ mod tests {
         assert_eq!(accounts, vec![0, 0, 1, 1, 1]);
     }
 
+    /// A wallet still catching up (below the node's tip: rebuilt, moved, a
+    /// named wallet joining) does not report deposits it has not reached as
+    /// reversed; once caught up, a deposit still missing is reversed, once.
+    /// A wallet at the node's tip after a reorg onto a shorter chain reverses
+    /// a deposit above it at once, as before.
+    #[test]
+    fn a_wallet_catching_up_does_not_reverse_deposits_it_has_not_reached() {
+        let e = |txid: &str, h: u32| Entry {
+            txid: txid.into(),
+            mined_height: Some(h),
+            block_time: None,
+            expired: false,
+            coinbase: false,
+            category: "receive",
+            address: Some("addr".into()),
+            amount_zat: 1000,
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let read = |entries: Vec<Entry>, tip: u32, node_tip: Option<u32>| HistoryRead {
+            entries,
+            floor: None,
+            tip,
+            complete: Some(tip),
+            node_tip,
+            miner: None,
+            token: 1,
+        };
+        let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        let reversed =
+            |ev: &EventDb| ev.list(0, 100).unwrap().iter().filter(|(_, p)| p["type"] == "deposit.reversed").count();
+        for (catching_up, node_tip) in [(true, Some(400)), (false, Some(155)), (false, None)] {
+            // (Not catching up: at the node's tip, or a store without one.)
+            let dir = tempfile::tempdir().unwrap();
+            let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+            let all = vec![e("a", 150), e("b", 160)];
+            assert_eq!(record_history(&mut ev, &read(all, 200, Some(200)), &n).unwrap(), 4);
+            // The store now has "a" only, at 155.
+            record_history(&mut ev, &read(vec![e("a", 150)], 155, node_tip), &n).unwrap();
+            assert_eq!(reversed(&ev), usize::from(!catching_up), "node tip {node_tip:?}");
+            // Caught up at 400 and "b" is gone: reversed, once in all.
+            record_history(&mut ev, &read(vec![e("a", 150)], 400, Some(400)), &n).unwrap();
+            record_history(&mut ev, &read(vec![e("a", 150)], 401, Some(401)), &n).unwrap();
+            assert_eq!(reversed(&ev), 1, "node tip {node_tip:?}");
+        }
+    }
+
     #[test]
     fn memos_are_excluded_unless_enabled() {
         let e = Entry {
@@ -844,6 +914,7 @@ mod tests {
                 floor,
                 tip: self.tip,
                 complete: Some(self.complete),
+                node_tip: None,
                 miner: Some(MINER.into()),
                 token: self.token,
             }

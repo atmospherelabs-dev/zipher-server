@@ -585,10 +585,14 @@ async fn settle_sends(
     send_lock: &tokio::sync::Mutex<()>,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<()> {
-    let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?;
+    let (scanned, history) =
+        crate::wstore::with(config, backend, |w| Ok((w.scanned_height()?, w.history_height()?))).await?;
     let Some(tip) = scanned else { return Ok(()) };
-    // Sends reported paid that a reorg deeper than the finality margin undid.
-    let paid = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.recently_paid(tip)?;
+    // Sends reported paid that a reorg deeper than the finality margin undid:
+    // only those the wallet's history already covers (a send's height may
+    // come from the history, which can lag the scan).
+    let known = history.map_or(0, |h| h.min(tip));
+    let paid = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.recently_paid(known)?;
     if !paid.is_empty() {
         let ids = paid.clone();
         let heights: Vec<Option<u32>> = crate::wstore::with(config, backend, move |w| {

@@ -67,6 +67,11 @@ pub trait WalletOps {
     fn history_height(&self) -> Result<Option<u32>> {
         self.scanned_height()
     }
+    /// The node's tip as of the last sync pass, if the store records it: a
+    /// wallet below it is still catching up.
+    fn node_tip(&self) -> Result<Option<u32>> {
+        Ok(None)
+    }
     /// Identifies this wallet's store and account: it changes when the
     /// store is rebuilt (deleted and synced again, moved to the node store)
     /// or the account replaced, so an event scan's cursor from before is not
@@ -763,6 +768,9 @@ impl WalletOps for LeanOps<'_> {
     }
     /// Full transactions are fetched after the scan, up to the height the
     /// last history pass reached.
+    fn node_tip(&self) -> Result<Option<u32>> {
+        Ok(self.store.chain_tip)
+    }
     fn history_height(&self) -> Result<Option<u32>> {
         let fetched: Option<u32> = self
             .store
