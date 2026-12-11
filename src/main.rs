@@ -31,6 +31,8 @@ mod node_rpc;
 mod node_sync;
 mod notes_rpc;
 mod notify;
+#[cfg(test)]
+mod nu8_tests;
 mod offline;
 mod offline_cli;
 mod parity_rpc;

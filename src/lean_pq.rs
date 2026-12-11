@@ -38,7 +38,17 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS pq_utxos(
       txid BLOB NOT NULL, idx INTEGER NOT NULL, value_zat INTEGER NOT NULL, height INTEGER NOT NULL,
       account INTEGER NOT NULL, key_idx INTEGER NOT NULL, pending_txid BLOB, pending_expiry INTEGER,
+      coinbase INTEGER NOT NULL DEFAULT 0,
       PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
+
+/// Stores written before a Bonsai coin recorded whether a coinbase paid it.
+pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<()> {
+    let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('pq_utxos') WHERE name = 'coinbase'")?.exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE pq_utxos ADD COLUMN coinbase INTEGER NOT NULL DEFAULT 0")?;
+    }
+    Ok(())
+}
 
 /// Keys in a row without funds that a restore checks before it stops (and the
 /// most unfunded addresses that may be handed out past the last funded one):
@@ -130,14 +140,20 @@ pub struct PqUtxo {
     pub key: u32,
     /// A transaction of ours spending it that is not mined yet: (txid, expiry height).
     pub pending: Option<(Bytes32, u32)>,
+    /// Paid by a coinbase (a v7 coinbase can pay a Bonsai output): spendable
+    /// only after [`crate::lean_t::COINBASE_MATURITY`] blocks.
+    pub coinbase: bool,
 }
 
 impl PqUtxo {
-    /// Spendable at `target` with `min_conf` confirmations.
+    /// Spendable at `target` with `min_conf` confirmations (a coinbase coin
+    /// also needs to be mature).
     pub fn spendable(&self, target: u32, min_conf: u32) -> bool {
-        let deep = self.height > 0 && target.saturating_sub(self.height) >= min_conf;
+        let confs = target.saturating_sub(self.height);
+        let deep = self.height > 0 && confs >= min_conf;
+        let mature = !self.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
         let free = self.pending.is_none_or(|(_, exp)| exp != 0 && exp < target);
-        deep && free
+        deep && mature && free
     }
 }
 
@@ -181,7 +197,7 @@ impl Store {
         let utxos = self
             .conn
             .prepare(
-                "SELECT txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry FROM pq_utxos
+                "SELECT txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry, coinbase FROM pq_utxos
                  ORDER BY height, txid, idx",
             )?
             .query_map([], |r| {
@@ -194,12 +210,13 @@ impl Store {
                     r.get::<_, u32>(5)?,
                     r.get::<_, Option<Vec<u8>>>(6)?,
                     r.get::<_, Option<u32>>(7)?,
+                    r.get::<_, bool>(8)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         self.pq_utxos = utxos
             .into_iter()
-            .map(|(txid, index, v, height, account, key, pt, pe)| {
+            .map(|(txid, index, v, height, account, key, pt, pe, coinbase)| {
                 Ok(PqUtxo {
                     txid: arr(&txid)?,
                     index,
@@ -211,6 +228,7 @@ impl Store {
                         (Some(t), Some(e)) => Some((arr(&t)?, e)),
                         _ => None,
                     },
+                    coinbase,
                 })
             })
             .collect::<Result<_>>()?;
@@ -252,9 +270,20 @@ impl Store {
 
     /// Mirror the node's PQ coins for our addresses (`reported` from
     /// `getaddressutxos`), keeping holds by our unmined transactions.
+    #[cfg(test)]
     pub(crate) fn replace_pq_utxos(&mut self, reported: &[Utxo]) -> Result<usize> {
-        let old: std::collections::HashMap<(Bytes32, u32), Option<(Bytes32, u32)>> =
-            self.pq_utxos.iter().map(|u| ((u.txid, u.index), u.pending)).collect();
+        self.replace_pq_utxos_with(reported, &std::collections::HashMap::new())
+    }
+
+    /// As [`Store::replace_pq_utxos`], with whether each newly reported coin
+    /// was paid by a coinbase (coins already known keep their flag).
+    pub(crate) fn replace_pq_utxos_with(
+        &mut self,
+        reported: &[Utxo],
+        coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
+    ) -> Result<usize> {
+        let old: std::collections::HashMap<(Bytes32, u32), (Option<(Bytes32, u32)>, bool)> =
+            self.pq_utxos.iter().map(|u| ((u.txid, u.index), (u.pending, u.coinbase))).collect();
         let mut next = vec![];
         let mut newly_used = vec![];
         for r in reported {
@@ -269,7 +298,11 @@ impl Store {
                 height: r.height,
                 account: k.account,
                 key: k.index,
-                pending: old.get(&(r.txid, r.index)).copied().flatten(),
+                pending: old.get(&(r.txid, r.index)).and_then(|o| o.0),
+                coinbase: coinbase
+                    .get(&(r.txid, r.index))
+                    .copied()
+                    .unwrap_or_else(|| old.get(&(r.txid, r.index)).is_some_and(|o| o.1)),
             });
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
@@ -277,8 +310,9 @@ impl Store {
         tx.execute("DELETE FROM pq_utxos", [])?;
         {
             let mut q = tx.prepare_cached(
-                "INSERT INTO pq_utxos(txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                "INSERT INTO pq_utxos(txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry,
+                                      coinbase)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             )?;
             for u in &next {
                 q.execute(rusqlite::params![
@@ -290,6 +324,7 @@ impl Store {
                     u.key,
                     u.pending.map(|p| p.0.to_vec()),
                     u.pending.map(|p| p.1),
+                    u.coinbase,
                 ])?;
             }
             for (account, index) in &newly_used {
@@ -873,11 +908,24 @@ pub async fn refresh_shared(client: &NodeClient, shared: &crate::lean::SharedSto
     if addrs.is_empty() {
         return Ok(0);
     }
+    let known: std::collections::HashSet<(Bytes32, u32)> =
+        shared.lock().await.pq_utxos.iter().map(|u| (u.txid, u.index)).collect();
     let reported = client.address_utxos(&addrs).await?;
+    // Whether a coinbase paid each new coin, asked once per transaction.
+    let mut fresh: Vec<Bytes32> =
+        reported.iter().filter(|u| !known.contains(&(u.txid, u.index))).map(|u| u.txid).collect();
+    fresh.sort();
+    fresh.dedup();
+    let mut cb_tx = std::collections::HashMap::new();
+    for txid in fresh {
+        cb_tx.insert(txid, crate::lean_t::is_coinbase(client, txid).await?);
+    }
+    let coinbase: std::collections::HashMap<(Bytes32, u32), bool> =
+        reported.iter().filter_map(|u| cb_tx.get(&u.txid).map(|&c| ((u.txid, u.index), c))).collect();
     let mut store = shared.lock().await;
     // Keys handed out meanwhile are asked about on the next pass; coins of
     // keys still known are replaced as reported.
-    store.replace_pq_utxos(&reported)
+    store.replace_pq_utxos_with(&reported, &coinbase)
 }
 
 /// Where a post-quantum payment is funded from.

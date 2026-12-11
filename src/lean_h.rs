@@ -356,7 +356,8 @@ impl Store {
             }
         }
         let mut prevout_values: HashMap<(Bytes32, u32), u64> = HashMap::new();
-        let coinbase = tx.transparent_bundle().is_some_and(|b| b.is_coinbase());
+        // Common's test: a coinbase input before v7, the coinbase bundle in v7.
+        let coinbase = tx.is_coinbase();
         if let Some(b) = tx.transparent_bundle().filter(|_| !coinbase) {
             for i in &b.vin {
                 let (h, n) = (*i.prevout().hash(), i.prevout().n());

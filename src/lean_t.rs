@@ -556,10 +556,21 @@ pub(crate) fn next_utxo_gen() -> u64 {
 }
 
 /// Whether the transaction `txid` (internal byte order) is a coinbase.
-async fn is_coinbase(client: &NodeClient, txid: Bytes32) -> Result<bool> {
+pub(crate) async fn is_coinbase(client: &NodeClient, txid: Bytes32) -> Result<bool> {
     let mut display = txid;
     display.reverse();
     let v = client.call("getrawtransaction", json!([hex::encode(display), 1])).await?;
+    verbose_is_coinbase(&v)
+}
+
+/// Whether a verbose `getrawtransaction` reply is a coinbase. Before v7 a
+/// coinbase has one input with a `coinbase` field; a v7 coinbase (NU8) has
+/// no inputs, so its verbose `vin` is empty and Zakura reports a `coinbase`
+/// object on the transaction instead.
+pub(crate) fn verbose_is_coinbase(v: &serde_json::Value) -> Result<bool> {
+    if v.get("coinbase").is_some_and(|c| !c.is_null()) {
+        return Ok(true);
+    }
     let vin = v["vin"].as_array().ok_or_else(|| anyhow!("getrawtransaction: no vin"))?;
     Ok(vin.first().is_some_and(|i| i.get("coinbase").is_some()))
 }

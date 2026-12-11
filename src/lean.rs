@@ -735,6 +735,7 @@ impl Store {
         conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
         conn.execute_batch(crate::lean_pq::TABLES)?;
+        crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
             conn,
