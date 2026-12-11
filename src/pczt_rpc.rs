@@ -249,30 +249,61 @@ pub async fn abandonpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
 }
 
 /// Build a proved, unsigned PCZT for `job`, hold its inputs and keep the
-/// wallet's copy (the caller holds the send lock).
+/// wallet's copy (the caller holds the send lock). The node store's lock is
+/// held to prepare it and to hold its inputs, not while it is proved; it is
+/// prepared again (once) when the wallet changed under the proof.
 pub(crate) async fn build_and_keep(
     state: &Arc<AppState>,
     job: send::Job,
     expiry_blocks: u32,
 ) -> Result<pczt_wallet::Unsigned, RpcError> {
     let sapling_params = crate::sapling_params::dir(state.config.sapling_params_dir.as_deref()).unwrap_or_default();
-    let store = Arc::clone(&state.store);
-    crate::wstore::with_once(&state.config, &state.backend, move |w| {
-        let u = w.build_unsigned(&sapling_params, job, expiry_blocks).map_err(|e| anyhow::anyhow!("{}", e.message))?;
-        let txid = u.txid.to_string();
-        let saved = pczt_wallet::encode(u.pczt.clone()).map_err(|e| anyhow::anyhow!(e)).and_then(|b64| {
-            use base64::Engine;
-            let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
-            let s = store.lock().map_err(|_| anyhow::anyhow!("internal state lock poisoned"))?;
-            s.save_pczt(&txid, &bytes, u.expiry, u.summary.fee_zat)
-        });
-        if let Err(e) = saved {
-            // Nothing handed out: free the coins again.
-            let _ = w.release_unsigned(&u.txid);
-            return Err(e.context("keeping the wallet's copy of the PCZT"));
+    let network = state.config.chain.network();
+    let err = |e: anyhow::Error| RpcError::new(code::WALLET_ERROR, format!("{e:#}"));
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        let job = job.clone();
+        let (p, generation) = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+            let generation = w.generation();
+            Ok(w.prepare_unsigned(job, expiry_blocks).map(|p| (p, generation)))
+        })
+        .await
+        .map_err(err)??;
+        let params = sapling_params.clone();
+        #[cfg(test)]
+        let proving = crate::send_rpc::hooks::Proving::start(state);
+        let u = tokio::task::spawn_blocking(move || pczt_wallet::prove_unsigned(p, &params, &network))
+            .await
+            .map_err(|e| RpcError::new(code::MISC_ERROR, format!("proving task failed: {e}")))??;
+        #[cfg(test)]
+        drop(proving);
+        let store = Arc::clone(&state.store);
+        let kept = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+            if let Err(e) = w.hold_unsigned(generation, &u) {
+                return Ok(Err(e));
+            }
+            let txid = u.txid.to_string();
+            let saved = pczt_wallet::encode(u.pczt.clone()).map_err(|e| anyhow::anyhow!(e)).and_then(|b64| {
+                use base64::Engine;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                let s = store.lock().map_err(|_| anyhow::anyhow!("internal state lock poisoned"))?;
+                s.save_pczt(&txid, &bytes, u.expiry, u.summary.fee_zat)
+            });
+            if let Err(e) = saved {
+                // Nothing handed out: free the coins again.
+                let _ = w.release_unsigned(&u.txid);
+                return Err(e.context("keeping the wallet's copy of the PCZT"));
+            }
+            Ok(Ok(u))
+        })
+        .await
+        .map_err(err)?;
+        match kept {
+            Err(e) if crate::spend_guard::is_changed(&e) && attempt < 2 => {
+                tracing::info!("walletcreatefundedpczt: {}; preparing it again", e.message);
+            }
+            r => return r.map_err(RpcError::from),
         }
-        Ok(u)
-    })
-    .await
-    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("{e:#}")))
+    }
 }

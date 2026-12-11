@@ -647,8 +647,8 @@ pub struct Store {
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
-    /// encoding), ranked by how many of the invalid transactions it replaces
-    /// spend each. Set and cleared within one build, under the store lock.
+    /// encoding), each with the invalid transactions it replaces that spend
+    /// it, as bits. Set and cleared within one build, under the store lock.
     pub(crate) prefer_spends: HashMap<Vec<u8>, usize>,
     /// Current shard per pool.
     pub shards: [ShardState; 3],

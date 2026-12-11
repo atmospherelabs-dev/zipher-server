@@ -168,47 +168,75 @@ pub struct TxPlan {
     /// otherwise the fee is a ZIP 317 estimate.
     pub fundable: bool,
     pub error: Option<String>,
+    /// Over the size limit even alone: no transaction can pay it.
+    pub too_large: bool,
 }
 
 /// Propose every transaction of a batch in order against `db`, as the real
 /// batch would build them, without storing, holding or signing anything:
 /// each proposal's notes are excluded from the next ones, as a sent
 /// transaction's notes are.
-pub fn plan_fees(
+///
+/// Any transaction whose proposal would be over the size limit is split
+/// further: the recipient split assumes a few spends per
+/// transaction, and a wallet of many small notes needs more. A transaction
+/// is halved until its proposal fits (in request order); one recipient whose
+/// payment alone needs too many notes is planned as it is, with the size
+/// error. Proposals that cannot be made now (funds not spendable yet) keep
+/// the recipient split. Returns the transactions and their plans.
+pub fn plan_split(
     db: &mut crate::lean_db::LeanDb<'_>,
     account: u32,
     payees: &[Payee],
     txs: &[Range<usize>],
-) -> Vec<TxPlan> {
+) -> (Vec<Range<usize>>, Vec<TxPlan>) {
     let network = db.network;
     let saved = std::mem::take(&mut db.exclude);
-    let out = txs
-        .iter()
-        .map(|r| {
-            let chunk = &payees[r.clone()];
-            let t = chunk.iter().filter(|p| p.kind == Kind::Transparent).count();
-            let estimate = payout::estimate_fee(chunk.len() - t, t);
-            let proposal = recipients_of(chunk)
-                .map_err(|e| e.message)
-                .and_then(|rs| crate::send::build_request(network, &rs).map_err(|e| e.message))
-                .and_then(|req| {
-                    crate::lean_db::propose_payout(db, account, req, crate::wallet::default_policy())
-                        .map_err(|e| e.message)
-                });
-            match proposal {
-                Ok(p) => {
-                    db.exclude.extend(crate::lean_db::proposal_notes(&p));
-                    TxPlan { fee_zat: crate::lean_db::proposal_fee(&p), fundable: true, error: None }
-                }
-                Err(e) => TxPlan { fee_zat: estimate, fundable: false, error: Some(e) },
+    let mut todo: std::collections::VecDeque<Range<usize>> = txs.iter().cloned().collect();
+    let (mut out, mut plans) = (vec![], vec![]);
+    while let Some(r) = todo.pop_front() {
+        let chunk = &payees[r.clone()];
+        let t = chunk.iter().filter(|p| p.kind == Kind::Transparent).count();
+        let estimate = payout::estimate_fee(chunk.len() - t, t);
+        let proposal = recipients_of(chunk)
+            .map_err(|e| crate::send::SendError::new(e.code, e.message))
+            .and_then(|rs| crate::send::build_request(network, &rs))
+            .and_then(|req| crate::lean_db::propose_payout(db, account, req, crate::wallet::default_policy()))
+            .and_then(|p| {
+                let shape = crate::tx_size::Shape::of_proposal(&p, &network).map_err(crate::send::wallet_err)?;
+                crate::tx_size::check_shape(&shape, None)?;
+                Ok(p)
+            });
+        let plan = match proposal {
+            Ok(p) => {
+                db.exclude.extend(crate::lean_db::proposal_notes(&p));
+                TxPlan { fee_zat: crate::lean_db::proposal_fee(&p), fundable: true, error: None, too_large: false }
             }
-        })
-        .collect();
+            Err(e) if crate::tx_size::is_too_large(&e) && r.len() > 1 => {
+                let mid = r.start + r.len() / 2;
+                todo.push_front(mid..r.end);
+                todo.push_front(r.start..mid);
+                continue;
+            }
+            Err(e) => TxPlan {
+                fee_zat: estimate,
+                fundable: false,
+                too_large: crate::tx_size::is_too_large(&e),
+                error: Some(e.message),
+            },
+        };
+        out.push(r);
+        plans.push(plan);
+    }
     db.exclude = saved;
-    out
+    (out, plans)
 }
 
-async fn plan(state: &Arc<AppState>, payees: Vec<Payee>, txs: Vec<Range<usize>>) -> Result<Vec<TxPlan>, RpcError> {
+async fn plan(
+    state: &Arc<AppState>,
+    payees: Vec<Payee>,
+    txs: Vec<Range<usize>>,
+) -> Result<(Vec<Range<usize>>, Vec<TxPlan>), RpcError> {
     let h = state.backend.handle().ok_or_else(needs_node_store)?;
     let mut guard = h.store.clone().lock_owned().await;
     let owner = h.owner.clone();
@@ -218,7 +246,7 @@ async fn plan(state: &Arc<AppState>, payees: Vec<Payee>, txs: Vec<Range<usize>>)
             .account_of(&owner)
             .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "this wallet has no account yet"))?;
         let mut db = crate::lean_db::LeanDb::new(&mut guard, network);
-        Ok(plan_fees(&mut db, account, &payees, &txs))
+        Ok(plan_split(&mut db, account, &payees, &txs))
     })
     .await
     .map_err(|e| RpcError::new(code::MISC_ERROR, format!("payout planning failed: {e}")))?
@@ -252,7 +280,7 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
     let txs = payout::split(&kinds, payout::plan_limit(state.config.max_tx_bytes), max_per_tx).map_err(param_err)?;
 
     if opts.dry_run {
-        let plans = plan(state, payees.clone(), txs.clone()).await?;
+        let (txs, plans) = plan(state, payees.clone(), txs).await?;
         return Ok(dry_run_json(&payees, &txs, &plans, opts.max_fee_zat));
     }
 
@@ -285,7 +313,15 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
             "Error: Please enter the wallet passphrase with walletpassphrase first.",
         ));
     }
-    let plans = plan(state, payees.clone(), txs.clone()).await?;
+    let (txs, plans) = plan(state, payees.clone(), txs).await?;
+    // Nothing is stored for a payment no transaction can make from these notes.
+    if let Some((r, p)) = txs.iter().zip(&plans).find(|(_, p)| p.too_large) {
+        return Err(param_err(format!(
+            "Recipient {} cannot be paid in one transaction from the notes spendable now: {}",
+            r.start,
+            p.error.as_deref().unwrap_or_default()
+        )));
+    }
     let planned: u64 = plans.iter().map(|p| p.fee_zat).sum();
     if let Some(cap) = opts.max_fee_zat
         && planned > cap
@@ -348,6 +384,7 @@ fn dry_run_json(payees: &[Payee], txs: &[Range<usize>], plans: &[TxPlan], max_fe
                 "amount_zat": payees[r.clone()].iter().map(|p| p.amount_zat).sum::<u64>(),
                 "fee_zat": p.fee_zat,
                 "fundable_now": p.fundable,
+                "too_large": p.too_large,
                 "error": p.error,
             })
         })
@@ -403,6 +440,9 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             "the wallet is locked; the batch resumes once it is unlocked (walletpassphrase)",
         ));
     }
+    if let Some(why) = db(state, |d| d.batch(id))?.and_then(|b| b.blocked) {
+        return Err(RpcError::new(code::WALLET_ERROR, format!("payout {id} is blocked: {why}")));
+    }
     // Sent transactions a reorg made invalid: rebuilt under their own key,
     // with the same recipients (send_rpc::execute builds the replacement and
     // refuses one that could be mined next to any transaction of the key).
@@ -417,9 +457,9 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_txid(id, next.seq, &txid, fee))?;
-                tracing::info!("payout {id}: transaction {} of {} is {txid} now", next.seq + 1, next.total);
+                tracing::info!("payout {id}: transaction {} of {} is {txid} now", next.number, next.total);
             }
-            Err(e) => tracing::warn!("payout {id}: transaction {} not replaced yet: {}", next.seq + 1, e.message),
+            Err(e) => tracing::warn!("payout {id}: transaction {} not replaced yet: {}", next.number, e.message),
         }
     }
     loop {
@@ -441,7 +481,7 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_sent(id, next.seq, &txid, fee))?;
-                tracing::info!("payout {id}: transaction {} of {} is {txid}", next.seq + 1, next.total);
+                tracing::info!("payout {id}: transaction {} of {} is {txid}", next.number, next.total);
             }
             Err(e) => {
                 // Committed despite the error, its key holds the txid: the
@@ -450,7 +490,36 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
                 if matches!(after, Some(KeyState::Done { .. } | KeyState::InFlight { .. })) {
                     continue;
                 }
-                tracing::warn!("payout {id}: transaction {} not built yet: {}", next.seq + 1, e.message);
+                // Too large now (the notes fragmented since it was planned):
+                // split it again, once, durably, then build the parts.
+                if after.is_none() && next.recipients.len() > 1 && e.message.contains("-byte limit nodes relay") {
+                    let payees = payees_of(&next);
+                    let n = payees.len();
+                    let (parts, plans) = plan(state, payees, std::iter::once(0..n).collect()).await?;
+                    if parts.len() > 1 {
+                        let with_fees: Vec<(Range<usize>, u64)> =
+                            parts.into_iter().zip(plans.iter().map(|p| p.fee_zat)).collect();
+                        match db(state, |d| d.resplit(id, next.seq, &with_fees))? {
+                            payout::Resplit::Split(new) => {
+                                tracing::info!(
+                                    "payout {id}: transaction {} is too large for the notes spendable now; split into {}",
+                                    next.number,
+                                    new.len()
+                                );
+                                continue;
+                            }
+                            payout::Resplit::OverBudget { planned, cap } => {
+                                tracing::warn!(
+                                    "payout {id}: blocked: splitting transaction {} would plan {planned} zatoshis in \
+                                     fees, over max_fee_zat {cap}",
+                                    next.number
+                                );
+                                break;
+                            }
+                        }
+                    }
+                }
+                tracing::warn!("payout {id}: transaction {} not built yet: {}", next.number, e.message);
                 db(state, |d| d.attempt_failed(id, &e.message))?;
                 break;
             }
@@ -560,7 +629,8 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
     let mut final_txs = 0usize;
     for t in &txs {
         let send = send_states.get(&t.seq);
-        let status = payout::recipient_status(&t.state, send.map(|s| s.0.as_str()));
+        let status =
+            if t.state == "split" { "split" } else { payout::recipient_status(&t.state, send.map(|s| s.0.as_str())) };
         let confirmations = match (send.and_then(|s| s.1), tip) {
             (Some(h), Some(tip)) => tip.saturating_sub(h) + 1,
             _ => 0,
@@ -602,9 +672,11 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
         }));
     }
     recipients.sort_by_key(|r| r["index"].as_u64());
+    // A transaction split into others is replaced by them.
+    let live = txs.iter().filter(|t| t.state != "split").count();
     let state_name = if txs.iter().any(|t| t.state == "pending") {
-        "pending"
-    } else if final_txs == txs.len() {
+        if b.blocked.is_some() { "blocked" } else { "pending" }
+    } else if final_txs == live {
         "complete"
     } else {
         "sent"
@@ -614,14 +686,15 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
         "idempotency_key": b.idempotency_key,
         "created_at": b.created_at,
         "state": state_name,
-        "transactions": txs.len(),
+        "transactions": live,
         "recipients_total": rows.len(),
         "amount_zat": rows.iter().map(|r| r.amount_zat).sum::<u64>(),
-        "planned_fee_zat": txs.iter().map(|t| t.planned_fee_zat).sum::<u64>(),
+        "planned_fee_zat": txs.iter().filter(|t| t.state != "split").map(|t| t.planned_fee_zat).sum::<u64>(),
         "fee_zat": fee_paid,
         "max_fee_zat": b.max_fee_zat,
         "counts": counts,
         "last_error": b.last_error,
+        "blocked": b.blocked,
         "next_attempt_in_secs": (state_name == "pending" && b.attempts > 0).then(|| {
             (b.last_attempt_at + payout::retry_after(b.attempts) - unix_now()).max(0)
         }),
@@ -1039,7 +1112,8 @@ mod tests {
         )
         .unwrap();
         let txs = vec![0..1, 1..2, 2..4];
-        let dry = plan_fees(&mut LeanDb::new(&mut store, NET), 0, &payees, &txs);
+        let (split, dry) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &txs);
+        assert_eq!(split, txs, "every transaction fits as split");
         assert!(dry.iter().all(|p| p.fundable), "{dry:?}");
         assert!(store.notes.iter().all(|n| n.pending.is_none()), "a dry run holds nothing");
         assert!(dry[2].fee_zat > dry[1].fee_zat, "more outputs, more fee: {dry:?}");

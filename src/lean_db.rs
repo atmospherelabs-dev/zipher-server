@@ -173,11 +173,68 @@ pub struct LeanDb<'a> {
     /// When set, the only notes proposals may select (consolidation and
     /// sweeps spend exactly the notes they picked).
     pub only: Option<HashSet<LeanNoteRef>>,
+    /// Set when a selection needed more notes than any transaction under the
+    /// size limit can spend (the proposal then fails at once; see
+    /// [`proposal_err`]).
+    too_many: std::cell::Cell<Option<TooMany>>,
+}
+
+/// A selection over the size limit: `needed` notes, when one transaction
+/// can spend at most `cap`, which hold `cap_zat` (the largest).
+#[derive(Clone, Copy, Debug)]
+struct TooMany {
+    needed: usize,
+    cap: usize,
+    cap_zat: u64,
+}
+
+/// Indices of notes (`masks[i]`: which transactions being replaced spend note
+/// `i`, as bits) that together include an input of each of them, picked
+/// greedily (the note covering the most uncovered ones, the earliest on a
+/// tie). Empty when nothing is being replaced.
+pub(crate) fn cover_first(masks: &[usize]) -> Vec<usize> {
+    let mut uncovered = masks.iter().fold(0usize, |a, m| a | m);
+    let mut out = vec![];
+    while uncovered != 0 {
+        let best = masks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .map(|(i, m)| (i, (m & uncovered).count_ones()))
+            .filter(|(_, n)| *n > 0)
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+        let Some((i, _)) = best else { break };
+        uncovered &= !masks[i];
+        out.push(i);
+    }
+    out
+}
+
+/// A proposal's error, or the size error when selection stopped because
+/// one transaction cannot spend that many notes.
+fn proposal_err(db: &LeanDb<'_>, e: impl std::fmt::Display) -> crate::send::SendError {
+    match db.too_many.take() {
+        Some(t) => {
+            let shape = crate::tx_size::Shape { ironwood_actions: t.needed, ..Default::default() };
+            let hint = format!(
+                "it needs at least {} notes; the {} largest notes one transaction can spend hold {}.{:08} ZEC",
+                t.needed,
+                t.cap,
+                t.cap_zat / 100_000_000,
+                t.cap_zat % 100_000_000
+            );
+            match crate::tx_size::check_shape(&shape, Some(&hint)) {
+                Err(e) => e,
+                Ok(_) => crate::send::classify(e.to_string()),
+            }
+        }
+        None => crate::send::classify(e.to_string()),
+    }
 }
 
 impl<'a> LeanDb<'a> {
     pub fn new(store: &'a mut Store, network: Network) -> Self {
-        LeanDb { store, network, exclude: HashSet::new(), only: None }
+        LeanDb { store, network, exclude: HashSet::new(), only: None, too_many: Default::default() }
     }
 
     fn account_row(&self, id: LeanAccountId) -> Option<&lean::AccountRow> {
@@ -904,8 +961,8 @@ impl LeanDb<'_> {
         v
     }
 
-    /// How strongly a send being built should spend this note first: how many
-    /// of the transactions it replaces spend it (`Store::prefer_spends`; 0: none).
+    /// Which of the transactions a send being built replaces spend this note,
+    /// as a bit set (`Store::prefer_spends`; 0: none).
     fn preferred_note(&self, n: &lean::Note) -> usize {
         if self.store.prefer_spends.is_empty() {
             return 0;
@@ -920,8 +977,7 @@ impl LeanDb<'_> {
         self.store
             .prefer_spends
             .get(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |m| m.count_ones() as usize)
     }
 
     fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
@@ -1040,26 +1096,59 @@ impl InputSource for LeanDb<'_> {
         _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
     ) -> R<ReceivedNotes<LeanNoteRef>> {
         let mut notes = self.eligible(account, sources, target, Some(policy), exclude);
-        if let TargetValue::AtLeast(want) = target_value {
-            // Largest first, skipping notes worth no more than the marginal fee;
-            // a replacement spends the inputs of the send it replaces first.
-            notes.retain(|n| n.value_zat > 5_000);
-            notes.sort_by(|a, b| {
-                self.preferred_note(b)
-                    .cmp(&self.preferred_note(a))
-                    .then(b.value_zat.cmp(&a.value_zat))
-                    .then(a.position.cmp(&b.position))
-            });
-            let mut sum = 0u64;
-            let mut take = 0;
-            for n in &notes {
-                if sum >= u64::from(want) {
-                    break;
+        // More notes than any transaction under the size limit can spend:
+        // stop before turning them into notes the SDK can spend (each is
+        // checked against its commitment), and say so (`proposal_err`). The
+        // hint names what the largest notes hold, whatever order selection used.
+        let cap = crate::tx_size::max_spends();
+        let too_many = |needed: usize, notes: &[&lean::Note], cap: usize| {
+            let mut values: Vec<u64> = notes.iter().map(|n| n.value_zat).collect();
+            values.sort_unstable_by_key(|v| std::cmp::Reverse(*v));
+            let cap_zat = values.iter().take(cap).sum();
+            self.too_many.set(Some(TooMany { needed, cap, cap_zat }));
+            Err(LeanError::Other(format!("{needed} notes are more than one transaction can spend")))
+        };
+        match target_value {
+            TargetValue::AtLeast(want) => {
+                // Largest first (the fewest notes, so the smallest transaction),
+                // skipping notes worth no more than the marginal fee. A
+                // replacement first takes, for each transaction it replaces,
+                // one note that transaction spends (as few as cover them all),
+                // then the largest notes: taking all their inputs first could
+                // make it too large to ever build.
+                notes.retain(|n| n.value_zat > 5_000);
+                notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
+                let masks: Vec<usize> = notes.iter().map(|n| self.preferred_note(n)).collect();
+                let first = cover_first(&masks);
+                if !first.is_empty() {
+                    let mut ordered: Vec<&lean::Note> = first.iter().map(|&i| notes[i]).collect();
+                    ordered.extend(notes.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, n)| *n));
+                    notes = ordered;
                 }
-                sum += n.value_zat;
-                take += 1;
+                let mut sum = 0u64;
+                let mut take = 0;
+                for n in &notes {
+                    if sum >= u64::from(want) {
+                        break;
+                    }
+                    sum += n.value_zat;
+                    take += 1;
+                }
+                if let Some(cap) = cap
+                    && take > cap
+                    && sum >= u64::from(want)
+                {
+                    return too_many(take, &notes, cap);
+                }
+                notes.truncate(take);
             }
-            notes.truncate(take);
+            TargetValue::AllFunds(_) => {
+                if let Some(cap) = cap
+                    && notes.len() > cap
+                {
+                    return too_many(notes.len(), &notes, cap);
+                }
+            }
         }
         self.to_received_notes(notes)
     }
@@ -1476,7 +1565,8 @@ fn tree_err<E: From<ShardTreeError<Infallible>>>(e: LeanError) -> E {
 /// Build, prove and sign a transaction for `job` from `account` in the lean
 /// store. Proposals, change, fees and PCZT creation are the SDK's (the same
 /// rules as `send::build_signed`); this store supplies notes, UTXOs, witnesses
-/// and addresses.
+/// and addresses. [`prepare`] then [`crate::send::Prepared::finish`]: callers
+/// that share the store call them apart and release it in between.
 pub fn build_signed(
     db: &mut LeanDb<'_>,
     account: u32,
@@ -1484,15 +1574,52 @@ pub fn build_signed(
     sapling_params: &std::path::Path,
     job: crate::send::Job,
 ) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{Job, wallet_err};
+    prepare(db, account, seed, job)?.finish(sapling_params)
+}
+
+/// The half of a build that needs the store: the proposal, the size check,
+/// witnesses and the unproved PCZT, and the keys that will sign it. Proving
+/// and signing ([`crate::send::Prepared::finish`]) need nothing from the store.
+pub fn prepare(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+    job: crate::send::Job,
+) -> Result<crate::send::Prepared, crate::send::SendError> {
+    use crate::send::{Job, Prepared, Unproved};
 
     // Signed elsewhere: only finalized here; the seed is not used.
     let job = match job {
-        Job::Presigned(p) => return crate::send::finish_presigned(*p, sapling_params),
+        Job::Presigned(p) => return Ok(Prepared::Presigned(p)),
         job => job,
     };
-    let row =
-        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
+    let usk = account_usk(db, account, seed)?;
+    let started = std::time::Instant::now();
+    let unproved = match job {
+        Job::PayTex { tex, amount, policy } => pay_tex(db, account, usk, tex, amount, policy)?,
+        job => {
+            let pczt = propose_pczt(db, account, job, None)?;
+            let keys = signing_keys(db, account, &usk, &pczt)?;
+            Unproved { pczt, usk, keys, parent: None }
+        }
+    };
+    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
+    tracing::info!(
+        target: "zipherd::timing",
+        "build: propose + witnesses + pczt {:.0} ms ({leaves} current-shard leaves); proving follows",
+        started.elapsed().as_secs_f64() * 1e3
+    );
+    Ok(Prepared::Unproved(Box::new(unproved)))
+}
+
+/// The spending key of `account`, which must match its stored viewing key.
+fn account_usk(
+    db: &LeanDb<'_>,
+    account: u32,
+    seed: &SecretVec<u8>,
+) -> Result<UnifiedSpendingKey, crate::send::SendError> {
+    use crate::send::wallet_err;
+    let row = db.store.accounts.iter().find(|a| a.id == account).ok_or_else(|| wallet_err("no such account"))?;
     let index =
         zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
     let usk = UnifiedSpendingKey::from_seed(&db.network, seed.expose_secret(), index)
@@ -1500,23 +1627,7 @@ pub fn build_signed(
     if usk.to_unified_full_viewing_key().encode(&db.network) != row.ufvk {
         return Err(wallet_err("the unlocked seed does not match this account"));
     }
-    let started = std::time::Instant::now();
-    let pczt = match job {
-        Job::PayTex { tex, amount, policy } => {
-            return pay_tex(db, account, seed, sapling_params, tex, amount, policy);
-        }
-        job => propose_pczt(db, account, job, None)?,
-    };
-    let pczt_ms = started.elapsed().as_secs_f64() * 1e3;
-    let leaves: usize = db.store.shards.iter().map(|sh| sh.leaves.len()).sum();
-    let proving = std::time::Instant::now();
-    let signed = sign(db, account, &usk, pczt, sapling_params);
-    tracing::info!(
-        target: "zipherd::timing",
-        "build: propose + witnesses + pczt {pczt_ms:.0} ms ({leaves} current-shard leaves), prove + sign + extract {:.0} ms",
-        proving.elapsed().as_secs_f64() * 1e3
-    );
-    signed
+    Ok(usk)
 }
 
 /// Propose `job` and turn it into an unproved, unsigned PCZT (`expiry`:
@@ -1582,7 +1693,7 @@ pub(crate) fn propose_pczt(
                 None,
                 None,
             )
-            .map_err(|e| classify(e.to_string()))
+            .map_err(|e| proposal_err(db, e))
             .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
         Job::SendMax { to, pools, memo, policy } => propose_send_max_transfer::<_, _, _, Infallible>(
@@ -1598,7 +1709,7 @@ pub(crate) fn propose_pczt(
             &LockedInputPolicy::Exclude,
             None,
         )
-        .map_err(|e| classify(e.to_string()))
+        .map_err(|e| proposal_err(db, e))
         .and_then(|p| lean_pczt(db, id, &p, expiry))?,
         Job::Shield { from, filter, threshold } => {
             let from = match from {
@@ -1685,7 +1796,7 @@ pub(crate) fn propose_payout(
         None,
         None,
     )
-    .map_err(|e| crate::send::classify(e.to_string()))
+    .map_err(|e| proposal_err(db, e))
 }
 
 /// Propose spending exactly `notes` (those of them still spendable) to `to`,
@@ -1715,7 +1826,7 @@ pub(crate) fn propose_notes(
         None,
     );
     db.only = saved;
-    let proposal = proposal.map_err(|e| crate::send::classify(e.to_string()))?;
+    let proposal = proposal.map_err(|e| proposal_err(db, e))?;
     // The filter guarantees it; checked again because these spends are automatic.
     if proposal_notes(&proposal).iter().any(|n| !wanted.contains(n)) {
         return Err(crate::send::wallet_err("the proposal selected a note that was not asked for"));
@@ -1723,19 +1834,16 @@ pub(crate) fn propose_notes(
     Ok(proposal)
 }
 
-/// Prove and sign `pczt`. Each transparent input is signed with the key of the
-/// store address its script pays, so a PCZT cannot make the signer use an
-/// unrelated key.
-fn sign(
+/// The key of each transparent input of `pczt`: the key of the store address
+/// its script pays, so a PCZT cannot make the signer use an unrelated key.
+fn signing_keys(
     db: &LeanDb<'_>,
     account: u32,
     usk: &UnifiedSpendingKey,
-    pczt: pczt::Pczt,
-    sapling_params: &std::path::Path,
-) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{SendError, finish, wallet_err};
-    let keys = pczt
-        .transparent()
+    pczt: &pczt::Pczt,
+) -> Result<Vec<(usize, secp256k1::SecretKey)>, crate::send::SendError> {
+    use crate::send::{SendError, wallet_err};
+    pczt.transparent()
         .inputs()
         .iter()
         .enumerate()
@@ -1752,8 +1860,7 @@ fn sign(
                 .map_err(|e| wallet_err(format!("transparent key derivation failed: {e:?}")))?;
             Ok((i, sk))
         })
-        .collect::<Result<Vec<_>, SendError>>()?;
-    finish(pczt, usk, &keys, sapling_params)
+        .collect::<Result<Vec<_>, SendError>>()
 }
 
 /// ZIP 317 fee of the TEX hop: one P2PKH input, one P2PKH output.
@@ -1763,45 +1870,44 @@ pub const TEX_HOP_FEE: u64 = 10_000;
 /// transparent inputs, so this builds two transactions: the first pays
 /// `amount` plus the hop's fee from shielded funds to a fresh one-time
 /// address of the account, the second spends exactly that output to the TEX
-/// address. Both are signed before either is stored; the second is returned
-/// with the first as its `parent`.
+/// address. Both are prepared before either is proved; the second is returned
+/// with the first as its `parent`. (A transaction's id does not cover its
+/// proofs or signatures, so the second can name the first's output unproved.)
 fn pay_tex(
     db: &mut LeanDb<'_>,
     account: u32,
-    seed: &SecretVec<u8>,
-    sapling_params: &std::path::Path,
+    usk: UnifiedSpendingKey,
     tex: [u8; 20],
     amount: zcash_protocol::value::Zatoshis,
     policy: ConfirmationsPolicy,
-) -> Result<crate::send::Signed, crate::send::SendError> {
-    use crate::send::{Job, Recipient, SendError, Source, wallet_err};
+) -> Result<crate::send::Unproved, crate::send::SendError> {
+    use crate::send::{Job, Recipient, SendError, Source, Unproved, wallet_err};
     use zcash_client_backend::fees::{StandardFeeRule, TransactionBalance};
     use zcash_client_backend::proposal::Proposal;
     use zcash_protocol::value::Zatoshis;
+    use zcash_transparent::bundle::{OutPoint, TxOut};
     let network = db.network;
     let hop_fee = Zatoshis::const_from_u64(TEX_HOP_FEE);
     let funded = (amount + hop_fee).ok_or_else(|| wallet_err("amount out of range"))?;
     let hop = db.store.next_taddr(&network, account, lean_t::EPHEMERAL).map_err(|e| wallet_err(format!("{e:#}")))?;
     let request =
         crate::send::build_request(network, &[Recipient { address: hop.encoded.clone(), amount: funded, memo: None }])?;
-    let first =
-        build_signed(db, account, seed, sapling_params, Job::Pay { request, policy, source: Source::Shielded })?;
+    let pczt1 = propose_pczt(db, account, Job::Pay { request, policy, source: Source::Shielded }, None)?;
+    let keys1 = signing_keys(db, account, &usk, &pczt1)?;
+    let txid1 = crate::offline::txid(&pczt1).map_err(wallet_err)?;
 
     // The hop output of the first transaction.
     let tip = db.store.chain_tip.or(db.store.scanned_height()).unwrap_or(0);
     let target = BlockHeight::from_u32(tip + 1);
-    let tx1 = Transaction::read(&first.raw[..], BranchId::for_height(&network, target))
-        .map_err(|e| wallet_err(format!("reading the first transaction: {e}")))?;
-    let (vout, txout) = tx1
-        .transparent_bundle()
-        .and_then(|b| {
-            b.vout.iter().enumerate().find(|(_, o)| o.script_pubkey().0.0 == hop.script && o.value() == funded)
-        })
-        .map(|(i, o)| (i as u32, o.clone()))
+    let vout = pczt1
+        .transparent()
+        .outputs()
+        .iter()
+        .position(|o| *o.script_pubkey() == hop.script && *o.value() == u64::from(funded))
         .ok_or_else(|| wallet_err("the first transaction has no output to the one-time address"))?;
     let input = WalletTransparentOutput::from_parts(
-        zcash_transparent::bundle::OutPoint::new(*first.txid.as_ref(), vout),
-        txout,
+        OutPoint::new(*txid1.as_ref(), vout as u32),
+        TxOut::new(funded, zcash_transparent::address::Script(zcash_script::script::Code(hop.script.clone()))),
         None,
         None,
         None,
@@ -1829,16 +1935,64 @@ fn pay_tex(
         network.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu6_3, target),
     )
     .map_err(|e| wallet_err(format!("the TEX hop is not a valid transaction: {e}")))?;
-    let pczt = lean_pczt(db, LeanAccountId(account), &proposal, None)?;
-    let row =
-        db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
-    let index =
-        zip32::AccountId::try_from(row.zip32_index.unwrap_or(0)).map_err(|_| wallet_err("bad account index"))?;
-    let usk = UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
-        .map_err(|e| wallet_err(format!("key derivation failed: {e:?}")))?;
-    let mut second = sign(db, account, &usk, pczt, sapling_params)?;
-    second.parent = Some(Box::new(first));
-    Ok(second)
+    let pczt2 = lean_pczt(db, LeanAccountId(account), &proposal, None)?;
+    let keys2 = signing_keys(db, account, &usk, &pczt2)?;
+    let first = Unproved { pczt: pczt1, usk: usk.clone(), keys: keys1, parent: None };
+    Ok(Unproved { pczt: pczt2, usk, keys: keys2, parent: Some(Box::new(first)) })
+}
+
+/// For a refused oversized proposal: how much the largest notes one
+/// transaction can spend beside the same outputs would pay.
+fn size_hint<FeeRuleT, N>(
+    db: &LeanDb<'_>,
+    id: LeanAccountId,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+) -> Option<String> {
+    let step = proposal.steps().first();
+    step.shielded_inputs()?;
+    let outputs = step.payment_pools().len() + step.balance().proposed_change().len();
+    let inputs = max_inputs_beside(outputs);
+    if inputs == 0 {
+        return None;
+    }
+    let mut values: Vec<u64> = db
+        .eligible(
+            id,
+            &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+            proposal.min_target_height(),
+            Some(proposal.confirmations_policy()),
+            &[],
+        )
+        .into_iter()
+        .map(|n| n.value_zat)
+        .collect();
+    values.sort_unstable_by(|a, b| b.cmp(a));
+    let n = values.len().min(inputs);
+    let total: u64 = values.iter().take(n).sum();
+    Some(format!(
+        "it spends {} notes; the {n} largest notes one transaction can spend hold {}.{:08} ZEC",
+        step.shielded_inputs().map_or(0, |i| i.notes().len()),
+        total / 100_000_000,
+        total % 100_000_000
+    ))
+}
+
+/// How many notes one transaction can spend beside `outputs` shielded
+/// outputs under the size limit (in one Ironwood bundle, beside a padded
+/// second bundle).
+pub(crate) fn max_inputs_beside(outputs: usize) -> usize {
+    let fits = |n: usize| {
+        crate::tx_size::fits(&crate::tx_size::Shape {
+            orchard_actions: 2,
+            ironwood_actions: n.max(outputs).max(2),
+            ..Default::default()
+        })
+    };
+    let mut n = 0;
+    while n < 10_000 && fits(n + 1) {
+        n += 1;
+    }
+    n
 }
 
 pub(crate) fn lean_pczt<FeeRuleT, N>(
@@ -1858,6 +2012,13 @@ where
         return Err(SendError::new(code::WALLET_ERROR, "This payment needs a multi-step transaction"));
     }
     let network = db.network;
+    // Before any witness is computed or anything proved: a transaction nodes
+    // would not relay is refused at once, with what one could pay instead.
+    let shape = crate::tx_size::Shape::of_proposal(proposal, &network).map_err(crate::send::wallet_err)?;
+    if !crate::tx_size::fits(&shape) {
+        let hint = size_hint(db, id, proposal);
+        crate::tx_size::check_shape(&shape, hint.as_deref())?;
+    }
     zcash_client_backend::data_api::wallet::create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,
         &network,
@@ -1868,4 +2029,10 @@ where
         zcash_primitives::transaction::builder::BundlePadding::DEFAULT,
     )
     .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))
+    .inspect(|pczt| {
+        let built = crate::tx_size::Shape::of(pczt);
+        if built != shape {
+            tracing::warn!("the proposal's shape {shape:?} differs from the built transaction's {built:?}");
+        }
+    })
 }
