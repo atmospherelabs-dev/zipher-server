@@ -298,7 +298,17 @@ async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
 async fn tick(state: &Arc<AppState>) -> Result<()> {
     let watch_only = state.config.is_watch_only();
     let unlocked = !watch_only && state.keystore.is_unlocked().await;
-    let unfinished = db(state, |d| d.unfinished()).map_err(|e| anyhow!(e.message))?;
+    let mut unfinished = db(state, |d| d.unfinished()).map_err(|e| anyhow!(e.message))?;
+    // Batches with a sent transaction a reorg made invalid: rebuilt under its key.
+    let to_replace =
+        state.store.lock().map_err(|_| anyhow!("store poisoned"))?.keys_to_replace(crate::payout::KEY_PREFIX)?;
+    for key in to_replace {
+        if let Some(id) = db(state, |d| d.batch_of_key(&key)).map_err(|e| anyhow!(e.message))?
+            && !unfinished.contains(&id)
+        {
+            unfinished.push(id);
+        }
+    }
     if !unfinished.is_empty() {
         if !unlocked {
             note_locked(state, "payout batches are waiting");

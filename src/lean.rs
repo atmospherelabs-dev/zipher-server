@@ -49,7 +49,7 @@ pub const SHARD_HEIGHT: u8 = 16;
 const SHARD_SIZE: u64 = 1 << SHARD_HEIGHT;
 const TREE_DEPTH: u8 = 32;
 /// Blocks of history kept for rewinding a reorg.
-const REORG_DEPTH: u32 = 100;
+pub(crate) const REORG_DEPTH: u32 = 100;
 
 pub const POOLS: [Pool; 3] = [Pool::Sapling, Pool::Orchard, Pool::Ironwood];
 
@@ -648,6 +648,10 @@ pub struct Store {
     pub allow_beyond_restore: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
+    /// Inputs a send being built should spend first (`send::spent_inputs`
+    /// encoding), each with the invalid transactions it replaces that spend
+    /// it, as bits. Set and cleared within one build, under the store lock.
+    pub(crate) prefer_spends: HashMap<Vec<u8>, usize>,
     /// Current shard per pool.
     pub shards: [ShardState; 3],
     /// Shards completed within the last `REORG_DEPTH` blocks, oldest first.
@@ -715,6 +719,12 @@ impl Store {
         if !has_coinbase {
             conn.execute_batch("ALTER TABLE notes ADD COLUMN coinbase INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Stores written before dead sends were dropped.
+        let has_dropped: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sent_txs') WHERE name = 'dropped'")?.exists([])?;
+        if !has_dropped {
+            conn.execute_batch("ALTER TABLE sent_txs ADD COLUMN dropped INTEGER NOT NULL DEFAULT 0")?;
+        }
         conn.execute_batch(crate::lean_t::TABLES)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
@@ -729,6 +739,7 @@ impl Store {
             utxos: vec![],
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
+            prefer_spends: Default::default(),
             allow_beyond_restore: false,
             post_scan: true,
             rebroadcast: true,
@@ -1109,7 +1120,7 @@ impl Store {
             for (h, hash, s) in &self.blocks {
                 blk.execute(rusqlite::params![h, hash, s[0] as i64, s[1] as i64, s[2] as i64])?;
             }
-            let mut mined = tx.prepare_cached("UPDATE sent_txs SET mined_height = ?1 WHERE txid = ?2")?;
+            let mut mined = tx.prepare_cached("UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2")?;
             for (txid, h) in &self.mined_ours {
                 mined.execute(rusqlite::params![h, &txid[..]])?;
             }
@@ -1227,6 +1238,43 @@ impl Store {
             }
         }
         self.persist()
+    }
+
+    /// Drop a send of ours the node refused as invalid (its anchor was reorged
+    /// away) and does not hold: it is no longer rebroadcast or kept, and the
+    /// notes and UTXOs it held are released. If it shows up again in the
+    /// mempool its inputs are held again like any spend of ours seen there; if
+    /// it is mined the scan records it as usual. Returns the inputs released.
+    ///
+    /// Idempotent: a send already dropped is left alone, so inputs the mempool
+    /// scan held again (the transaction came back) are not released twice. The
+    /// flag is set after the release, so an interrupted drop is redone.
+    pub fn drop_dead_send(&mut self, txid: Bytes32) -> Result<usize> {
+        use rusqlite::OptionalExtension;
+        let state: Option<(bool, Option<u32>)> = self
+            .conn
+            .query_row("SELECT dropped, mined_height FROM sent_txs WHERE txid = ?1", [&txid[..]], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        match state {
+            Some((false, None)) => {}
+            _ => return Ok(0),
+        }
+        let n = crate::pczt_wallet::release(self, txid)?;
+        self.conn.execute("UPDATE sent_txs SET dropped = 1 WHERE txid = ?1", [&txid[..]])?;
+        Ok(n)
+    }
+
+    /// Undo [`Self::drop_dead_send`]: the transaction can be mined again (it is
+    /// back in the node's mempool, or its anchor block is back). Its inputs are
+    /// held again and it is ours again.
+    pub fn revive_sent(&mut self, raw: &[u8], branch: zcash_protocol::consensus::BranchId) -> Result<usize> {
+        let tx = zcash_primitives::transaction::Transaction::read(raw, branch)?;
+        self.conn.execute("UPDATE sent_txs SET dropped = 0 WHERE txid = ?1", [&tx.txid().as_ref()[..]])?;
+        let n = self.hold_spent_by(&tx)?;
+        self.persist()?;
+        Ok(n)
     }
 
     /// Notes of `pool` that can be selected: unspent, not pending in an
