@@ -179,17 +179,11 @@ impl Store {
                 })
                 .collect::<Result<_>>()?;
             n += prepared.len();
-            self.conn.execute_batch("BEGIN")?;
-            let r = prepared.into_iter().try_for_each(|(tx, raw, mined, outs)| {
-                self.apply_decrypted(network, &tx, &raw, &mined, &[], outs).map(drop)
-            });
-            match r {
-                Ok(()) => self.conn.execute_batch("COMMIT")?,
-                Err(e) => {
-                    let _ = self.conn.execute_batch("ROLLBACK");
-                    return Err(e);
-                }
-            }
+            self.in_transaction(|s| {
+                prepared.into_iter().try_for_each(|(tx, raw, mined, outs)| {
+                    s.apply_decrypted(network, &tx, &raw, &mined, &[], outs).map(drop)
+                })
+            })?;
         }
         self.conn
             .execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [from.saturating_sub(1)])?;

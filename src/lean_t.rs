@@ -435,7 +435,20 @@ impl Store {
             });
         }
         self.utxos.sort_by_key(|u| (u.height, u.txid, u.index));
+        self.utxo_gen = next_utxo_gen();
         let tx = self.conn.unchecked_transaction()?;
+        // A held output the node no longer reports (spent, or not seen by an
+        // older answer) keeps its hold, so it is still held if it comes back.
+        for ((t, i), u) in &old {
+            if let Some((spender, expiry)) = u.pending
+                && !seen.contains(&(*t, *i))
+            {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(rusqlite::params![&t[..], i, &spender[..], expiry])?;
+            }
+        }
         tx.execute("DELETE FROM utxos", [])?;
         {
             let mut q = tx.prepare_cached(
@@ -515,6 +528,13 @@ impl Store {
     }
 }
 
+/// A fresh value for `Store::utxo_gen`, unique in this process (so a reloaded
+/// store never repeats one).
+pub(crate) fn next_utxo_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Whether the transaction `txid` (internal byte order) is a coinbase.
 async fn is_coinbase(client: &NodeClient, txid: Bytes32) -> Result<bool> {
     let mut display = txid;
@@ -566,12 +586,12 @@ pub async fn refresh_shared(
 ) -> Result<RefreshStats> {
     let mut stats = RefreshStats::default();
     for _ in 0..16 {
-        let (addrs, known) = {
+        let (addrs, known, generation) = {
             let mut store = shared.lock().await;
             stats.derived += store.ensure_gap(&network)?;
             let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
             let known: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
-            (addrs, known)
+            (addrs, known, store.utxo_gen)
         };
         stats.addresses = addrs.len();
         let reported = client.address_utxos(&addrs).await?;
@@ -591,10 +611,10 @@ pub async fn refresh_shared(
         let coinbase: HashMap<(Bytes32, u32), bool> =
             reported.iter().filter_map(|u| cb_tx.get(&u.txid).map(|&c| ((u.txid, u.index), c))).collect();
         let mut store = shared.lock().await;
-        // The UTXOs changed while the node was asked (an account removed):
-        // ask again rather than guess a coinbase flag.
-        let now: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
-        if reported.iter().any(|u| !now.contains(&(u.txid, u.index)) && !coinbase.contains_key(&(u.txid, u.index))) {
+        // Another refresh (adding an account refreshes under the lock) or a
+        // reload changed the UTXOs while the node was asked: this answer may
+        // be older than what the store holds, so ask again.
+        if store.utxo_gen != generation {
             continue;
         }
         if !store.replace_utxos(&reported, &coinbase)? {
@@ -877,5 +897,90 @@ mod tests {
             ua.transparent(),
             Some(&db.store.taddrs.iter().find(|a| a.scope == EXTERNAL && a.index == 4).unwrap().address)
         );
+    }
+
+    /// A `refresh_shared` answer older than a refresh that ran meanwhile
+    /// (adding an account refreshes under the lock) must not drop the newer
+    /// UTXOs, nor the hold a send put on one of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stale_shared_refresh_keeps_fresher_utxos_and_holds() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex as SMutex};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let a0 = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().encoded.clone();
+        let a1 = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 1).unwrap().encoded.clone();
+        let mk = |addr: &str, n: u8| {
+            let mut d = [n; 32];
+            d.reverse();
+            json!({"address": addr, "txid": hex::encode(d), "outputIndex": 0, "script": "", "satoshis": 100_000, "height": 900})
+        };
+        // Node: U0 only at first (already known to the store, and address 1
+        // already used so no gap extension loop).
+        let state: Arc<SMutex<Vec<Value>>> = Arc::new(SMutex::new(vec![mk(&a0, 1)]));
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let app = {
+            let (state, gate, armed) = (state.clone(), gate.clone(), armed.clone());
+            Router::new().route(
+                "/",
+                post(move |Json(v): Json<Value>| {
+                    let (state, gate, armed) = (state.clone(), gate.clone(), armed.clone());
+                    async move {
+                        let result = match v["method"].as_str() {
+                            Some("getaddressutxos") => {
+                                let snap = state.lock().unwrap().clone();
+                                if armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                                    gate.notified().await;
+                                }
+                                Value::Array(snap)
+                            }
+                            _ => json!({"vin": [{"txid": "00", "vout": 0}]}),
+                        };
+                        Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result}))
+                    }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        // The store already knows U0 and that address 1 is used.
+        let r0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos(&r0, &no_coinbase(&r0)).unwrap();
+        let used = s.taddrs.iter().position(|a| a.encoded == a1).unwrap();
+        s.taddrs[used].used = true;
+        s.ensure_gap(&NET).unwrap();
+        let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+
+        // The sync loop's refresh asks the node (snapshot {U0}) and waits.
+        let t = {
+            let (client, shared) = (client.clone(), shared.clone());
+            tokio::spawn(async move { refresh_shared(&client, NET, &shared).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        // Meanwhile U1 arrives; add_account_shared refreshes under the lock,
+        // and a send spends U1 (hold recorded).
+        state.lock().unwrap().push(mk(&a1, 2));
+        {
+            let mut g = shared.lock().await;
+            refresh(&client, NET, &mut g).await.unwrap();
+            assert!(g.utxos.iter().any(|u| u.txid == [2; 32]), "fresher refresh sees U1");
+            g.mark_utxos_pending([9; 32], 2_000, &[([2; 32], 0)]).unwrap();
+        }
+        gate.notify_one();
+        t.await.unwrap().unwrap();
+        let g = shared.lock().await;
+        let u1 = g.utxos.iter().find(|u| u.txid == [2; 32]).map(|u| u.pending);
+        drop(g);
+        // Next pass re-adds U1: is the send's hold still there?
+        refresh(&client, NET, &mut *shared.lock().await).await.unwrap();
+        let g = shared.lock().await;
+        let u1b = g.utxos.iter().find(|u| u.txid == [2; 32]).map(|u| u.pending);
+        assert!(u1.is_some(), "U1 dropped by the stale snapshot");
+        assert_eq!(u1b, Some(Some(([9; 32], 2_000))), "hold on U1 lost");
     }
 }

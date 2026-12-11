@@ -261,6 +261,37 @@ pub(crate) fn ironwood_tx(
     (tx, raw)
 }
 
+/// A V6 transaction with only a transparent bundle: `inputs` (outpoints,
+/// empty signatures) paying `outputs` (script, value). `lock` varies the txid.
+pub(crate) fn transparent_tx(
+    lock: u32,
+    inputs: &[(Bytes32, u32)],
+    outputs: &[(Vec<u8>, u64)],
+) -> (Transaction, Vec<u8>) {
+    use zcash_script::script::Code;
+    use zcash_transparent::address::Script;
+    use zcash_transparent::bundle::{Authorized, Bundle, OutPoint, TxIn, TxOut};
+    let bundle = Bundle {
+        vin: inputs
+            .iter()
+            .map(|(h, n)| TxIn::from_parts(OutPoint::new(*h, *n), Script(Code(vec![])), u32::MAX))
+            .collect(),
+        vout: outputs
+            .iter()
+            .map(|(script, v)| {
+                TxOut::new(zcash_protocol::value::Zatoshis::from_u64(*v).unwrap(), Script(Code(script.clone())))
+            })
+            .collect(),
+        authorization: Authorized,
+    };
+    let tx = TransactionData::from_parts_v6(BranchId::Nu6_3, lock, 0u32.into(), Some(bundle), None, None, None)
+        .freeze()
+        .unwrap();
+    let mut raw = vec![];
+    tx.write(&mut raw).unwrap();
+    (tx, raw)
+}
+
 /// `n` payout-like transactions of the synthetic account: each pays two
 /// outside addresses (recovered with our outgoing key) and returns change to
 /// our internal address, or, every fourth one, pays us.
@@ -290,6 +321,8 @@ pub(crate) fn payouts(n: usize) -> Vec<(Transaction, Vec<u8>)> {
 /// A node that serves `txs`, optionally failing after `fail_after` fetches.
 pub(crate) struct FakeNode {
     pub txs: HashMap<Bytes32, crate::lean_h::Fetched>,
+    /// What `getaddresstxids` answers.
+    pub addr: Vec<Bytes32>,
     pub served: AtomicUsize,
     pub fail_after: Option<usize>,
 }
@@ -301,7 +334,7 @@ impl crate::lean_h::TxSource for FakeNode {
         _: u32,
         _: u32,
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
-        Box::pin(async { Ok(vec![]) })
+        Box::pin(async { Ok(self.addr.clone()) })
     }
     fn transaction(
         &self,
@@ -489,7 +522,7 @@ fn big_history_pass_memory() {
         let mined = Mined { height: Some(FIRST + i as u32), block_hash: Some([1; 32]), block_time: Some(0) };
         txs.insert(*tx.txid().as_ref(), (raw, mined));
     }
-    let node = FakeNode { txs, served: AtomicUsize::new(0), fail_after: None };
+    let node = FakeNode { txs, addr: vec![], served: AtomicUsize::new(0), fail_after: None };
     let dir = tempfile::tempdir().unwrap();
     let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
     s.add_account(account_row()).unwrap();

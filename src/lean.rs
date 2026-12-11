@@ -636,6 +636,8 @@ pub struct Store {
     pub taddrs: Vec<crate::lean_t::TAddr>,
     pub(crate) taddr_index: HashMap<Vec<u8>, usize>,
     pub utxos: Vec<crate::lean_t::TUtxo>,
+    /// Changes whenever `utxos` is replaced (see `lean_t::refresh_shared`).
+    pub(crate) utxo_gen: u64,
     /// After a scan, refresh UTXOs, history and the mempool (off for the
     /// throwaway store of an account catch-up).
     pub post_scan: bool,
@@ -725,6 +727,7 @@ impl Store {
             taddrs: vec![],
             taddr_index: HashMap::new(),
             utxos: vec![],
+            utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
             allow_beyond_restore: false,
             post_scan: true,
@@ -1550,7 +1553,7 @@ pub async fn scan_shared(
     stats.hist_max_hold_ms = h.max_hold_ms;
     stats.hist_ms = t.elapsed().as_millis();
     // The pass's buffers (compact blocks, full transactions) are free now.
-    release_memory();
+    let _ = tokio::task::spawn_blocking(release_memory).await;
     let t = Instant::now();
     let m = crate::lean_m::refresh_mempool(client, network, shared).await?;
     stats.mempool = (m.in_mempool, m.fetched);

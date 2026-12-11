@@ -138,6 +138,31 @@ pub struct Mined {
 }
 
 impl Store {
+    /// Run `f` in one SQLite transaction. If it fails or panics, the
+    /// transaction is rolled back and the store read back from disk (memory
+    /// may have changed with the rolled-back rows, e.g. addresses marked used).
+    pub(crate) fn in_transaction<R>(&mut self, f: impl FnOnce(&mut Store) -> Result<R>) -> Result<R> {
+        self.conn.execute_batch("BEGIN")?;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = f(self)?;
+            self.conn.execute_batch("COMMIT")?;
+            Ok(r)
+        }));
+        let failed = !matches!(r, Ok(Ok(_)));
+        if failed {
+            if !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            if let Err(re) = self.reload() {
+                tracing::error!("reloading the store after a failed write failed: {re:#}");
+            }
+        }
+        match r {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     /// Remember a Unified Address handed out at a diversifier index, so
     /// receives to it are attributed to that exact string.
     pub fn remember_ua(&self, account: u32, j: &zip32::DiversifierIndex, address: &str) -> Result<()> {
@@ -853,6 +878,40 @@ const FETCH_INFLIGHT: usize = 16;
 /// them (beyond this they are fetched again in order).
 const KEEP_UNKNOWN_BYTES: usize = 64 << 20;
 
+/// Attempts per transaction before a node error fails the pass.
+const FETCH_ATTEMPTS: usize = 3;
+
+/// Sizes of a history pass (smaller in tests, to cross chunk boundaries).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// Transactions per chunk (a chunk is extended to the end of its last
+    /// block, so a block is never split).
+    pub chunk: usize,
+    /// Raw bytes of transactions of unknown height kept from the first look.
+    pub keep_unknown: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { chunk: crate::tune::enhance_chunk(), keep_unknown: KEEP_UNKNOWN_BYTES }
+    }
+}
+
+/// A transaction from `source`, asking again after a failure.
+async fn fetch_one(source: &dyn TxSource, txid: Bytes32) -> Result<Option<Fetched>> {
+    let mut attempt = 1;
+    loop {
+        match source.transaction(txid).await {
+            Err(e) if attempt < FETCH_ATTEMPTS => {
+                tracing::debug!("fetching {}: {e:#}; retrying", crate::history::display_hex(&txid));
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100 * attempt as u64)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct EnhanceStats {
     pub fetched: usize,
@@ -881,6 +940,9 @@ pub struct EnhancePlan {
     /// The store's file, read again without the lock.
     path: Option<String>,
     keys: std::sync::Arc<TxKeys>,
+    /// `hist_height` when planned: the pass marks itself done only if it is
+    /// unchanged (adding an account lowers it to have its history fetched).
+    hist_before: Option<u32>,
 }
 
 pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePlan>> {
@@ -898,6 +960,7 @@ pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePl
         candidates: candidates(store),
         path: store.conn.path().filter(|p| !p.is_empty()).map(str::to_string),
         keys: store.tx_keys(network)?,
+        hist_before: store.hist_height(),
     }))
 }
 
@@ -972,6 +1035,7 @@ async fn order(
     source: &dyn TxSource,
     target: &mut Target<'_>,
     plan: &EnhancePlan,
+    limits: Limits,
 ) -> Result<(Vec<(u32, Bytes32)>, HashMap<Bytes32, Fetched>)> {
     let mined = read_saved(target, plan.path.clone(), mined_txids).await?;
     let mut known: HashMap<Bytes32, u32> = HashMap::new();
@@ -994,13 +1058,13 @@ async fn order(
     let mut kept: HashMap<Bytes32, Fetched> = HashMap::new();
     let mut kept_bytes = 0;
     let mut looked = futures_util::stream::iter(unknown)
-        .map(|t| async move { (t, source.transaction(t).await) })
+        .map(|t| async move { (t, fetch_one(source, t).await) })
         .buffer_unordered(FETCH_INFLIGHT);
     while let Some((t, r)) = looked.next().await {
         let Some((raw, mined)) = r? else { continue };
         let Some(h) = mined.height else { continue };
         known.insert(t, h);
-        if kept_bytes + raw.len() <= KEEP_UNKNOWN_BYTES {
+        if kept_bytes + raw.len() <= limits.keep_unknown {
             kept_bytes += raw.len();
             kept.insert(t, (raw, mined));
         }
@@ -1019,18 +1083,22 @@ async fn order(
 /// so readers wait at most one chunk. A chunk applied is final: after a crash
 /// the next pass fetches only what is not stored yet; the pass is marked done
 /// (`hist_height`) only after its last chunk.
-pub(crate) async fn enhance_with(
+pub(crate) async fn enhance_with(source: &dyn TxSource, network: Network, target: Target<'_>) -> Result<EnhanceStats> {
+    enhance_limited(source, network, target, Limits::default()).await
+}
+
+pub(crate) async fn enhance_limited(
     source: &dyn TxSource,
     network: Network,
     mut target: Target<'_>,
+    limits: Limits,
 ) -> Result<EnhanceStats> {
     let Some(plan) = target.with(move |s| enhance_plan(s, &network)).await?? else {
         return Ok(EnhanceStats::default());
     };
     let plan = std::sync::Arc::new(plan);
-    let (ordered, mut kept) = order(source, &mut target, &plan).await?;
+    let (ordered, mut kept) = order(source, &mut target, &plan, limits).await?;
     let mut stats = EnhanceStats { fetched: ordered.len(), ..Default::default() };
-    let chunk = crate::tune::enhance_chunk();
     let mut keys = plan.keys.clone();
     let fetch = |ids: Vec<Bytes32>, kept: Vec<Option<Fetched>>| async move {
         let mut got: Vec<Fetched> = vec![];
@@ -1042,7 +1110,7 @@ pub(crate) async fn enhance_with(
             }
         }
         let fetched: Vec<Result<Option<Fetched>>> = futures_util::stream::iter(want)
-            .map(|t| source.transaction(t))
+            .map(|t| fetch_one(source, t))
             .buffer_unordered(FETCH_INFLIGHT)
             .collect()
             .await;
@@ -1056,7 +1124,7 @@ pub(crate) async fn enhance_with(
         let k: Vec<Option<Fetched>> = ids.iter().map(|t| kept.remove(t)).collect();
         (ids, k)
     };
-    let mut chunks = ordered.chunks(chunk);
+    let mut chunks = chunk_ranges(&ordered, limits.chunk).into_iter().map(|r| &ordered[r]);
     let mut next = chunks.next().map(&mut take);
     let mut pending = match next.take() {
         Some((ids, k)) => Some(fetch(ids, k).await?),
@@ -1090,22 +1158,88 @@ pub(crate) async fn enhance_with(
         keys = outcome.keys;
         pending = fetched.transpose()?;
     }
-    let scanned = plan.scanned;
     let p = plan.clone();
-    let done = target
-        .with(move |s| -> Result<bool> {
-            if !still_on(s, &p) {
-                return Ok(false);
-            }
-            s.conn.execute(
-                "INSERT INTO meta(key, value) VALUES ('hist_height', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                [scanned],
-            )?;
-            Ok(true)
-        })
-        .await??;
+    let done = target.with(move |s| finish_pass(s, &p)).await??;
     stats.stopped = !done;
     Ok(stats)
+}
+
+/// Mark the pass done (`hist_height`), unless the store left the planned
+/// chain or something lowered `hist_height` meanwhile (an account added
+/// between chunks wants its transparent history fetched from its birthday):
+/// then the next pass does it. Whether it was marked.
+fn finish_pass(s: &Store, plan: &EnhancePlan) -> Result<bool> {
+    if !still_on(s, plan) || s.hist_height() != plan.hist_before {
+        return Ok(false);
+    }
+    s.conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('hist_height', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [plan.scanned],
+    )?;
+    Ok(true)
+}
+
+/// Split `ordered` (by height) into ranges of about `chunk` transactions,
+/// never splitting a block: transactions of one block are ordered together.
+fn chunk_ranges(ordered: &[(u32, Bytes32)], chunk: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = vec![];
+    let mut start = 0;
+    while start < ordered.len() {
+        let mut end = (start + chunk.max(1)).min(ordered.len());
+        while end < ordered.len() && ordered[end].0 == ordered[end - 1].0 {
+            end += 1;
+        }
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+/// Order transactions so that within a block a transaction comes after the
+/// ones whose transparent outputs it spends (a TEX hop and its payment can
+/// share a block), else as given. Heights must already be sorted.
+fn parents_first(txs: Vec<Prepared>) -> Vec<Prepared> {
+    let mut out = Vec::with_capacity(txs.len());
+    let mut rest = txs.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let mut block = vec![first];
+        while rest.peek().is_some_and(|p| p.mined.height == block[0].mined.height) {
+            block.extend(rest.next());
+        }
+        if block.len() == 1 {
+            out.extend(block);
+            continue;
+        }
+        let ids: HashMap<Bytes32, usize> = block.iter().enumerate().map(|(i, p)| (*p.tx.txid().as_ref(), i)).collect();
+        // Parents within the block of each transaction.
+        let parents: Vec<Vec<usize>> = block
+            .iter()
+            .map(|p| {
+                let mut v: Vec<usize> =
+                    p.tx.transparent_bundle()
+                        .map(|b| b.vin.iter().filter_map(|i| ids.get(i.prevout().hash()).copied()).collect())
+                        .unwrap_or_default();
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        let mut placed = vec![false; block.len()];
+        let mut order = Vec::with_capacity(block.len());
+        while order.len() < block.len() {
+            // The first transaction (in the given order) whose parents are
+            // placed; a cycle (impossible on chain) falls back to the given order.
+            let next = (0..block.len())
+                .find(|&i| !placed[i] && parents[i].iter().all(|&j| placed[j] || j == i))
+                .or_else(|| (0..block.len()).find(|&i| !placed[i]))
+                .expect("an unplaced transaction");
+            placed[next] = true;
+            order.push(next);
+        }
+        let mut slots: Vec<Option<Prepared>> = block.into_iter().map(Some).collect();
+        out.extend(order.into_iter().filter_map(|i| slots[i].take()));
+    }
+    out
 }
 
 /// A transaction parsed and decrypted, ready to apply.
@@ -1137,8 +1271,8 @@ fn prepare(
             Ok(Prepared { tx, raw, mined, outs })
         })
         .collect::<Result<_>>()?;
-    out.sort_by_key(|p| p.mined.height);
-    Ok(out)
+    out.sort_by_key(|p| (p.mined.height, *p.tx.txid().as_ref()));
+    Ok(parents_first(out))
 }
 
 /// Whether the store is still on the chain the pass was planned for.
@@ -1175,25 +1309,11 @@ fn apply_chunk(
             p.outs = keys.decrypt(network, p.mined.height, plan.chain_tip, &p.tx);
         }
     }
-    s.conn.execute_batch("BEGIN")?;
-    let mut stored = 0;
-    let r = chunk.into_iter().try_for_each(|p| -> Result<()> {
-        s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs)?;
-        stored += 1;
-        Ok(())
-    });
-    match r.and_then(|()| Ok(s.conn.execute_batch("COMMIT")?)) {
-        Ok(()) => Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys })),
-        Err(e) => {
-            let _ = s.conn.execute_batch("ROLLBACK");
-            // Memory may have changed with the rolled-back rows (addresses
-            // marked used): go back to what is on disk.
-            if let Err(re) = s.reload() {
-                tracing::error!("reloading the store after a failed history chunk failed: {re:#}");
-            }
-            Err(e)
-        }
-    }
+    let stored = chunk.len();
+    s.in_transaction(|s| {
+        chunk.into_iter().try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
+    })?;
+    Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
 }
 
 /// A history pass on a store the caller holds.
@@ -1349,7 +1469,7 @@ mod tests {
                 Mined { height: Some(FIRST + i as u32), block_hash: Some([1; 32]), block_time: Some(1_700_000_000) };
             served.insert(*tx.txid().as_ref(), (raw, mined));
         }
-        let node = FakeNode { txs: served, served: AtomicUsize::new(0), fail_after: None };
+        let node = FakeNode { txs: served, addr: vec![], served: AtomicUsize::new(0), fail_after: None };
         (history_store(dir, &node), node)
     }
 
@@ -1634,5 +1754,96 @@ mod tests {
         let out = apply_chunk(&mut s, &NET, &plan, &plan.keys.clone(), chunk).unwrap().unwrap();
         assert_eq!(out.stored, 1);
         assert_eq!(s.history(1, Filter::Txid(tx.txid().as_ref())).unwrap().len(), 1, "the new account's receive");
+    }
+
+    /// A pass does not mark itself done over a `hist_height` lowered while it
+    /// ran (an account added between chunks wants its transparent history
+    /// fetched from its birthday by the next pass).
+    #[test]
+    fn a_pass_does_not_undo_a_lowered_history_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = history_setup(&dir, 1);
+        s.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', ?1)", [FIRST + 5]).unwrap();
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        // As `reapply_history` does for an account born at FIRST.
+        s.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height'", [FIRST - 1]).unwrap();
+        assert!(!finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), Some(FIRST - 1));
+        // Unchanged, it advances.
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        assert!(finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), Some(plan.scanned));
+    }
+
+    /// A transparent payment and the transaction spending its output in the
+    /// same block (our TEX hop, then the payment), known only from
+    /// `getaddresstxids`: the spender is applied after its parent whatever
+    /// their txids, in one chunk, even with the smallest chunks and no
+    /// transaction kept from the height lookup; so the spend is ours.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_and_its_spender_in_one_block_are_applied_in_order() {
+        for (chunk, keep_unknown) in [(1, 0), (256, KEEP_UNKNOWN_BYTES)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, mut node) = history_setup(&dir, 3);
+            s.ensure_gap(&NET).unwrap();
+            let ours = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().script.clone();
+            let h = FIRST + 1;
+            // The parent pays our address; the spender pays someone else. Pick
+            // a pair whose spender sorts first by txid.
+            let (parent, child) = (0..)
+                .find_map(|lock| {
+                    let parent = big::transparent_tx(lock, &[([0xEE; 32], 0)], &[(ours.clone(), 60_000)]);
+                    let pid = *parent.0.txid().as_ref();
+                    let child = big::transparent_tx(lock, &[(pid, 0)], &[(vec![0x6a], 50_000)]);
+                    (*child.0.txid().as_ref() < pid).then_some((parent, child))
+                })
+                .unwrap();
+            let mined = Mined { height: Some(h), block_hash: Some([1; 32]), block_time: Some(0) };
+            for (tx, raw) in [&parent, &child] {
+                node.txs.insert(*tx.txid().as_ref(), (raw.clone(), mined.clone()));
+                node.addr.push(*tx.txid().as_ref());
+            }
+            let stats =
+                enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk, keep_unknown }).await.unwrap();
+            assert_eq!(stats.stored, 5, "{stats:?}");
+            let sends = s.history(0, Filter::Txid(child.0.txid().as_ref())).unwrap();
+            assert_eq!(
+                sends.iter().map(|e| (e.category, e.amount_zat, e.fee_zat)).collect::<Vec<_>>(),
+                vec![("send", -50_000, Some(-10_000))],
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    /// A chunk whose SQLite transaction fails halfway leaves nothing of it:
+    /// rolled back, the store read back from disk; the pass then succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chunk_that_fails_halfway_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 6);
+        let mut ids: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        ids.sort();
+        let last = ids.last().unwrap().1;
+        s.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail BEFORE INSERT ON txs WHEN NEW.txid = x'{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                hex::encode(last)
+            ))
+            .unwrap();
+        let err = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        assert!(s.conn.is_autocommit(), "no transaction left open");
+        assert_eq!(history_rows(&s), (vec![], None), "the whole chunk rolled back");
+        s.conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let stats = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!(stats.stored, 6);
+    }
+
+    #[test]
+    fn chunks_never_split_a_block() {
+        let o: Vec<(u32, Bytes32)> = [1, 1, 1, 2, 3, 3, 4].iter().map(|&h| (h, [0; 32])).collect();
+        assert_eq!(chunk_ranges(&o, 2), vec![0..3, 3..6, 6..7]);
+        assert_eq!(chunk_ranges(&o, 100), vec![0..7]);
+        assert!(chunk_ranges(&[], 2).is_empty());
     }
 }
