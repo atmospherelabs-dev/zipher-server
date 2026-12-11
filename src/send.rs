@@ -125,6 +125,18 @@ pub enum Job {
     /// Pay `amount` to a post-quantum (Bonsai) address from Ironwood notes
     /// (node store, test networks).
     PayPq { to: String, amount: Zatoshis, policy: ConfirmationsPolicy },
+    /// Pay `to` (or "shield") `amount` (everything when `None`) from the
+    /// account's legacy transparent or Bonsai coins (`zipherd_pqsend`, node
+    /// store, test networks). `coins` and their raw funding transactions are
+    /// chosen and fetched from the node before the build.
+    PqSend {
+        source: crate::lean_pq::PqSource,
+        to: String,
+        amount: Option<Zatoshis>,
+        min_conf: u32,
+        coins: Vec<crate::lean_pq::CoinRef>,
+        funding: Vec<Vec<u8>>,
+    },
     /// Move transparent funds into the wallet's own shielded pool.
     /// `from = None` means every transparent address of the account.
     Shield { from: Option<Vec<TransparentAddress>>, filter: CoinbaseFilter, threshold: Zatoshis },
@@ -230,7 +242,7 @@ pub fn build_signed(
             .map_err(|e| classify(e.to_string()))?;
             to_pczt(db, network, account_id, &proposal)?
         }
-        Job::PayPq { .. } => {
+        Job::PayPq { .. } | Job::PqSend { .. } => {
             return Err(SendError::new(code::INVALID_ADDRESS, "Post-quantum payments need the node store"));
         }
         Job::PayTex { .. } => {

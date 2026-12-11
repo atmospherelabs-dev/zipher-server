@@ -516,7 +516,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
-        "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, params).await,
+        "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, ctx, params).await,
         "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
         "zipherd_payout" => crate::mining_rpc::zipherd_payout(state, ctx, params).await,
         "zipherd_getpayout" => crate::mining_rpc::zipherd_getpayout(state, params).await,

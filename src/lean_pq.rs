@@ -1072,16 +1072,16 @@ pub fn funding_txids(coins: &[CoinRef]) -> Vec<String> {
     ids
 }
 
-/// A signed post-quantum payment, recorded as ours but not broadcast yet.
+/// A signed post-quantum payment (its fee is in the [`PqRecord`]).
 pub struct PqPayment {
     pub txid: String,
     pub raw: Vec<u8>,
-    pub fee_zat: u64,
     pub expiry: u32,
 }
 
-/// Build, sign and record a payment of `amount` (all coins when `None`) to
-/// `to` from `coins`. `funding` are the raw transactions the coins come from.
+/// [`pay_signed`], then recorded as ours at once (tests; zipherd_pqsend goes
+/// through the send path, which records the send before committing it).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn pay(
     store: &mut Store,
@@ -1093,7 +1093,27 @@ pub fn pay(
     funding: &[Vec<u8>],
     to: &str,
     amount: Option<zcash_protocol::value::Zatoshis>,
-) -> Result<PqPayment> {
+) -> Result<(PqPayment, u64)> {
+    let (payment, record) = pay_signed(store, network, seed, account, source, coins, funding, to, amount)?;
+    commit(store, network, &record)?;
+    Ok((payment, record.fee_zat))
+}
+
+/// Build and sign a payment of `amount` (all coins when `None`) to `to` from
+/// `coins`; `funding` are the raw transactions the coins come from. Nothing
+/// is recorded: the caller records the send, then [`commit`]s the record.
+#[allow(clippy::too_many_arguments)]
+pub fn pay_signed(
+    store: &mut Store,
+    network: Network,
+    seed: &SecretVec<u8>,
+    account: u32,
+    source: PqSource,
+    coins: &[CoinRef],
+    funding: &[Vec<u8>],
+    to: &str,
+    amount: Option<zcash_protocol::value::Zatoshis>,
+) -> Result<(PqPayment, PqRecord)> {
     use zcash_client_backend::pq_transparent::payment::{Change, Destination, PaymentAmount, SelectedCoin, propose};
     use zcash_primitives::transaction::Transaction;
     use zcash_primitives::transaction::fees::zip317::FeeRule;
@@ -1267,8 +1287,7 @@ pub fn pay(
     tx.write(&mut raw)?;
     let expiry = u32::from(tx.expiry_height());
     let record = PqRecord { raw: raw.clone(), target: tip + 1, fee_zat, account, nullifiers: vec![], prevouts };
-    commit(store, network, &record)?;
-    Ok(PqPayment { txid: tx.txid().to_string(), raw, fee_zat, expiry })
+    Ok((PqPayment { txid: tx.txid().to_string(), raw, expiry }, record))
 }
 
 /// A signed post-quantum payment, ready to be recorded as ours.
@@ -1514,6 +1533,88 @@ mod tests {
     const TIP: u32 = 4_730_000;
     const NET: Network = Network::TestNetwork;
 
+    /// zipherd_pqsend goes through the send path: a call whose caller gave up
+    /// waiting (a client timeout) still finishes, and the retry with the same
+    /// Idempotency-Key returns the same transaction; the coin is spent once,
+    /// the send is in the send log (zipherd_sendstatus, rebroadcast), and a
+    /// new key finds nothing left to spend.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_pqsend_retried_after_a_timeout_pays_once() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering as O};
+        const FUNDS: u64 = 200_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let addr = new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let key = s.pq_key_by_address(&addr).unwrap().clone();
+        let (raw, txid, index, _) = bonsai_funding(&addr, &key.commitment, FUNDS);
+        let reported = Utxo { address: addr.clone(), txid, index, script: vec![], value_zat: FUNDS, height: TIP - 30 };
+        s.replace_pq_utxos(&[reported]).unwrap();
+        // The node: the funding transaction, and a slow sendrawtransaction.
+        let sent = Arc::new(AtomicUsize::new(0));
+        let app = Router::new().route(
+            "/",
+            post({
+                let (raw, sent) = (hex::encode(&raw), Arc::clone(&sent));
+                move |Json(v): Json<Value>| {
+                    let (raw, sent) = (raw.clone(), Arc::clone(&sent));
+                    async move {
+                        let result = match v["method"].as_str() {
+                            Some("getrawtransaction") => json!({"hex": raw, "height": TIP - 30}),
+                            Some("sendrawtransaction") => {
+                                sent.fetch_add(1, O::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                                json!(v["params"][0].as_str().map(|_| "00".repeat(32)))
+                            }
+                            _ => Value::Null,
+                        };
+                        Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result}))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let node = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let state = crate::send_scale::test_wallet(dir.path(), s, &node, fixture_seed()).await;
+        let to = {
+            use zcash_address::ToAddress;
+            zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
+        };
+        let ctx = crate::send_rpc::Ctx { idempotency_key: Some("pq-1".into()), principal: None };
+        let params = [json!("bonsai"), json!(to), json!(0.3)];
+        // The caller gives up before the reply; the send carries on.
+        let first = tokio::time::timeout(
+            std::time::Duration::from_millis(1),
+            crate::pq_rpc::zipherd_pqsend(&state, &ctx, &params),
+        )
+        .await;
+        assert!(first.is_err(), "the first call timed out on the caller side: {first:?}");
+        let again = crate::pq_rpc::zipherd_pqsend(&state, &ctx, &params).await.unwrap();
+        let again2 = crate::pq_rpc::zipherd_pqsend(&state, &ctx, &params).await.unwrap();
+        let paid = again["txid"].as_str().unwrap().to_string();
+        assert_eq!(again2["txid"], again["txid"]);
+        assert_eq!(again["fee"], json!(0.0025));
+        // One transaction: in the send log (sendstatus) and committed once.
+        assert!(state.store.lock().unwrap().send_raw(&paid).unwrap().is_some(), "in the send log");
+        let lean = state.backend.lean().unwrap().lock().await;
+        let sends: i64 = lean.conn.query_row("SELECT COUNT(*) FROM sent_txs", [], |r| r.get(0)).unwrap();
+        assert_eq!(sends, 1, "one transaction recorded");
+        assert!(lean.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held by it");
+        drop(lean);
+        assert_eq!(sent.load(O::SeqCst), 1, "broadcast once by the call (retries return the recorded send)");
+        // Another key finds the coin held: nothing is paid twice.
+        let other = crate::send_rpc::Ctx { idempotency_key: Some("pq-2".into()), principal: None };
+        let e = crate::pq_rpc::zipherd_pqsend(&state, &other, &params).await.unwrap_err();
+        assert!(e.message.contains("no spendable"), "{}", e.message);
+        // The same key with another payment is refused.
+        let changed = [json!("bonsai"), json!(to), json!(0.31)];
+        let e = crate::pq_rpc::zipherd_pqsend(&state, &ctx, &changed).await.unwrap_err();
+        assert!(e.message.contains("different request"), "{}", e.message);
+    }
+
     /// The libraries' public fixture seed (bytes 00..1f), not a wallet's.
     fn fixture_seed() -> SecretVec<u8> {
         SecretVec::new((0..32).collect())
@@ -1655,7 +1756,7 @@ mod tests {
         };
 
         let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
-        let paid =
+        let (paid, fee_zat) =
             pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
                 .unwrap();
         let tx = Transaction::read(&paid.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(TIP + 1))).unwrap();
@@ -1674,11 +1775,11 @@ mod tests {
         // One Bonsai input of 7,903 bytes: from NU8 ZIP 317 counts transparent
         // inputs in 160-byte units, so 50 logical actions (53 at 150 bytes).
         assert_eq!(BONSAI_INPUT_BYTES, 7_903);
-        assert_eq!(paid.fee_zat, BONSAI_INPUT_BYTES.div_ceil(160) as u64 * 5_000);
-        assert_eq!(paid.fee_zat, 250_000);
+        assert_eq!(fee_zat, BONSAI_INPUT_BYTES.div_ceil(160) as u64 * 5_000);
+        assert_eq!(fee_zat, 250_000);
         // The selection estimate covers it.
         let target = BlockHeight::from_u32(TIP + 1);
-        assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= paid.fee_zat);
+        assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= fee_zat);
         assert!(s.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held");
     }
 }

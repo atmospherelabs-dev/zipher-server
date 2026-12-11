@@ -82,7 +82,10 @@ work with few changes, and it is built directly on the
     from Ironwood notes (it must be the only recipient, with no memo).
     `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"` pays from
     transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
-    wallet's Ironwood pool. A single-key Bonsai input is 7,903 bytes. From NU8,
+    wallet's Ironwood pool. `zipherd_pqsend` is a send like any other: it
+    takes an `Idempotency-Key` (a retry pays once), is recorded in the send
+    log before the wallet commits it, shows in `zipherd_sendstatus` and is
+    rebroadcast until mined or expired. A single-key Bonsai input is 7,903 bytes. From NU8,
     ZIP 317 counts transparent inputs in 160-byte units (150 before), so one
     input costs 50 logical actions (0.0025 ZEC at the standard rate; 53 under
     the old rule).
@@ -121,6 +124,11 @@ work with few changes, and it is built directly on the
     a node that disagrees is then an error).
   - Mainnet is refused: the key derivation is not final, and funds sent to
     keys derived today could become unrecoverable from the seed.
+  - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
+    coinbase bundle (or Zakura's `coinbase` object), so its transparent and
+    Bonsai outputs wait 100 blocks like any coinbase output.
+  - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
+    for one is refused.
   - Versions: wallet-libraries `4991bd1` with the Common it pins, `6fb8499`
     (Common `38ce631` plus the 160-byte transparent input fee rule from NU8),
     Bonsai `zpq-blake2-160` 0.4.0-rc.2. Common's newer releases (7.0.0-alpha.6

@@ -1644,6 +1644,25 @@ pub fn prepare(
         Job::PayPq { to, amount, policy } => {
             return Ok(Prepared::Signed(Box::new(pay_pq(db, account, seed, &to, amount, policy)?)));
         }
+        // From transparent or Bonsai coins: built and signed here, recorded and
+        // committed by the caller like every other send.
+        Job::PqSend { source, to, amount, coins, funding, .. } => {
+            let network = db.network;
+            let (payment, record) =
+                crate::lean_pq::pay_signed(db.store, network, seed, account, source, &coins, &funding, &to, amount)
+                    .map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
+            let txid = zcash_protocol::TxId::from_hex(&payment.txid)
+                .ok_or_else(|| crate::send::wallet_err("the payment's txid does not parse"))?;
+            return Ok(Prepared::Signed(Box::new(crate::send::Signed {
+                pczt: None,
+                pq: Some(record),
+                txid,
+                raw: payment.raw,
+                expiry_height: payment.expiry,
+                sapling: None,
+                parent: None,
+            })));
+        }
         job => job,
     };
     let usk = account_usk(db, account, seed)?;
@@ -1706,7 +1725,7 @@ pub(crate) fn propose_pczt(
         Job::PayTex { .. } => {
             return Err(SendError::new(code::INVALID_ADDRESS, "A TEX payment cannot be built as one transaction"));
         }
-        Job::PayPq { .. } => {
+        Job::PayPq { .. } | Job::PqSend { .. } => {
             return Err(SendError::new(code::INVALID_PARAMETER, "A post-quantum payment cannot be built as one PCZT"));
         }
         Job::Presigned(_) => return Err(wallet_err("a signed transaction is not built again")),

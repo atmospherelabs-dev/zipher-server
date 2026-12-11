@@ -151,6 +151,18 @@ async fn wallet(dir: &Path, store: Store) -> Arc<AppState> {
     use crate::config::{Chain, Config, FileConfig};
     let config =
         Config::load_from(dir, FileConfig::default(), Some(Chain::Test), Some("http://127.0.0.1:1".into())).unwrap();
+    app_state(config, store, seed()).await
+}
+
+/// A Testnet wallet on `store` whose node backend is `node`, unlocked with `seed`.
+pub(crate) async fn test_wallet(dir: &Path, store: Store, node: &str, seed: SecretVec<u8>) -> Arc<AppState> {
+    use crate::config::{Chain, Config, FileConfig};
+    let file = FileConfig { node_rpc: Some(node.into()), ..FileConfig::default() };
+    let config = Config::load_from(dir, file, Some(Chain::Test), None).unwrap();
+    app_state(config, store, seed).await
+}
+
+async fn app_state(config: crate::config::Config, store: Store, seed: SecretVec<u8>) -> Arc<AppState> {
     std::fs::create_dir_all(&config.datadir).unwrap();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let sends = crate::store::Store::open(&config.store_path()).unwrap();
@@ -172,7 +184,7 @@ async fn wallet(dir: &Path, store: Store) -> Arc<AppState> {
         backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(store)),
         mining: Default::default(),
     });
-    state.keystore.unlock_with_seed(seed()).await;
+    state.keystore.unlock_with_seed(seed).await;
     state
 }
 
