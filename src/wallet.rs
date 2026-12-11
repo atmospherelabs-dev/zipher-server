@@ -195,11 +195,19 @@ pub fn default_account(db: &Db) -> Result<AccountUuid> {
     }
 }
 
-/// A fresh diversified shielded Unified Address (the SDK's `SHIELDED` request).
+/// The height of the next block, as the SDK store last saw the chain (0 before any sync).
+pub(crate) fn next_height(db: &Db) -> Result<u32> {
+    use zcash_client_backend::data_api::WalletRead;
+    Ok(db.chain_height().map_err(|e| anyhow!("{e}"))?.map_or(0, |h| u32::from(h) + 1))
+}
+
+/// A fresh diversified shielded Unified Address (the SDK's `SHIELDED` request,
+/// without Sapling from NU8, ZIP 219).
 pub fn new_address(db: &mut Db, network: Network) -> Result<String> {
     let account = default_account(db)?;
+    let request = crate::parity_rpc::zip219(&network, next_height(db)?, UnifiedAddressRequest::SHIELDED)?;
     let (ua, _idx) = db
-        .get_next_available_address(account, UnifiedAddressRequest::SHIELDED)
+        .get_next_available_address(account, request)
         .map_err(|e| anyhow!("generating address: {e}"))?
         .ok_or_else(|| anyhow!("account cannot generate a shielded address"))?;
     Ok(ua.encode(&network))
