@@ -244,6 +244,8 @@ impl Store {
         request: zcash_keys::keys::UnifiedAddressRequest,
         start: Option<u128>,
     ) -> Result<(String, u128)> {
+        let next_height = self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1;
+        let request = crate::parity_rpc::zip219(network, next_height, request)?;
         let row = self.accounts.iter().find(|a| a.id == account).ok_or_else(|| anyhow!("no account {account}"))?;
         let ufvk = UnifiedFullViewingKey::decode(network, &row.ufvk).map_err(|e| anyhow!("{e}"))?;
         let floor = crate::parity_rpc::SHIELDED_FLOOR;
