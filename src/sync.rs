@@ -188,6 +188,7 @@ pub async fn run_forever(
     store: Arc<Mutex<Store>>,
     events: Arc<Mutex<crate::events::EventDb>>,
     backend: crate::wstore::Backend,
+    send_lock: Arc<tokio::sync::Mutex<()>>,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let http = match crate::notify::http_client(config.proxy.as_deref()) {
@@ -306,7 +307,7 @@ pub async fn run_forever(
         }
         // Settle and rebroadcast even when sync failed, so pending sends keep
         // being offered to the network.
-        if let Err(e) = settle_sends(&config, &backend, &store).await {
+        if let Err(e) = settle_sends(&config, &backend, &store, &send_lock, &shutdown).await {
             tracing::warn!("send settlement failed: {e:#}");
         }
         match crate::notify::scan(&config, &config.notify, &backend, &store, &events).await {
@@ -520,12 +521,62 @@ async fn reconcile_prepared(
     Ok(())
 }
 
+/// Take the send lock, unless the wallet is stopping first: `unloadwallet`
+/// waits for this task to end, so it must never wait on the lock forever.
+pub(crate) async fn lock_unless_stopping<'a>(
+    lock: &'a tokio::sync::Mutex<()>,
+    shutdown: &watch::Receiver<bool>,
+) -> Option<tokio::sync::MutexGuard<'a, ()>> {
+    let mut stop = shutdown.clone();
+    if *stop.borrow() {
+        return None;
+    }
+    tokio::select! {
+        guard = lock.lock() => Some(guard),
+        _ = stop.wait_for(|s| *s) => None,
+    }
+}
+
 /// Observe every unsettled send against the chain the wallet has scanned
 /// (not the backend's claimed tip, which a hostile backend could inflate to
 /// fake an expiry), then rebroadcast the ones that are due.
-async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: &Arc<Mutex<Store>>) -> Result<()> {
+async fn settle_sends(
+    config: &Config,
+    backend: &crate::wstore::Backend,
+    store: &Arc<Mutex<Store>>,
+    send_lock: &tokio::sync::Mutex<()>,
+    shutdown: &watch::Receiver<bool>,
+) -> Result<()> {
     let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?;
     let Some(tip) = scanned else { return Ok(()) };
+    // Sends reported paid that a reorg deeper than the finality margin undid.
+    let paid = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.recently_paid(tip)?;
+    if !paid.is_empty() {
+        let ids = paid.clone();
+        let heights: Vec<Option<u32>> = crate::wstore::with(config, backend, move |w| {
+            ids.iter()
+                .map(|id| {
+                    let txid = zcash_protocol::TxId::from_hex(id).ok_or_else(|| anyhow::anyhow!("bad txid {id}"))?;
+                    w.tx_height(&txid)
+                })
+                .collect()
+        })
+        .await?;
+        let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        for (id, h) in paid.iter().zip(heights) {
+            match h {
+                None => {
+                    s.reorged_after_report(id)?;
+                }
+                // Still mined after a reorg, maybe in a block at another height.
+                Some(h) => {
+                    if s.paid_moved(id, h)? {
+                        tracing::warn!("send {id} reported paid was reorged into block {h}; still paid");
+                    }
+                }
+            }
+        }
+    }
     let pending = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.unsettled(tip)?;
     if pending.is_empty() {
         return Ok(());
@@ -541,19 +592,47 @@ async fn settle_sends(config: &Config, backend: &crate::wstore::Backend, store: 
     })
     .await?;
 
+    let mut mempool: Option<std::collections::HashSet<crate::lean::Bytes32>> = None;
     for (p, mined) in pending.iter().zip(heights) {
         store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, tip)?;
+        // An invalid send: revived if it can be mined again, an interrupted
+        // release of its inputs redone. Under the send lock, so no replacement
+        // is being built from its inputs meanwhile; the node's mempool is
+        // fetched once per pass.
+        if p.state == "invalid" && mined.is_none() && p.expiry_height > tip {
+            let Some(_guard) = lock_unless_stopping(send_lock, shutdown).await else { return Ok(()) };
+            if mempool.is_none()
+                && let Ok(crate::chain::Backend::Node(c)) = crate::chain::Backend::from_config(config)
+            {
+                mempool = crate::lean_m::mempool_ids(&c).await.ok();
+            }
+            if let Err(e) = crate::send_rpc::recheck_invalid(config, backend, store, &p.txid, mempool.as_ref()).await {
+                tracing::warn!("could not check invalid send {} again: {e:#}", p.txid);
+            }
+            continue;
+        }
         if mined.is_some() || !store::due_for_broadcast(p) {
             continue;
         }
         let outcome = crate::chain::Backend::from_config(config)?.broadcast(&p.raw).await;
-        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        match outcome {
-            BroadcastOutcome::Accepted => s.record_broadcast(&p.txid, true, None, None)?,
-            BroadcastOutcome::Unreachable(e) => s.record_broadcast(&p.txid, false, None, Some(&e))?,
-            BroadcastOutcome::Rejected(e) => {
-                tracing::warn!("rebroadcast of {} rejected: {e}", p.txid);
-                s.record_broadcast(&p.txid, false, Some(&e), None)?
+        let rejected = {
+            let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+            match outcome {
+                BroadcastOutcome::Accepted => s.record_broadcast(&p.txid, true, None, None).map(|_| None)?,
+                BroadcastOutcome::Unreachable(e) => s.record_broadcast(&p.txid, false, None, Some(&e)).map(|_| None)?,
+                BroadcastOutcome::Rejected(e) => {
+                    tracing::warn!("rebroadcast of {} rejected: {e}", p.txid);
+                    s.record_broadcast(&p.txid, false, Some(&e), None)?;
+                    Some(e)
+                }
+            }
+        };
+        // Refused again for an unknown anchor: invalid once that repeats, the node
+        // is not behind us and the anchor block is gone (send_rpc::invalidate_if_dead).
+        if let Some(e) = rejected {
+            let Some(_guard) = lock_unless_stopping(send_lock, shutdown).await else { return Ok(()) };
+            if let Err(err) = crate::send_rpc::invalidate_if_dead(config, backend, store, &p.txid, &e).await {
+                tracing::warn!("could not check whether {} is invalid: {err:#}", p.txid);
             }
         }
     }

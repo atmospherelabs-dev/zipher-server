@@ -81,8 +81,41 @@ work with few changes, and it is built directly on the
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.
+- Reorgs: shielded spends are anchored where the SDK anchors them, the tip
+  less the trusted confirmations (3 by default, `minconf` when given), so a
+  reorg of up to that depth leaves a send valid. A send mined and then
+  reorged out goes back to pending and is rebroadcast. With the node store, a
+  send becomes `invalid` only when the node refused it for an unknown anchor
+  (Zakura/Zebra wording) on two separate broadcasts, the node is not behind
+  the wallet, holds it neither in its mempool nor its best chain (a hit in a
+  side-chain block does not count), and the block it
+  was anchored on is gone from the node's best chain. It is then no longer
+  rebroadcast and its inputs are spendable again; it stays in history and
+  `unresolved` until it expires, since a reorg back could still mine it (then
+  it is revived and its inputs held again). A retry with the same
+  Idempotency-Key checks every unexpired transaction of the payment with the
+  node again and builds a replacement that must spend an input of each of
+  them (refused otherwise), so at most one can be mined. Payout batch
+  transactions are rebuilt the same way by the batch itself (see
+  [Mining](#mining)). Without a key, an invalid send is not rebuilt; for
+  consolidation and sweeps its inputs are released and the next pass picks
+  again. Outcomes are per payment: by key,
+  `zipherd_sendstatus` and the `withdrawal.final_*` events report `final_paid`
+  once any transaction of the key is 10 deep and `final_not_paid` only once all
+  of them expired, each payment once; by txid it also shows `key_outcome`, `paid_txid` and
+  `replaced_by`, and an expired replaced transaction reads `replaced`. TEX
+  payments and PCZTs signed elsewhere are not rebuilt, and the SDK store keeps
+  inputs held until expiry. Downgrading: an older zipherd ignores the
+  `invalid` state and the `dropped` flag (it would treat the send as pending
+  and rebroadcast it until it expires); do not downgrade while a send is
+  `invalid`.
+- Finality: a payment is reported `final_paid` at 10 confirmations, on the
+  assumption that no reorg goes deeper. Sends reported paid are still checked
+  against the chain for 100 blocks; if a deeper reorg un-mines one, zipherd
+  logs an error, emits `withdrawal.reorged` (txid and key), puts the send back
+  in the broadcast queue and reports the payment again once it is final.
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
-  transparent coinbase; until then it counts as pending.
+  transparent coinbase; until then it counts as immature.
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
@@ -106,7 +139,8 @@ work with few changes, and it is built directly on the
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
   least 100) — credit here, `deposit.reversed` (a reported deposit was reorged
-  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`,
+  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`
+  (`withdrawal.reorged` if a paid one is undone),
   `coinbase.found` / `coinbase.matured` / `coinbase.orphaned` (see
   [Mining](#mining)), and with
   `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
@@ -462,8 +496,12 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   `failed`, `cancelled`) with its share of its transaction's fee; the batch is
   `pending`, `sent` or `complete` (every transaction 10 deep or failed). A
   transaction that expires unmined fails its recipients: they are never paid
-  again automatically; pay them in a new batch. `zipherd_cancelpayout` cancels
-  what was not built yet.
+  again automatically; pay them in a new batch. A transaction a reorg made
+  invalid (its anchor block gone, refused by the node) is rebuilt under its
+  own key with the same recipients, as a retried send is (see Reorgs above):
+  the replacement must spend an input of every transaction of that key, so a
+  recipient is paid at most once, and the batch reports whichever transaction
+  the key resolves to. `zipherd_cancelpayout` cancels what was not built yet.
 - Dry run: `{"dry_run": true}` returns the transaction count, each
   transaction's fee, the total and each recipient's fee share, from the same
   proposals the batch would build, without storing, holding or signing

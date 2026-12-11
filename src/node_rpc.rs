@@ -123,6 +123,32 @@ impl std::fmt::Display for NodeError {
 
 impl std::error::Error for NodeError {}
 
+/// Whether `getrawtransaction` said the transaction is unknown: code -5
+/// (`RPC_INVALID_ADDRESS_OR_KEY`) with the node's not-found message (Zakura:
+/// "Transaction not found in mempool or best chain"; Zebra: "No such mempool
+/// or main chain transaction"; zcashd: "No such mempool or blockchain
+/// transaction..."). Any other error is not an answer: it can gate releasing
+/// funds, so it must never read as "absent".
+pub(crate) fn is_tx_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NodeError>().is_some_and(|n| {
+        n.code == -5
+            && (n.message == "Transaction not found in mempool or best chain"
+                || n.message.starts_with("No such mempool or main chain transaction")
+                || n.message.starts_with("No such mempool or blockchain transaction"))
+    })
+}
+
+/// Where the node has a transaction (`NodeClient::tx_presence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPresence {
+    Absent,
+    Mempool,
+    BestChain,
+    /// In a block the node knows that is not on its best chain (Zakura's
+    /// `getrawtransaction` also searches side chains): absent from the best chain.
+    SideChain,
+}
+
 impl NodeClient {
     /// `auth` is `user:password`, or `None`. Credentials are only sent over
     /// HTTPS or to a loopback/private host.
@@ -630,9 +656,34 @@ impl NodeClient {
                 let height = v["height"].as_i64().filter(|h| *h > 0).map(|h| h as u32);
                 Ok(Some((raw, height)))
             }
-            Err(e) if e.to_string().contains("-5") || e.to_string().to_lowercase().contains("not found") => Ok(None),
+            Err(e) if is_tx_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Where the node has `txid`: verbose `getrawtransaction`, a block hit
+    /// checked against the node's best chain (`getblockhash` at its height).
+    /// An answer that does not say clearly is an error, never "absent".
+    pub async fn tx_presence(&self, txid_display: &str) -> Result<TxPresence> {
+        let v = match self.call("getrawtransaction", json!([txid_display, 1])).await {
+            Ok(v) => v,
+            Err(e) if is_tx_not_found(&e) => return Ok(TxPresence::Absent),
+            Err(e) => return Err(e),
+        };
+        let hash = v["blockhash"].as_str().filter(|h| !h.is_empty());
+        let height = v["height"].as_i64().filter(|h| *h > 0).map(u32::try_from).transpose()?;
+        let confirmations = v["confirmations"].as_i64().unwrap_or(0);
+        Ok(match (hash, height) {
+            (Some(hash), Some(height)) => {
+                let mut best = self.block_hash(height).await?;
+                best.reverse();
+                if hex::encode(best).eq_ignore_ascii_case(hash) { TxPresence::BestChain } else { TxPresence::SideChain }
+            }
+            (None, None) if confirmations >= 1 => TxPresence::BestChain,
+            (None, None) => TxPresence::Mempool,
+            _ if confirmations >= 1 => TxPresence::BestChain,
+            _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
+        })
     }
 
     /// `Ok(None)` = accepted; `Ok(Some(reason))` = rejected by the node.
@@ -962,6 +1013,25 @@ pub fn compact_from_raw(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_the_nodes_not_found_answer_means_absent() {
+        let err = |code, message: &str| -> anyhow::Error {
+            NodeError { method: "getrawtransaction".into(), code, message: message.into() }.into()
+        };
+        assert!(is_tx_not_found(&err(-5, "Transaction not found in mempool or best chain")));
+        assert!(is_tx_not_found(&err(
+            -5,
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        )));
+        assert!(is_tx_not_found(&err(-5, "No such mempool or main chain transaction")), "Zebra");
+        // The same code for a bad parameter, or "not found" about something
+        // else, is not an answer about the transaction.
+        assert!(!is_tx_not_found(&err(-5, "Invalid parameter, expected hex txid")));
+        assert!(!is_tx_not_found(&err(-8, "block not found")));
+        assert!(!is_tx_not_found(&err(-1, "state service not found -5")));
+        assert!(!is_tx_not_found(&anyhow::anyhow!("getrawtransaction: node error -5: transport")));
+    }
     use super::*;
     use axum::{Json, Router, routing::post};
 

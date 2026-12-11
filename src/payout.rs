@@ -18,6 +18,11 @@
 //!   cap) leaves the transaction pending, and the batch resumes later.
 //! - A transaction that expires unmined fails its recipients. They are never
 //!   paid again automatically: pay them in a new batch.
+//! - A transaction a reorg made invalid (its anchor block is gone and the
+//!   node refuses it; see `send_rpc::invalidate_if_dead`) is rebuilt under
+//!   its own key with the same recipients. The replacement must spend an input
+//!   of every transaction of that key, so at most one of them is ever mined,
+//!   and the batch follows whichever one the key resolves to.
 
 use std::ops::Range;
 use std::path::Path;
@@ -153,9 +158,12 @@ pub fn request_hash(payees: &[Payee], max_fee_zat: Option<u64>, max_per_tx: usiz
     hex::encode(h.finalize())
 }
 
+/// Every payout transaction's idempotency key starts with this.
+pub const KEY_PREFIX: &str = "zipherd-payout/";
+
 /// The idempotency key transaction `seq` of batch `id` is sent under.
 pub fn send_key(id: &str, seq: usize) -> String {
-    format!("zipherd-payout/{id}/{seq}")
+    format!("{KEY_PREFIX}{id}/{seq}")
 }
 
 pub fn new_batch_id() -> String {
@@ -386,6 +394,25 @@ impl PayoutDb {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The batch whose transaction is sent under `send_key`.
+    pub fn batch_of_key(&self, send_key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT batch_id FROM payout_txs WHERE send_key = ?1", [send_key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The transaction a sent one's key resolves to now (a replacement, or
+    /// the original mined after all): cache it, and learn its fee again.
+    pub fn set_txid(&self, id: &str, seq: usize, txid: &str, fee_zat: Option<u64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET txid = ?3, fee_zat = ?4
+             WHERE batch_id = ?1 AND seq = ?2 AND state = 'sent' AND txid IS NOT ?3",
+            params![id, seq as i64, txid, fee_zat.map(i64::try_from).transpose()?],
+        )?;
+        Ok(())
+    }
+
     /// Transaction `seq` was sent as `txid` (only a pending one moves).
     pub fn set_sent(&self, id: &str, seq: usize, txid: &str, fee_zat: Option<u64>) -> Result<()> {
         self.conn.execute(
@@ -503,6 +530,43 @@ pub fn next_to_build(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Re
         let recipients = db.recipients(id)?.into_iter().filter(|r| r.seq == t.seq).collect();
         return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, total: txs.len() }));
     }
+}
+
+/// The sent transactions of batch `id` whose key's current transaction is
+/// invalid (see `Store::keys_to_replace`): each is rebuilt under its key with
+/// the same recipients. The fee cap is the budget less the fees of the other
+/// transactions (sent, or planned if not built yet); the cap is not part of
+/// the key's request, so the retry is the same request.
+pub fn to_replace(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Result<Vec<NextTx>> {
+    let batch = db.batch(id)?.with_context(|| format!("no payout {id}"))?;
+    let invalid: std::collections::HashSet<String> =
+        store.keys_to_replace(&format!("{KEY_PREFIX}{id}/"))?.into_iter().collect();
+    if invalid.is_empty() {
+        return Ok(vec![]);
+    }
+    let txs = db.txs(id)?;
+    let rows = db.recipients(id)?;
+    Ok(txs
+        .iter()
+        .filter(|t| t.state == "sent" && invalid.contains(&t.send_key))
+        .map(|t| {
+            let max_fee_zat = batch.max_fee_zat.map(|m| {
+                let others: u64 = txs
+                    .iter()
+                    .filter(|x| x.seq != t.seq && matches!(x.state.as_str(), "sent" | "pending"))
+                    .map(|x| if x.state == "sent" { x.fee_zat.unwrap_or(x.planned_fee_zat) } else { x.planned_fee_zat })
+                    .sum();
+                m.saturating_sub(others)
+            });
+            NextTx {
+                seq: t.seq,
+                send_key: t.send_key.clone(),
+                recipients: rows.iter().filter(|r| r.seq == t.seq).cloned().collect(),
+                max_fee_zat,
+                total: txs.len(),
+            }
+        })
+        .collect())
 }
 
 /// Cancel what of a batch was not built: a pending transaction whose send key
@@ -749,6 +813,61 @@ mod tests {
         assert!(db.unfinished().unwrap().is_empty());
         assert_eq!(built, 2);
         assert_eq!(recipient_status("cancelled", None), "cancelled");
+    }
+
+    /// A sent transaction a reorg made invalid is offered for a rebuild under
+    /// its own key, with its recipients and the budget less the others' fees;
+    /// once the key moves to the replacement (or back to the original, mined
+    /// after all), nothing is left to replace and nothing else is built.
+    #[test]
+    fn an_invalid_payout_transaction_is_rebuilt_under_its_key() {
+        use crate::store::KeyState;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut db = PayoutDb::open(&path).unwrap();
+        let payees: Vec<_> = (0..3).map(|i| payee(i, 1_000 + i as u64)).collect();
+        let txs = [(0..2, 10_000), (2..3, 15_000)];
+        let Created::New(id) = db.create("k", "h", Some(40_000), &payees, &txs).unwrap() else { panic!() };
+        let (mut wallet, mut built) = (vec![], 0);
+        let mut sent = vec![];
+        while let Some(n) = next_to_build(&db, &store, &id).unwrap() {
+            let txid = send(&mut store, &mut wallet, &n.send_key, Crash::None, &mut built).unwrap();
+            db.set_sent(&id, n.seq, &txid, Some(11_000 + n.seq as u64)).unwrap();
+            sent.push(txid);
+        }
+        assert_eq!(built, 2);
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty(), "nothing invalid");
+
+        // Transaction 0's anchor block was reorged away; the node refuses it.
+        assert!(store.mark_invalid(&sent[0], "unknown Ironwood anchor").unwrap());
+        let r = to_replace(&db, &store, &id).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].seq, r[0].send_key.as_str()), (0, send_key(&id, 0).as_str()));
+        assert_eq!(r[0].recipients.iter().map(|x| x.amount_zat).collect::<Vec<_>>(), vec![1_000, 1_001]);
+        assert_eq!(r[0].max_fee_zat, Some(40_000 - 11_001), "the budget less the other transaction's fee");
+        assert_eq!(db.batch_of_key(&r[0].send_key).unwrap(), Some(id.clone()));
+        assert!(db.unfinished().unwrap().is_empty(), "the resumer finds it through the send log");
+        assert_eq!(store.keys_to_replace(KEY_PREFIX).unwrap(), vec![send_key(&id, 0)]);
+        // The retry is the same request: the key asks for a replacement.
+        assert_eq!(
+            store.claim(&r[0].send_key, "zipherd_payout", "same-request").unwrap(),
+            KeyState::Replace { txid: sent[0].clone() }
+        );
+        store.record_send(Some(&r[0].send_key), "repl", b"raw2", 1_100, Some(&sent[0]), None).unwrap();
+        store.mark_committed("repl").unwrap();
+        db.set_txid(&id, 0, "repl", None).unwrap();
+        assert_eq!(db.txs(&id).unwrap()[0].txid.as_deref(), Some("repl"));
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty(), "replaced once");
+        assert!(next_to_build(&db, &store, &id).unwrap().is_none(), "no other transaction is built");
+
+        // A reorg back mines the original after all: the key, and so the batch, follow it.
+        store.observe(&sent[0], Some(500), 505).unwrap();
+        assert!(matches!(
+            store.key_state(&send_key(&id, 0)).unwrap(),
+            Some(KeyState::InFlight { txid, .. }) if txid == sent[0]
+        ));
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty());
     }
 
     #[test]

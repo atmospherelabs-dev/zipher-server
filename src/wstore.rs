@@ -105,6 +105,34 @@ pub trait WalletOps {
     ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
         Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
     }
+    /// Drop a send the node refused as invalid (unknown anchor) and does not
+    /// hold, releasing its inputs (node store). `false` where the store cannot:
+    /// the SDK store keeps them held until the transaction expires.
+    ///
+    /// `log_state` is the send's state in zipherd's send log: nothing happens
+    /// unless it is `invalid`.
+    fn drop_dead_send(&mut self, _txid: &TxId, _log_state: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Undo [`Self::drop_dead_send`] for a send that can be mined again: hold
+    /// its inputs again (node store).
+    fn revive_send(&mut self, _raw: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Build a replacement for the invalid sends `family` (txid, raw bytes;
+    /// every unexpired transaction of the payment, each checked `invalid` in
+    /// the send log by the caller under this store's lock): their inputs are
+    /// released and spent first, those most of them spend first of all (node
+    /// store). The caller must still check that the result spends an input of each.
+    fn build_replacement(
+        &mut self,
+        _seed: &SecretVec<u8>,
+        _sapling_params: &std::path::Path,
+        _job: Job,
+        _family: &[(TxId, Vec<u8>)],
+    ) -> Result<Signed, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Replacing an invalid send needs the node store"))
+    }
     /// Release the inputs an unsent PCZT held.
     fn release_unsigned(&mut self, _txid: &TxId) -> Result<usize> {
         Err(anyhow!("offline signing needs the node store"))
@@ -587,6 +615,12 @@ pub struct LeanOps<'a> {
 }
 
 impl LeanOps<'_> {
+    /// The branch of a transaction for the next block.
+    fn branch(&self) -> zcash_protocol::consensus::BranchId {
+        let tip = self.store.scanned_height().unwrap_or(0);
+        zcash_protocol::consensus::BranchId::for_height(&self.network, BlockHeight::from_u32(tip + 1))
+    }
+
     fn id(&self) -> Result<u32> {
         self.account.ok_or_else(|| anyhow!("this wallet has no account yet (import a viewing key first)"))
     }
@@ -793,6 +827,40 @@ impl WalletOps for LeanOps<'_> {
     }
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
+    }
+    fn drop_dead_send(&mut self, txid: &TxId, log_state: &str) -> Result<bool> {
+        if log_state != "invalid" {
+            return Ok(false);
+        }
+        let n = self.store.drop_dead_send(*txid.as_ref())?;
+        tracing::info!("released {n} input(s) of invalid send {txid}");
+        Ok(true)
+    }
+    fn revive_send(&mut self, raw: &[u8]) -> Result<()> {
+        let n = self.store.revive_sent(raw, self.branch())?;
+        tracing::info!("held {n} input(s) of a revived send again");
+        Ok(())
+    }
+    fn build_replacement(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+        family: &[(TxId, Vec<u8>)],
+    ) -> Result<Signed, SendError> {
+        let branch = self.branch();
+        let mut rank: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (txid, raw) in family {
+            for input in crate::send::spent_inputs(raw, branch)? {
+                *rank.entry(input).or_default() += 1;
+            }
+            // A no-op for a send already dropped (and for inputs held again since).
+            self.store.drop_dead_send(*txid.as_ref()).map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
+        }
+        self.store.prefer_spends = rank;
+        let built = self.build_signed(seed, sapling_params, job);
+        self.store.prefer_spends.clear();
+        built
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;
