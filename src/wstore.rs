@@ -62,6 +62,11 @@ pub trait WalletOps {
     fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>>;
     /// Height the wallet has fully scanned to.
     fn scanned_height(&self) -> Result<Option<u32>>;
+    /// Height the wallet's history is complete to: nothing will be added to
+    /// it at or below this height, short of a reorg.
+    fn history_height(&self) -> Result<Option<u32>> {
+        self.scanned_height()
+    }
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
@@ -621,6 +626,16 @@ impl WalletOps for LeanOps<'_> {
     }
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
+    }
+    /// Full transactions are fetched after the scan, up to the height the
+    /// last history pass reached.
+    fn history_height(&self) -> Result<Option<u32>> {
+        let fetched: Option<u32> = self
+            .store
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'hist_height'", [], |r| r.get(0))
+            .optional()?;
+        Ok(fetched.zip(self.store.scanned_height()).map(|(f, s)| f.min(s)))
     }
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
         self.store.block_hash_at(height)
