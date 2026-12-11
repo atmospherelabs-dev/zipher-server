@@ -1512,7 +1512,15 @@ pub async fn scan_shared(
         let Some((a, b, handle)) = queue.pop_front() else { break };
         fill(&mut queue, depth);
         let t = Instant::now();
-        let blocks = handle.await?.with_context(|| format!("fetching {a}..{b}"))?;
+        let blocks = match handle.await?.with_context(|| format!("fetching {a}..{b}")) {
+            Ok(blocks) => blocks,
+            Err(e) => {
+                for (_, _, handle) in queue.drain(..) {
+                    handle.abort();
+                }
+                return Err(after_failed_fetch(client, network, shared, e).await);
+            }
+        };
         stats.fetch_wait_ms += t.elapsed().as_millis();
 
         let keys_for_check = keys.clone();
@@ -1628,6 +1636,34 @@ pub async fn scan_shared(
     }
     stats.mempool_ms = t.elapsed().as_millis();
     Ok(stats)
+}
+
+/// The scan stopped at blocks the node could not give or zipherd could not
+/// read (a node on newer consensus rules than this build, a node going away).
+/// The transparent UTXOs (the node's address index is the authority for them,
+/// whatever the scan) and the history of the blocks already scanned are still
+/// brought up to date, so a stalled scan leaves `getbalances`'s transparent
+/// funds and `listtransactions` right up to where it stopped rather than empty.
+/// Returns the scan's error, for the pass to report.
+async fn after_failed_fetch(
+    client: &NodeClient,
+    network: Network,
+    shared: &SharedStore,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    if !shared.lock().await.post_scan {
+        return error;
+    }
+    if let Err(e) = crate::lean_t::refresh_shared(client, network, shared).await {
+        tracing::warn!("transparent refresh after a stalled scan failed: {e:#}");
+    }
+    if let Err(e) = crate::lean_pq::refresh_shared(client, shared).await {
+        tracing::warn!("post-quantum coin refresh after a stalled scan failed: {e:#}");
+    }
+    if let Err(e) = crate::lean_h::enhance_shared(client, network, shared).await {
+        tracing::warn!("history after a stalled scan failed: {e:#}");
+    }
+    error
 }
 
 impl std::fmt::Display for ReorgAt {

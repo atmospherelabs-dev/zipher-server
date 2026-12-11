@@ -930,6 +930,75 @@ mod tests {
         );
     }
 
+    /// Regression (testnet NU8, 2026-12-11): a build that could not read the
+    /// node's new blocks stopped every pass at the first one, before the
+    /// UTXO refresh and the history, so a restored watch-only wallet showed
+    /// no transparent funds and an empty `listtransactions` while its notes
+    /// up to the stall were known. The UTXO refresh and the history now run
+    /// when a fetch fails, and the pass still reports the error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_scan_stalled_on_an_unreadable_block_still_refreshes_utxos_and_history() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::{Arc, Mutex as SMutex};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        // Scanned to 1000; the node is at 1001, a block this build cannot read.
+        s.blocks.push_back((1_000, vec![1; 32], [0, 0, 0]));
+        let a0 = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().encoded.clone();
+        let mut txid = [5u8; 32];
+        txid.reverse();
+        let utxo = json!({"address": a0, "txid": hex::encode(txid), "outputIndex": 0, "script": "",
+                          "satoshis": 250_000, "height": 990});
+        let methods: Arc<SMutex<Vec<String>>> = Arc::default();
+        let answer = move |v: &Value| -> Value {
+            let result = match (v["method"].as_str().unwrap_or(""), v["params"][1].as_u64()) {
+                ("z_getsubtreesbyindex", _) => json!({"subtrees": []}),
+                ("getblock", Some(0)) => json!("0400"), // not a block this build can parse
+                ("getblock", _) => json!({"hash": "00", "trees": {}}),
+                ("getaddressutxos", _) => json!([utxo.clone()]),
+                ("getrawtransaction", _) => json!({"vin": [{"txid": "00", "vout": 0}]}),
+                ("getaddresstxids", _) => json!([]),
+                ("getblockchaininfo", _) => json!({"blocks": 1001}),
+                _ => Value::Null,
+            };
+            json!({"jsonrpc": "2.0", "id": v["id"], "result": result})
+        };
+        let app = {
+            let methods = methods.clone();
+            Router::new().route(
+                "/",
+                post(move |Json(v): Json<Value>| {
+                    let reqs = match &v {
+                        Value::Array(a) => a.clone(),
+                        one => vec![one.clone()],
+                    };
+                    methods.lock().unwrap().extend(reqs.iter().map(|r| r["method"].as_str().unwrap_or("").to_string()));
+                    let out: Vec<Value> = reqs.iter().map(&answer).collect();
+                    async move { Json(if v.is_array() { Value::Array(out) } else { out[0].clone() }) }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+
+        let e = format!("{:#}", crate::lean::scan_shared(&client, NET, 1_001, 1_001, &shared).await.unwrap_err());
+        assert!(e.contains("fetching 1001..1002"), "the pass reports the stall: {e}");
+        let g = shared.lock().await;
+        assert_eq!(g.scanned_height(), Some(1_000));
+        assert_eq!(
+            g.utxos.iter().map(|u| (u.txid, u.value_zat)).collect::<Vec<_>>(),
+            vec![([5; 32], 250_000)],
+            "transparent funds refreshed"
+        );
+        let called = methods.lock().unwrap().clone();
+        assert!(called.iter().any(|m| m == "getaddresstxids"), "history ran: {called:?}");
+    }
+
     /// A `refresh_shared` answer older than a refresh that ran meanwhile
     /// (adding an account refreshes under the lock) must not drop the newer
     /// UTXOs, nor the hold a send put on one of them.
