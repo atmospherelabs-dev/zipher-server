@@ -904,4 +904,79 @@ async fn a_stored_payout_transaction_too_large_now_is_split_again_once() {
         txs.iter().map(|t| (&t.seq, &t.send_key, &t.state)).collect::<Vec<_>>()
     );
     assert_eq!(rec2.iter().map(|r| r.seq).collect::<Vec<_>>(), rec.iter().map(|r| r.seq).collect::<Vec<_>>());
+    // Counted as its parts: "transaction 1 of N" with N the parts.
+    let next = {
+        let store = s.store.lock().unwrap();
+        crate::mining::db(&s, |d| crate::payout::next_to_build(d, &store, &id)).unwrap().unwrap()
+    };
+    assert_eq!((next.number, next.total), (1, parts.len()));
+    let status = crate::mining_rpc::batch_status(&s, &id).await.unwrap();
+    assert_eq!(status["transactions"], json!(parts.len()), "{status}");
+    assert_eq!(status["state"], "pending");
+}
+
+/// A stored payout transaction too large now, whose split would bring the
+/// batch's planned fees over its max_fee_zat, is not split: the batch is
+/// blocked with the reason (no longer retried), not left failing a fee check
+/// on every attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_resplit_over_the_fee_budget_blocks_the_batch() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    add_notes(&mut store, &small_notes(), tip);
+    hold_big(&mut store, tip);
+    let s = wallet(dir.path(), store).await;
+    let entries: Vec<Value> =
+        addresses(&keys, 20).iter().map(|a| json!({"address": a, "amount_zat": 5 * ZEC})).collect();
+    let payees = parse_payees(NET, &entries).unwrap();
+    let id = match crate::mining::db(&s, |d| d.create("pk", "h", Some(150_000), &payees, &[(0..20, 110_000)])).unwrap()
+    {
+        crate::payout::Created::New(id) => id,
+        _ => panic!("new batch"),
+    };
+    let _ = crate::mining_rpc::run_batch(&s, &id).await;
+    let b = crate::mining::db(&s, |d| d.batch(&id)).unwrap().unwrap();
+    let why = b.blocked.expect("blocked");
+    assert!(why.contains("over max_fee_zat 150000"), "{why}");
+    let txs = crate::mining::db(&s, |d| d.txs(&id)).unwrap();
+    assert_eq!(txs.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(), ["pending"], "not split");
+    assert!(crate::mining::db(&s, |d| d.unfinished()).unwrap().is_empty(), "no longer retried");
+    let status = crate::mining_rpc::batch_status(&s, &id).await.unwrap();
+    assert_eq!(status["state"], "blocked", "{status}");
+    let e = crate::mining_rpc::run_batch(&s, &id).await.err().unwrap();
+    assert!(e.message.contains("blocked"), "{}", e.message);
+    // Cancelling what was not sent ends it.
+    let (v, _) = call(&s, "zipherd_cancelpayout", json!([id])).await;
+    assert_eq!(v["result"]["state"], "complete", "{v}");
+}
+
+/// A replacement takes one input of each transaction it replaces, then the
+/// largest notes: replacing a send of many small notes stays buildable.
+#[test]
+fn a_replacement_takes_one_input_of_each_replaced_send_then_the_largest_notes() {
+    use crate::lean_db::cover_first;
+    assert!(cover_first(&[0, 0]).is_empty());
+    // A spends notes 0 and 1, B spends 1 and 2: note 1 covers both.
+    assert_eq!(cover_first(&[0b01, 0b11, 0b10]), vec![1]);
+    // No shared note: one of each, the earlier (larger) on a tie.
+    assert_eq!(cover_first(&[0b01, 0b01, 0b10]), vec![0, 2]);
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    let first = store.notes.len();
+    add_notes(&mut store, &[ZEC / 10; 200], tip);
+    hold_big(&mut store, tip);
+    add_notes(&mut store, &[10 * ZEC; 30], tip);
+    // The replaced send spent the 200 small notes.
+    let small: Vec<Vec<u8>> =
+        store.notes[first..first + 200].iter().map(|n| [&[n.pool as u8][..], &n.nf[..]].concat()).collect();
+    store.prefer_spends = small.iter().map(|k| (k.clone(), 1usize)).collect();
+    let req = crate::send::build_request(NET, &recipients(&addresses(&keys, 20), 5 * ZEC)).unwrap();
+    let p = crate::lean_db::propose_payout(&mut LeanDb::new(&mut store, NET), 0, req, crate::wallet::default_policy())
+        .unwrap();
+    assert!(crate::tx_size::fits(&crate::tx_size::Shape::of_proposal(&p, &NET).unwrap()));
+    let spent: Vec<u64> =
+        p.steps().first().shielded_inputs().unwrap().notes().iter().map(|n| u64::from(n.note().value())).collect();
+    assert_eq!(spent.iter().filter(|v| **v == ZEC / 10).count(), 1, "one input of the replaced send: {spent:?}");
+    assert!(spent.len() <= 12, "{spent:?}");
 }

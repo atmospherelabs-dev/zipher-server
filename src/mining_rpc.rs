@@ -440,6 +440,9 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             "the wallet is locked; the batch resumes once it is unlocked (walletpassphrase)",
         ));
     }
+    if let Some(why) = db(state, |d| d.batch(id))?.and_then(|b| b.blocked) {
+        return Err(RpcError::new(code::WALLET_ERROR, format!("payout {id} is blocked: {why}")));
+    }
     // Sent transactions a reorg made invalid: rebuilt under their own key,
     // with the same recipients (send_rpc::execute builds the replacement and
     // refuses one that could be mined next to any transaction of the key).
@@ -454,9 +457,9 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_txid(id, next.seq, &txid, fee))?;
-                tracing::info!("payout {id}: transaction {} of {} is {txid} now", next.seq + 1, next.total);
+                tracing::info!("payout {id}: transaction {} of {} is {txid} now", next.number, next.total);
             }
-            Err(e) => tracing::warn!("payout {id}: transaction {} not replaced yet: {}", next.seq + 1, e.message),
+            Err(e) => tracing::warn!("payout {id}: transaction {} not replaced yet: {}", next.number, e.message),
         }
     }
     loop {
@@ -478,7 +481,7 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_sent(id, next.seq, &txid, fee))?;
-                tracing::info!("payout {id}: transaction {} of {} is {txid}", next.seq + 1, next.total);
+                tracing::info!("payout {id}: transaction {} of {} is {txid}", next.number, next.total);
             }
             Err(e) => {
                 // Committed despite the error, its key holds the txid: the
@@ -496,16 +499,27 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
                     if parts.len() > 1 {
                         let with_fees: Vec<(Range<usize>, u64)> =
                             parts.into_iter().zip(plans.iter().map(|p| p.fee_zat)).collect();
-                        let new = db(state, |d| d.resplit(id, next.seq, &with_fees))?;
-                        tracing::info!(
-                            "payout {id}: transaction {} is too large for the notes spendable now; split into {}",
-                            next.seq + 1,
-                            new.len()
-                        );
-                        continue;
+                        match db(state, |d| d.resplit(id, next.seq, &with_fees))? {
+                            payout::Resplit::Split(new) => {
+                                tracing::info!(
+                                    "payout {id}: transaction {} is too large for the notes spendable now; split into {}",
+                                    next.number,
+                                    new.len()
+                                );
+                                continue;
+                            }
+                            payout::Resplit::OverBudget { planned, cap } => {
+                                tracing::warn!(
+                                    "payout {id}: blocked: splitting transaction {} would plan {planned} zatoshis in \
+                                     fees, over max_fee_zat {cap}",
+                                    next.number
+                                );
+                                break;
+                            }
+                        }
                     }
                 }
-                tracing::warn!("payout {id}: transaction {} not built yet: {}", next.seq + 1, e.message);
+                tracing::warn!("payout {id}: transaction {} not built yet: {}", next.number, e.message);
                 db(state, |d| d.attempt_failed(id, &e.message))?;
                 break;
             }
@@ -615,7 +629,8 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
     let mut final_txs = 0usize;
     for t in &txs {
         let send = send_states.get(&t.seq);
-        let status = payout::recipient_status(&t.state, send.map(|s| s.0.as_str()));
+        let status =
+            if t.state == "split" { "split" } else { payout::recipient_status(&t.state, send.map(|s| s.0.as_str())) };
         let confirmations = match (send.and_then(|s| s.1), tip) {
             (Some(h), Some(tip)) => tip.saturating_sub(h) + 1,
             _ => 0,
@@ -657,9 +672,11 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
         }));
     }
     recipients.sort_by_key(|r| r["index"].as_u64());
+    // A transaction split into others is replaced by them.
+    let live = txs.iter().filter(|t| t.state != "split").count();
     let state_name = if txs.iter().any(|t| t.state == "pending") {
-        "pending"
-    } else if final_txs == txs.len() {
+        if b.blocked.is_some() { "blocked" } else { "pending" }
+    } else if final_txs == live {
         "complete"
     } else {
         "sent"
@@ -669,14 +686,15 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
         "idempotency_key": b.idempotency_key,
         "created_at": b.created_at,
         "state": state_name,
-        "transactions": txs.len(),
+        "transactions": live,
         "recipients_total": rows.len(),
         "amount_zat": rows.iter().map(|r| r.amount_zat).sum::<u64>(),
-        "planned_fee_zat": txs.iter().map(|t| t.planned_fee_zat).sum::<u64>(),
+        "planned_fee_zat": txs.iter().filter(|t| t.state != "split").map(|t| t.planned_fee_zat).sum::<u64>(),
         "fee_zat": fee_paid,
         "max_fee_zat": b.max_fee_zat,
         "counts": counts,
         "last_error": b.last_error,
+        "blocked": b.blocked,
         "next_attempt_in_secs": (state_name == "pending" && b.attempts > 0).then(|| {
             (b.last_attempt_at + payout::retry_after(b.attempts) - unix_now()).max(0)
         }),

@@ -188,6 +188,28 @@ struct TooMany {
     cap_zat: u64,
 }
 
+/// Indices of notes (`masks[i]`: which transactions being replaced spend note
+/// `i`, as bits) that together include an input of each of them, picked
+/// greedily (the note covering the most uncovered ones, the earliest on a
+/// tie). Empty when nothing is being replaced.
+pub(crate) fn cover_first(masks: &[usize]) -> Vec<usize> {
+    let mut uncovered = masks.iter().fold(0usize, |a, m| a | m);
+    let mut out = vec![];
+    while uncovered != 0 {
+        let best = masks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !out.contains(i))
+            .map(|(i, m)| (i, (m & uncovered).count_ones()))
+            .filter(|(_, n)| *n > 0)
+            .max_by(|a, b| a.1.cmp(&b.1).then(b.0.cmp(&a.0)));
+        let Some((i, _)) = best else { break };
+        uncovered &= !masks[i];
+        out.push(i);
+    }
+    out
+}
+
 /// A proposal's error, or the size error when selection stopped because
 /// one transaction cannot spend that many notes.
 fn proposal_err(db: &LeanDb<'_>, e: impl std::fmt::Display) -> crate::send::SendError {
@@ -939,8 +961,8 @@ impl LeanDb<'_> {
         v
     }
 
-    /// How strongly a send being built should spend this note first: how many
-    /// of the transactions it replaces spend it (`Store::prefer_spends`; 0: none).
+    /// Which of the transactions a send being built replaces spend this note,
+    /// as a bit set (`Store::prefer_spends`; 0: none).
     fn preferred_note(&self, n: &lean::Note) -> usize {
         if self.store.prefer_spends.is_empty() {
             return 0;
@@ -955,8 +977,7 @@ impl LeanDb<'_> {
         self.store
             .prefer_spends
             .get(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
-            .copied()
-            .unwrap_or(0)
+            .map_or(0, |m| m.count_ones() as usize)
     }
 
     fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
@@ -1090,15 +1111,20 @@ impl InputSource for LeanDb<'_> {
         match target_value {
             TargetValue::AtLeast(want) => {
                 // Largest first (the fewest notes, so the smallest transaction),
-                // skipping notes worth no more than the marginal fee; a
-                // replacement spends the inputs of the sends it replaces first.
+                // skipping notes worth no more than the marginal fee. A
+                // replacement first takes, for each transaction it replaces,
+                // one note that transaction spends (as few as cover them all),
+                // then the largest notes: taking all their inputs first could
+                // make it too large to ever build.
                 notes.retain(|n| n.value_zat > 5_000);
-                notes.sort_by(|a, b| {
-                    self.preferred_note(b)
-                        .cmp(&self.preferred_note(a))
-                        .then(b.value_zat.cmp(&a.value_zat))
-                        .then(a.position.cmp(&b.position))
-                });
+                notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
+                let masks: Vec<usize> = notes.iter().map(|n| self.preferred_note(n)).collect();
+                let first = cover_first(&masks);
+                if !first.is_empty() {
+                    let mut ordered: Vec<&lean::Note> = first.iter().map(|&i| notes[i]).collect();
+                    ordered.extend(notes.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, n)| *n));
+                    notes = ordered;
+                }
                 let mut sum = 0u64;
                 let mut take = 0;
                 for n in &notes {

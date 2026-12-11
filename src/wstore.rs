@@ -892,10 +892,12 @@ impl WalletOps for LeanOps<'_> {
         family: &[(TxId, Vec<u8>)],
     ) -> Result<Prepared, SendError> {
         let branch = self.branch();
+        // Which of them spend each input, as bits (the 64th and later share a bit;
+        // the conflict check after the build still covers every one).
         let mut rank: HashMap<Vec<u8>, usize> = HashMap::new();
-        for (txid, raw) in family {
+        for (i, (txid, raw)) in family.iter().enumerate() {
             for input in crate::send::spent_inputs(raw, branch)? {
-                *rank.entry(input).or_default() += 1;
+                *rank.entry(input).or_default() |= 1usize << i.min(usize::BITS as usize - 1);
             }
             // A no-op for a send already dropped (and for inputs held again since).
             self.store.drop_dead_send(*txid.as_ref()).map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;

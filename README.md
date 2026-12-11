@@ -489,7 +489,10 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   first (or turn on consolidation). A stored transaction that no longer fits
   when it is built (the notes fragmented since) and was never sent is split
   again once, durably, into transactions with derived keys
-  (`zipherd-payout/<batch>/<n>/<m>`); its own row reads `split`.
+  (`zipherd-payout/<batch>/<n>/<m>`); its own row reads `split`. If the new
+  split would take the batch's planned fees over `max_fee_zat`, nothing is
+  split: the batch reads `blocked` with the reason and is not retried
+  (`zipherd_cancelpayout` cancels what was not sent).
 - Durability: the whole batch (transactions and recipients) is stored before
   anything is built. Each transaction is then sent like any withdrawal under
   its own idempotency key (`zipherd-payout/<batch>/<n>`), one at a time, in

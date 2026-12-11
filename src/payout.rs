@@ -207,6 +207,18 @@ pub struct BatchRow {
     pub last_error: Option<String>,
     pub attempts: u32,
     pub last_attempt_at: i64,
+    /// Why the batch stopped building until an operator acts (it is not
+    /// retried; `zipherd_cancelpayout` cancels what is left).
+    pub blocked: Option<String>,
+}
+
+/// What [`PayoutDb::resplit`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resplit {
+    /// Split into transactions with these sequence numbers.
+    Split(Vec<usize>),
+    /// Not split: the batch would go over its fee budget, so it is blocked.
+    OverBudget { planned: u64, cap: u64 },
 }
 
 /// What a create call found.
@@ -266,6 +278,12 @@ impl PayoutDb {
                 value TEXT NOT NULL
              );",
         )?;
+        // Databases from before a batch could be blocked.
+        let has_blocked: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('payout_batches') WHERE name = 'blocked'")?.exists([])?;
+        if !has_blocked {
+            conn.execute_batch("ALTER TABLE payout_batches ADD COLUMN blocked TEXT")?;
+        }
         // Databases from before transactions could be split again at build time.
         let sql: String =
             conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payout_txs'", [], |r| {
@@ -308,8 +326,42 @@ impl PayoutDb {
     /// `<its key>/<m>`) and the recipients' move are stored together, and `seq`
     /// becomes `split`, never built. The caller checked that nothing was ever
     /// recorded under its send key. Returns the new sequence numbers.
-    pub fn resplit(&mut self, id: &str, seq: usize, parts: &[(Range<usize>, u64)]) -> Result<Vec<usize>> {
+    ///
+    /// When the parts' planned fees, with the fees of the batch's other
+    /// transactions (sent, or planned), would pass its `max_fee_zat`, nothing
+    /// is split: the batch is blocked with the reason instead (a later part
+    /// would fail its fee check on every attempt), and `Resplit::OverBudget`
+    /// is returned.
+    pub fn resplit(&mut self, id: &str, seq: usize, parts: &[(Range<usize>, u64)]) -> Result<Resplit> {
         let tx = self.conn.transaction()?;
+        let cap: Option<i64> =
+            tx.query_row("SELECT max_fee_zat FROM payout_batches WHERE id = ?1", [id], |r| r.get(0))?;
+        if let Some(cap) = cap {
+            let others: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(CASE WHEN state = 'sent' THEN COALESCE(fee_zat, planned_fee_zat)
+                                          ELSE planned_fee_zat END), 0)
+                 FROM payout_txs WHERE batch_id = ?1 AND seq != ?2 AND state IN ('sent','pending')",
+                params![id, seq as i64],
+                |r| r.get(0),
+            )?;
+            let new: u64 = parts.iter().map(|(_, f)| *f).sum();
+            let planned = u64::try_from(others)?.saturating_add(new);
+            let cap = u64::try_from(cap)?;
+            if planned > cap {
+                let why = format!(
+                    "transaction {} no longer fits in one transaction, and splitting it would bring the batch's \
+                     fees to about {planned} zatoshis, over max_fee_zat {cap}; merge notes and pay the rest in a new \
+                     batch (zipherd_cancelpayout cancels what was not sent)",
+                    seq + 1
+                );
+                tx.execute(
+                    "UPDATE payout_batches SET blocked = ?2, last_error = ?2, updated_at = unixepoch() WHERE id = ?1",
+                    params![id, why],
+                )?;
+                tx.commit()?;
+                return Ok(Resplit::OverBudget { planned, cap });
+            }
+        }
         let (state, key): (String, String) = tx.query_row(
             "SELECT state, send_key FROM payout_txs WHERE batch_id = ?1 AND seq = ?2",
             params![id, seq as i64],
@@ -353,7 +405,7 @@ impl PayoutDb {
             ],
         )?;
         tx.commit()?;
-        Ok(out)
+        Ok(Resplit::Split(out))
     }
 
     /// Store a new batch (all of it, atomically), or find the one `key`
@@ -409,7 +461,8 @@ impl PayoutDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, idempotency_key, request_hash, max_fee_zat, created_at, last_error, attempts, last_attempt_at
+                "SELECT id, idempotency_key, request_hash, max_fee_zat, created_at, last_error, attempts, last_attempt_at,
+                    blocked
                  FROM payout_batches WHERE id = ?1 OR idempotency_key = ?1",
                 [id_or_key],
                 |r| {
@@ -422,6 +475,7 @@ impl PayoutDb {
                         last_error: r.get(5)?,
                         attempts: r.get(6)?,
                         last_attempt_at: r.get(7)?,
+                        blocked: r.get(8)?,
                     })
                 },
             )
@@ -466,7 +520,7 @@ impl PayoutDb {
     /// Batches with a transaction still to build, oldest first.
     pub fn unfinished(&self) -> Result<Vec<String>> {
         let mut q = self.conn.prepare(
-            "SELECT b.id FROM payout_batches b WHERE EXISTS
+            "SELECT b.id FROM payout_batches b WHERE b.blocked IS NULL AND EXISTS
                (SELECT 1 FROM payout_txs t WHERE t.batch_id = b.id AND t.state = 'pending')
              ORDER BY b.created_at, b.id",
         )?;
@@ -577,8 +631,16 @@ pub struct NextTx {
     /// budget less the fees of the transactions sent and the planned fees of
     /// the ones after it.
     pub max_fee_zat: Option<u64>,
-    /// Transactions in the batch.
+    /// Its position among the batch's transactions (from 1), and how many
+    /// there are; a transaction split into others counts as those.
+    pub number: usize,
     pub total: usize,
+}
+
+/// Position (from 1) of transaction `seq` among `txs` that were not split, and their count.
+fn position(txs: &[TxRow], seq: usize) -> (usize, usize) {
+    let live: Vec<usize> = txs.iter().filter(|t| t.state != "split").map(|t| t.seq).collect();
+    (live.iter().position(|&s| s == seq).map_or(0, |i| i + 1), live.len())
 }
 
 /// Settle what the send log already decided for the batch's pending
@@ -615,7 +677,8 @@ pub fn next_to_build(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Re
             m.saturating_sub(spent.saturating_add(later))
         });
         let recipients = db.recipients(id)?.into_iter().filter(|r| r.seq == t.seq).collect();
-        return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, total: txs.len() }));
+        let (number, total) = position(&txs, t.seq);
+        return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, number, total }));
     }
 }
 
@@ -650,7 +713,8 @@ pub fn to_replace(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Resul
                 send_key: t.send_key.clone(),
                 recipients: rows.iter().filter(|r| r.seq == t.seq).cloned().collect(),
                 max_fee_zat,
-                total: txs.len(),
+                number: position(&txs, t.seq).0,
+                total: position(&txs, t.seq).1,
             }
         })
         .collect())
@@ -1087,7 +1151,7 @@ mod tests {
         assert!(db.resplit(&id, 1, &[(0..1, 1), (2..3, 1)]).is_err(), "every recipient once");
         assert_eq!(db.txs(&id).unwrap()[1].state, "pending", "untouched after a refused split");
         let new = db.resplit(&id, 1, &[(0..2, 10_000), (2..3, 10_000)]).unwrap();
-        assert_eq!(new, vec![2, 3]);
+        assert_eq!(new, Resplit::Split(vec![2, 3]));
         let txs = db.txs(&id).unwrap();
         assert_eq!(
             txs.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(),
