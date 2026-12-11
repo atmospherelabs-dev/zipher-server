@@ -628,6 +628,10 @@ pub struct Store {
     pub accounts: Vec<AccountRow>,
     /// Node chain tip seen by the last sync.
     pub chain_tip: Option<u32>,
+    /// The node's chain tip as an address request saw it (not stored): before
+    /// the first sync the store has no tip, and ZIP 219 must still know
+    /// whether NU8 is active for the next block.
+    pub node_tip: Option<u32>,
     /// Our transactions seen mined since the last persist: (txid, height).
     mined_ours: Vec<(Bytes32, u32)>,
     pub notes: Vec<Note>,
@@ -741,6 +745,7 @@ impl Store {
             conn,
             accounts: vec![],
             chain_tip: None,
+            node_tip: None,
             mined_ours: vec![],
             notes: vec![],
             by_nf: HashMap::new(),
