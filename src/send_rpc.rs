@@ -364,6 +364,21 @@ pub(crate) fn refuse_pq_source(network: crate::net::Network, from: &str) -> Resu
     Ok(())
 }
 
+/// A post-quantum (Bonsai) address as the target of shielding (coinbase or
+/// transparent funds into this wallet's shielded pool): it counts as one of
+/// the wallet's addresses, but the coins would go to the shielded pool, not
+/// to it. Refused rather than shielded somewhere the caller did not name.
+pub(crate) fn refuse_pq_target(network: crate::net::Network, to: &str) -> Result<(), RpcError> {
+    if is_pq_only(network, to) {
+        return Err(RpcError::new(
+            code::INVALID_ADDRESS,
+            "toaddress is a post-quantum (Bonsai) address: shielding goes into this wallet's shielded pool; pass \
+             ANY_ORCHARD or a shielded address of this wallet",
+        ));
+    }
+    Ok(())
+}
+
 /// Whether paying `address` creates a Sapling output: a Sapling address, or a
 /// Unified Address whose only shielded receiver is Sapling.
 pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
@@ -1827,6 +1842,11 @@ mod tests {
         for ok in ["ANY_ORCHARD", "ANY_TADDR", "tmNAYYsWFyzHMBTbWzhyd6PBzK93ERWDzk4"] {
             assert!(refuse_pq_source(NET, ok).is_ok(), "{ok}");
         }
+        // Nor as the target of z_shieldcoinbase (the coins would go to the
+        // shielded pool, not to it).
+        let e = refuse_pq_target(NET, pq).unwrap_err();
+        assert!(e.message.contains("ANY_ORCHARD"), "{}", e.message);
+        assert!(refuse_pq_target(NET, "ANY_ORCHARD").is_ok());
     }
 
     fn store() -> (tempfile::TempDir, Store) {

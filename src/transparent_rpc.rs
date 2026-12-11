@@ -145,6 +145,7 @@ pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         .get(1)
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "toaddress must be a string"))?;
+    send_rpc::refuse_pq_target(network, to)?;
     if to != "ANY_ORCHARD" && !send_rpc::owns_address(state, to).await? {
         return Err(RpcError::new(
             code::INVALID_ADDRESS,

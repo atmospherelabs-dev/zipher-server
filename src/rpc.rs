@@ -1819,6 +1819,20 @@ mod tests {
             post_with(s.clone(), None, &format!(r#"{{"method":"z_shieldcoinbase","params":["*","{TADDR}"],"id":1}}"#))
                 .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        // A post-quantum (Bonsai) address is neither a shielding target nor a
+        // z_sendmany source: refused, not served from the shielded pool.
+        let vectors: Value = serde_json::from_str(include_str!("../testdata/pq_receiver_vectors.json")).unwrap();
+        let pq = vectors["probe"]["test"].as_str().unwrap();
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"z_shieldcoinbase","params":["*","{pq}"],"id":1}}"#))
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("post-quantum"), "{v}");
+        let body =
+            format!(r#"{{"method":"z_sendmany","params":["{pq}",[{{"address":"{TADDR}","amount":0.001}}]],"id":1}}"#);
+        let (_, v) = post_with(s.clone(), None, &body).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("zipherd_pqsend"), "{v}");
         let (_, v) = post_with(s.clone(), None, r#"{"method":"zipherd_shield","id":1}"#).await;
         assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
         let (_, v) = post_with(s, None, r#"{"method":"zipherd_shield","params":["nonsense"],"id":1}"#).await;
