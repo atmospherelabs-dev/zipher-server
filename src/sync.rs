@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use async_trait::async_trait;
 use tokio::sync::{RwLock, watch};
 use zcash_client_backend::data_api::chain::{BlockCache, BlockSource, error::Error as ChainError};
@@ -363,25 +363,61 @@ async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
     }
 }
 
-/// If the node replaced our last scanned block (a reorg that kept the height),
-/// step back one block so the scan fetches the node's block there; a deeper
-/// fork is then found and rewound by the scan itself.
+/// If the node's block at our last scanned height is not ours (a reorg), find
+/// where its chain and ours part among the blocks the store keeps (comparing
+/// hashes, a binary search: a few `getblockhash` calls) and rewind there in
+/// one step, so the next scan takes the node's blocks from the fork on. A fork
+/// below the oldest block kept is an error saying so, every pass, instead of a
+/// rewind: the wallet then needs a rescan from its birthday.
 async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean::SharedStore, tip: u32) -> Result<()> {
-    let Some((h, ours)) = shared.lock().await.tip_block() else { return Ok(()) };
+    let kept: Vec<(u32, Vec<u8>)> = shared.lock().await.blocks.iter().map(|b| (b.0, b.1.clone())).collect();
+    let Some((h, ours)) = kept.last().cloned() else { return Ok(()) };
     if tip < h || h == 0 {
         return Ok(());
     }
     if client.block_hash(h).await? == ours {
         return Ok(());
     }
+    let fork = fork_point(client, &kept).await?;
     let mut store = shared.lock().await;
     // The store may have moved on while the node was asked.
     if store.tip_block().is_some_and(|(now, hash)| now == h && hash == ours) {
-        tracing::warn!("the node replaced block {h}; rescanning from it");
-        store.rewind(h - 1)?;
+        if fork + 1 == h {
+            tracing::warn!("the node replaced block {h}; rescanning from it");
+        } else {
+            tracing::warn!("the node replaced blocks {}..={h}; rewinding to {fork} and rescanning", fork + 1);
+        }
+        store.rewind(fork)?;
         store.persist()?;
     }
     Ok(())
+}
+
+/// The highest of the `kept` blocks (ascending, consecutive heights) that the
+/// node still has, given that the node replaced the last one. Hashes agree up
+/// to the fork and differ above it, so a binary search finds it.
+async fn fork_point(client: &crate::node_rpc::NodeClient, kept: &[(u32, Vec<u8>)]) -> Result<u32> {
+    let oldest = &kept[0];
+    if kept.len() < 2 || client.block_hash(oldest.0).await? != oldest.1 {
+        bail!(
+            "the node's chain does not contain block {} or any later block this wallet scanned: it forks deeper than \
+             the last {} blocks kept for reorgs. Check that the node follows the right chain (an upgraded node on \
+             the network's current consensus rules); if it does, rescan the wallet from its birthday",
+            oldest.0,
+            kept.len()
+        );
+    }
+    // kept[lo] is on the node's chain, kept[hi] is not.
+    let (mut lo, mut hi) = (0, kept.len() - 1);
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2;
+        if client.block_hash(kept[mid].0).await? == kept[mid].1 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Ok(kept[lo].0)
 }
 
 /// The scanner of a shared store finished a pass (never, without one).
@@ -737,23 +773,112 @@ mod scanned_tests {
         crate::node_rpc::NodeClient::new(&format!("http://{addr}/"), None, crate::net::Network::TestNetwork).unwrap()
     }
 
+    /// A fake node whose block at height `h` has hash `chain(h)` (internal
+    /// order), counting the `getblockhash` calls it answers.
+    async fn node_with_chain(
+        chain: fn(u32) -> [u8; 32],
+    ) -> (crate::node_rpc::NodeClient, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::{Json, Router, routing::post};
+        use serde_json::{Value, json};
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let counter = Arc::clone(&counter);
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut h = chain(v["params"][0].as_u64().unwrap() as u32);
+                    h.reverse();
+                    Json(json!({"jsonrpc":"2.0","id":v["id"],"result":hex::encode(h)}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client =
+            crate::node_rpc::NodeClient::new(&format!("http://{addr}/"), None, crate::net::Network::TestNetwork)
+                .unwrap();
+        (client, calls)
+    }
+
+    /// Our chain: block `h` has a hash starting with `h`; the node's other
+    /// blocks are all 0xff.
+    fn ours(h: u32) -> [u8; 32] {
+        let mut b = [0; 32];
+        b[..4].copy_from_slice(&h.to_le_bytes());
+        b
+    }
+
+    /// A store holding our blocks `from..=to` (no notes, so a rewind is cheap).
+    fn store_with(dir: &tempfile::TempDir, from: u32, to: u32) -> crate::wstore::LeanHandle {
+        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        for h in from..=to {
+            store.blocks.push_back((h, ours(h).to_vec(), [0, 0, 0]));
+        }
+        crate::wstore::LeanHandle::own(store)
+    }
+
     /// A reorg that keeps the height: the node's block at our tip differs from
     /// ours, so the store steps back one block and the next scan takes the
     /// node's block. A matching tip is left alone.
     #[tokio::test]
     async fn a_tip_block_replaced_at_the_same_height_is_rescanned() {
         let dir = tempfile::tempdir().unwrap();
-        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
-        store.blocks.push_back((99, vec![1; 32], [0, 0, 0]));
-        store.blocks.push_back((100, vec![2; 32], [0, 0, 0]));
-        let handle = crate::wstore::LeanHandle::own(store);
+        let handle = store_with(&dir, 99, 100);
 
-        replaced_tip(&node_with_hash([2; 32]).await, &handle.store, 100).await.unwrap();
-        assert_eq!(handle.store.lock().await.tip_block(), Some((100, vec![2; 32])), "same block: unchanged");
+        replaced_tip(&node_with_hash(ours(100)).await, &handle.store, 100).await.unwrap();
+        assert_eq!(handle.store.lock().await.tip_block(), Some((100, ours(100).to_vec())), "same block: unchanged");
         replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 99).await.unwrap();
         assert_eq!(handle.store.lock().await.scanned_height(), Some(100), "node behind us: wait for it");
-        replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 100).await.unwrap();
-        assert_eq!(handle.store.lock().await.tip_block(), Some((99, vec![1; 32])), "replaced: one block back");
+        let (node, _) = node_with_chain(|h| if h < 100 { ours(h) } else { [0xff; 32] }).await;
+        replaced_tip(&node, &handle.store, 100).await.unwrap();
+        assert_eq!(handle.store.lock().await.tip_block(), Some((99, ours(99).to_vec())), "replaced: one block back");
+    }
+
+    /// Regression (testnet NU8 split, 2026-12-11): a wallet that followed a
+    /// minority fork for 745 blocks stepped back one block per pass. The fork
+    /// point among the kept blocks is now found in one pass with a handful of
+    /// `getblockhash` calls, whatever its depth.
+    #[tokio::test]
+    async fn a_deeper_reorg_rewinds_to_the_fork_point_in_one_pass() {
+        for fork in [1000, 1001, 1037, 1050, 1098, 1099] {
+            let dir = tempfile::tempdir().unwrap();
+            let handle = store_with(&dir, 1000, 1100);
+            // The node's chain: ours up to `fork`, then other blocks.
+            let chain: fn(u32) -> [u8; 32] = match fork {
+                1000 => |h| if h <= 1000 { ours(h) } else { [0xff; 32] },
+                1001 => |h| if h <= 1001 { ours(h) } else { [0xff; 32] },
+                1037 => |h| if h <= 1037 { ours(h) } else { [0xff; 32] },
+                1050 => |h| if h <= 1050 { ours(h) } else { [0xff; 32] },
+                1098 => |h| if h <= 1098 { ours(h) } else { [0xff; 32] },
+                _ => |h| if h <= 1099 { ours(h) } else { [0xff; 32] },
+            };
+            let (node, calls) = node_with_chain(chain).await;
+            replaced_tip(&node, &handle.store, 1200).await.unwrap();
+            assert_eq!(handle.store.lock().await.scanned_height(), Some(fork), "fork at {fork}");
+            let n = calls.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(n <= 10, "fork at {fork}: {n} getblockhash calls");
+        }
+    }
+
+    /// A fork below every block kept cannot be rewound: the pass fails with a
+    /// message naming the cause and the recovery, and the store is unchanged
+    /// (no crawl back one block per pass).
+    #[tokio::test]
+    async fn a_fork_below_the_kept_blocks_is_reported_not_crawled() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = store_with(&dir, 1000, 1100);
+        let (node, _) = node_with_chain(|h| if h < 1000 { ours(h) } else { [0xff; 32] }).await;
+        for _ in 0..3 {
+            let e = format!("{:#}", replaced_tip(&node, &handle.store, 1200).await.unwrap_err());
+            assert!(
+                e.contains("does not contain block 1000") && e.contains("rescan the wallet from its birthday"),
+                "{e}"
+            );
+            assert_eq!(handle.store.lock().await.scanned_height(), Some(1100));
+        }
     }
 
     /// A fake node answering `getblockchaininfo` and `getblockhash` with what
