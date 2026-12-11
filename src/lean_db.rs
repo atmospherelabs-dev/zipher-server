@@ -1885,7 +1885,7 @@ mod path_subtree_tests {
             (0..size)
                 .map(|_| {
                     leaf = H::combine(Level::from(31), &leaf, &H::empty_leaf());
-                    leaf.clone()
+                    leaf
                 })
                 .collect(),
         ];
@@ -1894,7 +1894,7 @@ mod path_subtree_tests {
             let up = below.chunks(2).map(|p| H::combine(Level::from(l), &p[0], &p[1])).collect();
             levels.push(up);
         }
-        let root = levels[level as usize][0].clone();
+        let root = levels[level as usize][0];
 
         let cms: Vec<Bytes32> = ours.iter().map(|&p| bytes(&levels[0][p as usize])).collect();
         let paths: Vec<Vec<Bytes32>> = ours
@@ -1913,7 +1913,7 @@ mod path_subtree_tests {
         assert_eq!(located.root_hash(end).unwrap(), root, "root");
         for &p in ours {
             let w = located.witness(Position::from(p), end).unwrap();
-            let want: Vec<H> = (0..level).map(|l| levels[l as usize][((p >> l) ^ 1) as usize].clone()).collect();
+            let want: Vec<H> = (0..level).map(|l| levels[l as usize][((p >> l) ^ 1) as usize]).collect();
             assert_eq!(w, want, "path of {p}");
         }
         assert_eq!(
