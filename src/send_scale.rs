@@ -855,3 +855,53 @@ async fn sendpczt_whose_note_was_taken_is_refused() {
     // The PCZT's proof, then three attempts to finalize and record the signed one.
     assert_eq!(hooks::started(&s), 1 + 3);
 }
+
+/// A payout transaction planned when the wallet had larger notes, built after
+/// it fragmented: too large now, it is split again durably (parts under
+/// derived keys `<key>/0`, `<key>/1`…, every recipient in exactly one), and a
+/// second run keeps that split: the keys are stable across retries and
+/// restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stored_payout_transaction_too_large_now_is_split_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    add_notes(&mut store, &small_notes(), tip);
+    hold_big(&mut store, tip);
+    let s = wallet(dir.path(), store).await;
+    let entries: Vec<Value> =
+        addresses(&keys, 20).iter().map(|a| json!({"address": a, "amount_zat": 5 * ZEC})).collect();
+    let payees = parse_payees(NET, &entries).unwrap();
+    // Planned as one transaction (as if from a 100 ZEC note).
+    let id = match crate::mining::db(&s, |d| d.create("pk", "h", None, &payees, &[(0..20, 30_000)])).unwrap() {
+        crate::payout::Created::New(id) => id,
+        _ => panic!("new batch"),
+    };
+    let snapshot = |s: &AppState| {
+        let txs = crate::mining::db(s, |d| d.txs(&id)).unwrap();
+        let rec = crate::mining::db(s, |d| d.recipients(&id)).unwrap();
+        (txs, rec)
+    };
+    let _ = crate::mining_rpc::run_batch(&s, &id).await;
+    let (txs, rec) = snapshot(&s);
+    assert_eq!(txs[0].state, "split", "{txs:?}");
+    let parts: Vec<_> = txs.iter().filter(|t| t.state == "pending").collect();
+    assert!(parts.len() >= 2, "{txs:?}");
+    let parent = crate::payout::send_key(&id, 0);
+    for (m, t) in parts.iter().enumerate() {
+        assert_eq!(t.send_key, format!("{parent}/{m}"));
+    }
+    // Every recipient exactly once, in one of the parts, none left on the split one.
+    assert_eq!(rec.iter().map(|r| r.index).collect::<Vec<_>>(), (0..20).collect::<Vec<_>>());
+    assert!(rec.iter().all(|r| parts.iter().any(|t| t.seq == r.seq)));
+    // Nothing was ever recorded under the split transaction's key.
+    assert!(s.store.lock().unwrap().key_state(&parent).unwrap().is_none());
+    // The parts cannot be built here (these notes have no witnesses); a second
+    // run keeps the split as stored.
+    let _ = crate::mining_rpc::run_batch(&s, &id).await;
+    let (again, rec2) = snapshot(&s);
+    assert_eq!(
+        again.iter().map(|t| (&t.seq, &t.send_key, &t.state)).collect::<Vec<_>>(),
+        txs.iter().map(|t| (&t.seq, &t.send_key, &t.state)).collect::<Vec<_>>()
+    );
+    assert_eq!(rec2.iter().map(|r| r.seq).collect::<Vec<_>>(), rec.iter().map(|r| r.seq).collect::<Vec<_>>());
+}

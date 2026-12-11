@@ -486,7 +486,10 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   need more inputs than fit (a wallet of many small notes) is split further
   until each fits. A recipient whose payment alone needs more notes than one
   transaction can spend is refused before the batch is stored; merge notes
-  first (or turn on consolidation).
+  first (or turn on consolidation). A stored transaction that no longer fits
+  when it is built (the notes fragmented since) and was never sent is split
+  again once, durably, into transactions with derived keys
+  (`zipherd-payout/<batch>/<n>/<m>`); its own row reads `split`.
 - Durability: the whole batch (transactions and recipients) is stored before
   anything is built. Each transaction is then sent like any withdrawal under
   its own idempotency key (`zipherd-payout/<batch>/<n>`), one at a time, in

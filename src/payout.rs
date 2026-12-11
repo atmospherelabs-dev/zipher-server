@@ -248,7 +248,7 @@ impl PayoutDb {
                 planned_fee_zat INTEGER NOT NULL,
                 txid TEXT,
                 fee_zat INTEGER,
-                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled')),
+                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled','split')),
                 error TEXT,
                 PRIMARY KEY (batch_id, seq)
              );
@@ -266,7 +266,94 @@ impl PayoutDb {
                 value TEXT NOT NULL
              );",
         )?;
+        // Databases from before transactions could be split again at build time.
+        let sql: String =
+            conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payout_txs'", [], |r| {
+                r.get(0)
+            })?;
+        if !sql.contains("'split'") {
+            // A table rebuild: foreign keys are checked again afterwards.
+            let fk: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE payout_txs_new (
+                    batch_id TEXT NOT NULL REFERENCES payout_batches(id),
+                    seq INTEGER NOT NULL,
+                    send_key TEXT NOT NULL UNIQUE,
+                    planned_fee_zat INTEGER NOT NULL,
+                    txid TEXT,
+                    fee_zat INTEGER,
+                    state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled','split')),
+                    error TEXT,
+                    PRIMARY KEY (batch_id, seq)
+                 );
+                 INSERT INTO payout_txs_new SELECT batch_id, seq, send_key, planned_fee_zat, txid, fee_zat, state, error
+                    FROM payout_txs;
+                 DROP TABLE payout_txs;
+                 ALTER TABLE payout_txs_new RENAME TO payout_txs;
+                 COMMIT;",
+            )?;
+            if fk {
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            }
+        }
         Ok(Self { conn })
+    }
+
+    /// Split pending transaction `seq` of batch `id` into `parts` (ranges of
+    /// its recipients in index order, with planned fees), because it no longer
+    /// fits in one transaction from the notes spendable now. Atomic: the new
+    /// transactions (sequence numbers after the batch's last, send keys
+    /// `<its key>/<m>`) and the recipients' move are stored together, and `seq`
+    /// becomes `split`, never built. The caller checked that nothing was ever
+    /// recorded under its send key. Returns the new sequence numbers.
+    pub fn resplit(&mut self, id: &str, seq: usize, parts: &[(Range<usize>, u64)]) -> Result<Vec<usize>> {
+        let tx = self.conn.transaction()?;
+        let (state, key): (String, String) = tx.query_row(
+            "SELECT state, send_key FROM payout_txs WHERE batch_id = ?1 AND seq = ?2",
+            params![id, seq as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if state != "pending" {
+            bail!("transaction {seq} of {id} is {state}, not pending");
+        }
+        let idx: Vec<i64> = tx
+            .prepare("SELECT idx FROM payout_recipients WHERE batch_id = ?1 AND seq = ?2 ORDER BY idx")?
+            .query_map(params![id, seq as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let covered: Vec<usize> = parts.iter().flat_map(|(r, _)| r.clone()).collect();
+        if parts.len() < 2 || covered != (0..idx.len()).collect::<Vec<_>>() {
+            bail!("internal error: the new split does not cover every recipient of the transaction exactly once");
+        }
+        let last: i64 = tx.query_row("SELECT MAX(seq) FROM payout_txs WHERE batch_id = ?1", [id], |r| r.get(0))?;
+        let mut out = vec![];
+        for (m, (range, fee)) in parts.iter().enumerate() {
+            let new = last + 1 + m as i64;
+            tx.execute(
+                "INSERT INTO payout_txs (batch_id, seq, send_key, planned_fee_zat, state)
+                 VALUES (?1, ?2, ?3, ?4, 'pending')",
+                params![id, new, format!("{key}/{m}"), i64::try_from(*fee)?],
+            )?;
+            for i in range.clone() {
+                tx.execute(
+                    "UPDATE payout_recipients SET seq = ?3 WHERE batch_id = ?1 AND idx = ?2",
+                    params![id, idx[i], new],
+                )?;
+            }
+            out.push(new as usize);
+        }
+        let list: Vec<String> = out.iter().map(|n| (n + 1).to_string()).collect();
+        tx.execute(
+            "UPDATE payout_txs SET state = 'split', error = ?3 WHERE batch_id = ?1 AND seq = ?2",
+            params![
+                id,
+                seq as i64,
+                format!("split into transactions {} to fit the notes spendable now", list.join(", "))
+            ],
+        )?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Store a new batch (all of it, atomically), or find the one `key`
@@ -982,5 +1069,64 @@ mod tests {
             prop_assert_eq!(s.iter().sum::<u64>(), fee);
             prop_assert!(s.iter().max().unwrap() - s.iter().min().unwrap() <= 1);
         }
+    }
+
+    /// Splitting a stored transaction again is atomic and checked: only a
+    /// pending one, into parts covering each of its recipients exactly once.
+    #[test]
+    fn a_pending_transaction_is_split_again_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = PayoutDb::open(&dir.path().join("z.sqlite")).unwrap();
+        let payees: Vec<Payee> = (0..5)
+            .map(|i| Payee { address: format!("a{i}"), amount_zat: 1_000 + i, memo: None, kind: Kind::Shielded })
+            .collect();
+        let Created::New(id) = db.create("k", "h", None, &payees, &[(0..2, 10_000), (2..5, 15_000)]).unwrap() else {
+            panic!()
+        };
+        assert!(db.resplit(&id, 1, &[(0..3, 1)]).is_err(), "one part is no split");
+        assert!(db.resplit(&id, 1, &[(0..1, 1), (2..3, 1)]).is_err(), "every recipient once");
+        assert_eq!(db.txs(&id).unwrap()[1].state, "pending", "untouched after a refused split");
+        let new = db.resplit(&id, 1, &[(0..2, 10_000), (2..3, 10_000)]).unwrap();
+        assert_eq!(new, vec![2, 3]);
+        let txs = db.txs(&id).unwrap();
+        assert_eq!(
+            txs.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(),
+            ["pending", "split", "pending", "pending"]
+        );
+        assert_eq!(txs[2].send_key, format!("{}/0", send_key(&id, 1)));
+        let seqs: Vec<usize> = db.recipients(&id).unwrap().iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, [0, 0, 2, 2, 3]);
+        assert!(db.resplit(&id, 1, &[(0..1, 1), (1..3, 1)]).is_err(), "a split transaction is not split again");
+        // Reopening keeps it (and the schema migration is a no-op).
+        drop(db);
+        let db = PayoutDb::open(&dir.path().join("z.sqlite")).unwrap();
+        assert_eq!(db.txs(&id).unwrap().len(), 4);
+    }
+
+    /// A database from before re-splitting gets the `split` state, rows kept.
+    #[test]
+    fn old_payout_tables_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE payout_txs (
+                batch_id TEXT NOT NULL, seq INTEGER NOT NULL, send_key TEXT NOT NULL UNIQUE,
+                planned_fee_zat INTEGER NOT NULL, txid TEXT, fee_zat INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled')), error TEXT,
+                PRIMARY KEY (batch_id, seq));
+             CREATE TABLE payout_batches (
+                id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL,
+                max_fee_zat INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO payout_batches (id, idempotency_key, request_hash, created_at, updated_at)
+                VALUES ('b', 'key', 'h', 0, 0);
+             INSERT INTO payout_txs VALUES ('b', 0, 'k0', 10000, NULL, NULL, 'pending', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+        let db = PayoutDb::open(&path).unwrap();
+        assert_eq!(db.txs("b").unwrap()[0].send_key, "k0");
+        db.conn.execute("UPDATE payout_txs SET state = 'split' WHERE seq = 0", []).unwrap();
     }
 }

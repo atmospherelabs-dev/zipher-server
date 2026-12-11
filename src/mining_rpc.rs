@@ -384,6 +384,7 @@ fn dry_run_json(payees: &[Payee], txs: &[Range<usize>], plans: &[TxPlan], max_fe
                 "amount_zat": payees[r.clone()].iter().map(|p| p.amount_zat).sum::<u64>(),
                 "fee_zat": p.fee_zat,
                 "fundable_now": p.fundable,
+                "too_large": p.too_large,
                 "error": p.error,
             })
         })
@@ -485,6 +486,24 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
                 let after = state.store.lock().map_err(poisoned)?.key_state(&next.send_key).map_err(RpcError::from)?;
                 if matches!(after, Some(KeyState::Done { .. } | KeyState::InFlight { .. })) {
                     continue;
+                }
+                // Too large now (the notes fragmented since it was planned):
+                // split it again, once, durably, then build the parts.
+                if after.is_none() && next.recipients.len() > 1 && e.message.contains("-byte limit nodes relay") {
+                    let payees = payees_of(&next);
+                    let n = payees.len();
+                    let (parts, plans) = plan(state, payees, std::iter::once(0..n).collect()).await?;
+                    if parts.len() > 1 {
+                        let with_fees: Vec<(Range<usize>, u64)> =
+                            parts.into_iter().zip(plans.iter().map(|p| p.fee_zat)).collect();
+                        let new = db(state, |d| d.resplit(id, next.seq, &with_fees))?;
+                        tracing::info!(
+                            "payout {id}: transaction {} is too large for the notes spendable now; split into {}",
+                            next.seq + 1,
+                            new.len()
+                        );
+                        continue;
+                    }
                 }
                 tracing::warn!("payout {id}: transaction {} not built yet: {}", next.seq + 1, e.message);
                 db(state, |d| d.attempt_failed(id, &e.message))?;
