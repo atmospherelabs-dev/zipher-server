@@ -188,6 +188,10 @@ work with few changes, and it is built directly on the
   against the chain for 100 blocks; if a deeper reorg un-mines one, zipherd
   logs an error, emits `withdrawal.reorged` (txid and key), puts the send back
   in the broadcast queue and reports the payment again once it is final.
+- Deeper forks: the node store keeps the last 100 blocks for reorgs. If the
+  node's chain no longer contains any of them (a node that stayed on a chain
+  the network left, then upgraded), sync stops with an error naming the block
+  and points to [`zipherd rescan`](#rescanning-a-wallet).
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
   transparent coinbase; until then it counts as immature.
 
@@ -456,6 +460,48 @@ the node the heights explicitly:
    the node's chain is shorter than what zipherd scanned, zipherd waits (a
    node behind it may just be lagging); once the node has a block at that
    height again, a different block there is rewound and rescanned.
+
+## Rescanning a wallet
+
+`zipherd rescan` rebuilds a wallet's node store (`lean.sqlite`) from the chain,
+with zipherd stopped. Use it when sync reports that the node's chain does not
+contain the wallet's blocks (a fork deeper than the 100 blocks kept for
+reorgs), or to read the chain again from further back.
+
+```
+systemctl stop zipherd                                # or however it runs
+zipherd --testnet rescan                              # default wallet's store
+zipherd --testnet rescan --wallet hot                 # the store wallet "hot" is in
+zipherd --testnet rescan --all --from-height 3700000  # every store, from a height
+```
+
+- Rebuilt from the chain: notes and their spends, commitment tree shards, the
+  blocks kept for reorgs, history, transparent UTXOs and Bonsai coins.
+- Kept: the sealed seed and SDK wallet database, every account in the store
+  (viewing keys, birthdays, watch-only accounts), the addresses handed out
+  (Unified, transparent and Bonsai indices, so none is handed out again), our
+  recorded sends with their exact addresses and memos, unsigned PCZTs, and
+  zipherd's service database (send log, Idempotency-Keys, payouts, events and
+  webhook/walletnotify cursors). What our unmined sends and PCZTs hold stays
+  held as the scan finds it.
+- `--from-birthday` (the default) scans from the earliest account birthday in
+  the store; `--from-height H` from a height at or below it. Named wallets
+  share the default wallet's store unless they have their own, so rescanning
+  one rescans that store for all of them; `--all` rebuilds every store.
+- Safety: it refuses while zipherd runs with the data directory (a lock the
+  daemon holds, and its RPC port), and saves a copy of the store first
+  (`lean.sqlite.pre-rescan-<time>`; to undo, stop zipherd and move it back,
+  deleting `lean.sqlite-wal` and `-shm`). The reset itself is one SQLite
+  transaction. Progress is printed as it scans; if it stops, run it again or
+  start zipherd, which continues the scan.
+- Until the store is back at the node's tip of when the rescan started,
+  balances, history and sends answer -28 "Loading wallet". The first event
+  scan afterwards reads the whole history again and reports only real
+  changes: deposits, coinbase outputs and paid sends the store has not
+  reached yet are not reported reversed, orphaned or reorged, and those that
+  only existed on the abandoned chain are.
+- The SDK store (`wallet_store = "sdk"`, lightwalletd backends) is not
+  rebuilt by this command.
 
 ## Security notes
 

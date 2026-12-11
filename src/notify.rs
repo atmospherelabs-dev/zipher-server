@@ -261,13 +261,21 @@ fn coinbase_payload(e: &Entry, tip: u32) -> Value {
 /// the whole history the tracker covers.
 #[cfg(test)]
 pub fn record_coinbase(ev: &mut EventDb, entries: &[Entry], tip: u32) -> Result<usize> {
-    record_coinbase_above(ev, entries, None, tip)
+    record_coinbase_above(ev, entries, None, tip, u32::MAX)
 }
 
 /// As [`record_coinbase`], over the history above `floor` when it is set
-/// (as [`record_deposits_above`]).
-pub fn record_coinbase_above(ev: &mut EventDb, entries: &[Entry], floor: Option<u32>, tip: u32) -> Result<usize> {
-    let tracked = match floor {
+/// (as [`record_deposits_above`]). As there, a tracked output mined above
+/// `known_to` (the height a wallet still catching up has history to) and
+/// missing from `entries` is not reported orphaned yet.
+pub fn record_coinbase_above(
+    ev: &mut EventDb,
+    entries: &[Entry],
+    floor: Option<u32>,
+    tip: u32,
+    known_to: u32,
+) -> Result<usize> {
+    let mut tracked = match floor {
         Some(f) => {
             let keys: Vec<DepositKey> =
                 entries.iter().filter(|e| e.category == "generate" && e.coinbase).map(key_of).collect();
@@ -275,6 +283,9 @@ pub fn record_coinbase_above(ev: &mut EventDb, entries: &[Entry], floor: Option<
         }
         None => ev.tracked_coinbase()?,
     };
+    let seen: std::collections::HashSet<DepositKey> =
+        entries.iter().filter(|e| e.category == "generate" && e.coinbase).map(key_of).collect();
+    tracked.retain(|k, r| seen.contains(k) || r.height <= known_to);
     let changes = crate::events::diff_coinbase(&tracked, entries, tip);
     if changes.is_empty() {
         return Ok(0);
@@ -382,7 +393,7 @@ pub fn record_history(ev: &mut EventDb, read: &HistoryRead, notify: &NotifyConfi
         _ => u32::MAX,
     };
     let created = record_deposits_above(ev, &deposits, floor, tip, known_to, notify, &|_| None)?
-        + record_coinbase_above(ev, entries, floor, tip)?;
+        + record_coinbase_above(ev, entries, floor, tip, known_to)?;
     if let Some(c) = read.complete {
         ev.set_scan_cursor(c.min(tip), read.token)?;
     }

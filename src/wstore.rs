@@ -719,18 +719,24 @@ impl LeanOps<'_> {
         self.account.ok_or_else(|| anyhow!("this wallet has no account yet (import a viewing key first)"))
     }
 
-    /// Refuse while a migrated wallet has not scanned as far as before.
+    /// Refuse while a migrated or rescanned store (`zipherd rescan`) has not
+    /// scanned as far as before.
     fn ready(&self) -> Result<()> {
-        let until: Option<u32> =
-            self.store.conn.query_row("SELECT value FROM meta WHERE key = 'warmup_until'", [], |r| r.get(0)).ok();
-        match (until, self.store.scanned_height()) {
+        match (self.store.warmup_until(), self.store.scanned_height()) {
             (Some(t), h) if h.is_none_or(|h| h < t) => Err(Warmup(format!(
-                "Loading wallet: rescanning after the move to the node store, at height {} of {t}",
+                "Loading wallet: rescanning from the birthday (a store rebuilt by `zipherd rescan` or moved to the \
+                 node store), at height {} of {t}",
                 h.unwrap_or(0)
             ))
             .into()),
             _ => Ok(()),
         }
+    }
+
+    /// [`Self::ready`] for a send: nothing is paid from a store half rebuilt
+    /// (what our unmined sends hold is applied again as the rescan finds it).
+    fn ready_to_send(&self) -> Result<(), SendError> {
+        self.ready().map_err(|e| SendError::new(crate::rpc::code::IN_WARMUP, format!("{e:#}")))
     }
 }
 
@@ -937,6 +943,7 @@ impl WalletOps for LeanOps<'_> {
         _sapling_params: &std::path::Path,
         job: Job,
     ) -> Result<Prepared, SendError> {
+        self.ready_to_send()?;
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
         crate::lean_db::prepare(&mut LeanDb::new(self.store, network), account, seed, job)
@@ -960,6 +967,7 @@ impl WalletOps for LeanOps<'_> {
         crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
     }
     fn prepare_unsigned(&mut self, job: Job, expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
+        self.ready_to_send()?;
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
         crate::pczt_wallet::prepare_unsigned(&mut LeanDb::new(self.store, network), account, job, expiry_blocks)
@@ -997,6 +1005,7 @@ impl WalletOps for LeanOps<'_> {
         job: Job,
         family: &[(TxId, Vec<u8>)],
     ) -> Result<Prepared, SendError> {
+        self.ready_to_send()?;
         let branch = self.branch();
         // Which of them spend each input, as bits (the 64th and later share a bit;
         // the conflict check after the build still covers every one).

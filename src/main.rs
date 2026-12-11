@@ -48,6 +48,7 @@ mod proptests;
 #[cfg(test)]
 mod proptests_pq;
 mod proxy;
+mod rescan;
 mod rpc;
 mod sapling_params;
 mod secrets;
@@ -161,6 +162,27 @@ enum Command {
     Decodepczt {
         #[arg(long = "in")]
         input: PathBuf,
+    },
+    /// Rebuild a wallet's node store from the chain (with zipherd stopped):
+    /// discard notes, trees, kept blocks, history and coins, keep the keys,
+    /// accounts, handed-out addresses, recorded sends and zipherd's service
+    /// database, and scan again from the birthday. A copy of the store is
+    /// saved first. Use it when the node's chain no longer contains the
+    /// wallet's blocks (a fork deeper than the blocks kept for reorgs).
+    Rescan {
+        /// The wallet whose node store to rebuild (default: the default
+        /// wallet's, which named wallets share unless they have their own)
+        #[arg(long, conflicts_with = "all")]
+        wallet: Option<String>,
+        /// Rebuild every node store in the data directory
+        #[arg(long)]
+        all: bool,
+        /// Scan from the accounts' earliest birthday (the default)
+        #[arg(long, conflicts_with = "from_height")]
+        from_birthday: bool,
+        /// Scan from this height instead, at or below the earliest birthday
+        #[arg(long)]
+        from_height: Option<u32>,
     },
     /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
     FetchParams,
@@ -364,7 +386,11 @@ fn main() -> Result<()> {
     let command = cli.command.unwrap_or(Command::Run);
     if matches!(
         command,
-        Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
+        Command::Run
+            | Command::DumpFixture { .. }
+            | Command::LeanBench { .. }
+            | Command::Rescan { .. }
+            | Command::Init { offline: false, .. }
     ) {
         rt.block_on(chain::Backend::check_network(&config, matches!(command, Command::Run)))?;
         rt.block_on(chain::Backend::check_node_indexer(&config))?;
@@ -372,6 +398,15 @@ fn main() -> Result<()> {
     match command {
         Command::Run => rt.block_on(run(config)),
         Command::ExampleConfig { .. } | Command::Config => unreachable!("handled before the config is loaded"),
+        Command::Rescan { wallet, all, from_birthday: _, from_height } => {
+            let target = match (wallet, all) {
+                (_, true) => rescan::Target::All,
+                (Some(w), false) => rescan::Target::Wallet(w),
+                (None, false) => rescan::Target::Default,
+            };
+            let from = from_height.map_or(rescan::Start::Birthday, rescan::Start::Height);
+            rt.block_on(rescan::run(&config, target, from))
+        }
         Command::FetchParams => rt.block_on(async {
             let dir = sapling_params::dir(config.sapling_params_dir.as_deref())?;
             let http = proxy::http_builder(config.proxy.as_deref())?
@@ -1219,6 +1254,10 @@ async fn run(config: Config) -> Result<()> {
         wallet::default_account(&db)?;
     }
 
+    // One daemon per data directory; `zipherd rescan` refuses while it is held.
+    let _lock = rescan::lock_datadir(&config.datadir)?.with_context(|| {
+        format!("another zipherd (or `zipherd rescan`) is running with the data directory {}", config.datadir.display())
+    })?;
     let cookie_path = config.cookie_path();
     let pair = match &config.rpc_credentials {
         Some((user, password)) => format!("{user}:{password}"),

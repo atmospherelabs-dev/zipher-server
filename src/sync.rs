@@ -402,7 +402,8 @@ async fn fork_point(client: &crate::node_rpc::NodeClient, kept: &[(u32, Vec<u8>)
         bail!(
             "the node's chain does not contain block {} or any later block this wallet scanned: it forks deeper than \
              the last {} blocks kept for reorgs. Check that the node follows the right chain (an upgraded node on \
-             the network's current consensus rules); if it does, rescan the wallet from its birthday",
+             the network's current consensus rules); if it does, stop zipherd and rebuild the wallet's store from its \
+             birthday with `zipherd rescan` (it keeps keys, addresses, the send log and events)",
             oldest.0,
             kept.len()
         );
@@ -463,7 +464,8 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                 let s = shared.lock().await;
                 match s.scanned_height() {
                     Some(h) => h + 1,
-                    None => s.accounts.iter().map(|a| a.birthday).min().unwrap_or(tip).max(1),
+                    // A new store, or one `zipherd rescan` emptied.
+                    None => s.start_height().unwrap_or(tip).max(1),
                 }
             };
             let stats =
@@ -578,20 +580,24 @@ pub(crate) async fn lock_unless_stopping<'a>(
 /// Observe every unsettled send against the chain the wallet has scanned
 /// (not the backend's claimed tip, which a hostile backend could inflate to
 /// fake an expiry), then rebroadcast the ones that are due.
-async fn settle_sends(
+pub(crate) async fn settle_sends(
     config: &Config,
     backend: &crate::wstore::Backend,
     store: &Arc<Mutex<Store>>,
     send_lock: &tokio::sync::Mutex<()>,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<()> {
-    let (scanned, history) =
-        crate::wstore::with(config, backend, |w| Ok((w.scanned_height()?, w.history_height()?))).await?;
+    let (scanned, history, node_tip) =
+        crate::wstore::with(config, backend, |w| Ok((w.scanned_height()?, w.history_height()?, w.node_tip()?))).await?;
     let Some(tip) = scanned else { return Ok(()) };
     // Sends reported paid that a reorg deeper than the finality margin undid:
     // only those the wallet's history already covers (a send's height may
     // come from the history, which can lag the scan).
     let known = history.map_or(0, |h| h.min(tip));
+    // Below the node's tip, the wallet is still catching up (a store rebuilt
+    // by `zipherd rescan` or moved to the node store, a named wallet joining
+    // one): a send it has not reached yet is neither reorged nor expired.
+    let catching_up = node_tip.is_some_and(|n| known < n);
     let paid = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.recently_paid(known)?;
     if !paid.is_empty() {
         let ids = paid.clone();
@@ -636,7 +642,11 @@ async fn settle_sends(
 
     let mut mempool: Option<std::collections::HashSet<crate::lean::Bytes32>> = None;
     for (p, mined) in pending.iter().zip(heights) {
-        store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, tip)?;
+        if catching_up && mined.is_none() && p.state == "mined" && p.mined_height.is_some_and(|h| h > known) {
+            continue;
+        }
+        let at = if catching_up { known } else { tip };
+        store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, at)?;
         // An invalid send: revived if it can be mined again, an interrupted
         // release of its inputs redone. Under the send lock, so no replacement
         // is being built from its inputs meanwhile; the node's mempool is
@@ -879,10 +889,7 @@ mod scanned_tests {
         let (node, _) = node_with_chain(|h| if h < 1000 { ours(h) } else { [0xff; 32] }).await;
         for _ in 0..3 {
             let e = format!("{:#}", replaced_tip(&node, &handle.store, 1200).await.unwrap_err());
-            assert!(
-                e.contains("does not contain block 1000") && e.contains("rescan the wallet from its birthday"),
-                "{e}"
-            );
+            assert!(e.contains("does not contain block 1000") && e.contains("`zipherd rescan`"), "{e}");
             assert_eq!(handle.store.lock().await.scanned_height(), Some(1100));
         }
     }
