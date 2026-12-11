@@ -868,10 +868,14 @@ impl Store {
 
     /// Sends reported paid within the last [`REORG_WATCH`] blocks: still
     /// checked against the chain, since a reorg deeper than the finality margin
-    /// would un-mine them.
+    /// would un-mine them. Only sends at or below `tip`, the height the wallet
+    /// has scanned: a wallet still catching up (a rescan from its birthday, or
+    /// the move to the node store) has not seen the blocks above it, so a send
+    /// missing from it there is not a reorg.
     pub fn recently_paid(&self, tip: u32) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT txid FROM sends WHERE state = 'mined' AND reported_at IS NOT NULL AND mined_height + ?1 > ?2",
+            "SELECT txid FROM sends WHERE state = 'mined' AND reported_at IS NOT NULL AND mined_height + ?1 > ?2
+               AND mined_height <= ?2",
         )?;
         let rows = stmt.query_map(params![REORG_WATCH, tip], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1450,6 +1454,11 @@ mod tests {
         assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx".into() });
         assert_eq!(s.recently_paid(150).unwrap(), vec!["tx".to_string()]);
         assert!(s.recently_paid(100 + REORG_WATCH).unwrap().is_empty(), "watched for a while only");
+        // A wallet scanned only up to below the send (rescanning from its
+        // birthday) cannot tell whether it is still mined: not checked yet.
+        assert_eq!(s.recently_paid(100).unwrap(), vec!["tx".to_string()]);
+        assert!(s.recently_paid(99).unwrap().is_empty(), "above the scanned height");
+        assert!(s.recently_paid(1).unwrap().is_empty(), "far above the scanned height");
         // A reorg that left it mined, in a block at another height.
         assert!(s.paid_moved("tx", 94).unwrap());
         assert!(!s.paid_moved("tx", 94).unwrap(), "already there");
