@@ -53,7 +53,13 @@ work with few changes, and it is built directly on the
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
-  is refused before proving. `walletpassphrasechange` re-seals the seed
+  is refused as soon as its inputs are selected, before any witness or proof
+  (inputs are the largest notes first, so the fewest); the error says what the
+  largest notes one transaction can spend would pay. On the node store, the
+  store is locked only to prepare a send (selection, witnesses) and to record
+  it, not while it is proved and signed, so other RPCs answer meanwhile; a
+  send whose notes were spent or held in between is built again from the new
+  state. `walletpassphrasechange` re-seals the seed
   atomically; `sendrawtransaction` relays a transaction built elsewhere.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from
   transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
@@ -441,9 +447,12 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   to 10,000 per batch. Sapling and TEX recipients are refused.
 - Splitting: recipients stay in request order and fill each transaction up to
   `max_tx_bytes` (planned with one change output and room for 10 extra
-  actions for inputs), or `max_recipients_per_tx` if given. A transaction
-  that still needs more inputs than fit is refused before proving; merge
-  notes first (or turn on consolidation).
+  actions for inputs), or `max_recipients_per_tx` if given. Each planned
+  transaction is then proposed from the notes spendable now; one that would
+  need more inputs than fit (a wallet of many small notes) is split further
+  until each fits. A recipient whose payment alone needs more notes than one
+  transaction can spend is refused before the batch is stored; merge notes
+  first (or turn on consolidation).
 - Durability: the whole batch (transactions and recipients) is stored before
   anything is built. Each transaction is then sent like any withdrawal under
   its own idempotency key (`zipherd-payout/<batch>/<n>`), one at a time, in
@@ -491,7 +500,10 @@ the smallest mature notes (coinbase included) are merged into one note at an
 internal (change) address of the wallet, so the merged note is change, never a
 receive or a deposit; as many as `consolidate_max_fee_zat` (default
 100,000) and the size limit allow. Notes spent by an unmined send, held by an
-unsent PCZT, or kept by the ready-note pool are never touched.
+unsent PCZT, or kept by the ready-note pool are never touched. The default
+cap merges 19 notes per transaction; a wallet of tens of thousands of small
+notes merges about four times faster with `consolidate_max_fee_zat = 370000`
+(74 notes, the most one transaction under the default size limit holds).
 
 Sweeps and consolidation run for the default wallet only.
 
