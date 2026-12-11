@@ -674,10 +674,10 @@ pub struct Store {
     pub(crate) tree_cache: std::sync::Mutex<[Option<Box<dyn std::any::Any + Send>>; 3]>,
     /// Prepared viewing keys for full transactions (see `Store::tx_keys`).
     pub(crate) tx_keys: std::sync::Mutex<Option<std::sync::Arc<crate::lean_h::TxKeys>>>,
-    new_from: usize,
-    spent_dirty: Vec<usize>,
+    pub(crate) new_from: usize,
+    pub(crate) spent_dirty: Vec<usize>,
     path_dirty: Vec<usize>,
-    rewrite_notes: bool,
+    pub(crate) rewrite_notes: bool,
 }
 
 impl Store {
@@ -725,6 +725,7 @@ impl Store {
         if !has_dropped {
             conn.execute_batch("ALTER TABLE sent_txs ADD COLUMN dropped INTEGER NOT NULL DEFAULT 0")?;
         }
+        conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
