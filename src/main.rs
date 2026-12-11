@@ -44,6 +44,7 @@ mod pq_signer;
 mod pq_signer_ref;
 #[cfg(test)]
 mod pq_vectors;
+mod pq_wire;
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]

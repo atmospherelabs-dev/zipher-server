@@ -399,58 +399,66 @@ token file is set):
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "request_id": "<SHA-256 of the unsigned PCZT, hex>",
   "network": "test",
   "key_id": "vault-1",
   "public_key": "<40-byte Bonsai public key, hex>",
   "commitment": "<32-byte receiver commitment, hex>",
-  "target_height": 4715778,
+  "target_height": 4723800,
+  "requests": "<Common's request batch (ZPQR), hex>",
   "inputs": [
-    {
-      "index": 0,
-      "digest": "<32-byte signature digest, hex>",
-      "signing_context": "5a6361736854",
-      "amount_zat": 200000000,
-      "prevout": {"txid": "<funding txid, display hex>", "index": 1}
-    }
+    {"index": 0, "amount_zat": 200000000, "prevout": {"txid": "<funding txid, display hex>", "index": 1}}
   ],
   "outputs": [
     {"pool": "transparent", "recipient": "tm…", "amount_zat": 30000000, "change": false},
-    {"pool": "post_quantum", "recipient": "tutest1…", "amount_zat": 169735000, "change": true}
+    {"pool": "post_quantum", "recipient": "tutest1…", "amount_zat": 169750000, "change": true}
   ],
-  "fee_zat": 265000,
+  "fee_zat": 250000,
   "unsigned_pczt": "<the payment as a v3 PCZT without Bonsai signatures, hex>",
   "funding_txs": ["<raw funding transaction, hex>"]
 }
 ```
 
-- `index` is the input's position among the transaction's post-quantum inputs.
-- `signing_context` is always `ZcashT` (`5a6361736854`), on every network:
-  the digest already commits to the transaction and the spent output's format
-  and scheme. The signer passes the digest as the message and the context to
-  Bonsai's `sign(message, context)` (`zpq-blake2-160` 0.4.0-rc.2, which binds
-  them as FIPS 205 pure SLH-DSA does: a zero byte, the context's length, the
-  context, then the digest), and should refuse any other context. Version 1
-  (Bonsai rc.1 with a per-network context) is gone: its signatures no longer
-  verify. The signer returns the bare signature (7,812 bytes, no hash-type
-  byte). The path stays `/v1/sign`; `version` is what changed.
-- `outputs` lists every output of the payment as the PCZT has it (an Ironwood
-  output's recipient is its raw address, hex). With `unsigned_pczt` and
+- `requests` is what to sign, in Zakura Common's byte layout for
+  post-quantum signing requests (`transaction::builder::pq_signing_encoding`,
+  layout version 1, Common 7.0.0-alpha.7 and later), so a signer that already
+  parses Common's format reads it unchanged: `ZPQR`, `0x01`, a little-endian
+  u32 count, then per request a u32 identifier (the input's position among the
+  transaction's post-quantum inputs), the scheme byte (Bonsai `0x01`), the
+  40-byte public key, the 32-byte digest, the context length and the context.
+  The context is always `ZcashT` on every network: the digest already commits
+  to the transaction and the spent output's format and scheme. The signer
+  passes the digest as the message and the context to Bonsai's
+  `sign(message, context)` (`zpq-blake2-160` 0.4.0-rc.2) and should refuse any
+  other context.
+- `inputs`, `outputs` and `fee_zat` are for review. With `unsigned_pczt` and
   `funding_txs` a signer's policy engine can recompute every digest, amount
-  and output itself instead of trusting the summary; the reference signer
-  does.
+  and output itself instead of trusting the summary (Common's layout carries
+  only digests, and its documentation leaves that check to the signer); the
+  reference signer does.
 - `request_id` is the same for a retry of the same payment, so a signer can
   answer it with the signatures it already made.
+- Version 2 sent each digest and signature as its own JSON field; version 3
+  carries the same values in Common's layout. The path stays `/v1/sign`.
 
 Reply, `200 OK`:
 
 ```json
 {
   "request_id": "<the request's>",
-  "signatures": [{"index": 0, "signature": "<7,812-byte signature, hex>"}]
+  "signatures": "<Common's signature batch (ZPQG), hex>"
 }
 ```
+
+The signature batch is `ZPQG`, `0x01`, a u32 count, then per signature the
+request's identifier, its scheme byte and the bare signature (7,812 bytes, no
+hash-type byte). A batch with a wrong magic or version, a truncated entry,
+trailing bytes, an unknown scheme, another context or a repeated identifier is
+refused whole. zipherd writes and reads the layout itself, checked byte for
+byte against vectors from Common's own encoder and decoder
+(`testdata/pq_signing_vectors.json`), because the wallet libraries it builds on
+still pin a Common without it.
 
 Any other status refuses the payment; a body `{"error": "…"}` is shown to the
 caller.
@@ -458,8 +466,8 @@ caller.
 What zipherd checks before anything is recorded or broadcast:
 
 1. The reply answers this `request_id`.
-2. There is exactly one signature per input: none missing, none extra or
-   repeated.
+2. The batch is Common's signature layout, with exactly one signature per
+   input: none missing, none extra or repeated.
 3. Each is 7,812 bytes and verifies, with the wallet libraries'
    `transparent::pq::verify`, against the public key registered for `key_id`,
    the exact digest zipherd computed and the fixed context `ZcashT`.
@@ -487,11 +495,19 @@ zipherd pq-signer-ref --seed-file signer.seed --key-id vault-1 \
 
 The seed file (mode 600) holds a 24-word phrase or hex; the signer prints the
 key's public key, address and the `zipherd_pqimportkey` line to register it.
-Before signing it recomputes every digest from `unsigned_pczt` and
-`funding_txs`, checks the request's inputs, outputs and fee against the
-payment, and refuses any mismatch. `--parties n --quorum k --approve …`
+Before signing it decodes `requests` with the layout's rules, recomputes
+every digest from `unsigned_pczt` and `funding_txs`, checks the batch, the
+inputs, outputs and fee against the payment, and refuses any mismatch. `--parties n --quorum k --approve …`
 simulates k-of-n approval by n local "parties" to show the shape of a quorum
 flow; it is clearly not multi-party computation (no key shares exist).
+
+On-chain k-of-n is not here yet. Zakura Common 7.0.0-alpha.8 can spend
+coins of a ZIP 48 threshold address (k of n Bonsai keys in the output script)
+through a PCZT that each cosigner signs in its own copy, and the wallet
+libraries derive ZIP 48 cosigner keys. zipherd cannot use that flow yet: the
+wallet libraries' PCZT does not build against that Common, and Common's PQ
+PCZT is being reworked toward ZIP 374. Until then the quorum above is
+approval policy in front of one key, and the chain sees a single-key spend.
 
 ## Quick start (testnet)
 

@@ -408,9 +408,15 @@ async fn the_reference_signer_checks_the_request_against_the_payment() {
     let refused =
         |req: &crate::pq_signer::SignRequest| tokio::task::block_in_place(|| signer.handle(req)).unwrap_err().1;
     // A digest that is not the payment's.
-    let mut r = good.clone();
-    r.inputs[0].digest = hex::encode([0u8; 32]);
-    assert!(refused(&r).contains("digest"));
+    let with_requests = |requests: Vec<crate::pq_wire::Request>| {
+        let mut r = good.clone();
+        r.requests = hex::encode(crate::pq_wire::encode_requests(&requests).unwrap());
+        r
+    };
+    let asked = crate::pq_wire::decode_requests(&hex::decode(&good.requests).unwrap()).unwrap();
+    let mut other = asked.clone();
+    other[0].digest = [0; 32];
+    assert!(refused(&with_requests(other)).contains("digest"));
     // An output summary that hides where the money goes.
     let mut r = good.clone();
     r.outputs[0].recipient = recipient().replace('t', "u");
@@ -437,13 +443,18 @@ async fn the_reference_signer_checks_the_request_against_the_payment() {
     let mut r = good.clone();
     r.version = 1;
     assert!(refused(&r).contains("unsupported protocol version 1"));
-    assert_eq!(good.inputs[0].signing_context, hex::encode(b"ZcashT"));
+    let mut batch = hex::decode(&good.requests).unwrap();
+    assert!(batch.ends_with(b"\x06ZcashT"));
+    let n = batch.len();
+    batch[n - 1] = b'X';
     let mut r = good.clone();
-    r.inputs[0].signing_context = hex::encode(b"ZCASH/PQ/OUT/test\x00\x01");
+    r.requests = hex::encode(batch);
     assert!(refused(&r).contains("signing context"));
+    // Asking for no signature, or for two under one input.
+    assert!(refused(&with_requests(vec![])).contains("asks for 0 signatures"));
     // The genuine request is signed; reusing its id for another request is refused.
     let answer = tokio::task::block_in_place(|| signer.handle(&good)).unwrap();
-    assert_eq!(answer.signatures.len(), 1);
+    assert_eq!(crate::pq_wire::decode_signatures(&hex::decode(&answer.signatures).unwrap()).unwrap().len(), 1);
     let mut r = good.clone();
     r.fee_zat += 1;
     assert_eq!(tokio::task::block_in_place(|| signer.handle(&r)).unwrap_err().0, axum::http::StatusCode::CONFLICT);

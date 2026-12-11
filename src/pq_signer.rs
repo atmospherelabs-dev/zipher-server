@@ -10,12 +10,16 @@
 //!   single party holds the whole key (threshold or multi-party signing), a
 //!   hardware module, or [`crate::pq_signer_ref`] for tests and demos.
 //!
-//! The external protocol is one JSON request per payment (see
-//! [`SignRequest`]): the key, every input's digest with its amount and
-//! prevout, a summary of the outputs, the fee, and the unsigned PCZT with
-//! its funding transactions, so a policy engine on the signer side can
-//! recompute the digests and check what it signs. The reply carries one
-//! signature per input ([`SignResponse`]).
+//! The external protocol (version 3) is one JSON request per payment (see
+//! [`SignRequest`]). What must be signed travels in Zakura Common's byte
+//! layout for post-quantum signing requests (`ZPQR`, [`crate::pq_wire`]),
+//! and the reply carries the signatures in Common's signature layout
+//! (`ZPQG`), so an HSM pipeline that already speaks Common's format needs no
+//! zipherd-specific parsing. Around them the request adds what that layout
+//! leaves to the transport: the key's identifier, each input's amount and
+//! prevout, a summary of the outputs, the fee, and the unsigned PCZT with its
+//! funding transactions, from which a policy engine on the signer side can
+//! recompute every digest and check what it signs.
 //!
 //! Whatever the backend, [`verify`] checks every signature against the
 //! key's registered public key, the exact digest and the fixed signing
@@ -39,18 +43,18 @@ use zcash_protocol::consensus::{BlockHeight, NetworkType};
 use crate::lean::Bytes32;
 use crate::net::Network;
 
-/// The protocol version a request carries. Version 2: Bonsai
-/// `zpq-blake2-160` 0.4.0-rc.2 under the fixed context `ZcashT`; version 1
-/// signers used rc.1 and a per-network context, and their signatures no
-/// longer verify.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// The protocol version a request carries. Version 3: requests and
+/// signatures in Common's `ZPQR`/`ZPQG` byte layout (version 1 of that
+/// layout). Version 2 carried them as per-input JSON; both sign Bonsai
+/// `zpq-blake2-160` 0.4.0-rc.2 under the fixed context `ZcashT`.
+pub const PROTOCOL_VERSION: u32 = 3;
 /// The context every Bonsai spend is signed under, on every network:
 /// `ZcashT` (the wallet libraries' `pq::output::SIGNING_CONTEXT`).
-pub const SIGNING_CONTEXT: &[u8] = zcash_transparent::pq::output::SIGNING_CONTEXT;
+pub const SIGNING_CONTEXT: &[u8] = crate::pq_wire::SIGNING_CONTEXT;
 /// The path, under `pq_external_signer`, that takes a signing request.
 pub const SIGN_PATH: &str = "/v1/sign";
 /// Largest reply read from an external signer (a Bonsai signature is 7,812
-/// bytes, 15,624 hex characters; one transaction holds about 29 inputs).
+/// bytes, 15,624 hex characters; one transaction holds about 40 inputs).
 const MAX_RESPONSE_BYTES: usize = 4 << 20;
 /// Default time an external signer has to answer (a quorum may need people).
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -102,6 +106,24 @@ impl SignJob {
         hex::encode(sha2::Sha256::digest(&self.unsigned_pczt))
     }
 
+    /// What must be signed, in Common's request layout (`ZPQR`): one
+    /// request per input, identified by its index among the post-quantum
+    /// inputs.
+    pub fn requests_batch(&self) -> Result<Vec<u8>> {
+        let requests: Vec<crate::pq_wire::Request> = self
+            .inputs
+            .iter()
+            .map(|i| {
+                Ok(crate::pq_wire::Request {
+                    id: u32::try_from(i.index)?,
+                    public_key: i.public_key.clone(),
+                    digest: i.digest,
+                })
+            })
+            .collect::<Result<_>>()?;
+        crate::pq_wire::encode_requests(&requests)
+    }
+
     /// The JSON request for an external signer.
     pub fn to_request(&self) -> Result<SignRequest> {
         let key = self.external.as_ref().ok_or_else(|| anyhow!("not an external key's payment"))?;
@@ -113,13 +135,12 @@ impl SignJob {
             public_key: hex::encode(&key.public_key),
             commitment: hex::encode(key.commitment),
             target_height: self.target_height,
+            requests: hex::encode(self.requests_batch()?),
             inputs: self
                 .inputs
                 .iter()
                 .map(|i| WireInput {
                     index: i.index as u32,
-                    digest: hex::encode(i.digest),
-                    signing_context: hex::encode(SIGNING_CONTEXT),
                     amount_zat: i.amount_zat,
                     prevout: Prevout { txid: crate::history::display_hex(&i.prevout.0), index: i.prevout.1 },
                 })
@@ -158,6 +179,12 @@ pub struct SignRequest {
     pub commitment: String,
     /// The height the payment is built for.
     pub target_height: u32,
+    /// What to sign, hex: Common's request batch (`ZPQR`, layout version 1),
+    /// one request per input with its public key, digest and the context
+    /// `ZcashT`. The signer passes each digest as the message and the context
+    /// to Bonsai's `sign(message, context)` (`zpq-blake2-160` 0.4.0-rc.2).
+    pub requests: String,
+    /// Each input's coin, for review (the digest commits to it).
     pub inputs: Vec<WireInput>,
     pub outputs: Vec<OutputSummary>,
     pub fee_zat: u64,
@@ -170,15 +197,9 @@ pub struct SignRequest {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WireInput {
-    /// Index among the transaction's post-quantum inputs.
+    /// Index among the transaction's post-quantum inputs: the identifier of
+    /// its request in the batch.
     pub index: u32,
-    /// The 32-byte signature digest to sign, hex.
-    pub digest: String,
-    /// The signing context, hex: always `5a6361736854` (`ZcashT`), on every
-    /// network. The signer passes the digest as the message and this as the
-    /// context to Bonsai's `sign(message, context)` (`zpq-blake2-160`
-    /// 0.4.0-rc.2, which binds them as FIPS 205 pure SLH-DSA does).
-    pub signing_context: String,
     pub amount_zat: u64,
     pub prevout: Prevout,
 }
@@ -208,15 +229,10 @@ pub struct OutputSummary {
 pub struct SignResponse {
     /// The request's identifier.
     pub request_id: String,
-    /// One signature per input.
-    pub signatures: Vec<WireSignature>,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WireSignature {
-    pub index: u32,
-    /// The bare Bonsai signature (7,812 bytes, no hash-type byte), hex.
-    pub signature: String,
+    /// Common's signature batch (`ZPQG`, layout version 1), hex: one bare
+    /// Bonsai signature (7,812 bytes, no hash-type byte) per request, under
+    /// the request's identifier.
+    pub signatures: String,
 }
 
 /// A refusal: any non-2xx status, with this body when the signer has one.
@@ -310,15 +326,9 @@ pub fn decode_response(job: &SignJob, response: SignResponse) -> Result<Vec<(usi
     if response.request_id != id {
         bail!("the signer answered request {}, not {id}", response.request_id);
     }
-    response
-        .signatures
-        .into_iter()
-        .map(|s| {
-            let sig =
-                hex::decode(&s.signature).map_err(|_| anyhow!("the signature for input {} is not hex", s.index))?;
-            Ok((s.index as usize, sig))
-        })
-        .collect()
+    let bytes = hex::decode(&response.signatures).map_err(|_| anyhow!("the signature batch is not hex"))?;
+    let signatures = crate::pq_wire::decode_signatures(&bytes).context("the signature batch")?;
+    Ok(signatures.into_iter().map(|(id, sig)| (id as usize, sig)).collect())
 }
 
 /// A Bonsai signer for a payment's inputs.
@@ -675,13 +685,19 @@ mod tests {
         let back: SignRequest = serde_json::from_str(&text).unwrap();
         assert_eq!(back, req);
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["version"], 2);
-        assert_eq!(v["inputs"][0]["signing_context"], "5a6361736854", "ZcashT on every network");
+        assert_eq!(v["version"], 3);
+        // What to sign is Common's request batch: one Bonsai request, ZcashT on every network.
+        let batch = hex::decode(v["requests"].as_str().unwrap()).unwrap();
+        assert_eq!(&batch[..5], b"ZPQR\x01");
+        assert_eq!(batch.len(), 9 + 84);
+        assert_eq!(
+            crate::pq_wire::decode_requests(&batch).unwrap(),
+            vec![crate::pq_wire::Request { id: 0, public_key: k.public_key().to_vec(), digest: [7; 32] }]
+        );
         assert_eq!(v["network"], "test");
         assert_eq!(v["key_id"], "k1");
         assert_eq!(v["request_id"].as_str().unwrap().len(), 64);
         assert_eq!(v["public_key"].as_str().unwrap().len(), 80);
-        assert_eq!(v["inputs"][0]["digest"], hex::encode([7u8; 32]));
         assert_eq!(v["inputs"][0]["amount_zat"], 1000);
         assert_eq!(v["inputs"][0]["prevout"]["index"], 0);
         assert_eq!(v["outputs"][0]["recipient"], "tmExample");
@@ -693,7 +709,7 @@ mod tests {
         let sig = k.sign(&[7; 32], SIGNING_CONTEXT).unwrap();
         let reply = SignResponse {
             request_id: req.request_id.clone(),
-            signatures: vec![WireSignature { index: 0, signature: hex::encode(&sig) }],
+            signatures: hex::encode(crate::pq_wire::encode_signatures(&[(0, sig.clone())]).unwrap()),
         };
         let reply: SignResponse = serde_json::from_str(&serde_json::to_string(&reply).unwrap()).unwrap();
         let decoded = decode_response(&j, reply.clone()).unwrap();
@@ -702,9 +718,13 @@ mod tests {
         let other = SignResponse { request_id: "00".repeat(32), ..reply.clone() };
         assert!(decode_response(&j, other).unwrap_err().to_string().contains("answered request"));
         // Non-hex.
-        let junk =
-            SignResponse { signatures: vec![WireSignature { index: 0, signature: "zz".into() }], ..reply.clone() };
+        let junk = SignResponse { signatures: "zz".into(), ..reply.clone() };
         assert!(decode_response(&j, junk).is_err());
+        // A batch that is not Common's signature layout.
+        let mut bytes = hex::decode(&reply.signatures).unwrap();
+        bytes[0] = b'X';
+        let wrong = SignResponse { signatures: hex::encode(bytes), ..reply.clone() };
+        assert!(decode_response(&j, wrong).is_err());
         // A seed payment has no external request.
         let mut seed = j.clone();
         seed.external = None;

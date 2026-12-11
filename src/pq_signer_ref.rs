@@ -26,9 +26,7 @@ use zakura_pq_keys::{PqKeyIndex, PqKeyOrigin, PqKeyPolicy, PqProfile, PqScheme, 
 use zcash_protocol::consensus::{BlockHeight, BranchId, NetworkType, NetworkUpgrade, Parameters};
 
 use crate::lean::Bytes32;
-use crate::pq_signer::{
-    ErrorResponse, SIGN_PATH, SIGNING_CONTEXT, SignRequest, SignResponse, WireSignature, network_name,
-};
+use crate::pq_signer::{ErrorResponse, SIGN_PATH, SIGNING_CONTEXT, SignRequest, SignResponse, network_name};
 
 /// Consensus parameters for the signer: every upgrade active from height 1.
 /// The network type is what binds keys, signatures and PCZTs; the signer
@@ -205,6 +203,17 @@ impl RefSigner {
             Ok::<_, std::convert::Infallible>(None)
         })
         .map_err(|e| bad(format!("the payment does not check out: {e:?}")))?;
+        // What it is asked to sign, in Common's request layout.
+        let asked = hex::decode(&req.requests)
+            .map_err(|_| bad("requests is not hex"))
+            .and_then(|b| crate::pq_wire::decode_requests(&b).map_err(|e| bad(format!("requests: {e:#}"))))?;
+        if asked.len() != needed.len() {
+            return Err(bad(format!(
+                "the request asks for {} signatures, the payment needs {}",
+                asked.len(),
+                needed.len()
+            )));
+        }
         if needed.len() != req.inputs.len() {
             return Err(bad(format!(
                 "the request lists {} inputs, the payment needs {}",
@@ -226,12 +235,17 @@ impl RefSigner {
             if r.public_key() != self.public_key.as_slice() {
                 return Err(bad(format!("input {i} is not spent by key {}", self.key_id)));
             }
-            // Only the fixed context is ever signed under, whatever the request says.
-            if w.signing_context != hex::encode(SIGNING_CONTEXT) || r.signing_context() != SIGNING_CONTEXT {
+            // Only the fixed context is ever signed under (the layout's decoder
+            // refuses any other in the request).
+            if r.signing_context() != SIGNING_CONTEXT {
                 return Err(bad(format!("input {i}: the signing context is not ZcashT")));
             }
-            if w.digest != hex::encode(r.digest()) {
-                return Err(bad(format!("input {i}: the digest does not match the payment")));
+            let a = asked
+                .iter()
+                .find(|a| a.id as usize == i)
+                .ok_or_else(|| bad(format!("the request batch does not ask for input {i}")))?;
+            if a.digest != *r.digest() || a.public_key != r.public_key() {
+                return Err(bad(format!("input {i}: the digest or key does not match the payment")));
             }
             if w.amount_zat != input.coin().value().into_u64()
                 || w.prevout.txid != txid
@@ -290,15 +304,12 @@ impl RefSigner {
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signer: {e:?}")))?;
         let signatures =
             signer.sign(&requests).map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("signing: {e:?}")))?;
-        let answer = SignResponse {
-            request_id: req.request_id.clone(),
-            signatures: needed
-                .iter()
-                .zip(signatures)
-                .map(|(r, s)| WireSignature { index: r.pq_input() as u32, signature: hex::encode(s.0) })
-                .collect(),
-        };
-        tracing::info!("request {}: signed {} input(s)", req.request_id, answer.signatures.len());
+        let batch: Vec<(u32, Vec<u8>)> =
+            needed.iter().zip(signatures).map(|(r, s)| (r.pq_input() as u32, s.0)).collect();
+        let encoded = crate::pq_wire::encode_signatures(&batch)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("encoding: {e:#}")))?;
+        let answer = SignResponse { request_id: req.request_id.clone(), signatures: hex::encode(encoded) };
+        tracing::info!("request {}: signed {} input(s)", req.request_id, batch.len());
         self.answered
             .lock()
             .unwrap_or_else(|e| e.into_inner())
