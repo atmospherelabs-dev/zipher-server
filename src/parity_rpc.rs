@@ -273,7 +273,14 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
                 })?,
         ),
     };
-    let (address, index, receivers) = crate::rpc::with_w(state, move |w| w.address_for_account(kind, index)).await?;
+    let tip = crate::rpc::node_tip(state).await;
+    let (address, index, receivers) = crate::rpc::with_w(state, move |w| {
+        if let Some(t) = tip {
+            w.set_node_tip(t);
+        }
+        w.address_for_account(kind, index)
+    })
+    .await?;
     Ok(json!({
         "account": 0,
         "diversifier_index": index,
