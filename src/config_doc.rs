@@ -246,6 +246,40 @@ pub const KEYS: &[Key] = &[
          past the last funded one (1 to 1000).",
     ),
     key(
+        "pq_external_signer",
+        Sending,
+        Expert,
+        None,
+        "\"http://127.0.0.1:18299\"",
+        "Test networks only: the signer for Bonsai keys registered with zipherd_pqimportkey; plain http on \
+         loopback only, or https with pq_external_signer_ca.",
+    ),
+    key(
+        "pq_external_signer_ca",
+        Sending,
+        Expert,
+        None,
+        "\"/etc/zipherd/signer-ca.pem\"",
+        "PEM CA certificate an https external signer's certificate must chain to (system roots are not used).",
+    ),
+    key(
+        "pq_external_signer_token_file",
+        Sending,
+        Expert,
+        None,
+        "\"/etc/zipherd/signer.token\"",
+        "File (mode 600) holding a bearer token for the external signer.",
+    ),
+    key(
+        "pq_external_signer_timeout_secs",
+        Sending,
+        Expert,
+        None,
+        "120",
+        "Seconds the external signer has to answer (1 to 600, default 120, set only with pq_external_signer); \
+         on no answer the payment is aborted.",
+    ),
+    key(
         "nu8_height",
         NetworkNode,
         Expert,

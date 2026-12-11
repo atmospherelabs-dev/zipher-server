@@ -72,6 +72,10 @@ must be readable by its owner only (`chmod 600`).
 
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
+| `pq_external_signer` | unset | expert | Test networks only: the signer for Bonsai keys registered with zipherd_pqimportkey; plain http on loopback only, or https with pq_external_signer_ca. |
+| `pq_external_signer_ca` | unset | expert | PEM CA certificate an https external signer's certificate must chain to (system roots are not used). |
+| `pq_external_signer_token_file` | unset | expert | File (mode 600) holding a bearer token for the external signer. |
+| `pq_external_signer_timeout_secs` | unset | expert | Seconds the external signer has to answer (1 to 600, default 120, set only with pq_external_signer); on no answer the payment is aborted. |
 | `note_pool_target` | `1` | common | Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own. |
 | `note_pool_min_zat` | `500000` | expert | Smallest note the pool splits change into, in zatoshis (at least 10000); set it near a typical withdrawal. |
 | `max_tx_bytes` | `250000` | expert | Largest transaction a send may build, in bytes; 0 turns the check off. |
@@ -218,6 +222,14 @@ node_rpc = "http://127.0.0.1:8232"
 # pq_gap_limit = 20
 
 # ---- Sending ----
+# [expert] Test networks only: the signer for Bonsai keys registered with zipherd_pqimportkey; plain http on loopback only, or https with pq_external_signer_ca. (Unset by default.)
+# pq_external_signer = "http://127.0.0.1:18299"
+# [expert] PEM CA certificate an https external signer's certificate must chain to (system roots are not used). (Unset by default.)
+# pq_external_signer_ca = "/etc/zipherd/signer-ca.pem"
+# [expert] File (mode 600) holding a bearer token for the external signer. (Unset by default.)
+# pq_external_signer_token_file = "/etc/zipherd/signer.token"
+# [expert] Seconds the external signer has to answer (1 to 600, default 120, set only with pq_external_signer); on no answer the payment is aborted. (Unset by default.)
+# pq_external_signer_timeout_secs = 120
 # [common] Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own.
 # note_pool_target = 1
 # [expert] Smallest note the pool splits change into, in zatoshis (at least 10000); set it near a typical withdrawal.
