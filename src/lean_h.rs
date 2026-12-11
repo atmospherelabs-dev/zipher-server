@@ -226,6 +226,12 @@ impl Store {
             .collect())
     }
 
+    /// The height of the next block, for ZIP 219's decision on Sapling
+    /// receivers: from the store's tip, or the node's before the first sync.
+    pub(crate) fn address_height(&self) -> u32 {
+        self.chain_tip.or(self.scanned_height()).max(self.node_tip).unwrap_or(0) + 1
+    }
+
     /// A fresh shielded Unified Address. Like the SDK store, shielded-only
     /// addresses take diversifier indices from 2^32 up, apart from the
     /// transparent-bearing ones (whose index is the BIP-44 child index, below
@@ -244,8 +250,7 @@ impl Store {
         request: zcash_keys::keys::UnifiedAddressRequest,
         start: Option<u128>,
     ) -> Result<(String, u128)> {
-        let next_height = self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1;
-        let request = crate::parity_rpc::zip219(network, next_height, request)?;
+        let request = crate::parity_rpc::zip219(network, self.address_height(), request)?;
         let row = self.accounts.iter().find(|a| a.id == account).ok_or_else(|| anyhow!("no account {account}"))?;
         let ufvk = UnifiedFullViewingKey::decode(network, &row.ufvk).map_err(|e| anyhow!("{e}"))?;
         let floor = crate::parity_rpc::SHIELDED_FLOOR;

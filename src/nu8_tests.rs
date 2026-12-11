@@ -274,3 +274,69 @@ fn new_addresses_carry_no_sapling_receiver_from_nu8() {
     let (orchard, _) = s.shielded_ua_at(&net, 0, kind(json!(["orchard"])), None).unwrap();
     assert!(!has_sapling(&orchard));
 }
+
+/// ZIP 219 before the first sync: a new store has no tip, so the next block
+/// looked like height 1 (before NU8) and a new address could carry a Sapling
+/// receiver on a network where NU8 is active. The node's tip decides then.
+#[test]
+fn before_the_first_sync_the_nodes_tip_decides_on_sapling_receivers() {
+    use crate::parity_rpc::{AddressKind, parse_receiver_types};
+    use crate::wstore::WalletOps;
+    let net = reg();
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = reg_store(&dir, 0);
+    s.chain_tip = None;
+    assert_eq!(s.scanned_height(), None, "never synced");
+    let mut ops = crate::wstore::LeanOps { store: &mut s, network: net, account: Some(0) };
+    // Without the node's tip: the old behaviour, a Sapling receiver.
+    assert!((0..8).any(|_| has_sapling(&ops.new_address().unwrap())), "no tip: before NU8");
+    ops.set_node_tip(2_000);
+    for _ in 0..8 {
+        assert!(!has_sapling(&ops.new_address().unwrap()), "getnewaddress");
+    }
+    let kind = |types: serde_json::Value| parse_receiver_types(Some(&types)).unwrap();
+    for types in [json!(null), json!(["orchard"]), json!(["orchard", "p2pkh"])] {
+        let (address, _, receivers) = ops.address_for_account(kind(types.clone()), None).unwrap();
+        assert!(!has_sapling(&address) && !receivers.contains(&"sapling"), "{types}: {receivers:?}");
+    }
+    let e = ops.address_for_account(kind(json!(["sapling"])), None).unwrap_err().to_string();
+    assert!(e.contains("ZIP 219"), "{e}");
+    assert!(matches!(kind(json!(["p2pkh"])), AddressKind::Transparent));
+    // An older tip seen later never moves the decision back before NU8.
+    ops.set_node_tip(500);
+    assert!(!has_sapling(&ops.new_address().unwrap()));
+    // Once synced, the store's own tip decides as before.
+    let dir = tempfile::tempdir().unwrap();
+    let mut synced = reg_store(&dir, 2_000);
+    assert!(!has_sapling(&synced.new_shielded_ua(&net, 0).unwrap()));
+}
+
+/// The SDK store the same way: no chain tip before its first sync.
+#[test]
+fn before_the_first_sync_the_sdk_store_takes_the_nodes_tip() {
+    use crate::wstore::WalletOps;
+    use zcash_client_backend::data_api::AccountBirthday;
+    use zcash_client_backend::data_api::chain::ChainState;
+    use zcash_primitives::block::BlockHash;
+    let net = reg();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wallet.sqlite");
+    {
+        let mut db = crate::wallet::open(&path, net).unwrap();
+        crate::wallet::init_or_migrate(&mut db, None).unwrap();
+        let birthday =
+            AccountBirthday::from_parts(ChainState::empty(BlockHeight::from_u32(1), BlockHash([0; 32])), None);
+        crate::wallet::create_account(&mut db, &secrecy::SecretVec::new(vec![7u8; 32]), &birthday).unwrap();
+        assert!(crate::wallet::address_height(&db, None).unwrap() < 1_000, "not synced: before NU8");
+    }
+    let mut ops = crate::wstore::SdkOps::open(path.clone(), net).unwrap();
+    assert!((0..8).any(|_| has_sapling(&ops.new_address().unwrap())), "no tip: before NU8");
+    let mut ops = crate::wstore::SdkOps::open(path, net).unwrap();
+    ops.set_node_tip(2_000);
+    for _ in 0..8 {
+        assert!(!has_sapling(&ops.new_address().unwrap()));
+    }
+    let (address, _, receivers) =
+        ops.address_for_account(crate::parity_rpc::parse_receiver_types(None).unwrap(), None).unwrap();
+    assert!(!has_sapling(&address) && !receivers.contains(&"sapling"), "{receivers:?}");
+}
