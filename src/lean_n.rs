@@ -128,7 +128,7 @@ impl Store {
         let min_height = target - i64::from(filter.maxconf);
         let addresses = filter.addresses.as_ref().map(serde_json::to_string).transpose()?;
         let mut q = self.conn.prepare_cached(
-            "SELECT n.pool, n.txid, n.idx, n.height, n.value_zat, n.is_change, n.coinbase, o.kind, o.address, o.memo
+            "SELECT n.pool, n.txid, n.idx, n.height, n.value_zat, n.scope = 1, n.coinbase, o.kind, o.address, o.memo
              FROM notes n
              LEFT JOIN tx_outputs o
                ON o.txid = n.txid AND o.pool = n.pool + 2 AND o.idx = n.idx AND o.account = n.account
@@ -367,6 +367,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = store(dir.path());
         s.notes = mixed();
+        // Stores written before the scanner set `is_change` from the key
+        // scope hold false for every note: the listing goes by the scope.
+        for n in &mut s.notes {
+            n.is_change = false;
+        }
         s.persist().unwrap();
         // History rows: note 1 received at an address with a text memo,
         // note 3 is change (no address), note 5 has no row yet.
