@@ -86,6 +86,17 @@ impl From<std::io::Error> for LeanError {
 
 type R<T> = Result<T, LeanError>;
 
+/// The anchor height of a transaction targeting `target` that needs `trusted`
+/// confirmations: the chain tip (`target - 1`) less `trusted` blocks, as the
+/// SDK store chooses it (`ConfirmationsPolicy::anchor_height`, and
+/// `get_max_checkpointed_height`: "ZIP 218 measures anchor depth behind the
+/// chain tip"). With the default policy that is three blocks below the tip, so
+/// a reorg of up to three blocks leaves the anchor on the chain. Notes mined
+/// above it are not selected (they are not in the anchor's tree).
+pub(crate) fn anchor_height(target: u32, trusted: u32) -> u32 {
+    target.saturating_sub(1).saturating_sub(trusted)
+}
+
 /// A witness tree kept between sends (see `LeanDb::with_tree`).
 struct CachedTree<H: Clone + incrementalmerkletree::Hashable + PartialEq> {
     generation: u64,
@@ -537,6 +548,9 @@ impl<'a> LeanDb<'a> {
             .spendable(target_u)
             .filter(|n| n.account == account.0 && pools.contains(&n.pool))
             .filter(|n| !exclude.contains(&LeanNoteRef { pool: n.pool as u8, position: n.position }))
+            // Only notes the anchor's tree contains can be witnessed (the SDK
+            // store's `mined_at_anchor`).
+            .filter(|n| policy.is_none_or(|p| n.height <= anchor_height(target_u, p.trusted().get())))
             .filter(|n| {
                 let r = LeanNoteRef { pool: n.pool as u8, position: n.position };
                 !self.exclude.contains(&r) && self.only.as_ref().is_none_or(|o| o.contains(&r))
@@ -711,7 +725,7 @@ impl WalletRead for LeanDb<'_> {
     fn get_target_and_anchor_heights(&self, min_confirmations: NonZeroU32) -> R<Option<(TargetHeight, BlockHeight)>> {
         let Some(h) = self.store.scanned_height() else { return Ok(None) };
         let target = h + 1;
-        let anchor = target.saturating_sub(u32::from(min_confirmations));
+        let anchor = anchor_height(target, min_confirmations.get());
         let oldest = self.store.blocks.front().map_or(h, |b| b.0);
         if anchor < oldest {
             return Err(LeanError::Other(format!("anchor {anchor} is older than the kept history")));
@@ -917,9 +931,32 @@ impl LeanDb<'_> {
             .filter(|u| keep(&self.store.taddrs[u.addr]) && u.spendable(u32::from(target), min_conf, filter))
             .collect();
         v.sort_by(|a, b| {
-            b.value_zat.cmp(&a.value_zat).then((a.height, a.txid, a.index).cmp(&(b.height, b.txid, b.index)))
+            self.preferred_utxo(b)
+                .cmp(&self.preferred_utxo(a))
+                .then(b.value_zat.cmp(&a.value_zat))
+                .then((a.height, a.txid, a.index).cmp(&(b.height, b.txid, b.index)))
         });
         v
+    }
+
+    /// How strongly a send being built should spend this note first: how many
+    /// of the transactions it replaces spend it (`Store::prefer_spends`; 0: none).
+    fn preferred_note(&self, n: &lean::Note) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store.prefer_spends.get(&[&[n.pool as u8][..], &n.nf[..]].concat()).copied().unwrap_or(0)
+    }
+
+    fn preferred_utxo(&self, u: &lean_t::TUtxo) -> usize {
+        if self.store.prefer_spends.is_empty() {
+            return 0;
+        }
+        self.store
+            .prefer_spends
+            .get(&[&[3u8][..], &u.txid[..], &u.index.to_le_bytes()[..]].concat())
+            .copied()
+            .unwrap_or(0)
     }
 
     fn orchard_nullifiers(&self, pool: Pool, q: NullifierQuery) -> Vec<(LeanAccountId, orchard::note::Nullifier)> {
@@ -1040,19 +1077,28 @@ impl InputSource for LeanDb<'_> {
         let mut notes = self.eligible(account, sources, target, Some(policy), exclude);
         // More notes than any transaction under the size limit can spend:
         // stop before turning them into notes the SDK can spend (each is
-        // checked against its commitment), and say so (`proposal_err`).
+        // checked against its commitment), and say so (`proposal_err`). The
+        // hint names what the largest notes hold, whatever order selection used.
         let cap = crate::tx_size::max_spends();
-        let too_many = |needed: usize, by_value: &[&lean::Note], cap: usize| {
-            let cap_zat = by_value.iter().take(cap).map(|n| n.value_zat).sum();
+        let too_many = |needed: usize, notes: &[&lean::Note], cap: usize| {
+            let mut values: Vec<u64> = notes.iter().map(|n| n.value_zat).collect();
+            values.sort_unstable_by_key(|v| std::cmp::Reverse(*v));
+            let cap_zat = values.iter().take(cap).sum();
             self.too_many.set(Some(TooMany { needed, cap, cap_zat }));
             Err(LeanError::Other(format!("{needed} notes are more than one transaction can spend")))
         };
         match target_value {
             TargetValue::AtLeast(want) => {
                 // Largest first (the fewest notes, so the smallest transaction),
-                // skipping notes worth no more than the marginal fee.
+                // skipping notes worth no more than the marginal fee; a
+                // replacement spends the inputs of the sends it replaces first.
                 notes.retain(|n| n.value_zat > 5_000);
-                notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
+                notes.sort_by(|a, b| {
+                    self.preferred_note(b)
+                        .cmp(&self.preferred_note(a))
+                        .then(b.value_zat.cmp(&a.value_zat))
+                        .then(a.position.cmp(&b.position))
+                });
                 let mut sum = 0u64;
                 let mut take = 0;
                 for n in &notes {
@@ -1074,9 +1120,7 @@ impl InputSource for LeanDb<'_> {
                 if let Some(cap) = cap
                     && notes.len() > cap
                 {
-                    let mut by_value = notes.clone();
-                    by_value.sort_by_key(|n| std::cmp::Reverse(n.value_zat));
-                    return too_many(notes.len(), &by_value, cap);
+                    return too_many(notes.len(), &notes, cap);
                 }
             }
         }

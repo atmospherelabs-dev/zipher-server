@@ -600,6 +600,54 @@ pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> B
     }
 }
 
+/// Whether a node rejection says the transaction's anchor is not a tree root
+/// of the node's best chain, as Zakura and Zebra word it ("unknown
+/// Sapling/Orchard/Ironwood anchor"): the block it was built against was
+/// reorged away (or the node is behind). zcashd reports a missing anchor only
+/// as `bad-txns-shielded-requirements-not-met`, which says nothing about the
+/// anchor, so it is not matched. Such a transaction becomes valid again if a
+/// reorg brings that block back.
+pub fn is_anchor_rejection(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    ["unknown sapling anchor", "unknown orchard anchor", "unknown ironwood anchor", "unknown sprout anchor"]
+        .iter()
+        .any(|m| r.contains(m))
+}
+
+/// What a transaction spends: its shielded nullifiers (tagged by pool) and
+/// transparent prevouts. Two transactions with a common entry can never both
+/// be mined. Orchard-protocol bundles carry dummy spends with random
+/// nullifiers; those never match by chance, so a match is real.
+pub fn spent_inputs(raw: &[u8], branch: zcash_protocol::consensus::BranchId) -> Result<Vec<Vec<u8>>, SendError> {
+    let tx = zcash_primitives::transaction::Transaction::read(raw, branch)
+        .map_err(|e| wallet_err(format!("reading the transaction: {e}")))?;
+    let mut out: Vec<Vec<u8>> = vec![];
+    if let Some(b) = tx.sapling_bundle() {
+        out.extend(b.shielded_spends().iter().map(|s| [&[0u8][..], &s.nullifier().0[..]].concat()));
+    }
+    if let Some(b) = tx.orchard_bundle() {
+        out.extend(b.actions().iter().map(|a| [&[1u8][..], &a.nullifier().to_bytes()[..]].concat()));
+    }
+    if let Some(b) = tx.ironwood_bundle() {
+        out.extend(b.actions().iter().map(|a| [&[2u8][..], &a.nullifier().to_bytes()[..]].concat()));
+    }
+    if let Some(b) = tx.transparent_bundle() {
+        out.extend(
+            b.vin.iter().map(|i| [&[3u8][..], &i.prevout().hash()[..], &i.prevout().n().to_le_bytes()[..]].concat()),
+        );
+    }
+    Ok(out)
+}
+
+/// Whether `candidate` (its spent inputs) shares an input with each of the
+/// transactions in `family`, so that once any one of them is mined none of the
+/// others can be: a replacement must conflict with every live transaction of
+/// its payment, not only the one it directly replaces.
+pub fn shares_an_input_with_each(family: &[Vec<Vec<u8>>], candidate: &[Vec<u8>]) -> bool {
+    let c: std::collections::HashSet<&Vec<u8>> = candidate.iter().collect();
+    family.iter().all(|member| member.iter().any(|i| c.contains(i)))
+}
+
 /// The change strategy for every proposal: ZIP 317 fees, change to Ironwood,
 /// split per the ready-note pool setting ([`crate::tune::note_pool`]). With
 /// the default target of one note this is a single change output, exactly as
@@ -644,6 +692,40 @@ mod tests {
         let e = build_request(Network::TestNetwork, &[r("nonsense", 1000, None)]).err().unwrap();
         assert_eq!(e.code, code::INVALID_ADDRESS);
         assert!(build_request(Network::TestNetwork, &[]).is_err());
+    }
+
+    #[test]
+    fn anchor_rejections_are_recognised() {
+        for r in [
+            "node error: -26: failed to validate transaction: unknown Ironwood anchor: Anchor(..)",
+            "unknown Sapling anchor: 0x00",
+            "Unknown Orchard anchor",
+        ] {
+            assert!(is_anchor_rejection(r), "{r}");
+        }
+        for r in [
+            "insufficient fee",
+            "transaction already in mempool",
+            "bad-txns-inputs-spent",
+            "anchor",
+            "bad-txns-shielded-requirements-not-met",
+            "anchor not found",
+        ] {
+            assert!(!is_anchor_rejection(r), "{r}");
+        }
+    }
+
+    /// O spends {Z, X}; R replaced it spending {X, Y}; R became invalid too. A
+    /// second replacement spending only {Y} conflicts with R but not with O, so
+    /// O and it could both be mined: it must be refused. {X} conflicts with both.
+    #[test]
+    fn a_replacement_must_conflict_with_the_whole_chain() {
+        let (z, x, y) = (vec![1u8], vec![2u8], vec![3u8]);
+        let family = vec![vec![z.clone(), x.clone()], vec![x.clone(), y.clone()]];
+        assert!(!shares_an_input_with_each(&family, std::slice::from_ref(&y)));
+        assert!(shares_an_input_with_each(&family[1..], std::slice::from_ref(&y)), "the predecessor alone");
+        assert!(shares_an_input_with_each(&family, std::slice::from_ref(&x)));
+        assert!(shares_an_input_with_each(&family, &[z, y]));
     }
 
     #[test]

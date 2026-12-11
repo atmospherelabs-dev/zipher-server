@@ -399,7 +399,14 @@ fn a_build_is_recorded_only_if_nothing_it_spends_changed() {
     let sends = crate::store::Store::open(&dir.path().join("sends.sqlite")).unwrap();
     let sends = std::sync::Mutex::new(sends);
     let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
-    let e = crate::send_rpc::record_and_commit(&mut ops, &sends, Some("k1"), g, signed.clone()).err().unwrap();
+    let e = crate::send_rpc::record_and_commit(
+        &mut ops,
+        &sends,
+        crate::send_rpc::Record { key: Some("k1"), generation: g, replacing: None, anchor: None, network: NET },
+        signed.clone(),
+    )
+    .err()
+    .unwrap();
     assert!(is_changed(&e), "{}", e.message);
     assert!(sends.lock().unwrap().status(&signed.txid.to_string()).unwrap().is_none());
     assert!(store.sent_raw(signed.txid.as_ref()).unwrap().is_none());
@@ -562,4 +569,289 @@ fn consolidation_at_scale() {
             (txs as u64 * fee) as f64 / ZEC as f64,
         );
     }
+}
+/// the send fails cleanly: nothing recorded, nothing held, the key retryable,
+/// and a retry with the same key pays once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r17_three_changed_builds_fail_cleanly_and_the_key_is_retryable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let to = ua(&keys, 0);
+    let ctx = Ctx { idempotency_key: Some("k-r17".into()), principal: None };
+    let work = || Work::Pay {
+        recipients: recipients(std::slice::from_ref(&to), 50_000),
+        minconf: None,
+        source: Source::Shielded,
+    };
+    let task = tokio::spawn({
+        let (s, ctx, w) = (Arc::clone(&s), ctx.clone(), work());
+        async move { crate::send_rpc::execute(&s, &ctx, "z_sendmany", &[], w).await }
+    });
+    let mut bumped = 0;
+    while !task.is_finished() {
+        if hooks::started(&s) > bumped && hooks::proving(&s) > 0 {
+            lean(&s).lock().await.invalidate_trees();
+            bumped += 1;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let e = task.await.unwrap().expect_err("fails after 3 changed builds");
+    println!("bumped {bumped}, started {}: {}", hooks::started(&s), e.message);
+    assert_eq!(hooks::started(&s), 3);
+    assert!(e.message.contains("changed while"), "{}", e.message);
+    assert!(s.store.lock().unwrap().unsettled(0).unwrap().is_empty(), "nothing recorded");
+    {
+        let l = lean(&s).lock().await;
+        assert!(l.notes.iter().all(|n| n.pending.is_none()), "nothing held");
+        assert!(l.utxos.iter().all(|u| u.pending.is_none()), "nothing held");
+    }
+    assert!(s.store.lock().unwrap().key_state("k-r17").unwrap().is_none(), "key released");
+    let t1 = crate::send_rpc::execute(&s, &ctx, "z_sendmany", &[], work()).await.unwrap();
+    let t2 = crate::send_rpc::execute(&s, &ctx, "z_sendmany", &[], work()).await.unwrap();
+    assert_eq!(t1, t2, "same key, one payment");
+    assert_eq!(s.store.lock().unwrap().unsettled(0).unwrap().len(), 1);
+}
+
+/// Review #17: walletcreatefundedpczt whose notes change under both proofs
+/// fails with nothing held and nothing kept; one change then succeeds with
+/// exactly its inputs held.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r17_pczt_rebuild_holds_nothing_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, _) = store(dir.path());
+    let fp =
+        zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
+            .unwrap();
+    store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let s = wallet(dir.path(), store).await;
+    for (limit, expect_ok) in [(2usize, false), (1, true)] {
+        let base = hooks::started(&s);
+        let task = tokio::spawn({
+            let s = Arc::clone(&s);
+            let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
+            async move { call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await.0 }
+        });
+        let mut bumped = 0;
+        while !task.is_finished() {
+            if bumped < limit && hooks::started(&s) > base + bumped && hooks::proving(&s) > 0 {
+                lean(&s).lock().await.invalidate_trees();
+                bumped += 1;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let v = task.await.unwrap();
+        println!(
+            "limit {limit}: started {} -> {}",
+            hooks::started(&s) - base,
+            v.to_string().chars().take(200).collect::<String>()
+        );
+        let l = lean(&s).lock().await;
+        let held = l.notes.iter().filter(|n| n.pending.is_some()).count();
+        if expect_ok {
+            assert!(v["error"].is_null(), "{v}");
+            assert!(held >= 1);
+        } else {
+            assert!(!v["error"].is_null(), "{v}");
+            assert_eq!(held, 0, "nothing held after a failed PCZT build");
+        }
+    }
+}
+
+/// Send O under key `k`, then make it invalid as `invalidate_if_dead` does
+/// (marked in the send log, its inputs released in the store). Returns its
+/// txid and raw bytes.
+async fn invalid_send(s: &Arc<AppState>, to: &str) -> (zcash_protocol::TxId, Vec<u8>) {
+    let ctx = Ctx { idempotency_key: Some("k".into()), principal: None };
+    let work = Work::Pay { recipients: recipients(&[to.to_string()], 50_000), minconf: None, source: Source::Shielded };
+    let o = crate::send_rpc::execute(s, &ctx, "z_sendmany", &[], work).await.unwrap();
+    assert!(s.store.lock().unwrap().mark_invalid(&o, "unknown Ironwood anchor").unwrap());
+    let id = zcash_protocol::TxId::from_hex(&o).unwrap();
+    lean(s).lock().await.drop_dead_send(*id.as_ref()).unwrap();
+    let raw = s.store.lock().unwrap().send_raw(&o).unwrap().unwrap().0;
+    (id, raw)
+}
+
+/// Replace O through the split build, running `during` once while the
+/// replacement is being proved.
+async fn replace_with<F, Fut>(
+    s: &Arc<AppState>,
+    to: &str,
+    family: Vec<(zcash_protocol::TxId, Vec<u8>)>,
+    during: F,
+) -> Result<crate::send_rpc::Built, crate::rpc::RpcError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = ()>,
+{
+    let request = crate::send::build_request(NET, &recipients(&[to.to_string()], 50_000)).unwrap();
+    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+    let old = family[0].0.to_string();
+    let base = hooks::started(s);
+    let task = tokio::spawn({
+        let s = Arc::clone(s);
+        async move {
+            crate::send_rpc::build_and_record(
+                &s,
+                Some("k".into()),
+                job,
+                seed(),
+                Path::new("/nonexistent").into(),
+                Some(crate::wallet::default_policy().trusted().get()),
+                Some((old, family)),
+            )
+            .await
+        }
+    });
+    while hooks::started(s) == base || hooks::proving(s) == 0 {
+        if task.is_finished() {
+            return task.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    during().await;
+    task.await.unwrap()
+}
+
+/// The payment's transactions in the send log.
+fn family_of(s: &AppState, txid: &str) -> Vec<(String, String)> {
+    s.store.lock().unwrap().family(txid).unwrap().into_iter().map(|(t, st, _)| (t, st)).collect()
+}
+
+/// A replacement whose input is held again by the transaction it replaces
+/// while it proves (O came back in the mempool) is not recorded: the rebuild
+/// cannot spend O's inputs, so it conflicts with nothing and is refused
+/// before proving again. Only O stays in the payment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_whose_inputs_come_back_is_never_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, tip) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let to = ua(&keys, 0);
+    let (o, raw) = invalid_send(&s, &to).await;
+    let started = hooks::started(&s);
+    let Err(e) = replace_with(&s, &to, vec![(o, raw)], || async {
+        // O seen again: its inputs are held by it (expiry ahead).
+        let mut l = lean(&s).lock().await;
+        let i = l.notes.iter().position(|n| n.account == 0 && n.value_zat == BIG).unwrap();
+        l.set_note_pending(i, Some((*o.as_ref(), tip + 40)));
+    })
+    .await
+    else {
+        panic!("refused")
+    };
+    assert!(e.message.contains("does not spend an input of every transaction"), "{}", e.message);
+    assert_eq!(hooks::started(&s) - started, 1, "the rebuild was refused before proving");
+    assert_eq!(family_of(&s, &o.to_string()), vec![(o.to_string(), "invalid".to_string())]);
+}
+
+/// A replacement whose payment is revived while it proves (O can be mined
+/// again) is refused at record time; nothing is recorded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_whose_original_is_revived_while_proving_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let to = ua(&keys, 0);
+    let (o, raw) = invalid_send(&s, &to).await;
+    let Err(e) = replace_with(&s, &to, vec![(o, raw.clone())], || async {
+        assert!(s.store.lock().unwrap().revive(&o.to_string()).unwrap());
+    })
+    .await
+    else {
+        panic!("refused")
+    };
+    assert!(e.message.contains("not invalid"), "{}", e.message);
+    assert_eq!(family_of(&s, &o.to_string()), vec![(o.to_string(), "pending".to_string())]);
+}
+
+/// A replacement whose wallet changed while it proved (a reorganization) is
+/// built again from the new state and recorded once, as O's replacement,
+/// spending O's input.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_replacement_rebuilt_after_a_change_is_recorded_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let to = ua(&keys, 0);
+    let (o, raw) = invalid_send(&s, &to).await;
+    let started = hooks::started(&s);
+    let built = replace_with(&s, &to, vec![(o, raw.clone())], || async {
+        lean(&s).lock().await.invalidate_trees();
+    })
+    .await
+    .unwrap();
+    assert_eq!(hooks::started(&s) - started, 2, "proved again after the change");
+    let fam = family_of(&s, &o.to_string());
+    assert_eq!(fam.len(), 2, "{fam:?}");
+    assert_eq!(fam[1].0, built.txid);
+    let branch = zcash_protocol::consensus::BranchId::for_height(
+        &NET,
+        zcash_protocol::consensus::BlockHeight::from_u32(4_707_201),
+    );
+    let a = crate::send::spent_inputs(&raw, branch).unwrap();
+    let b = crate::send::spent_inputs(&built.raw, branch).unwrap();
+    assert!(crate::send::shares_an_input_with_each(&[a], &b), "the replacement conflicts with O");
+    assert_eq!(s.store.lock().unwrap().status(&built.txid).unwrap().unwrap().replaced_by, None);
+    assert_eq!(
+        s.store.lock().unwrap().status(&o.to_string()).unwrap().unwrap().replaced_by.as_deref(),
+        Some(built.txid.as_str())
+    );
+}
+
+/// A TEX payment through the RPC path: both transactions prepared under the
+/// lock, proved without it, then recorded and committed in order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_tex_payment_goes_through_the_unlocked_build() {
+    use zcash_transparent::address::TransparentAddress;
+    use zcash_transparent::keys::{IncomingViewingKey as _, NonHardenedChildIndex};
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let TransparentAddress::PublicKeyHash(hash) = keys[1]
+        .transparent()
+        .unwrap()
+        .derive_external_ivk()
+        .unwrap()
+        .derive_address(NonHardenedChildIndex::ZERO)
+        .unwrap()
+    else {
+        panic!("P2PKH expected")
+    };
+    let tex = zcash_keys::address::Address::Tex(hash).encode(&NET);
+    let txid = send(&s, &tex, 50_000).await.unwrap();
+    assert_eq!(hooks::started(&s), 1, "one build proves both transactions");
+    let sends = s.store.lock().unwrap().unsettled(0).unwrap();
+    assert_eq!(sends.len(), 2, "the hop and the payment are recorded");
+    assert!(sends.iter().any(|u| u.txid == txid));
+}
+
+/// `sendpczt` for a PCZT whose note was spent elsewhere since it was created:
+/// refused, nothing recorded or committed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sendpczt_whose_note_was_taken_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    let fp =
+        zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
+            .unwrap();
+    store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let s = wallet(dir.path(), store).await;
+    let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
+    let (v, _) = call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await;
+    let text = v["result"]["pczt"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let (signed, _) =
+        crate::offline::sign(crate::pczt_wallet::decode(text).unwrap(), &NET, &seed(), zip32::AccountId::ZERO).unwrap();
+    let signed = crate::pczt_wallet::encode(signed).unwrap();
+    {
+        // Spent by another copy of the wallet, mined.
+        let mut l = lean(&s).lock().await;
+        let i = l.notes.iter().position(|n| n.account == 0 && n.value_zat == BIG).unwrap();
+        l.notes[i].spent = Some((tip, [5; 32]));
+    }
+    let (v, _) = call(&s, "sendpczt", json!([signed])).await;
+    assert!(v["error"]["message"].as_str().unwrap_or_default().contains("changed while"), "{v}");
+    assert!(s.store.lock().unwrap().unsettled(0).unwrap().is_empty(), "nothing recorded");
+    // The PCZT's proof, then three attempts to finalize and record the signed one.
+    assert_eq!(hooks::started(&s), 1 + 3);
 }

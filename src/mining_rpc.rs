@@ -414,6 +414,19 @@ async fn sent_fee(state: &Arc<AppState>, txid: &str) -> Option<u64> {
         .and_then(|f| u64::try_from(f).ok())
 }
 
+/// The recipients of one batch transaction, as the request pays them.
+fn payees_of(next: &payout::NextTx) -> Vec<Payee> {
+    next.recipients
+        .iter()
+        .map(|r| Payee {
+            address: r.address.clone(),
+            amount_zat: r.amount_zat,
+            memo: r.memo.clone(),
+            kind: Kind::Shielded,
+        })
+        .collect()
+}
+
 /// Build and send a batch's remaining transactions, in order. Stops at the
 /// first one that cannot be built now (nothing signed); the batch resumes on
 /// the next attempt.
@@ -425,6 +438,25 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
             code::UNLOCK_NEEDED,
             "the wallet is locked; the batch resumes once it is unlocked (walletpassphrase)",
         ));
+    }
+    // Sent transactions a reorg made invalid: rebuilt under their own key,
+    // with the same recipients (send_rpc::execute builds the replacement and
+    // refuses one that could be mined next to any transaction of the key).
+    let invalid = {
+        let store = state.store.lock().map_err(poisoned)?;
+        db(state, |d| payout::to_replace(d, &store, id))?
+    };
+    for next in invalid {
+        let work = Work::Payout { recipients: recipients_of(&payees_of(&next))?, max_fee_zat: next.max_fee_zat };
+        let ctx = Ctx { idempotency_key: Some(next.send_key.clone()), principal: None };
+        match crate::send_rpc::execute(state, &ctx, "zipherd_payout", &[], work).await {
+            Ok(txid) => {
+                let fee = sent_fee(state, &txid).await;
+                db(state, |d| d.set_txid(id, next.seq, &txid, fee))?;
+                tracing::info!("payout {id}: transaction {} of {} is {txid} now", next.seq + 1, next.total);
+            }
+            Err(e) => tracing::warn!("payout {id}: transaction {} not replaced yet: {}", next.seq + 1, e.message),
+        }
     }
     loop {
         let next = {
@@ -439,17 +471,7 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
                 return Err(e);
             }
         };
-        let payees: Vec<Payee> = next
-            .recipients
-            .iter()
-            .map(|r| Payee {
-                address: r.address.clone(),
-                amount_zat: r.amount_zat,
-                memo: r.memo.clone(),
-                kind: Kind::Shielded,
-            })
-            .collect();
-        let work = Work::Payout { recipients: recipients_of(&payees)?, max_fee_zat: next.max_fee_zat };
+        let work = Work::Payout { recipients: recipients_of(&payees_of(&next))?, max_fee_zat: next.max_fee_zat };
         let ctx = Ctx { idempotency_key: Some(next.send_key.clone()), principal: None };
         match crate::send_rpc::execute(state, &ctx, "zipherd_payout", &[], work).await {
             Ok(txid) => {
@@ -524,6 +546,34 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
             _ => {}
         }
     }
+    // A sent transaction's key may resolve to another transaction now: its
+    // replacement after a reorg, or the original mined after all. The batch
+    // follows the key.
+    let mut moved: Vec<(usize, String)> = Vec::new();
+    {
+        let store = state.store.lock().map_err(poisoned)?;
+        for t in txs.iter().filter(|t| t.state == "sent") {
+            if let Some(KeyState::Done { txid } | KeyState::InFlight { txid, .. }) =
+                store.key_state(&t.send_key).map_err(RpcError::from)?
+                && !txid.is_empty()
+                && t.txid.as_deref() != Some(txid.as_str())
+            {
+                moved.push((t.seq, txid));
+            }
+        }
+    }
+    if !moved.is_empty() {
+        for (seq, txid) in &moved {
+            let fee = sent_fee(state, txid).await;
+            db(state, |d| d.set_txid(id, *seq, txid, fee))?;
+            if let Some(f) = fee {
+                fees.insert(*seq, f);
+            } else {
+                fees.remove(seq);
+            }
+        }
+    }
+    let txs = if moved.is_empty() { txs } else { db(state, |d| d.txs(id))? };
     let mut send_states: HashMap<usize, (String, Option<u32>)> = HashMap::new();
     {
         let store = state.store.lock().map_err(poisoned)?;
