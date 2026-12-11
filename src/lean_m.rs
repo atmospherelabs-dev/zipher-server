@@ -241,6 +241,22 @@ impl Store {
             .map(|u| (u.txid, u.index))
             .collect();
         self.release_utxos(&freed)?;
+        // Holds still waiting for their output, by spenders gone too.
+        let waiting: Vec<(Bytes32, u32, Bytes32)> = self
+            .conn
+            .prepare("SELECT txid, idx, spender FROM held_outpoints")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .map(|r| {
+                let (t, i, sp) = r?;
+                Ok((arr(&t)?, i, arr(&sp)?))
+            })
+            .collect::<Result<_>>()?;
+        for (t, i, spender) in waiting {
+            if !keep(&spender) {
+                self.conn
+                    .execute("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2", rusqlite::params![&t[..], i])?;
+            }
+        }
         let unmined: Vec<Bytes32> = self
             .conn
             .prepare("SELECT txid FROM txs WHERE height IS NULL")?

@@ -437,6 +437,14 @@ impl Store {
         self.utxos.sort_by_key(|u| (u.height, u.txid, u.index));
         self.utxo_gen = next_utxo_gen();
         let tx = self.conn.unchecked_transaction()?;
+        // A hold waiting for an output now lives on the UTXO: drop its row,
+        // so releasing the UTXO later is final.
+        for u in &self.utxos {
+            if held.contains_key(&(u.txid, u.index)) {
+                tx.prepare_cached("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2")?
+                    .execute(rusqlite::params![&u.txid[..], u.index])?;
+            }
+        }
         // A held output the node no longer reports (spent, or not seen by an
         // older answer) keeps its hold, so it is still held if it comes back.
         for ((t, i), u) in &old {
@@ -483,6 +491,10 @@ impl Store {
 
     /// Clear the pending spend of the outputs `outpoints`.
     pub(crate) fn release_utxos(&mut self, outpoints: &[(Bytes32, u32)]) -> Result<()> {
+        for (t, i) in outpoints {
+            self.conn
+                .execute("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2", rusqlite::params![&t[..], i])?;
+        }
         for u in self.utxos.iter_mut().filter(|u| outpoints.contains(&(u.txid, u.index))) {
             u.pending = None;
             self.conn.execute(
@@ -513,9 +525,17 @@ impl Store {
     }
 
     /// Holds on outputs not reported yet, by outpoint (expired ones are dropped).
-    fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
+    pub(crate) fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
         self.conn.execute("DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1", [tip])?;
+        // Spent by a mined transaction that is not one of our sends: the
+        // output is gone for good (a reorg that brings it back finds the
+        // spender in the mempool again, or not at all).
+        self.conn.execute(
+            "DELETE FROM held_outpoints WHERE spender IN (SELECT txid FROM txs WHERE height IS NOT NULL)
+               AND spender NOT IN (SELECT txid FROM sent_txs)",
+            [],
+        )?;
         let mut q = self.conn.prepare("SELECT txid, idx, spender, expiry FROM held_outpoints")?;
         let rows = q.query_map([], |r| {
             Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u32>(3)?))
@@ -982,5 +1002,62 @@ mod tests {
         let u1b = g.utxos.iter().find(|u| u.txid == [2; 32]).map(|u| u.pending);
         assert!(u1.is_some(), "U1 dropped by the stale snapshot");
         assert_eq!(u1b, Some(Some(([9; 32], 2_000))), "hold on U1 lost");
+    }
+
+    /// A hold lives in one place (on the UTXO, or waiting for the output in
+    /// `held_outpoints`) and ends with its spender: a released, dropped or
+    /// mined spender leaves no row behind, so an output a reorg brings back
+    /// is free, and stays free over later refreshes.
+    #[test]
+    fn holds_end_with_their_spender() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        let none: Vec<Utxo> = vec![];
+        let rows = |s: &Store| s.held_outpoints().unwrap().len();
+        let pending = |s: &Store| s.utxos.iter().find(|u| u.txid == [1; 32]).map(|u| u.pending);
+        let foreign = [5u8; 32];
+
+        // A foreign mempool spend (no expiry) of U0; then U0 leaves the node's set.
+        s.replace_utxos(&u0, &no_coinbase(&u0)).unwrap();
+        s.mark_utxos_pending(foreign, 0, &[([1; 32], 0)]).unwrap();
+        s.replace_utxos(&none, &HashMap::new()).unwrap();
+        assert_eq!(rows(&s), 1, "the hold waits for the output");
+        // The spender leaves the mempool unmined: the hold is dropped.
+        s.drop_gone(&HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(rows(&s), 0);
+        s.replace_utxos(&u0, &no_coinbase(&u0)).unwrap();
+        assert_eq!(pending(&s), Some(None));
+
+        // Spent again; the spender is mined, then a reorg takes it out and
+        // brings U0 back: free, and free after the next refresh too.
+        s.mark_utxos_pending(foreign, 0, &[([1; 32], 0)]).unwrap();
+        s.replace_utxos(&none, &HashMap::new()).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, 950, 0, 0, x'00')",
+                [&foreign[..]],
+            )
+            .unwrap();
+        assert_eq!(rows(&s), 0, "a mined spender's hold is gone");
+        s.rewind_history(940).unwrap();
+        for _ in 0..2 {
+            s.replace_utxos(&u0, &no_coinbase(&u0)).unwrap();
+            assert_eq!(pending(&s), Some(None));
+        }
+
+        // A hold recorded before its output was reported moves onto the UTXO
+        // when it shows up; releasing it then is final.
+        let u1 = vec![utxo(&s, 0, 1, 2, 50_000, 960)];
+        s.mark_utxos_pending([6; 32], 2_000, &[([2; 32], 0)]).unwrap();
+        assert_eq!(rows(&s), 1);
+        s.replace_utxos(&u1, &no_coinbase(&u1)).unwrap();
+        let p1 = |s: &Store| s.utxos.iter().find(|u| u.txid == [2; 32]).map(|u| u.pending);
+        assert_eq!(p1(&s), Some(Some(([6; 32], 2_000))));
+        assert_eq!(rows(&s), 0);
+        s.release_utxos(&[([2; 32], 0)]).unwrap();
+        s.replace_utxos(&u1, &no_coinbase(&u1)).unwrap();
+        assert_eq!(p1(&s), Some(None));
     }
 }

@@ -1165,11 +1165,12 @@ pub(crate) async fn enhance_limited(
 }
 
 /// Mark the pass done (`hist_height`), unless the store left the planned
-/// chain or something lowered `hist_height` meanwhile (an account added
-/// between chunks wants its transparent history fetched from its birthday):
-/// then the next pass does it. Whether it was marked.
+/// chain, something moved `hist_height` meanwhile, or the accounts changed
+/// (an account added between chunks wants its transparent history fetched
+/// from its birthday, and this pass did not ask about its addresses): then
+/// the next pass does it. Whether it was marked.
 fn finish_pass(s: &Store, plan: &EnhancePlan) -> Result<bool> {
-    if !still_on(s, plan) || s.hist_height() != plan.hist_before {
+    if !still_on(s, plan) || s.hist_height() != plan.hist_before || !plan.keys.matches(&s.accounts) {
         return Ok(false);
     }
     s.conn.execute(
@@ -1180,7 +1181,10 @@ fn finish_pass(s: &Store, plan: &EnhancePlan) -> Result<bool> {
 }
 
 /// Split `ordered` (by height) into ranges of about `chunk` transactions,
-/// never splitting a block: transactions of one block are ordered together.
+/// never splitting a block: transactions of one block are ordered together
+/// (a spender after its parent, which is only known once both are fetched).
+/// A block with thousands of our transactions is therefore one large chunk;
+/// that is rare, and bounded by the block size.
 fn chunk_ranges(ordered: &[(u32, Bytes32)], chunk: usize) -> Vec<std::ops::Range<usize>> {
     let mut out = vec![];
     let mut start = 0;
@@ -1773,6 +1777,27 @@ mod tests {
         let plan = enhance_plan(&s, &NET).unwrap().unwrap();
         assert!(finish_pass(&s, &plan).unwrap());
         assert_eq!(s.hist_height(), Some(plan.scanned));
+    }
+
+    /// An account added while a pass ran (with no marker to lower, or a
+    /// birthday above it) keeps the pass from marking itself done: the pass
+    /// never asked about the new account's addresses.
+    #[test]
+    fn a_pass_planned_before_an_account_was_added_does_not_mark_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = history_setup(&dir, 1);
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        assert_eq!(s.hist_height(), None);
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            birthday: FIRST + 100,
+            ..big::account_row()
+        })
+        .unwrap();
+        assert!(!finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), None);
     }
 
     /// A transparent payment and the transaction spending its output in the
