@@ -688,12 +688,14 @@ impl Store {
     /// Chain observation for one send.
     pub fn observe(&mut self, txid: &str, mined_height: Option<u32>, tip: u32) -> Result<()> {
         let tx = self.conn.transaction()?;
-        let row: Option<(String, u32, Option<String>)> = tx
-            .query_row("SELECT state, expiry_height, idempotency_key FROM sends WHERE txid = ?1", params![txid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })
+        let row: Option<(String, u32, Option<String>, Option<u32>)> = tx
+            .query_row(
+                "SELECT state, expiry_height, idempotency_key, mined_height FROM sends WHERE txid = ?1",
+                params![txid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
             .optional()?;
-        let Some((state, expiry, key)) = row else { return Ok(()) };
+        let Some((state, expiry, key, recorded)) = row else { return Ok(()) };
         match mined_height {
             Some(h) => {
                 tx.execute(
@@ -714,6 +716,9 @@ impl Store {
                     )?;
                 }
             }
+            // Mined above what the wallet knows (`tip`: a wallet still
+            // catching up, its history lagging): it cannot tell yet.
+            None if state == "mined" && recorded.is_some_and(|h| h > tip) => {}
             None if state == "mined" => {
                 // Reorged out: back to the broadcast queue (the node dropped
                 // it with the block; a rebroadcast puts it back in its mempool).
@@ -1437,6 +1442,36 @@ mod tests {
         first.sort();
         assert_eq!(first, vec!["shallow", "top"]);
         assert_eq!(s.outcome_queries.load(Relaxed), 2, "only the two not yet provably final are evaluated");
+    }
+
+    /// A wallet catching up (rebuilt store, history below a reported send's
+    /// block) is asked about its sends at the height its history is complete
+    /// to: a paid send above it is neither reopened nor failed "safe to
+    /// retry". Once the history covers it, a real reorg still reopens it.
+    #[test]
+    fn a_wallet_catching_up_neither_reopens_nor_fails_a_paid_send() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 105).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.observe("tx", Some(100), 120).unwrap();
+        let paid = s.settled(120, FINALITY_MARGIN).unwrap();
+        s.mark_reported_all(&paid, &[]).unwrap();
+        let done = KeyState::Done { txid: "tx".into() };
+        assert_eq!(s.claim("k", "m", "h").unwrap(), done);
+        // Rebuilt store, history at 50, then 99 (scanned past expiry + margin).
+        assert!(s.recently_paid(50).unwrap().is_empty());
+        for known in [50, 99] {
+            assert!(s.unsettled(known).unwrap().iter().any(|p| p.txid == "tx"));
+            s.observe("tx", None, known).unwrap();
+            assert_eq!(s.claim("k", "m", "h").unwrap(), done, "at {known}");
+        }
+        // The history reaches it: mined, still paid.
+        s.observe("tx", Some(100), 140).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), done);
+        // A reorg the history does cover (at 110) un-mines it: reopened.
+        s.observe("tx", None, 110).unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
     }
 
     /// A send reported paid and then un-mined by a reorg deeper than the

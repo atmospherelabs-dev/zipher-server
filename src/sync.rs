@@ -457,6 +457,9 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             crate::net::follow_node_client(config.chain.network(), &client).await?;
             let tip = client.tip().await?;
             status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
+            // Before scanning: an event scan or settlement during this pass
+            // (or after it fails midway) sees the wallet as catching up.
+            shared.lock().await.set_chain_tip(tip);
             replaced_tip(&client, shared, tip).await?;
             // Once per store: v7 coinbase flags an earlier build stored wrong.
             crate::lean_cb::recheck_logged(&client, config.chain.network(), shared).await;
@@ -577,9 +580,10 @@ pub(crate) async fn lock_unless_stopping<'a>(
     }
 }
 
-/// Observe every unsettled send against the chain the wallet has scanned
-/// (not the backend's claimed tip, which a hostile backend could inflate to
-/// fake an expiry), then rebroadcast the ones that are due.
+/// Observe every unsettled send against the chain the wallet has scanned and
+/// fetched the history of (not the backend's claimed tip, which a hostile
+/// backend could inflate to fake an expiry), then rebroadcast the ones that
+/// are due.
 pub(crate) async fn settle_sends(
     config: &Config,
     backend: &crate::wstore::Backend,
@@ -587,17 +591,16 @@ pub(crate) async fn settle_sends(
     send_lock: &tokio::sync::Mutex<()>,
     shutdown: &watch::Receiver<bool>,
 ) -> Result<()> {
-    let (scanned, history, node_tip) =
-        crate::wstore::with(config, backend, |w| Ok((w.scanned_height()?, w.history_height()?, w.node_tip()?))).await?;
+    let (scanned, history) =
+        crate::wstore::with(config, backend, |w| Ok((w.scanned_height()?, w.history_height()?))).await?;
     let Some(tip) = scanned else { return Ok(()) };
-    // Sends reported paid that a reorg deeper than the finality margin undid:
-    // only those the wallet's history already covers (a send's height may
-    // come from the history, which can lag the scan).
+    // Everything below is judged at the height the wallet's history is
+    // complete to, not the scanned one: a send's height may come from the
+    // history, which lags the scan, and a wallet catching up (rebuilt, moved,
+    // rescanning) has not seen its older sends yet. Judged at the scanned
+    // height, a paid send would look un-mined (its key reopened, then failed
+    // "safe to retry" once past expiry): a double payment waiting to happen.
     let known = history.map_or(0, |h| h.min(tip));
-    // Below the node's tip, the wallet is still catching up (a store rebuilt
-    // by `zipherd rescan` or moved to the node store, a named wallet joining
-    // one): a send it has not reached yet is neither reorged nor expired.
-    let catching_up = node_tip.is_some_and(|n| known < n);
     let paid = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.recently_paid(known)?;
     if !paid.is_empty() {
         let ids = paid.clone();
@@ -625,7 +628,7 @@ pub(crate) async fn settle_sends(
             }
         }
     }
-    let pending = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.unsettled(tip)?;
+    let pending = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.unsettled(known)?;
     if pending.is_empty() {
         return Ok(());
     }
@@ -642,16 +645,12 @@ pub(crate) async fn settle_sends(
 
     let mut mempool: Option<std::collections::HashSet<crate::lean::Bytes32>> = None;
     for (p, mined) in pending.iter().zip(heights) {
-        if catching_up && mined.is_none() && p.state == "mined" && p.mined_height.is_some_and(|h| h > known) {
-            continue;
-        }
-        let at = if catching_up { known } else { tip };
-        store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, at)?;
+        store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.observe(&p.txid, mined, known)?;
         // An invalid send: revived if it can be mined again, an interrupted
         // release of its inputs redone. Under the send lock, so no replacement
         // is being built from its inputs meanwhile; the node's mempool is
         // fetched once per pass.
-        if p.state == "invalid" && mined.is_none() && p.expiry_height > tip {
+        if p.state == "invalid" && mined.is_none() && p.expiry_height > known {
             let Some(_guard) = lock_unless_stopping(send_lock, shutdown).await else { return Ok(()) };
             if mempool.is_none()
                 && let Ok(crate::chain::Backend::Node(c)) = crate::chain::Backend::from_config(config)

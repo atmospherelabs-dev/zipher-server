@@ -1017,6 +1017,13 @@ impl Store {
         Ok(())
     }
 
+    /// The node's tip at the start of a sync pass. It may be lower than the
+    /// last one (a reorg onto a shorter chain); a rewind leaves it alone, so a
+    /// wallet rescanning reorged blocks still counts as catching up.
+    pub fn set_chain_tip(&mut self, tip: u32) {
+        self.chain_tip = Some(tip);
+    }
+
     /// Undo everything above `height` (a reorg). Fails if `height` is older
     /// than the kept history; the wallet must then rescan from its birthday.
     pub fn rewind(&mut self, height: u32) -> Result<()> {
