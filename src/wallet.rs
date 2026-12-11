@@ -201,11 +201,17 @@ pub(crate) fn next_height(db: &Db) -> Result<u32> {
     Ok(db.chain_height().map_err(|e| anyhow!("{e}"))?.map_or(0, |h| u32::from(h) + 1))
 }
 
+/// The height of the next block, for ZIP 219's decision on Sapling receivers:
+/// from the SDK store's tip, or the node's (`node_tip`) before the first sync.
+pub(crate) fn address_height(db: &Db, node_tip: Option<u32>) -> Result<u32> {
+    Ok(next_height(db)?.max(node_tip.map_or(0, |t| t + 1)))
+}
+
 /// A fresh diversified shielded Unified Address (the SDK's `SHIELDED` request,
 /// without Sapling from NU8, ZIP 219).
-pub fn new_address(db: &mut Db, network: Network) -> Result<String> {
+pub fn new_address(db: &mut Db, network: Network, node_tip: Option<u32>) -> Result<String> {
     let account = default_account(db)?;
-    let request = crate::parity_rpc::zip219(&network, next_height(db)?, UnifiedAddressRequest::SHIELDED)?;
+    let request = crate::parity_rpc::zip219(&network, address_height(db, node_tip)?, UnifiedAddressRequest::SHIELDED)?;
     let (ua, _idx) = db
         .get_next_available_address(account, request)
         .map_err(|e| anyhow!("generating address: {e}"))?

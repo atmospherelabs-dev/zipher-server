@@ -549,7 +549,16 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "getwalletinfo" => wallet_info(state).await,
         "getnewaddress" => {
             let addr = match params.get(1).and_then(Value::as_str) {
-                None | Some("unified") => with_w(state, |w| w.new_address()).await?,
+                None | Some("unified") => {
+                    let tip = node_tip(state).await;
+                    with_w(state, move |w| {
+                        if let Some(t) = tip {
+                            w.set_node_tip(t);
+                        }
+                        w.new_address()
+                    })
+                    .await?
+                }
                 Some("transparent" | "legacy" | "p2pkh") => with_w(state, |w| w.new_transparent_address()).await?,
                 Some("bonsai" | "pq" | "post_quantum") => {
                     let Some(seed) = state.keystore.seed().await else {
@@ -671,6 +680,33 @@ where
     F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
 {
     crate::wstore::with(&state.config, &state.backend, f).await.map_err(RpcError::from)
+}
+
+/// The node's chain tip, for ZIP 219's decision on Sapling receivers in a
+/// new address: the sync's last view, or before the first pass (when the
+/// store may have no tip yet) the node's answer. `None` if the node cannot
+/// say; the store's own tip then decides.
+pub(crate) async fn node_tip(state: &Arc<AppState>) -> Option<u32> {
+    let seen = state.status.read().await.node_tip;
+    node_tip_or_ask(seen, &state.config).await
+}
+
+async fn node_tip_or_ask(seen: Option<BlockHeight>, config: &crate::config::Config) -> Option<u32> {
+    if let Some(t) = seen {
+        return Some(u32::from(t));
+    }
+    let backend = crate::chain::Backend::from_config(config).ok()?;
+    match tokio::time::timeout(std::time::Duration::from_secs(5), backend.tip()).await {
+        Ok(Ok(t)) => Some(u32::from(t)),
+        Ok(Err(e)) => {
+            tracing::warn!("asking the node for its tip before the first sync failed: {e:#}");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("asking the node for its tip before the first sync timed out");
+            None
+        }
+    }
 }
 
 async fn scanned_height(state: &Arc<AppState>) -> Result<BlockHeight, RpcError> {
@@ -2177,5 +2213,40 @@ mod tests {
             let a = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
             assert!(seen.insert(a));
         }
+    }
+
+    /// Before the first pass the sync has not seen the node's tip: the
+    /// address RPCs ask the node, so ZIP 219 knows whether NU8 is active.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_nodes_tip_is_asked_for_before_the_first_sync() {
+        use axum::{Json, Router, routing::post};
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = {
+            let asked = Arc::clone(&asked);
+            Router::new().route(
+                "/",
+                post(move |Json(v): Json<Value>| {
+                    asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    assert_eq!(v["method"], "getblockchaininfo");
+                    async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": {"blocks": 4_800_000}})) }
+                }),
+            )
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileConfig { node_rpc: Some(format!("http://{addr}/")), ..Default::default() };
+        let config = Config::load_from(dir.path(), file, Some(Chain::Test), None).unwrap();
+        assert_eq!(super::node_tip_or_ask(None, &config).await, Some(4_800_000));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // Once a pass saw the tip, nothing is asked.
+        assert_eq!(super::node_tip_or_ask(Some(BlockHeight::from_u32(4_800_001)), &config).await, Some(4_800_001));
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+        // A node that cannot answer leaves the store's tip to decide.
+        let file = FileConfig { node_rpc: Some("http://127.0.0.1:9/".into()), ..Default::default() };
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path(), file, Some(Chain::Test), None).unwrap();
+        assert_eq!(super::node_tip_or_ask(None, &config).await, None);
     }
 }
