@@ -165,7 +165,7 @@ pub fn record_deposits(
     notify: &NotifyConfig,
     account_of: &dyn Fn(&Entry) -> Option<u32>,
 ) -> Result<usize> {
-    record_deposits_above(ev, entries, None, tip, tip, notify, account_of)
+    record_deposits_above(ev, entries, None, tip, u32::MAX, notify, account_of)
 }
 
 /// The key a deposit or coinbase output is tracked by.
@@ -261,13 +261,19 @@ fn coinbase_payload(e: &Entry, tip: u32) -> Value {
 /// the whole history the tracker covers.
 #[cfg(test)]
 pub fn record_coinbase(ev: &mut EventDb, entries: &[Entry], tip: u32) -> Result<usize> {
-    record_coinbase_above(ev, entries, None, tip)
+    record_coinbase_above(ev, entries, None, tip, u32::MAX)
 }
 
 /// As [`record_coinbase`], over the history above `floor` when it is set
 /// (as [`record_deposits_above`]).
-pub fn record_coinbase_above(ev: &mut EventDb, entries: &[Entry], floor: Option<u32>, tip: u32) -> Result<usize> {
-    let tracked = match floor {
+pub fn record_coinbase_above(
+    ev: &mut EventDb,
+    entries: &[Entry],
+    floor: Option<u32>,
+    tip: u32,
+    known_to: u32,
+) -> Result<usize> {
+    let mut tracked = match floor {
         Some(f) => {
             let keys: Vec<DepositKey> =
                 entries.iter().filter(|e| e.category == "generate" && e.coinbase).map(key_of).collect();
@@ -275,6 +281,9 @@ pub fn record_coinbase_above(ev: &mut EventDb, entries: &[Entry], floor: Option<
         }
         None => ev.tracked_coinbase()?,
     };
+    // As for deposits: not orphaned while the wallet has not reached it.
+    let seen: std::collections::HashSet<DepositKey> = entries.iter().map(key_of).collect();
+    tracked.retain(|k, r| seen.contains(k) || r.height <= known_to);
     let changes = crate::events::diff_coinbase(&tracked, entries, tip);
     if changes.is_empty() {
         return Ok(0);
@@ -358,6 +367,20 @@ pub struct HistoryRead {
     pub token: i64,
 }
 
+/// Up to where a missing deposit or coinbase output is really gone. A wallet
+/// below the node's tip, or that does not know the tip yet, is still catching
+/// up (a store rebuilt or moved, a named wallet joining, a rescan, a first
+/// pass that failed midway): what it has not reached is not gone, so only up
+/// to the height its history is complete to. A wallet at the node's tip that
+/// misses an output above its history was reorged onto a shorter chain: all.
+fn known_to(read: &HistoryRead) -> u32 {
+    let complete = read.complete.map_or(0, |c| c.min(read.tip));
+    match read.node_tip {
+        Some(n) if complete >= n => u32::MAX,
+        _ => complete,
+    }
+}
+
 /// Record deposit and coinbase events from what `read` holds, and move the
 /// scan cursor to the height the wallet's history is complete to (not past
 /// the tip).
@@ -372,17 +395,9 @@ pub fn record_history(ev: &mut EventDb, read: &HistoryRead, notify: &NotifyConfi
     // there) is the wallet's own: coinbase events, never deposit events.
     let miner = read.miner.as_deref();
     let deposits: Vec<Entry> = entries.iter().filter(|e| crate::mining::not_at_miner(e, miner)).cloned().collect();
-    // A wallet below the node's tip is still catching up (a store rebuilt or
-    // moved, a named wallet joining, a rescan): a deposit it has not reached
-    // yet is not gone. One at the node's tip that misses a deposit above it
-    // was reorged onto a shorter chain.
-    let complete = read.complete.map_or(0, |c| c.min(tip));
-    let known_to = match read.node_tip {
-        Some(n) if complete < n => complete,
-        _ => u32::MAX,
-    };
+    let known_to = known_to(read);
     let created = record_deposits_above(ev, &deposits, floor, tip, known_to, notify, &|_| None)?
-        + record_coinbase_above(ev, entries, floor, tip)?;
+        + record_coinbase_above(ev, entries, floor, tip, known_to)?;
     if let Some(c) = read.complete {
         ev.set_scan_cursor(c.min(tip), read.token)?;
     }
@@ -704,8 +719,8 @@ mod tests {
         let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
         let reversed =
             |ev: &EventDb| ev.list(0, 100).unwrap().iter().filter(|(_, p)| p["type"] == "deposit.reversed").count();
-        for (catching_up, node_tip) in [(true, Some(400)), (false, Some(155)), (false, None)] {
-            // (Not catching up: at the node's tip, or a store without one.)
+        for (catching_up, node_tip) in [(true, Some(400)), (true, None), (false, Some(155))] {
+            // (Catching up: below the node's tip, or the tip not known yet.)
             let dir = tempfile::tempdir().unwrap();
             let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
             let all = vec![e("a", 150), e("b", 160)];
@@ -914,7 +929,9 @@ mod tests {
                 floor,
                 tip: self.tip,
                 complete: Some(self.complete),
-                node_tip: None,
+                // The simulated node is at the store's tip (a rewind is a
+                // reorg onto the shorter chain the node now has).
+                node_tip: Some(self.tip),
                 miner: Some(MINER.into()),
                 token: self.token,
             }
@@ -1411,5 +1428,151 @@ mod tests {
         );
         assert!(lock_held < std::time::Duration::from_millis(50), "history read held the lock {lock_held:?}");
         assert!(record < std::time::Duration::from_millis(50), "recording took {record:?}");
+    }
+
+    /// A node store with blocks `blocks`, node tip `chain_tip`, and a received
+    /// output per `(id, height)` in its history.
+    fn catch_up_store(
+        blocks: std::ops::RangeInclusive<u32>,
+        chain_tip: Option<u32>,
+        txs: &[(u8, u32)],
+    ) -> (tempfile::TempDir, crate::lean::Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        for h in blocks.clone() {
+            store.blocks.push_back((h, vec![h as u8; 32], [0; 3]));
+        }
+        store.chain_tip = chain_tip;
+        for (id, h) in txs {
+            let txid = vec![*id; 32];
+            store
+                .conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, ?2, ?1, 1700000000, 0, NULL, 0, x'00')",
+                    rusqlite::params![txid, h],
+                )
+                .unwrap();
+            store
+                .conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, 3, 0, 0, 0, 'utest1customer', 1000, NULL)",
+                    [&txid],
+                )
+                .unwrap();
+        }
+        store.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', ?1)", [*blocks.end()]).unwrap();
+        (dir, store)
+    }
+
+    fn track_deposits(ev: &EventDb, ids: &[(u8, u32)]) {
+        for (id, h) in ids {
+            ev.conn()
+                .execute(
+                    "INSERT INTO deposit_tracker (txid, pool, vout, confirmed, height) VALUES (?1, 'orchard', 0, 1, ?2)",
+                    rusqlite::params![crate::history::display_hex(&[*id; 32]), h],
+                )
+                .unwrap();
+        }
+    }
+
+    fn reversed_count(ev: &EventDb) -> usize {
+        ev.list(0, 100).unwrap().iter().filter(|(_, p)| p["type"] == "deposit.reversed").count()
+    }
+
+    /// A rebuilt node store has no node tip until its first pass records one;
+    /// an event scan before that (a pass that failed midway, a follower
+    /// between batches) counts as catching up: no deposit it has not reached
+    /// is reported reversed.
+    #[test]
+    fn a_store_without_a_node_tip_does_not_reverse_unreached_deposits() {
+        let (_d, mut store) = catch_up_store(150..=155, None, &[(1, 150)]);
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        track_deposits(&ev, &[(1, 150), (2, 160)]);
+        let net = crate::net::Network::TestNetwork;
+        let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        assert_eq!(read.node_tip, None);
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(reversed_count(&ev), 0, "the deposit at 160 is not reached yet");
+        // The pass records the node's tip, 155: caught up, and 160 is gone.
+        store.set_chain_tip(155);
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, None, 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(reversed_count(&ev), 1);
+    }
+
+    /// After a reorg onto a shorter chain, the next pass records the node's
+    /// lower tip, so the wallet is caught up and a deposit above it is
+    /// reversed at once. A rewind alone keeps the tip (a wallet rescanning
+    /// reorged blocks is still catching up).
+    #[test]
+    fn a_shorter_chain_reorg_reverses_at_once() {
+        let (_d, mut store) = catch_up_store(150..=200, Some(200), &[(1, 150)]);
+        store.rewind(155).unwrap();
+        assert_eq!((store.scanned_height(), store.chain_tip), (Some(155), Some(200)), "a rewind keeps the tip");
+        store.conn.execute("UPDATE meta SET value = 155 WHERE key = 'hist_height'", []).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        track_deposits(&ev, &[(1, 150), (2, 160)]);
+        let net = crate::net::Network::TestNetwork;
+        let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, None, 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(reversed_count(&ev), 0, "rescanning: not yet");
+        store.set_chain_tip(155);
+        assert_eq!(store.chain_tip, Some(155), "the node's tip, lower than before");
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, None, 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(reversed_count(&ev), 1, "the node's chain ends at 155: reversed");
+    }
+
+    /// Coinbase outputs are tracked like deposits: a wallet catching up does
+    /// not report one it has not reached as orphaned.
+    #[test]
+    fn a_wallet_catching_up_does_not_orphan_coinbase_it_has_not_reached() {
+        let e = |txid: &str, h: u32| Entry {
+            txid: txid.into(),
+            mined_height: Some(h),
+            block_time: None,
+            expired: false,
+            coinbase: true,
+            category: "generate",
+            address: Some("miner".into()),
+            amount_zat: 1000,
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let read = |entries: Vec<Entry>, tip: u32, node_tip: Option<u32>| HistoryRead {
+            entries,
+            floor: None,
+            tip,
+            complete: Some(tip),
+            node_tip,
+            miner: Some("miner".into()),
+            token: 1,
+        };
+        let n = NotifyConfig { deposit_confirmations: 10, ..Default::default() };
+        let orphaned =
+            |ev: &EventDb| ev.list(0, 100).unwrap().iter().filter(|(_, p)| p["type"] == "coinbase.orphaned").count();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        record_history(&mut ev, &read(vec![e("a", 150), e("b", 160)], 400, Some(400)), &n).unwrap();
+        // Rebuilt, catching up: at 155 of the node's 400, or tip unknown.
+        record_history(&mut ev, &read(vec![e("a", 150)], 155, Some(400)), &n).unwrap();
+        record_history(&mut ev, &read(vec![e("a", 150)], 155, None), &n).unwrap();
+        assert_eq!(orphaned(&ev), 0, "the coinbase at 160 is not reached yet");
+        // Caught up and it is gone: orphaned, once.
+        record_history(&mut ev, &read(vec![e("a", 150)], 400, Some(400)), &n).unwrap();
+        record_history(&mut ev, &read(vec![e("a", 150)], 401, Some(401)), &n).unwrap();
+        assert_eq!(orphaned(&ev), 1);
     }
 }
