@@ -154,7 +154,7 @@ fn external_wallet(dir: &tempfile::TempDir, signer: &RefSigner) -> (Store, u32, 
 
 fn prepare_external(s: &mut Store, key: u32, raw: &[u8]) -> lean_pq::Prepared {
     let source = PqSource::External { key };
-    let coins = lean_pq::select(s, 0, source, 1, Some(PAY)).unwrap();
+    let coins = lean_pq::select(s, &NET, 0, source, 1, Some(PAY)).unwrap();
     lean_pq::prepare(s, NET, None, 0, source, &coins, &[raw.to_vec()], &recipient(), Zatoshis::from_u64(PAY).ok())
         .unwrap()
 }
@@ -197,14 +197,14 @@ async fn an_externally_signed_spend_is_the_seed_signed_spend() {
     // An external key takes no part in seed hand-out or the profile.
     assert_eq!(b.pq_profile(0).unwrap(), lean_pq::default_profile());
     // Seed coins and external coins are never mixed.
-    assert!(lean_pq::select(&b, 0, PqSource::Bonsai, 1, Some(PAY)).is_err());
+    assert!(lean_pq::select(&b, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).is_err());
 
     let (seed_raw, seed_txid, seed_index) = funding(&addr, &seed_key.commitment, FUNDS);
     assert_eq!(seed_raw, raw, "the same payment funds the same receiver");
     fund(&mut a, &addr, seed_txid, seed_index, FUNDS);
 
     // Seed-signed payment.
-    let coins = lean_pq::select(&a, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+    let coins = lean_pq::select(&a, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
     let to = recipient();
     let pa = lean_pq::prepare(
         &mut a,
@@ -513,7 +513,7 @@ async fn a_pqsend_is_reported_mined_at_its_height_or_expired() {
     let commitment = a.pq_key_by_address(&addr).unwrap().commitment;
     let (raw, txid, index) = funding(&addr, &commitment, FUNDS);
     fund(&mut a, &addr, txid, index, FUNDS);
-    let coins = lean_pq::select(&a, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+    let coins = lean_pq::select(&a, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
     let pa = lean_pq::prepare(
         &mut a,
         NET,
@@ -551,12 +551,34 @@ async fn a_pqsend_is_reported_mined_at_its_height_or_expired() {
     for h in TIP + 1..=scanned {
         a.blocks.push_back((h, vec![h as u8; 32], [0, 0, 0]));
     }
-    let plan = crate::lean_h::enhance_plan(&a).unwrap().unwrap();
-    let fetched = vec![Ok(Some((
-        paid.raw.clone(),
-        crate::lean_h::Mined { height: Some(mined_at), block_hash: Some([7; 32]), block_time: Some(1_800_000_000) },
-    )))];
-    crate::lean_h::enhance_apply(&mut a, NET, &plan, fetched).unwrap();
+    struct Node {
+        txid: [u8; 32],
+        fetched: crate::lean_h::Fetched,
+    }
+    impl crate::lean_h::TxSource for Node {
+        fn address_txids<'a>(
+            &'a self,
+            _: &'a [String],
+            _: u32,
+            _: u32,
+        ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+            Box::pin(async move { Ok(vec![self.txid]) })
+        }
+        fn transaction(
+            &self,
+            txid: [u8; 32],
+        ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+            Box::pin(async move { Ok((txid == self.txid).then(|| self.fetched.clone())) })
+        }
+    }
+    let node = Node {
+        txid: crate::history::internal_bytes(&paid.txid).unwrap().try_into().unwrap(),
+        fetched: (
+            paid.raw.clone(),
+            crate::lean_h::Mined { height: Some(mined_at), block_hash: Some([7; 32]), block_time: Some(1_800_000_000) },
+        ),
+    };
+    crate::lean_h::enhance_with(&node, NET, crate::lean_h::Target::Held(&mut a)).await.unwrap();
     assert_eq!(ops(&mut a), Some(mined_at), "the node store records the mined height");
     // The sync loop's observation (settle_sends): mined at that height, not
     // due for a rebroadcast, and never expired however far the chain goes.

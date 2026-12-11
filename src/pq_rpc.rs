@@ -102,7 +102,10 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         match claimed {
             KeyState::New => {}
             // Committed sends report their transaction; its outcome is in zipherd_sendstatus.
-            KeyState::Done { txid } | KeyState::InFlight { txid, .. } => return previous(h, &txid).await,
+            // A post-quantum send spends no shielded anchor, so it is not rebuilt: report it.
+            KeyState::Done { txid } | KeyState::InFlight { txid, .. } | KeyState::Replace { txid } => {
+                return previous(h, &txid).await;
+            }
             KeyState::Failed { message, code } => return Err(RpcError::new(code, message)),
             KeyState::Building => {
                 return Err(err("A request with this Idempotency-Key is still being built"));
@@ -132,7 +135,7 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         (
             account,
             source,
-            crate::lean_pq::select(&s, account, source, min_conf, amount.map(|a| a.into_u64())).map_err(err)?,
+            crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64())).map_err(err)?,
         )
     };
     // Seed keys and legacy coins need the unlocked seed (checked after the

@@ -4,6 +4,7 @@ mod amount;
 mod auth;
 mod chain;
 mod config;
+mod config_doc;
 #[cfg(test)]
 mod difftest;
 mod enhance;
@@ -18,17 +19,22 @@ mod lean_a;
 mod lean_db;
 mod lean_h;
 mod lean_m;
+mod lean_n;
 mod lean_pq;
 mod lean_t;
 mod message_rpc;
+mod mining;
+mod mining_rpc;
 mod net;
 mod node;
 mod node_rpc;
 mod node_sync;
+mod notes_rpc;
 mod notify;
 mod offline;
 mod offline_cli;
 mod parity_rpc;
+mod payout;
 mod pczt_rpc;
 mod pczt_wallet;
 #[cfg(test)]
@@ -36,6 +42,8 @@ mod pq_external_tests;
 mod pq_rpc;
 mod pq_signer;
 mod pq_signer_ref;
+#[cfg(test)]
+mod pq_vectors;
 #[cfg(test)]
 mod proptests;
 #[cfg(test)]
@@ -47,7 +55,10 @@ mod secrets;
 mod send;
 mod send_rpc;
 #[cfg(test)]
+mod send_scale;
+#[cfg(test)]
 mod sendprof;
+mod spend_guard;
 mod store;
 mod sync;
 mod transparent_rpc;
@@ -65,7 +76,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
 use bip0039::{English, Mnemonic};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use secrecy::SecretVec;
 use tokio::sync::watch;
 use zcash_protocol::consensus::BlockHeight;
@@ -82,6 +93,9 @@ struct Cli {
     /// Use Zcash testnet
     #[arg(long, global = true)]
     testnet: bool,
+    /// Use a local regtest node (activation heights from `[regtest]`)
+    #[arg(long, global = true, conflicts_with = "testnet")]
+    regtest: bool,
     /// Zakura/Zebra node JSON-RPC URL (overrides zipherd.toml)
     #[arg(long, global = true)]
     node_rpc: Option<String>,
@@ -189,6 +203,31 @@ enum Command {
         #[arg(long)]
         token_file: Option<PathBuf>,
     },
+    /// Print the shielded address to set as the node's miner address (asks
+    /// the running daemon)
+    MinerAddress,
+    /// Block rewards, payouts and totals between two heights or dates (asks
+    /// the running daemon)
+    MiningReport {
+        /// First height, or YYYY-MM-DD (UTC)
+        #[arg(long)]
+        from: Option<String>,
+        /// Last height, or YYYY-MM-DD (UTC, the whole day)
+        #[arg(long)]
+        to: Option<String>,
+        /// Print CSV instead of JSON
+        #[arg(long)]
+        csv: bool,
+    },
+    /// Print a commented zipherd.toml with every key and its default
+    ExampleConfig {
+        /// Print the Markdown reference (docs/config.md) instead
+        #[arg(long)]
+        markdown: bool,
+    },
+    /// Print the settings in effect and where each comes from (file,
+    /// environment, flag or default); secrets show only as (set)
+    Config,
     /// Print a salted `rpcauth` credential line (and a generated password if
     /// none is given) for zipherd.toml
     Rpcauth { user: String, password: Option<String> },
@@ -294,7 +333,14 @@ fn main() -> Result<()> {
             tracing_subscriber::fmt::format::FmtSpan::NONE
         })
         .init();
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let datadir_source = match matches.value_source("datadir") {
+        Some(clap::parser::ValueSource::CommandLine) => "flag --datadir",
+        Some(clap::parser::ValueSource::EnvVariable) => "environment ZIPHERD_DATADIR",
+        _ => "default",
+    };
+    let cli = Cli::from_arg_matches(&matches)?;
+    let chain = config_doc::flag_chain(cli.testnet, cli.regtest);
     // The reference signer needs no wallet, node or configuration.
     if let Some(Command::PqSignerRef {
         listen,
@@ -337,13 +383,36 @@ fn main() -> Result<()> {
             token_file.as_deref(),
         ));
     }
-    // Resolved only after the reference signer: it runs without HOME (e.g. as a
-    // systemd DynamicUser service) and takes no --datadir.
+    // The datadir is resolved only after the reference signer: it runs
+    // without HOME (e.g. as a systemd DynamicUser service) and takes no --datadir.
+    if let Some(Command::ExampleConfig { markdown }) = &cli.command {
+        print!(
+            "{}",
+            if *markdown {
+                config_doc::markdown()
+            } else {
+                config_doc::example_toml(config_doc::Required::Set(chain.unwrap_or(Chain::Main)))
+            }
+        );
+        return Ok(());
+    }
     let datadir = match cli.datadir {
         Some(d) => d,
         None => PathBuf::from(std::env::var_os("HOME").context("HOME is not set; pass --datadir")?).join(".zipherd"),
     };
-    let chain = cli.testnet.then_some(Chain::Test);
+    if let Some(Command::Config) = &cli.command {
+        let flags = config_doc::Flags {
+            datadir,
+            datadir_source,
+            testnet: cli.testnet,
+            regtest: cli.regtest,
+            node_rpc: cli.node_rpc,
+            lightwalletd: cli.lightwalletd,
+        };
+        let (text, refused) = config_doc::describe(&flags)?;
+        print!("{text}");
+        return refused.map_or(Ok(()), Err);
+    }
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
@@ -375,9 +444,19 @@ fn main() -> Result<()> {
         );
     }
     create_private_dir(&config.datadir)?;
-    match cli.command.unwrap_or(Command::Run) {
+    let command = cli.command.unwrap_or(Command::Run);
+    if matches!(
+        command,
+        Command::Run | Command::DumpFixture { .. } | Command::LeanBench { .. } | Command::Init { offline: false, .. }
+    ) {
+        rt.block_on(chain::Backend::check_network(&config, matches!(command, Command::Run)))?;
+        rt.block_on(chain::Backend::check_node_indexer(&config))?;
+    }
+    match command {
         Command::Run => rt.block_on(run(config)),
-        Command::PqSignerRef { .. } => unreachable!("handled before the configuration is loaded"),
+        Command::PqSignerRef { .. } | Command::ExampleConfig { .. } | Command::Config => {
+            unreachable!("handled before the configuration is loaded")
+        }
         Command::FetchParams => rt.block_on(async {
             let dir = sapling_params::dir(config.sapling_params_dir.as_deref())?;
             let http = proxy::http_builder(config.proxy.as_deref())?
@@ -386,6 +465,25 @@ fn main() -> Result<()> {
             sapling_params::fetch(&dir, &http).await?;
             sapling_params::load(&dir)?;
             println!("Sapling parameters installed and verified in {}", dir.display());
+            Ok(())
+        }),
+        Command::MinerAddress => rt.block_on(async {
+            let r = rpc_call(&config, "zipherd_mineraddress", serde_json::json!([])).await?;
+            println!("{}", r["address"].as_str().unwrap_or_default());
+            eprintln!("{}", r["how"].as_str().unwrap_or_default());
+            Ok(())
+        }),
+        Command::MiningReport { from, to, csv } => rt.block_on(async {
+            let bound = |b: Option<String>| match b {
+                None => serde_json::Value::Null,
+                Some(s) => s.parse::<u32>().map(serde_json::Value::from).unwrap_or(serde_json::Value::String(s)),
+            };
+            let r = rpc_call(&config, "zipherd_miningreport", serde_json::json!([bound(from), bound(to)])).await?;
+            if csv {
+                print!("{}", mining_rpc::report_csv(&r));
+            } else {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            }
             Ok(())
         }),
         Command::Rpcauth { user, password } => {
@@ -477,10 +575,16 @@ fn main() -> Result<()> {
                     ))
                 }
             };
-            rt.block_on(init_watch_only(config, birthday.expect("required by clap"), derivation))
+            rt.block_on(init_watch_only(config.clone(), birthday.expect("required by clap"), derivation))?;
+            write_initial_config(&datadir, &config);
+            Ok(())
         }
         Command::Init { offline: true, restore, .. } => offline_cli::init(&config, restore),
-        Command::Init { restore, birthday, .. } => rt.block_on(init(config, restore, birthday)),
+        Command::Init { restore, birthday, .. } => {
+            rt.block_on(init(config.clone(), restore, birthday))?;
+            write_initial_config(&datadir, &config);
+            Ok(())
+        }
         Command::ExportWatch { account } => offline_cli::export_watch(&config, account),
         Command::Signpczt { input, output, yes, account, allowlist } => {
             offline_cli::sign(&config, &input, &output, yes, account, allowlist.as_deref())
@@ -999,6 +1103,19 @@ async fn lean_act(
     bail!("{txid} not mined within 15 minutes")
 }
 
+/// After `init`: a commented zipherd.toml in the data directory, unless one
+/// is there. Failing to write it does not undo the wallet.
+fn write_initial_config(datadir: &Path, config: &Config) {
+    match config_doc::write_initial(datadir, config) {
+        Ok(Some(path)) => eprintln!(
+            "Wrote a commented {} with every setting and its default; `zipherd config` shows what is in effect.",
+            path.display()
+        ),
+        Ok(None) => {}
+        Err(e) => tracing::warn!("could not write an example zipherd.toml: {e:#}"),
+    }
+}
+
 /// The data directory holds wallet history and the sealed seed: owner-only.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -1093,7 +1210,7 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
         "Wallet created in {} (birthday height {}). Start the daemon with `zipherd{}`.",
         config.datadir.display(),
         u32::from(start),
-        if config.chain == Chain::Test { " --testnet" } else { "" }
+        config.chain.flag()
     );
     Ok(())
 }
@@ -1133,6 +1250,38 @@ async fn init_watch_only(
         config.datadir.display()
     );
     Ok(())
+}
+
+/// Call the running daemon's JSON-RPC, as `zipherd.toml` configures it
+/// (cookie or `rpcuser`/`rpcpassword`).
+async fn rpc_call(config: &Config, method: &str, params: serde_json::Value) -> Result<serde_json::Value> {
+    let (user, password) = match &config.rpc_credentials {
+        Some((u, p)) => (u.clone(), p.clone()),
+        None => {
+            let cookie = std::fs::read_to_string(config.cookie_path())
+                .with_context(|| format!("reading {} (is zipherd running?)", config.cookie_path().display()))?;
+            let (u, p) = cookie.trim().split_once(':').context("malformed RPC cookie")?;
+            (u.to_string(), p.to_string())
+        }
+    };
+    let mut addr = config.rpc_addr;
+    if addr.ip().is_unspecified() {
+        addr.set_ip(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    }
+    let http = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(120)).build()?;
+    let resp: serde_json::Value = http
+        .post(format!("http://{addr}/"))
+        .basic_auth(user, Some(password))
+        .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}))
+        .send()
+        .await
+        .with_context(|| format!("calling zipherd at {addr} (is it running?)"))?
+        .json()
+        .await?;
+    if let Some(e) = resp.get("error").filter(|e| !e.is_null()) {
+        bail!("{method}: {}", e["message"].as_str().unwrap_or("error"));
+    }
+    Ok(resp["result"].clone())
 }
 
 fn write_cookie(path: &Path) -> Result<String> {
@@ -1199,6 +1348,20 @@ async fn run(config: Config) -> Result<()> {
             config::BackendConfig::Lightwalletd(url) => format!("lightwalletd {url}"),
         }
     );
+    // Which block path is in use. On getblock next to a loopback node, ask
+    // once (in the background, about two seconds at most) whether the node's
+    // indexer listener serves GetBlockRange, the same check `node_indexer`
+    // gets at startup, and suggest it only then; never switch to it.
+    let blocks = config.block_path();
+    match (config.indexer_probe_addr(), chain::Backend::from_config(&config)) {
+        (Some(addr), Ok(chain::Backend::Node(node))) => {
+            tokio::spawn(async move {
+                let hint = config_doc::indexer_hint(&node, addr).await;
+                tracing::info!("blocks: {blocks}{hint}");
+            });
+        }
+        _ => tracing::info!("blocks: {blocks}"),
+    }
     if let Some(p) = &config.proxy {
         tracing::info!("outbound connections to other hosts go through SOCKS5 proxy {p} (no direct fallback)");
     }

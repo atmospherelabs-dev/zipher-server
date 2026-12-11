@@ -123,6 +123,32 @@ impl std::fmt::Display for NodeError {
 
 impl std::error::Error for NodeError {}
 
+/// Whether `getrawtransaction` said the transaction is unknown: code -5
+/// (`RPC_INVALID_ADDRESS_OR_KEY`) with the node's not-found message (Zakura:
+/// "Transaction not found in mempool or best chain"; Zebra: "No such mempool
+/// or main chain transaction"; zcashd: "No such mempool or blockchain
+/// transaction..."). Any other error is not an answer: it can gate releasing
+/// funds, so it must never read as "absent".
+pub(crate) fn is_tx_not_found(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<NodeError>().is_some_and(|n| {
+        n.code == -5
+            && (n.message == "Transaction not found in mempool or best chain"
+                || n.message.starts_with("No such mempool or main chain transaction")
+                || n.message.starts_with("No such mempool or blockchain transaction"))
+    })
+}
+
+/// Where the node has a transaction (`NodeClient::tx_presence`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TxPresence {
+    Absent,
+    Mempool,
+    BestChain,
+    /// In a block the node knows that is not on its best chain (Zakura's
+    /// `getrawtransaction` also searches side chains): absent from the best chain.
+    SideChain,
+}
+
 impl NodeClient {
     /// `auth` is `user:password`, or `None`. Credentials are only sent over
     /// HTTPS or to a loopback/private host.
@@ -169,17 +195,10 @@ impl NodeClient {
     /// Raw blocks `[a, b)` from the indexer listener, in height order. Stops
     /// early, without error, where the node's finalized chain ends.
     async fn indexer_raw_blocks(channel: tonic::transport::Channel, a: u32, b: u32) -> Result<Vec<Vec<u8>>> {
-        let mut grpc = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_INDEXER_MESSAGE);
-        grpc.ready().await.context("node indexer listener")?;
-        let path = tonic::codegen::http::uri::PathAndQuery::from_static("/zebra.indexer.rpc.Indexer/GetBlockRange");
-        let request = tonic::Request::new(IndexerBlockRange { start_height: a, end_height: b - 1 });
-        let mut stream = grpc
-            .server_streaming(request, path, tonic_prost::ProstCodec::<IndexerBlockRange, IndexerBlock>::default())
-            .await
-            .with_context(|| format!("indexer GetBlockRange {a}..{b}"))?
-            .into_inner();
+        let failed = |status: tonic::Status| anyhow!("indexer GetBlockRange {a}..{b}: {}", describe_status(&status));
+        let mut stream = indexer_stream(channel, a, b).await.map_err(failed)?;
         let mut raws = Vec::with_capacity((b - a) as usize);
-        while let Some(block) = stream.message().await.with_context(|| format!("indexer GetBlockRange {a}..{b}"))? {
+        while let Some(block) = stream.message().await.map_err(failed)? {
             let want = a + raws.len() as u32;
             if block.height != want || want >= b {
                 bail!("node indexer sent block {} where {want} was due", block.height);
@@ -187,6 +206,66 @@ impl NodeClient {
             raws.push(block.data);
         }
         Ok(raws)
+    }
+
+    /// Check once, at startup, that the indexer listener at `url` serves
+    /// `GetBlockRange`: ask for one block a little below the node's tip. Fails
+    /// only when the listener is missing or lacks the method (Zebra's indexer
+    /// listener has no `GetBlockRange`); anything else is logged and left to
+    /// the scan, so a slow or restarting node does not block startup.
+    pub async fn probe_indexer(&self, url: &str) -> Result<()> {
+        let Some(outcome) = self.try_indexer(INDEXER_PROBE_TIMEOUT).await else { return Ok(()) };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(IndexerProbeError::Status(status)) => match classify_indexer_status(&status) {
+                IndexerFailure::NoMethod => bail!(
+                    "node_indexer: the node at {url} does not offer the GetBlockRange stream ({}). The indexer \
+                     stream is Zakura only; Zebra's indexer listener does not have this method. Remove \
+                     `node_indexer` from the config to read blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::NotListening => bail!(
+                    "node_indexer: nothing is listening at {url} ({}). Check the address and that the node's \
+                     indexer listener is enabled (Zakura `indexer_listen_addr`), or remove `node_indexer` to read \
+                     blocks over the node's JSON-RPC.",
+                    describe_status(&status)
+                ),
+                IndexerFailure::Transient => {
+                    tracing::warn!(
+                        "node_indexer {url}: startup check failed: {}; continuing",
+                        describe_status(&status)
+                    );
+                    Ok(())
+                }
+            },
+            Err(IndexerProbeError::Other(e)) => {
+                tracing::warn!("node_indexer {url}: startup check failed: {e:#}; continuing");
+                Ok(())
+            }
+        }
+    }
+
+    /// Whether the indexer listener (`with_indexer`) answers a one-block
+    /// `GetBlockRange` within `limit`. For the startup hint: never an error.
+    pub async fn indexer_serves_block_range(&self, limit: Duration) -> bool {
+        matches!(self.try_indexer(limit).await, Some(Ok(())))
+    }
+
+    /// Ask the indexer listener for the block [`INDEXER_PROBE_DEPTH`] below
+    /// the node's tip, within `limit` in all; `None` without a listener.
+    async fn try_indexer(&self, limit: Duration) -> Option<std::result::Result<(), IndexerProbeError>> {
+        let channel = self.indexer.as_deref().cloned()?;
+        let probe = async {
+            let tip = self.tip().await?;
+            let a = tip.saturating_sub(INDEXER_PROBE_DEPTH);
+            let mut stream = indexer_stream(channel, a, a + 1).await.map_err(IndexerProbeError::Status)?;
+            stream.message().await.map_err(IndexerProbeError::Status)?;
+            Ok::<_, IndexerProbeError>(())
+        };
+        Some(match tokio::time::timeout(limit, probe).await {
+            Ok(r) => r,
+            Err(_) => Err(IndexerProbeError::Other(anyhow!("no answer within {limit:?}"))),
+        })
     }
 
     /// Compact blocks `[start, end)` from the node's indexer listener: raw
@@ -365,9 +444,17 @@ impl NodeClient {
         }))
     }
 
-    pub async fn chain_name(&self) -> Result<String> {
+    /// The node's network: `getblockchaininfo` (chain name, activation
+    /// heights by branch ID) and the hash of its genesis block.
+    pub async fn node_chain(&self) -> Result<crate::net::NodeChain> {
         let info = self.call("getblockchaininfo", json!([])).await?;
-        Ok(info["chain"].as_str().unwrap_or_default().to_string())
+        let genesis = self.call("getblockhash", json!([0])).await?;
+        let upgrades = parse_upgrades(&info["upgrades"], matches!(self.network, Network::Regtest(_)))?;
+        Ok(crate::net::NodeChain {
+            chain: info["chain"].as_str().unwrap_or_default().to_string(),
+            genesis: genesis.as_str().unwrap_or_default().to_string(),
+            upgrades,
+        })
     }
 
     pub async fn tree_state(&self, height: u32) -> Result<TreeState> {
@@ -378,10 +465,7 @@ impl NodeClient {
         }
         let frontier = |pool: &str| v[pool]["commitments"]["finalState"].as_str().unwrap_or_default().to_string();
         Ok(TreeState {
-            network: match self.network {
-                Network::MainNetwork => "main".into(),
-                Network::TestNetwork => "test".into(),
-            },
+            network: self.network.bitcoind_name().into(),
             height: got,
             hash: v["hash"].as_str().unwrap_or_default().to_string(),
             time: v["time"].as_u64().unwrap_or(0) as u32,
@@ -583,9 +667,34 @@ impl NodeClient {
                 let height = v["height"].as_i64().filter(|h| *h > 0).map(|h| h as u32);
                 Ok(Some((raw, height)))
             }
-            Err(e) if e.to_string().contains("-5") || e.to_string().to_lowercase().contains("not found") => Ok(None),
+            Err(e) if is_tx_not_found(&e) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Where the node has `txid`: verbose `getrawtransaction`, a block hit
+    /// checked against the node's best chain (`getblockhash` at its height).
+    /// An answer that does not say clearly is an error, never "absent".
+    pub async fn tx_presence(&self, txid_display: &str) -> Result<TxPresence> {
+        let v = match self.call("getrawtransaction", json!([txid_display, 1])).await {
+            Ok(v) => v,
+            Err(e) if is_tx_not_found(&e) => return Ok(TxPresence::Absent),
+            Err(e) => return Err(e),
+        };
+        let hash = v["blockhash"].as_str().filter(|h| !h.is_empty());
+        let height = v["height"].as_i64().filter(|h| *h > 0).map(u32::try_from).transpose()?;
+        let confirmations = v["confirmations"].as_i64().unwrap_or(0);
+        Ok(match (hash, height) {
+            (Some(hash), Some(height)) => {
+                let mut best = self.block_hash(height).await?;
+                best.reverse();
+                if hex::encode(best).eq_ignore_ascii_case(hash) { TxPresence::BestChain } else { TxPresence::SideChain }
+            }
+            (None, None) if confirmations >= 1 => TxPresence::BestChain,
+            (None, None) => TxPresence::Mempool,
+            _ if confirmations >= 1 => TxPresence::BestChain,
+            _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
+        })
     }
 
     /// `Ok(None)` = accepted; `Ok(Some(reason))` = rejected by the node.
@@ -689,6 +798,85 @@ type Anchor = (Vec<u8>, (u32, u32, u32));
 /// Largest indexer message accepted: a block is at most 2 MB.
 const MAX_INDEXER_MESSAGE: usize = 8 << 20;
 
+/// The startup indexer check asks for the block this far below the tip.
+const INDEXER_PROBE_DEPTH: u32 = 5;
+/// How long the startup indexer check may take in all.
+const INDEXER_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+const GET_BLOCK_RANGE: &str = "/zebra.indexer.rpc.Indexer/GetBlockRange";
+
+/// Open a `GetBlockRange` stream for blocks `[a, b)`.
+async fn indexer_stream(
+    channel: tonic::transport::Channel,
+    a: u32,
+    b: u32,
+) -> std::result::Result<tonic::Streaming<IndexerBlock>, tonic::Status> {
+    let mut grpc = tonic::client::Grpc::new(channel).max_decoding_message_size(MAX_INDEXER_MESSAGE);
+    grpc.ready().await.map_err(|e| tonic::Status::from_error(e.into()))?;
+    let path = tonic::codegen::http::uri::PathAndQuery::from_static(GET_BLOCK_RANGE);
+    let request = tonic::Request::new(IndexerBlockRange { start_height: a, end_height: b - 1 });
+    let codec = tonic_prost::ProstCodec::<IndexerBlockRange, IndexerBlock>::default();
+    Ok(grpc.server_streaming(request, path, codec).await?.into_inner())
+}
+
+enum IndexerProbeError {
+    Status(tonic::Status),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for IndexerProbeError {
+    fn from(e: anyhow::Error) -> Self {
+        Self::Other(e)
+    }
+}
+
+/// What a failed `GetBlockRange` says about the listener.
+#[derive(Debug, PartialEq, Eq)]
+enum IndexerFailure {
+    /// The method is unimplemented (Zebra's indexer listener).
+    NoMethod,
+    /// Nothing listens at the address (connection refused).
+    NotListening,
+    /// Anything else: timeouts, restarts, other statuses.
+    Transient,
+}
+
+fn classify_indexer_status(status: &tonic::Status) -> IndexerFailure {
+    if status.code() == tonic::Code::Unimplemented {
+        return IndexerFailure::NoMethod;
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = source {
+        if let Some(io) = e.downcast_ref::<std::io::Error>()
+            && io.kind() == std::io::ErrorKind::ConnectionRefused
+        {
+            return IndexerFailure::NotListening;
+        }
+        source = e.source();
+    }
+    IndexerFailure::Transient
+}
+
+/// A gRPC status as `gRPC <code>: <message>`, with the transport cause when
+/// there is one.
+fn describe_status(status: &tonic::Status) -> String {
+    let mut out = format!("gRPC {:?}", status.code());
+    if !status.message().is_empty() {
+        out.push_str(": ");
+        out.push_str(status.message());
+    }
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(status);
+    while let Some(e) = source {
+        let text = e.to_string();
+        if !text.is_empty() && !out.contains(&text) {
+            out.push_str(": ");
+            out.push_str(&text);
+        }
+        source = e.source();
+    }
+    out
+}
+
 /// Check compact blocks `[start, end)` from a compact block source against the
 /// node: one block per height in order, each linked to the one before by
 /// hash, the first to the node's block `start - 1` and the last equal to the
@@ -744,6 +932,25 @@ fn thread_sizes(blocks: &mut [pb::CompactBlock], sizes: (u32, u32, u32)) {
 /// Parse a raw block and build its compact form. `sizes` are the commitment
 /// tree sizes at the end of the previous block; the returned sizes are at the
 /// end of this one.
+/// `getblockchaininfo.upgrades`: activation height by branch ID. Only a
+/// regtest wallet compares them, so only there is an entry it cannot read an
+/// error; elsewhere such entries are skipped.
+fn parse_upgrades(v: &Value, strict: bool) -> Result<std::collections::BTreeMap<u32, u32>> {
+    let mut upgrades = std::collections::BTreeMap::new();
+    for (id, u) in v.as_object().into_iter().flatten() {
+        let branch = u32::from_str_radix(id, 16).ok();
+        let height = u["activationheight"].as_u64().and_then(|h| u32::try_from(h).ok());
+        match (branch, height) {
+            (Some(b), Some(h)) => {
+                upgrades.insert(b, h);
+            }
+            _ if strict => bail!("getblockchaininfo.upgrades has an entry zipherd cannot read: {id:?}: {u}"),
+            _ => {}
+        }
+    }
+    Ok(upgrades)
+}
+
 pub fn compact_from_raw(
     raw: &[u8],
     network: &Network,
@@ -817,6 +1024,25 @@ pub fn compact_from_raw(
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn only_the_nodes_not_found_answer_means_absent() {
+        let err = |code, message: &str| -> anyhow::Error {
+            NodeError { method: "getrawtransaction".into(), code, message: message.into() }.into()
+        };
+        assert!(is_tx_not_found(&err(-5, "Transaction not found in mempool or best chain")));
+        assert!(is_tx_not_found(&err(
+            -5,
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions."
+        )));
+        assert!(is_tx_not_found(&err(-5, "No such mempool or main chain transaction")), "Zebra");
+        // The same code for a bad parameter, or "not found" about something
+        // else, is not an answer about the transaction.
+        assert!(!is_tx_not_found(&err(-5, "Invalid parameter, expected hex txid")));
+        assert!(!is_tx_not_found(&err(-8, "block not found")));
+        assert!(!is_tx_not_found(&err(-1, "state service not found -5")));
+        assert!(!is_tx_not_found(&anyhow::anyhow!("getrawtransaction: node error -5: transport")));
+    }
     use super::*;
     use axum::{Json, Router, routing::post};
 
@@ -935,6 +1161,80 @@ mod tests {
         assert!(compact_from_raw(&raw[..raw.len() / 2], &Network::MainNetwork, 415_000, (0, 0, 0)).is_err());
     }
 
+    #[test]
+    fn upgrades_parse_strictly_only_for_regtest() {
+        let v = json!({
+            "c2d6d0b4": {"name": "NU5", "activationheight": 1, "status": "active"},
+            "nothex": {"name": "?", "activationheight": 5},
+            "c8e71055": {"name": "NU6", "status": "pending"},
+        });
+        let lenient = parse_upgrades(&v, false).unwrap();
+        assert_eq!(lenient.into_iter().collect::<Vec<_>>(), vec![(0xc2d6_d0b4, 1)]);
+        assert!(parse_upgrades(&v, true).is_err());
+        let clean = json!({"c2d6d0b4": {"activationheight": 1}});
+        assert_eq!(parse_upgrades(&clean, true).unwrap().len(), 1);
+        assert!(parse_upgrades(&Value::Null, true).unwrap().is_empty());
+    }
+
+    /// A block with only a v5 coinbase transaction, committing to `branch`,
+    /// at `height` (pushed as two bytes, so 256 to 32767).
+    fn coinbase_block(height: u32, branch: zcash_protocol::consensus::BranchId) -> Vec<u8> {
+        let mut b = vec![];
+        b.extend(4i32.to_le_bytes()); // header version
+        b.extend([0u8; 32 * 3]); // previous block, merkle root, block commitments
+        b.extend([0u8; 8]); // time, bits
+        b.extend([0u8; 32]); // nonce
+        b.push(0); // empty solution
+        b.push(1); // one transaction
+        b.extend(0x8000_0005u32.to_le_bytes()); // v5, overwintered
+        b.extend(0x26a7_270au32.to_le_bytes()); // v5 version group
+        b.extend(u32::from(branch).to_le_bytes());
+        b.extend([0u8; 8]); // lock time, expiry height
+        b.push(1); // one input: the coinbase one
+        b.extend([0u8; 32]);
+        b.extend(u32::MAX.to_le_bytes());
+        let h = (height as u16).to_le_bytes();
+        b.extend([4, 2, h[0], h[1], 0]); // scriptSig: push the height
+        b.extend(u32::MAX.to_le_bytes()); // sequence
+        b.push(1); // one output
+        b.extend(625_000_000i64.to_le_bytes());
+        b.extend([1, 0x51]); // OP_TRUE
+        b.extend([0, 0, 0]); // no Sapling spends or outputs, no Orchard actions
+        b
+    }
+
+    /// The failure that kept zipherd off regtest: a block at a height where
+    /// regtest has activated NU6 but Testnet has not even Overwinter parses
+    /// only with the regtest activation heights.
+    #[test]
+    fn a_block_with_regtest_heights_parses_with_regtest_params() {
+        use zcash_protocol::consensus::BranchId;
+        let regtest = crate::net::RegtestHeights {
+            overwinter: Some(1),
+            sapling: Some(1),
+            blossom: Some(1),
+            heartwood: Some(1),
+            canopy: Some(1),
+            nu5: Some(100),
+            nu6: Some(200),
+            ..Default::default()
+        }
+        .network()
+        .unwrap();
+        assert_eq!(BranchId::for_height(&regtest, BlockHeight::from_u32(300)), BranchId::Nu6);
+        let raw = coinbase_block(300, BranchId::Nu6);
+        let (cb, _) = compact_from_raw(&raw, &regtest, 300, (0, 0, 0)).unwrap();
+        assert_eq!((cb.height, cb.vtx.len()), (300, 1));
+        // Testnet's heights (and Mainnet's) put block 300 before Overwinter.
+        for other in [Network::TestNetwork, Network::MainNetwork] {
+            let e = format!("{:#}", compact_from_raw(&raw, &other, 300, (0, 0, 0)).unwrap_err());
+            assert!(e.contains("consensus branch ID"), "{e}");
+        }
+        // Default regtest, everything at height 1: the NU5 block is refused.
+        let e = format!("{:#}", compact_from_raw(&raw, &Network::regtest_default(), 300, (0, 0, 0)).unwrap_err());
+        assert!(e.contains("consensus branch ID"), "{e}");
+    }
+
     /// The indexer messages match Zakura's `indexer.proto` field numbers and
     /// types (`BlockRangeRequest`, `BlockAndHeight`).
     #[test]
@@ -947,6 +1247,122 @@ mod tests {
         let wire = [vec![0x08], varint(415_000), vec![0x12, 3], vec![1, 2, 3]].concat();
         let b = IndexerBlock::decode(wire.as_slice()).unwrap();
         assert_eq!((b.height, b.data), (415_000, vec![1, 2, 3]));
+    }
+
+    #[test]
+    fn indexer_status_classification() {
+        use tonic::{Code, Status};
+        assert_eq!(classify_indexer_status(&Status::unimplemented("")), IndexerFailure::NoMethod);
+        for code in [Code::Unavailable, Code::DeadlineExceeded, Code::Internal, Code::Unknown, Code::NotFound] {
+            assert_eq!(classify_indexer_status(&Status::new(code, "x")), IndexerFailure::Transient, "{code:?}");
+        }
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(refused))), IndexerFailure::NotListening);
+        let reset = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        assert_eq!(classify_indexer_status(&Status::from_error(Box::new(reset))), IndexerFailure::Transient);
+        assert_eq!(describe_status(&Status::unimplemented("no such method")), "gRPC Unimplemented: no such method");
+        assert_eq!(describe_status(&Status::unimplemented("")), "gRPC Unimplemented");
+    }
+
+    /// A node answering `getblockchaininfo` only, for the indexer checks.
+    async fn tip_only_node() -> String {
+        let app = Router::new().route(
+            "/",
+            post(|Json(body): Json<Value>| async move {
+                Json(json!({"jsonrpc":"2.0","id":body["id"],"result":{"blocks":1000}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}/")
+    }
+
+    /// An in-process gRPC server with `routes`.
+    async fn grpc_server(routes: tonic::service::Routes) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(routes)
+                .serve_with_incoming(tonic::transport::server::TcpIncoming::from(listener))
+                .await
+                .unwrap()
+        });
+        addr
+    }
+
+    /// A Zakura-like listener: `GetBlockRange` answers with an empty, OK
+    /// stream (the block is past its finalized chain).
+    fn zakura_like_routes() -> tonic::service::Routes {
+        let ok = || async { ([("content-type", "application/grpc"), ("grpc-status", "0")], axum::body::Body::empty()) };
+        tonic::service::Routes::from(Router::new().route(GET_BLOCK_RANGE, post(ok)))
+    }
+
+    /// The startup hint suggests `node_indexer` only where `GetBlockRange`
+    /// works, so it never suggests what the startup check would refuse.
+    #[tokio::test]
+    async fn indexer_hint_only_where_get_block_range_works() {
+        let node = NodeClient::new(&tip_only_node().await, None, Network::MainNetwork).unwrap();
+        let zakura = grpc_server(zakura_like_routes()).await;
+        let hint = crate::config_doc::indexer_hint(&node, zakura).await;
+        assert!(hint.contains(&format!("set node_indexer = \"http://{zakura}\"")), "{hint}");
+        // ... and the startup check passes for that listener.
+        let url = format!("http://{zakura}");
+        node.clone().with_indexer(&url).unwrap().probe_indexer(&url).await.unwrap();
+
+        let zebra = grpc_server(tonic::service::Routes::default()).await;
+        assert_eq!(crate::config_doc::indexer_hint(&node, zebra).await, "");
+        // Something that accepts TCP but never speaks gRPC.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let t = std::time::Instant::now();
+        assert_eq!(crate::config_doc::indexer_hint(&node, silent.local_addr().unwrap()).await, "");
+        assert!(t.elapsed() < Duration::from_secs(3));
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        assert_eq!(crate::config_doc::indexer_hint(&node, closed).await, "");
+    }
+
+    /// A gRPC server without `GetBlockRange` (like Zebra's indexer listener)
+    /// fails the startup check; so does a closed port, with its own message.
+    #[tokio::test]
+    async fn indexer_probe_refuses_a_listener_without_get_block_range() {
+        let grpc = format!("http://{}", grpc_server(tonic::service::Routes::default()).await);
+        let node = tip_only_node().await;
+        let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&grpc).unwrap();
+        let e = format!("{:#}", c.probe_indexer(&grpc).await.unwrap_err());
+        assert!(e.contains("does not offer the GetBlockRange stream") && e.contains("Unimplemented"), "{e}");
+        assert!(e.contains(&grpc) && e.contains("Remove `node_indexer`"), "{e}");
+        // The scan path names the status too.
+        let channel = c.indexer.as_deref().cloned().unwrap();
+        let e = format!("{:#}", NodeClient::indexer_raw_blocks(channel, 990, 995).await.unwrap_err());
+        assert!(e.contains("GetBlockRange 990..995: gRPC Unimplemented"), "{e}");
+
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let c = NodeClient::new(&node, None, Network::MainNetwork).unwrap().with_indexer(&closed).unwrap();
+        let e = format!("{:#}", c.probe_indexer(&closed).await.unwrap_err());
+        assert!(e.contains(&format!("nothing is listening at {closed}")) && e.contains("indexer_listen_addr"), "{e}");
+        assert!(e.contains("Remove `node_indexer`") || e.contains("remove `node_indexer`"), "{e}");
+        assert!(!e.contains("GetBlockRange stream") && !e.contains("Zebra"), "{e}");
+    }
+
+    /// A node that does not answer JSON-RPC is not a reason to refuse: the
+    /// check warns and startup goes on.
+    #[tokio::test]
+    async fn indexer_probe_lets_transient_failures_through() {
+        let closed = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", l.local_addr().unwrap())
+        };
+        let c = NodeClient::new(&format!("{closed}/"), None, Network::MainNetwork)
+            .unwrap()
+            .with_indexer("http://127.0.0.1:1")
+            .unwrap();
+        c.probe_indexer("http://127.0.0.1:1").await.unwrap();
+        // No indexer configured: nothing to check.
+        NodeClient::new(&format!("{closed}/"), None, Network::MainNetwork).unwrap().probe_indexer("").await.unwrap();
     }
 
     fn varint(mut v: u64) -> Vec<u8> {

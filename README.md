@@ -53,7 +53,13 @@ work with few changes, and it is built directly on the
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
-  is refused before proving. `walletpassphrasechange` re-seals the seed
+  is refused as soon as its inputs are selected, before any witness or proof
+  (inputs are the largest notes first, so the fewest); the error says what the
+  largest notes one transaction can spend would pay. On the node store, the
+  store is locked only to prepare a send (selection, witnesses) and to record
+  it, not while it is proved and signed, so other RPCs answer meanwhile; a
+  send whose notes were spent or held in between is built again from the new
+  state. `walletpassphrasechange` re-seals the seed
   atomically; `sendrawtransaction` relays a transaction built elsewhere.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from
   transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
@@ -78,8 +84,10 @@ work with few changes, and it is built directly on the
     transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
     wallet's Ironwood pool. Keys held by an external signer are spent with
     `"external:<key_id>"` (see [External post-quantum signer](#external-post-quantum-signer)).
-    A Bonsai input is about 8 KB and costs 53 ZIP 317 actions (0.00265 ZEC at
-    the standard rate).
+    A single-key Bonsai input is 7,903 bytes. From NU8,
+    ZIP 317 counts transparent inputs in 160-byte units (150 before), so one
+    input costs 50 logical actions (0.0025 ZEC at the standard rate; 53 under
+    the old rule).
   - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
     `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
     2^21, which is what a server that signs often needs. Building one takes
@@ -104,15 +112,23 @@ work with few changes, and it is built directly on the
     the first unpaid one, so restore such a seed in zipherd, not elsewhere.
     `walletlock` stops a running discovery.
   - Payments spend the largest coins first, only as many as the amount and fee
-    need, and at most what fits in one transaction (~29 Bonsai inputs at the
-    default `max_tx_bytes`); `"max"` sends that many.
+    need, and at most what fits in one transaction under `max_tx_bytes`,
+    keeping 12,000 bytes for outputs and a shielding bundle: 30 Bonsai inputs
+    at the default 250,000, 38 at 320,000; `"max"` sends that many. Zakura
+    nodes from v1.9.2 relay up to 320,000 bytes by default (ZIP 273's limit);
+    v1.9.1 and earlier relay 250,000, so the default stays there and a wallet
+    whose node relays more can raise `max_tx_bytes`.
   - NU8 height: read from the node at startup and on every sync pass, so the
     wallet follows a test network that moves its fork (`nu8_height` pins it;
     a node that disagrees is then an error).
   - Mainnet is refused: the key derivation is not final, and funds sent to
     keys derived today could become unrecoverable from the seed.
-  - Versions: wallet-libraries `3277adf` with Common `38ce631`, Bonsai
-    `zpq-blake2-160` 0.4.0-rc.2. Spends are signed under the fixed context
+  - Versions: wallet-libraries `4991bd1` with the Common it pins, `6fb8499`
+    (Common `38ce631` plus the 160-byte transparent input fee rule from NU8),
+    Bonsai `zpq-blake2-160` 0.4.0-rc.2. Common's newer releases (7.0.0-alpha.6
+    to alpha.8) wait for the wallet libraries to adopt them; see the pull
+    request. Addresses are checked against Common's published post-quantum
+    receiver vectors (`testdata/pq_receiver_vectors.json`). Spends are signed under the fixed context
     `ZcashT`, the same on every network. This follows the Bonsai test network
     reset: the same seed now gives different Bonsai keys and addresses than
     builds on earlier versions, and their signatures no longer verify, so
@@ -133,8 +149,41 @@ work with few changes, and it is built directly on the
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.
+- Reorgs: shielded spends are anchored where the SDK anchors them, the tip
+  less the trusted confirmations (3 by default, `minconf` when given), so a
+  reorg of up to that depth leaves a send valid. A send mined and then
+  reorged out goes back to pending and is rebroadcast. With the node store, a
+  send becomes `invalid` only when the node refused it for an unknown anchor
+  (Zakura/Zebra wording) on two separate broadcasts, the node is not behind
+  the wallet, holds it neither in its mempool nor its best chain (a hit in a
+  side-chain block does not count), and the block it
+  was anchored on is gone from the node's best chain. It is then no longer
+  rebroadcast and its inputs are spendable again; it stays in history and
+  `unresolved` until it expires, since a reorg back could still mine it (then
+  it is revived and its inputs held again). A retry with the same
+  Idempotency-Key checks every unexpired transaction of the payment with the
+  node again and builds a replacement that must spend an input of each of
+  them (refused otherwise), so at most one can be mined. Payout batch
+  transactions are rebuilt the same way by the batch itself (see
+  [Mining](#mining)). Without a key, an invalid send is not rebuilt; for
+  consolidation and sweeps its inputs are released and the next pass picks
+  again. Outcomes are per payment: by key,
+  `zipherd_sendstatus` and the `withdrawal.final_*` events report `final_paid`
+  once any transaction of the key is 10 deep and `final_not_paid` only once all
+  of them expired, each payment once; by txid it also shows `key_outcome`, `paid_txid` and
+  `replaced_by`, and an expired replaced transaction reads `replaced`. TEX
+  payments and PCZTs signed elsewhere are not rebuilt, and the SDK store keeps
+  inputs held until expiry. Downgrading: an older zipherd ignores the
+  `invalid` state and the `dropped` flag (it would treat the send as pending
+  and rebroadcast it until it expires); do not downgrade while a send is
+  `invalid`.
+- Finality: a payment is reported `final_paid` at 10 confirmations, on the
+  assumption that no reorg goes deeper. Sends reported paid are still checked
+  against the chain for 100 blocks; if a deeper reorg un-mines one, zipherd
+  logs an error, emits `withdrawal.reorged` (txid and key), puts the send back
+  in the broadcast queue and reports the payment again once it is final.
 - Shielded coinbase (ZIP 213) is spendable 100 blocks after it is mined, like
-  transparent coinbase; until then it counts as pending.
+  transparent coinbase; until then it counts as immature.
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
@@ -145,6 +194,30 @@ work with few changes, and it is built directly on the
   operation). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
   outputs are never counted or shielded.
+
+- Shielded notes (node store): `z_listunspent ( minconf maxconf
+  includeWatchonly ["address",...] )` lists unspent notes in zcashd's shape
+  (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,
+  `address`, `amount`, `amountZat`, `memo`, `memoStr`, `change`), plus
+  `generated` (coinbase) and `blockheight`. Differences from zcashd: only mined
+  notes are listed (`minconf` 0 does not add mempool notes); notes held by an
+  unmined spend are left out; `change` means paid to the wallet's change key;
+  `address` and `memo` come from the transaction's history row, so they are
+  missing until the full transaction has been fetched after the scan;
+  `address` is omitted for change; a filter address that is not the
+  wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is not
+  supported. A wallet without spending keys lists notes only with
+  `includeWatchonly = true`, marked `spendable: false`.
+  `zipherd_notesummary` (extension) gives the census without the list: counts
+  and totals per pool, per size bucket (dust is below 0.01), the largest and
+  smallest note, the unspent transparent outputs, and the notes by state:
+  `spendable`, `pending` (mined, not yet 3 confirmations for change or 10 for
+  received funds), `immature` (coinbase under 100 blocks deep) and `held`
+  (spent by an unmined transaction). `spendable` and `immature` equal
+  `getbalances`' `mine.trusted` and `mine.immature`; `getbalances`' pending also
+  counts the change of unmined sends. Both are one SQL query over an index of
+  unspent notes, so they cost the same however many notes were spent before.
+  The SDK store (`wallet_store = "sdk"`) refuses both.
 
 - Exchange accounting: `listtransactions`, `gettransaction` (details and raw
   `hex`) and `listsinceblock` (with `lastblock` checkpoints) in Bitcoin Core's
@@ -158,11 +231,18 @@ work with few changes, and it is built directly on the
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
   least 100) — credit here, `deposit.reversed` (a reported deposit was reorged
-  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`, and with
+  out), `withdrawal.final_paid` / `withdrawal.final_not_paid`
+  (`withdrawal.reorged` if a paid one is undone),
+  `coinbase.found` / `coinbase.matured` / `coinbase.orphaned` (see
+  [Mining](#mining)), and with
   `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
   deposits still in the mempool (never credit these). Events are
   written before delivery and numbered; delivery is in order and retried with
   backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.
+  After each block only recent history is diffed (from the last height scanned,
+  less `max(deposit_confirmations, 100)` + 100 reorg blocks), so the cost does
+  not grow with the wallet's history; the first scan (or the first after an
+  upgrade) reads all of it once.
   - Signed webhooks: `webhook_url` + `webhook_secret` (32+ chars). Each event is
     one POST with `x-zipherd-event-id`, `x-zipherd-timestamp` and
     `x-zipherd-signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`.
@@ -172,10 +252,29 @@ work with few changes, and it is built directly on the
     (no shell; arguments split on spaces), 30 s timeout, fired once.
   - `zipherd_listevents ( after_id limit )`: pull the log and delivery status,
     to catch up after downtime or instead of webhooks.
+  - Every webhook body and `zipherd_listevents` event carries `"network"`
+    (`"main"`, `"test"` or `"regtest"`). On testnet and regtest, webhooks and
+    `walletnotify` stay off unless `notify_networks` lists that network (e.g.
+    `notify_networks = ["test"]`), so a test wallet sharing a production
+    `zipherd.toml` never notifies the production endpoint of free coins.
+    Events are still recorded there; mainnet always delivers.
   - Memos are left out of events unless `webhook_include_memos = true`. Events
     contain addresses, amounts and txids and go only to your own endpoint.
     `walletnotify` puts the txid on a command line (visible to local users in
     `ps`), as Bitcoin Core does.
+
+- Balances: `getbalances` reports `mine` (shielded) and `transparent`, each
+  with `trusted`, `untrusted_pending` and `immature` (coinbase less than 100
+  blocks deep); `getwalletinfo` has `balance`, `unconfirmed_balance` and
+  `immature_balance` (shielded).
+
+  **Behaviour change for mining pools (node store):** immature coinbase used
+  to be counted in `untrusted_pending` (and so in `getunconfirmedbalance` and
+  `getwalletinfo.unconfirmed_balance`), with `immature` always 0. It is now
+  reported only under `immature` (`mine.immature`, `transparent.immature`,
+  `getwalletinfo.immature_balance`), as Bitcoin Core does; totals are
+  unchanged. Read `immature` if you tracked coinbase through the pending
+  fields. The SDK store (`wallet_store = "sdk"`) still reports 0 there.
 
 Current send limits: shielded inputs are Orchard/Ironwood notes only;
 Sapling-only and TEX recipients and fee overrides are refused with clear errors.
@@ -405,18 +504,118 @@ curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
   '{"jsonrpc":"1.0","id":1,"method":"getnewaddress","params":[]}' http://127.0.0.1:18282/
 ```
 
-`~/.zipherd/zipherd.toml` accepts `chain`, `node_rpc` (default
-`http://127.0.0.1:8232`, testnet 18232) with `node_rpc_cookie` or
-`node_rpc_user`/`node_rpc_password`, or `lightwalletd`; `wallet_store`;
-`rpcbind`, `rpcport`, `rpcuser`, `rpcpassword`, `rpcpassword_file`, `rpcauth`,
-`rpcallowedmethods`, `[rpcauth_methods]`, `rpcallowremote`; `health_port`,
-`health_bind`, `readiness`, `max_scan_lag`; `sync_interval_secs`,
-`deposit_gap_limit` (issued-but-unfunded deposit addresses, default 1000; use
-the same value or larger when restoring), `deposit_confirmations`,
-`max_tx_bytes`, `shared_node_store`, `webhook_url`, `webhook_secret`, `webhook_include_memos`,
-`notify_mempool`, `walletnotify`, `sapling_params_dir`, `proxy`,
-`compact_blocks`, `node_indexer`, `note_pool_target` and `note_pool_min_zat` (see below). A
-config holding a password or secret must be mode 600.
+Settings live in `~/.zipherd/zipherd.toml`; every key is optional and
+command-line flags override the file. `zipherd init` writes a commented one
+there (when there is none) listing every key with its default, grouped by
+purpose and marked required, common or expert; `zipherd example-config` prints
+the same text. `zipherd config` prints the settings in effect and where each
+comes from (file, environment, flag or default), with secrets shown only as
+`(set)`. [docs/config.md](docs/config.md) describes every key. A config holding
+a password or secret must be mode 600. To start one by hand when there is none
+yet:
+
+```sh
+zipherd example-config > ~/.zipherd/zipherd.toml
+zipherd config
+```
+
+At startup zipherd logs which block path it uses (`blocks: node getblock`,
+`blocks: node indexer stream ...`, `blocks: compact block source ...` or
+`blocks: lightwalletd`). On `getblock` next to a mainnet node on this host it
+also checks once, in the background, whether the node's indexer listener on
+`127.0.0.1:8230` serves the `GetBlockRange` stream (Zakura does; Zebra's
+indexer listener does not), and only then suggests setting `node_indexer`; it
+never switches by itself.
+
+## Regtest (local testing)
+
+A private chain you mine on demand: coinbase, maturity, sends and reorgs in
+seconds, which testnet cannot give a wallet that does not mine. zipherd uses
+regtest only when asked (`--regtest` or `chain = "regtest"`), keeps it in its
+own data directory (`~/.zipherd/regtest/`) and RPC port (18382), and needs a
+node (`node_rpc`, not `lightwalletd`).
+
+Activation heights come from the `[regtest]` table in `zipherd.toml`; without
+it every upgrade zipherd knows (Overwinter to NU7) is active from height 1.
+At startup zipherd checks the node (`zipherd run` starts anyway when the node
+does not answer, and sync checks it before scanning, again after a failed pass
+and every 30 passes; a node on another network stops sync until restart):
+regtest genesis block (Zebra's regtest
+reports `chain = "test"`, so the genesis block is what tells it apart) and
+exactly the same activation heights, from `getblockchaininfo.upgrades`. On any
+difference it refuses to start and prints the node's heights as a `[regtest]`
+table to paste. A mainnet or testnet wallet likewise refuses a regtest node.
+Zebra's own regtest default stops at Canopy (no NU5, so no Orchard), so give
+the node the heights explicitly:
+
+1. A Zebra config, `zebrad-regtest.toml` (loopback only, no cookie):
+
+   ```toml
+   [consensus]
+   checkpoint_sync = false
+   [mining]
+   internal_miner = false
+   # miner_address = "uregtest1..."   # set in step 4
+   [network]
+   network = "Regtest"
+   listen_addr = "127.0.0.1:18344"
+   cache_dir = false
+   [network.testnet_parameters.activation_heights]
+   Overwinter = 1
+   Sapling = 1
+   Blossom = 1
+   Heartwood = 1
+   Canopy = 1
+   NU5 = 1
+   NU6 = 1
+   "NU6.1" = 1
+   "NU6.2" = 1
+   "NU6.3" = 1
+   NU7 = 1
+   [rpc]
+   listen_addr = "127.0.0.1:18232"
+   enable_cookie_auth = false
+   [state]
+   cache_dir = "/tmp/zebra-regtest"
+   ```
+
+2. Start it: `zebrad -c zebrad-regtest.toml start`.
+3. Create the wallet and start zipherd (the default regtest `node_rpc` is
+   `http://127.0.0.1:18232`). Webhooks and `walletnotify` stay off on regtest
+   unless `notify_networks = ["regtest"]`:
+
+   ```sh
+   export ZIPHERD_PASSPHRASE='regtest only'
+   zipherd --regtest init
+   zipherd --regtest &
+   rpc() { curl -s -u "$(cat ~/.zipherd/regtest/.cookie)" --data-binary \
+     "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" http://127.0.0.1:18382/; }
+   rpc zipherd_mineraddress     # "address": a uregtest1... (Orchard only)
+   ```
+
+4. Put that address in `miner_address` and restart zebrad: coinbase then pays
+   the wallet's Orchard receiver, with `coinbase.*` events and no deposit
+   events (see Mining below). A regtest transparent address (`tm...`, the
+   same prefix as testnet) works too. Regtest and testnet share the `tm`
+   transparent prefix and the coin type (1), so a `tm` address and keys
+   derived from one seed look the same on both; Unified and Sapling addresses
+   differ (`uregtest`, `zregtestsapling`).
+5. Mine with the node's `generate`:
+
+   ```sh
+   node() { curl -s -H content-type:application/json --data-binary \
+     "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"$1\",\"params\":${2:-[]}}" http://127.0.0.1:18232/; }
+   node generate '[1]'      # getbalances: the coinbase under mine.immature
+   node generate '[100]'    # 100 blocks later it is trusted (spendable)
+   rpc walletpassphrase '["regtest only", 600]'
+   rpc sendtoaddress '["uregtest1...", 1.5]'
+   node generate '[1]'      # mines the send
+   ```
+
+   `invalidateblock` and `reconsiderblock` on the node exercise reorgs. While
+   the node's chain is shorter than what zipherd scanned, zipherd waits (a
+   node behind it may just be lagging); once the node has a block at that
+   height again, a different block there is rewound and rescanned.
 
 ## Security notes
 
@@ -436,10 +635,14 @@ blocks, tree states, shard roots, UTXOs and the mempool come from it, and
 transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
 (`lightwalletd`) remains as a fallback with the SDK store.
 
-**Optional node indexer stream** (`node_indexer = "http://127.0.0.1:8230"`,
-next to `node_rpc`): read raw blocks from Zakura's indexer gRPC listener
-(`indexer_listen_addr` in the node's `[rpc]` section) instead of `getblock`
-hex inside JSON. Same node, same block bytes, same parser; the node reads them
+**Optional node indexer stream, Zakura only** (`node_indexer =
+"http://127.0.0.1:8230"`, next to `node_rpc`): read raw blocks from Zakura's
+indexer gRPC listener (`indexer_listen_addr` in the node's `[rpc]` section)
+instead of `getblock` hex inside JSON. Zebra also has an indexer listener, but
+it does not offer the `GetBlockRange` stream this uses: with a Zebra node,
+leave `node_indexer` unset. zipherd checks at startup by asking the listener
+for one block near the tip, and refuses to start if the method is missing or
+nothing listens there; other failures of that check only log a warning. Same node, same block bytes, same parser; the node reads them
 from disk without re-encoding, so it uses far less CPU. Each range is also
 checked against the node's JSON-RPC (hashes at both ends, links between
 blocks, tree sizes), and blocks past the node's finalized tip still come from
@@ -479,25 +682,144 @@ Two ways around it:
   pool topped up. A transaction that splits change has more outputs, so a
   slightly higher fee.
 
+## Mining
+
+Pools and solo miners get batched payouts, block lifecycle events, an
+accounting report, and two opt-in automations. Everything that spends on its
+own is off unless configured. Amounts are integer zatoshis throughout.
+
+**Solo-miner setup.** `zipherd_mineraddress` (or `zipherd miner-address`
+against the running daemon) prints the wallet's miner address: an
+Orchard-only Unified Address at a reserved diversifier index (2^80), derived
+from the viewing key, so it is the same after a restart or a restore from the
+seed. `getnewaddress` and `z_getaddressforaccount` never return it (their
+sequence starts at 2^32 and never reaches the reserved range, which cannot be
+asked for by index), so it is never a customer's deposit address. Set it as
+the node's miner address (in Zebra and Zakura, `miner_address` in the node
+config's `[mining]` section) and restart the node: block rewards then arrive
+as shielded coinbase, spendable after 100 confirmations. What arrives there
+is the wallet's own: it gets `coinbase.*` events, never `deposit.*` events,
+and is left out of `getreceivedbyaddress` / `listreceivedbyaddress`. Needs the
+node store.
+
+*Upgrading from a build of this branch before the reserved index:* its miner
+address was the first shielded `getnewaddress` address (index 2^32), which
+may also have been given to a customer. Nothing moves on its own: that
+address stays one of the wallet's handed-out addresses, and anything a node
+mined to it is still found, counted in the balance and spendable (and shows
+as `generate` in history and in the mining report). Point the node at the new
+`zipherd_mineraddress` and restart it. While coinbase still lands on the old
+address it is reported like any receive at that address (including
+`deposit.*` events), so if that address was also a customer's, reconcile it by
+hand.
+
+**Block lifecycle events.** For each coinbase output the wallet receives:
+`coinbase.found` (mined, immature, with `maturity_height`), `coinbase.matured`
+(100 confirmations: spendable) and `coinbase.orphaned` (its block left the
+chain; a reward mined again in another block is found again). They follow
+the same durable, ordered event log as deposits (webhooks, `walletnotify`,
+`zipherd_listevents`). Coinbase at the miner address gets only these;
+coinbase paid to any other wallet address (an older miner address, say) also
+gets the `deposit.*` events of a receive there.
+
+**Batched payouts.** `zipherd_payout` pays a list of recipients, splitting
+them across as many transactions as the size limit needs:
+
+```sh
+curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id":1,"method":"zipherd_payout","params":[
+  [{"address":"u1…","amount_zat":125000000},{"address":"t1…","amount":"0.5"}],
+  {"idempotency_key":"payout-2026-12-10"}]}' http://127.0.0.1:8282/
+```
+
+- Recipients: a Unified Address with an Orchard receiver or a transparent
+  address, `amount_zat` (integer) or `amount` (ZEC, at most 8 decimals), an
+  optional hex `memo` for shielded recipients. Each address at most once; up
+  to 10,000 per batch. Sapling and TEX recipients are refused.
+- Splitting: recipients stay in request order and fill each transaction up to
+  `max_tx_bytes` (planned with one change output and room for 10 extra
+  actions for inputs), or `max_recipients_per_tx` if given. Each planned
+  transaction is then proposed from the notes spendable now; one that would
+  need more inputs than fit (a wallet of many small notes) is split further
+  until each fits. A recipient whose payment alone needs more notes than one
+  transaction can spend is refused before the batch is stored; merge notes
+  first (or turn on consolidation). A stored transaction that no longer fits
+  when it is built (the notes fragmented since) and was never sent is split
+  again once, durably, into transactions with derived keys
+  (`zipherd-payout/<batch>/<n>/<m>`); its own row reads `split`. If the new
+  split would take the batch's planned fees over `max_fee_zat`, nothing is
+  split: the batch reads `blocked` with the reason and is not retried
+  (`zipherd_cancelpayout` cancels what was not sent).
+- Durability: the whole batch (transactions and recipients) is stored before
+  anything is built. Each transaction is then sent like any withdrawal under
+  its own idempotency key (`zipherd-payout/<batch>/<n>`), one at a time, in
+  order. A retry with the same `idempotency_key` (option or HTTP header;
+  required) returns the existing batch; a crash at any point resumes where it
+  stopped, and a transaction whose key already holds a txid is never built
+  again. A transaction that cannot be built yet (funds not spendable, wallet
+  locked, fee over budget) leaves the batch pending: it resumes on its own
+  (15 s doubling to 10 min between attempts) while the wallet is unlocked.
+- Fees follow ZIP 317 and are paid by the wallet on top of the amounts.
+  `max_fee_zat` caps the batch's total: the planned fees must fit at creation,
+  and each transaction is refused before signing if it would leave too little
+  for the ones after it.
+- Status: `zipherd_getpayout "batch_id"|"key"` lists every transaction
+  (txid, fee, confirmations) and recipient (`pending`, `broadcast`, `mined`,
+  `failed`, `cancelled`) with its share of its transaction's fee; the batch is
+  `pending`, `sent` or `complete` (every transaction 10 deep or failed). A
+  transaction that expires unmined fails its recipients: they are never paid
+  again automatically; pay them in a new batch. A transaction a reorg made
+  invalid (its anchor block gone, refused by the node) is rebuilt under its
+  own key with the same recipients, as a retried send is (see Reorgs above):
+  the replacement must spend an input of every transaction of that key, so a
+  recipient is paid at most once, and the batch reports whichever transaction
+  the key resolves to. `zipherd_cancelpayout` cancels what was not built yet.
+- Dry run: `{"dry_run": true}` returns the transaction count, each
+  transaction's fee, the total and each recipient's fee share, from the same
+  proposals the batch would build, without storing, holding or signing
+  anything. Transactions that the currently spendable notes cannot fund show
+  `fundable_now: false` and a ZIP 317 estimate.
+- `sendmany` and `z_sendmany` are unchanged, except that recipients that
+  cannot fit in one transaction are refused up front with a pointer here.
+- Needs the node store. While a batch is unfinished, sweeps and consolidation
+  wait.
+
+**Coinbase sweep (opt-in).** `sweep_to` (a Unified Address with an Orchard
+receiver, or a transparent address) and `sweep_min_zat` (default
+100,000,000): once the wallet's mature, unheld coinbase notes reach the
+minimum, they are sent to `sweep_to` (as many per transaction as fit). zipherd
+refuses to start if the address is invalid or belongs to another network. A
+seeded wallet sweeps while it is unlocked. A watch-only wallet (offline
+signing) creates a PCZT instead, one at a time: sign it with
+`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it). Shielded
+coinbase only; transparent coinbase is shielded with `z_shieldcoinbase`.
+
+**Consolidation (opt-in).** `consolidate_min_notes` (2 to 1,000) turns it on:
+when more notes than that are spendable, no send is running, no payout batch
+is unfinished and nothing was sent for `consolidate_idle_secs` (default 600),
+the smallest mature notes (coinbase included) are merged into one note at an
+internal (change) address of the wallet, so the merged note is change, never a
+receive or a deposit; as many as `consolidate_max_fee_zat` (default
+100,000) and the size limit allow. Notes spent by an unmined send, held by an
+unsent PCZT, or kept by the ready-note pool are never touched. The default
+cap merges 19 notes per transaction; a wallet of tens of thousands of small
+notes merges about four times faster with `consolidate_max_fee_zat = 370000`
+(74 notes, the most one transaction under the default size limit holds).
+
+Sweeps and consolidation run for the default wallet only.
+
+**Accounting.** `zipherd_miningreport ( from to )`: heights, or `YYYY-MM-DD`
+dates (UTC, whole days). It returns each block reward (height, txid, amount,
+`matured`/`immature`/`orphaned`), each payout recipient paid by a transaction
+mined in the range (batch, txid, amount, fee share) and totals.
+`zipherd mining-report --from … --to … --csv` prints the same as CSV.
+
 ## Sync tuning
 
-Defaults suit a node on the same machine; these environment variables override
-them without a rebuild: `ZIPHERD_NODE_BATCH` (blocks per JSON-RPC batch, 50),
-`ZIPHERD_NODE_INFLIGHT` (batches in flight, 8), `ZIPHERD_SCAN_BATCH` (blocks
-per scan batch, 5,000), `ZIPHERD_PREFETCH` (scan batches fetched ahead, 1),
-`ZIPHERD_COMPACT_RANGE` and `ZIPHERD_COMPACT_INFLIGHT` (compact block source:
-blocks per stream, 1,000, and streams at once, 8), `ZIPHERD_DECRYPT_CHUNK`
-(outputs per batched trial decryption, 64).
-
-Trial decryption tries the wallet's keys on all outputs of a scan batch at
-once, spread over every core; only blocks with a match get the full scan, so
-the notes found are the same. `ZIPHERD_PREFILTER=0` turns that off.
-`ZIPHERD_DEFER_CHANGE=1` (off by default) tries change keys only on
-transactions that can hold this seed's change (ones spending the wallet's
-notes, with transparent inputs, or coinbase): about 1.7 times less decryption
-on a restore, but a payment sent from outside straight to one of the wallet's
-change addresses (which wallets never hand out) would be missed until a rescan
-without it.
+Defaults suit a node on the same machine. A few `ZIPHERD_*` environment
+variables (batch sizes, requests in flight, trial decryption) override them
+without a rebuild; they are listed with their defaults and accepted ranges in
+[docs/config.md](docs/config.md#sync-tuning-environment-only-expert), and
+`zipherd config` shows which are in effect.
 
 ## Roadmap
 
@@ -505,8 +827,9 @@ without it.
    `subtractfeefromamount`, optional auto-shielding of deposits.
 2. Multiple accounts over RPC (the store already scans several in one pass),
    event scanning that scales to very large histories.
-3. Mining pools: batched payouts across action limits,
-   coinbase maturity, node passthrough (`getblocktemplate`, `submitblock`).
+3. Mining pools: node passthrough (`getblocktemplate`, `submitblock`).
+   Batched payouts, coinbase lifecycle events, sweeps, consolidation and the
+   mining report are done (see [Mining](#mining)).
 4. FROST multisig signers for PCZTs (offline signing is done).
 5. Metrics, reproducible builds, audit.
 
@@ -524,8 +847,10 @@ cargo clippy --all-targets
 
 Besides unit and RPC tests, `cargo test` runs a differential test (the node
 store and the SDK store scan 1,801 recorded testnet blocks and must agree on
-every note and every tree root), property tests (balances, deposit events over
-random reorgs, address allocation, rewind-and-rescan, parsers) and a check that
+every note and every tree root), property tests (balances, deposit and
+coinbase events over random reorgs, payout splitting, crash-and-resume of
+payout batches, consolidation never touching held notes, address allocation,
+rewind-and-rescan, parsers) and a check that
 cached witness trees equal trees built from scratch.
 `cargo test --release sendprof -- --ignored --nocapture` profiles a send.
 

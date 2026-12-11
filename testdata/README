@@ -1,2 +1,9 @@
 block_mainnet_415000.hex: raw mainnet block 415,000 (hex), from the public
 chain, used to test block parsing.
+
+pq_receiver_vectors.json: post-quantum receiver vectors published by Zakura
+Common (crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json at
+common b8eb58fa, 7.0.0-alpha.8, #885), copied unchanged. An independent
+encoder wrote them from the specifications; the PQ typecode (0x04) is
+provisional, so refresh the file from Common when it changes. Checked by
+src/pq_vectors.rs.

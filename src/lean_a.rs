@@ -146,18 +146,45 @@ impl Store {
     /// Classify every stored transaction again (after adding an account), oldest
     /// first, and fetch transparent history again from `from`.
     pub(crate) fn reapply_history(&mut self, network: &Network, from: u32) -> Result<usize> {
-        let rows: Vec<StoredTx> = self
-            .conn
-            .prepare("SELECT raw, height, block_hash, block_time FROM txs ORDER BY COALESCE(height, 4294967295)")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-            .collect::<rusqlite::Result<_>>()?;
+        use rayon::prelude::*;
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
-        let n = rows.len();
-        for (raw, height, hash, time) in rows {
-            let branch = BranchId::for_height(network, BlockHeight::from_u32(height.unwrap_or(tip + 1)));
-            let tx = Transaction::read(&raw[..], branch)?;
-            let mined = Mined { height, block_hash: hash.map(|h| crate::lean::arr(&h)).transpose()?, block_time: time };
-            self.apply_tx(network, &tx, &raw, &mined, &[])?;
+        let keys = self.tx_keys(network)?;
+        let mut n = 0;
+        // A page at a time, oldest first, so the raw transactions are never
+        // all in memory; each page is decrypted in parallel and applied in
+        // one SQLite transaction.
+        let mut after: (i64, Vec<u8>) = (-1, vec![]);
+        loop {
+            let rows: Vec<(Vec<u8>, StoredTx)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT txid, raw, height, block_hash, block_time FROM txs
+                     WHERE (COALESCE(height, 4294967295), txid) > (?1, ?2)
+                     ORDER BY COALESCE(height, 4294967295), txid LIMIT 512",
+                )?
+                .query_map(rusqlite::params![after.0, after.1], |r| {
+                    Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some((last, (_, height, _, _))) = rows.last() else { break };
+            after = (i64::from(height.unwrap_or(u32::MAX)), last.clone());
+            let prepared: Vec<(Transaction, Vec<u8>, Mined, Vec<crate::lean_h::Decrypted>)> = rows
+                .into_par_iter()
+                .map(|(_, (raw, height, hash, time))| {
+                    let branch = BranchId::for_height(network, BlockHeight::from_u32(height.unwrap_or(tip + 1)));
+                    let tx = Transaction::read(&raw[..], branch)?;
+                    let mined =
+                        Mined { height, block_hash: hash.map(|h| crate::lean::arr(&h)).transpose()?, block_time: time };
+                    let outs = keys.decrypt(network, mined.height, self.chain_tip, &tx);
+                    Ok((tx, raw, mined, outs))
+                })
+                .collect::<Result<_>>()?;
+            n += prepared.len();
+            self.in_transaction(|s| {
+                prepared.into_iter().try_for_each(|(tx, raw, mined, outs)| {
+                    s.apply_decrypted(network, &tx, &raw, &mined, &[], outs).map(drop)
+                })
+            })?;
         }
         self.conn
             .execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [from.saturating_sub(1)])?;

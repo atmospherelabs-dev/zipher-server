@@ -32,7 +32,7 @@ use crate::config::Config;
 use crate::history::{Entry, Filter};
 use crate::lean::{SharedStore, Store};
 use crate::lean_db::{LeanAccountId, LeanDb, LeanNoteRef};
-use crate::send::{Job, SendError, Signed};
+use crate::send::{Job, Prepared, SendError, Signed};
 use crate::wallet;
 
 /// The default wallet's account in a node store it created.
@@ -62,6 +62,16 @@ pub trait WalletOps {
     fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>>;
     /// Height the wallet has fully scanned to.
     fn scanned_height(&self) -> Result<Option<u32>>;
+    /// Height the wallet's history is complete to: nothing will be added to
+    /// it at or below this height, short of a reorg.
+    fn history_height(&self) -> Result<Option<u32>> {
+        self.scanned_height()
+    }
+    /// Identifies this wallet's store and account: it changes when the
+    /// store is rebuilt (deleted and synced again, moved to the node store)
+    /// or the account replaced, so an event scan's cursor from before is not
+    /// trusted (see `notify::scan_floor`).
+    fn scan_token(&self) -> Result<i64>;
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
@@ -95,34 +105,89 @@ pub trait WalletOps {
     fn has_tx(&self, txid: &TxId) -> Result<bool>;
     /// Mined transparent outputs at `addrs` with at least `minconf` confirmations.
     fn spendable_utxos(&mut self, addrs: &[TransparentAddress], minconf: u32) -> Result<Vec<UtxoRow>>;
-    fn build_signed(
+    /// Build `job` as far as the store is needed ([`Prepared::finish`] proves
+    /// and signs it without the store).
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
         sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError>;
+    ) -> Result<Prepared, SendError>;
+    /// What [`Self::still_valid`] compares against, taken when preparing.
+    fn generation(&self) -> u64 {
+        0
+    }
+    /// Whether a transaction prepared at `generation` can still be recorded:
+    /// nothing it spends was spent or held meanwhile, its anchor still stands
+    /// (node store, whose lock is released while proving; see `spend_guard`).
+    fn still_valid(&self, _generation: u64, _signed: &Signed) -> Result<(), SendError> {
+        Ok(())
+    }
     /// Check the store's tree roots at `height` against the node's (lean store;
     /// the SDK store checks its own anchors).
     fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()>;
     /// Record a signed transaction as ours (before it is broadcast).
     fn commit(&mut self, signed: Signed) -> Result<(), SendError>;
-    /// Build a proved, unsigned PCZT for an external signer and hold its
-    /// inputs (node store).
-    fn build_unsigned(
+    /// Prepare an unsigned PCZT for an external signer (node store); it is
+    /// proved without the store ([`crate::pczt_wallet::prove_unsigned`]).
+    fn prepare_unsigned(&mut self, _job: Job, _expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
+    }
+    /// Hold the inputs of a proved unsigned PCZT prepared at `generation`,
+    /// once nothing it spends was spent or held meanwhile (node store).
+    fn hold_unsigned(&mut self, _generation: u64, _u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
+    }
+    /// Drop a send the node refused as invalid (unknown anchor) and does not
+    /// hold, releasing its inputs (node store). `false` where the store cannot:
+    /// the SDK store keeps them held until the transaction expires.
+    ///
+    /// `log_state` is the send's state in zipherd's send log: nothing happens
+    /// unless it is `invalid`.
+    fn drop_dead_send(&mut self, _txid: &TxId, _log_state: &str) -> Result<bool> {
+        Ok(false)
+    }
+    /// Undo [`Self::drop_dead_send`] for a send that can be mined again: hold
+    /// its inputs again (node store).
+    fn revive_send(&mut self, _raw: &[u8]) -> Result<()> {
+        Ok(())
+    }
+    /// Prepare a replacement for the invalid sends `family` (txid, raw bytes;
+    /// every unexpired transaction of the payment, each checked `invalid` in
+    /// the send log by the caller under this store's lock): their inputs are
+    /// released and spent first, those most of them spend first of all (node
+    /// store). As [`Self::prepare`], it is proved without the store. The
+    /// caller must still check that the result spends an input of each.
+    fn prepare_replacement(
         &mut self,
+        _seed: &SecretVec<u8>,
         _sapling_params: &std::path::Path,
         _job: Job,
-        _expiry_blocks: u32,
-    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
-        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
+        _family: &[(TxId, Vec<u8>)],
+    ) -> Result<Prepared, SendError> {
+        Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Replacing an invalid send needs the node store"))
     }
     /// Release the inputs an unsent PCZT held.
     fn release_unsigned(&mut self, _txid: &TxId) -> Result<usize> {
         Err(anyhow!("offline signing needs the node store"))
     }
+    /// The wallet's miner address (derived from its viewing key, the same
+    /// after a restore); `None` without an Orchard viewing key.
+    fn miner_address(&self, network: Network) -> Result<Option<String>> {
+        Ok(self.ufvk()?.and_then(|k| crate::mining::miner_ua(&k, network)))
+    }
     /// This wallet's keys, as a PCZT summary reads them.
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         Err(anyhow!("offline signing needs the node store"))
+    }
+    /// Unspent shielded notes (`z_listunspent`) and the height their
+    /// confirmations count from (node store).
+    fn unspent_notes(&mut self, _filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
+        Err(anyhow!("listing shielded notes needs the node store (wallet_store = \"sdk\" does not list them)"))
+    }
+    /// Aggregates over the unspent notes (`zipherd_notesummary`, node store).
+    fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
+        Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
     }
 }
 
@@ -350,6 +415,17 @@ pub(crate) fn import_from_sdk(store: &mut Store, config: &Config, account_id: u3
     Ok((uas, taddrs, n))
 }
 
+/// A stable 64-bit digest of `parts`.
+fn token_of(parts: &[&[u8]]) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    i64::from_le_bytes(h.finalize()[..8].try_into().expect("8 bytes"))
+}
+
 /// Run `f` on the wallet's store, retrying a busy SDK database.
 pub async fn with<T, F>(config: &Config, backend: &Backend, f: F) -> Result<T>
 where
@@ -446,6 +522,12 @@ impl WalletOps for SdkOps {
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(wallet::fully_scanned_height(&self.db)?.map(u32::from))
     }
+    /// The account's UUID: a new one whenever the wallet is created again.
+    fn scan_token(&self) -> Result<i64> {
+        let id = self.account()?;
+        let birthday = u32::from(self.db.get_account_birthday(id)?);
+        Ok(token_of(&[b"sdk", id.expose_uuid().as_bytes(), &birthday.to_le_bytes()]))
+    }
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
         crate::history::block_hash_at(&self.history_conn()?, height)
     }
@@ -529,17 +611,20 @@ impl WalletOps for SdkOps {
         let Some(tip) = self.db.chain_height()? else { return Ok(vec![]) };
         utxo_rows(&self.db, u32::from(tip), addrs, minconf)
     }
-    fn build_signed(
+    /// The SDK store is opened per call and holds no lock across calls: the
+    /// whole build runs here.
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
         sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError> {
+    ) -> Result<Prepared, SendError> {
         let network = self.network;
         wallet::retry_busy(
             |e: &SendError| e.message.clone(),
             || crate::send::build_signed(&mut self.db, network, seed, sapling_params, job.clone()),
         )
+        .map(|s| Prepared::Signed(Box::new(s)))
     }
     fn check_anchor(&mut self, _: u32, _: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
         Ok(())
@@ -595,7 +680,35 @@ pub struct LeanOps<'a> {
     pub account: Option<u32>,
 }
 
+/// Whole builds in one call (tests): prepare, then prove and sign.
+#[cfg(test)]
 impl LeanOps<'_> {
+    pub fn build_signed(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+    ) -> Result<Signed, SendError> {
+        self.prepare(seed, sapling_params, job)?.finish(sapling_params)
+    }
+    pub fn build_replacement(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+        family: &[(TxId, Vec<u8>)],
+    ) -> Result<Signed, SendError> {
+        self.prepare_replacement(seed, sapling_params, job, family)?.finish(sapling_params)
+    }
+}
+
+impl LeanOps<'_> {
+    /// The branch of a transaction for the next block.
+    fn branch(&self) -> zcash_protocol::consensus::BranchId {
+        let tip = self.store.scanned_height().unwrap_or(0);
+        zcash_protocol::consensus::BranchId::for_height(&self.network, BlockHeight::from_u32(tip + 1))
+    }
+
     fn id(&self) -> Result<u32> {
         self.account.ok_or_else(|| anyhow!("this wallet has no account yet (import a viewing key first)"))
     }
@@ -631,6 +744,32 @@ impl WalletOps for LeanOps<'_> {
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
     }
+    /// A random id kept in the store (made on first use), with the account.
+    fn scan_token(&self) -> Result<i64> {
+        let conn = &self.store.conn;
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| anyhow!("getrandom: {e}"))?;
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('store_id', ?1)", [i64::from_le_bytes(id)])?;
+        let store_id: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| r.get(0))?;
+        let account = self.store.accounts.iter().find(|a| Some(a.id) == self.account);
+        Ok(token_of(&[
+            b"lean",
+            &store_id.to_le_bytes(),
+            &self.account.unwrap_or(u32::MAX).to_le_bytes(),
+            account.map_or(&b""[..], |a| a.ufvk.as_bytes()),
+            &account.map_or(0, |a| a.birthday).to_le_bytes(),
+        ]))
+    }
+    /// Full transactions are fetched after the scan, up to the height the
+    /// last history pass reached.
+    fn history_height(&self) -> Result<Option<u32>> {
+        let fetched: Option<u32> = self
+            .store
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'hist_height'", [], |r| r.get(0))
+            .optional()?;
+        Ok(fetched.zip(self.store.scanned_height()).map(|(f, s)| f.min(s)))
+    }
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
         self.store.block_hash_at(height)
     }
@@ -654,7 +793,8 @@ impl WalletOps for LeanOps<'_> {
         Ok(wallet::Balances {
             spendable: z(b.spendable)?,
             pending: z(b.pending)?,
-            total: z(b.spendable + b.pending)?,
+            immature: z(b.immature)?,
+            total: z(b.spendable + b.pending + b.immature)?,
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
             pq_spendable: z(pq.0)?,
@@ -662,6 +802,7 @@ impl WalletOps for LeanOps<'_> {
             pq_profile: Some(crate::lean_pq::profile_name(self.store.pq_profile(self.id()?)?)),
             pq_discovery: self.store.pq_discovery.get(&self.id()?).map(|d| d.name()),
             pq_other_profile_funded: self.store.pq_other_profile_funded(self.id()?)?,
+            transparent_immature: z(b.transparent_immature)?,
         })
     }
     fn pq_external_balances(&self) -> Result<Vec<wallet::ExternalKeyBalance>> {
@@ -794,15 +935,21 @@ impl WalletOps for LeanOps<'_> {
         let db = LeanDb::new(self.store, network);
         utxo_rows(&db, tip, &addrs, minconf)
     }
-    fn build_signed(
+    fn prepare(
         &mut self,
         seed: &SecretVec<u8>,
-        sapling_params: &std::path::Path,
+        _sapling_params: &std::path::Path,
         job: Job,
-    ) -> Result<Signed, SendError> {
+    ) -> Result<Prepared, SendError> {
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
-        crate::lean_db::build_signed(&mut LeanDb::new(self.store, network), account, seed, sapling_params, job)
+        crate::lean_db::prepare(&mut LeanDb::new(self.store, network), account, seed, job)
+    }
+    fn generation(&self) -> u64 {
+        crate::spend_guard::generation(self.store)
+    }
+    fn still_valid(&self, generation: u64, signed: &Signed) -> Result<(), SendError> {
+        crate::spend_guard::still_valid(self.store, generation, signed)
     }
     fn check_anchor(&mut self, height: u32, node: &zcash_client_backend::data_api::chain::ChainState) -> Result<()> {
         let network = self.network;
@@ -816,24 +963,70 @@ impl WalletOps for LeanOps<'_> {
         }
         crate::send::commit_to::<_, LeanNoteRef>(&mut LeanDb::new(self.store, network), network, signed)
     }
-    fn build_unsigned(
-        &mut self,
-        sapling_params: &std::path::Path,
-        job: Job,
-        expiry_blocks: u32,
-    ) -> Result<crate::pczt_wallet::Unsigned, SendError> {
+    fn prepare_unsigned(&mut self, job: Job, expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
-        crate::pczt_wallet::build_unsigned(
-            &mut LeanDb::new(self.store, network),
-            account,
-            sapling_params,
-            job,
-            expiry_blocks,
-        )
+        crate::pczt_wallet::prepare_unsigned(&mut LeanDb::new(self.store, network), account, job, expiry_blocks)
+    }
+    fn hold_unsigned(&mut self, generation: u64, u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
+        let txid = *u.txid.as_ref();
+        if self.store.tree_gen != generation {
+            return Err(crate::spend_guard::changed("the chain was reorganized, so its anchor may be gone"));
+        }
+        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        crate::spend_guard::unspent(self.store, &u.pczt, &[txid], target)?;
+        crate::pczt_wallet::hold(self.store, &u.pczt, txid, u.expiry)
+            .map_err(|e| crate::send::wallet_err(format!("holding the inputs: {e:#}")))
     }
     fn release_unsigned(&mut self, txid: &TxId) -> Result<usize> {
         crate::pczt_wallet::release(self.store, *txid.as_ref())
+    }
+    fn drop_dead_send(&mut self, txid: &TxId, log_state: &str) -> Result<bool> {
+        if log_state != "invalid" {
+            return Ok(false);
+        }
+        let n = self.store.drop_dead_send(*txid.as_ref())?;
+        tracing::info!("released {n} input(s) of invalid send {txid}");
+        Ok(true)
+    }
+    fn revive_send(&mut self, raw: &[u8]) -> Result<()> {
+        let n = self.store.revive_sent(raw, self.branch())?;
+        tracing::info!("held {n} input(s) of a revived send again");
+        Ok(())
+    }
+    fn prepare_replacement(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: Job,
+        family: &[(TxId, Vec<u8>)],
+    ) -> Result<Prepared, SendError> {
+        let branch = self.branch();
+        // Which of them spend each input, as bits (the 64th and later share a bit;
+        // the conflict check after the build still covers every one).
+        let mut rank: HashMap<Vec<u8>, usize> = HashMap::new();
+        for (i, (txid, raw)) in family.iter().enumerate() {
+            for input in crate::send::spent_inputs(raw, branch)? {
+                *rank.entry(input).or_default() |= 1usize << i.min(usize::BITS as usize - 1);
+            }
+            // A no-op for a send already dropped (and for inputs held again since).
+            self.store.drop_dead_send(*txid.as_ref()).map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
+        }
+        self.store.prefer_spends = rank;
+        let prepared = self.prepare(seed, sapling_params, job);
+        self.store.prefer_spends.clear();
+        prepared
+    }
+    fn unspent_notes(&mut self, filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
+        self.ready()?;
+        let id = self.id()?;
+        let rows = self.store.unspent_notes(id, filter)?;
+        Ok((self.store.census_tip(), rows))
+    }
+    fn note_summary(&mut self, policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
+        self.ready()?;
+        let id = self.id()?;
+        self.store.note_summary(id, policy)
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

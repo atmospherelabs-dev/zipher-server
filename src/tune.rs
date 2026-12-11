@@ -16,56 +16,48 @@ fn read(name: &str, default: usize, max: usize) -> usize {
     }
 }
 
-macro_rules! knob {
-    ($(#[$m:meta])* $fn:ident, $env:literal, $default:expr, $max:expr) => {
-        $(#[$m])*
-        pub fn $fn() -> usize {
-            static V: OnceLock<usize> = OnceLock::new();
-            *V.get_or_init(|| read($env, $default, $max))
-        }
+macro_rules! knobs {
+    ($($fn:ident, $env:literal, $default:expr, $max:expr, $help:literal;)*) => {
+        $(
+            #[doc = $help]
+            #[doc = concat!("(`", $env, "`)")]
+            pub fn $fn() -> usize {
+                static V: OnceLock<usize> = OnceLock::new();
+                *V.get_or_init(|| read($env, $default, $max))
+            }
+        )*
+
+        /// Every numeric knob: name, default, largest accepted value, help.
+        const NUMERIC: &[(&str, usize, usize, &str, fn() -> usize)] = &[$(($env, $default, $max, $help, $fn)),*];
     };
 }
 
-knob!(
-    /// Blocks requested per JSON-RPC batch (`ZIPHERD_NODE_BATCH`).
-    node_batch, "ZIPHERD_NODE_BATCH", 50, 1000
-);
-knob!(
-    /// JSON-RPC batch requests outstanding at once (`ZIPHERD_NODE_INFLIGHT`).
-    node_inflight, "ZIPHERD_NODE_INFLIGHT", 8, 256
-);
-knob!(
-    /// Blocks per `GetBlockRange` stream from the node's indexer listener
-    /// (`ZIPHERD_INDEXER_RANGE`).
-    indexer_range, "ZIPHERD_INDEXER_RANGE", 1000, 100_000
-);
-knob!(
-    /// Blocks per scan batch (`ZIPHERD_SCAN_BATCH`).
-    scan_batch, "ZIPHERD_SCAN_BATCH", 5_000, 100_000
-);
-knob!(
-    /// Scan batches fetched ahead of the one being scanned (`ZIPHERD_PREFETCH`).
-    prefetch, "ZIPHERD_PREFETCH", 1, 16
-);
-knob!(
-    /// Blocks per `GetBlockRange` stream from a compact block source
-    /// (`ZIPHERD_COMPACT_RANGE`).
-    compact_range, "ZIPHERD_COMPACT_RANGE", 1_000, 100_000
-);
-knob!(
-    /// `GetBlockRange` streams open at once (`ZIPHERD_COMPACT_INFLIGHT`).
-    compact_inflight, "ZIPHERD_COMPACT_INFLIGHT", 8, 64
-);
-knob!(
-    /// Outputs per batched trial decryption call (`ZIPHERD_DECRYPT_CHUNK`).
-    decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 64, 65_536
-);
+knobs! {
+    node_batch, "ZIPHERD_NODE_BATCH", 50, 1000,
+        "Blocks requested per JSON-RPC `getblock` batch.";
+    node_inflight, "ZIPHERD_NODE_INFLIGHT", 8, 256,
+        "JSON-RPC batch requests outstanding at once.";
+    indexer_range, "ZIPHERD_INDEXER_RANGE", 1000, 100_000,
+        "Blocks per `GetBlockRange` stream from the node's indexer listener.";
+    scan_batch, "ZIPHERD_SCAN_BATCH", 5_000, 100_000,
+        "Blocks per scan batch.";
+    prefetch, "ZIPHERD_PREFETCH", 1, 16,
+        "Scan batches fetched ahead of the one being scanned.";
+    compact_range, "ZIPHERD_COMPACT_RANGE", 1_000, 100_000,
+        "Blocks per `GetBlockRange` stream from a compact block source.";
+    compact_inflight, "ZIPHERD_COMPACT_INFLIGHT", 8, 64,
+        "`GetBlockRange` streams open at once to a compact block source.";
+    decrypt_chunk, "ZIPHERD_DECRYPT_CHUNK", 64, 65_536,
+        "Outputs per batched trial decryption call.";
+    enhance_chunk, "ZIPHERD_ENHANCE_CHUNK", 256, 100_000,
+        "Full transactions per history chunk (each applied under the store lock).";
+}
 
 /// Batched trial decryption over a whole scan batch before the per-block
 /// scan; `ZIPHERD_PREFILTER=0` turns it off (for comparison).
 pub fn prefilter() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("ZIPHERD_PREFILTER").map_or(true, |v| v.trim() != "0"))
+    *V.get_or_init(|| std::env::var(PREFILTER).map_or(true, |v| v.trim() != "0"))
 }
 
 /// Opt-in (`ZIPHERD_DEFER_CHANGE=1`): try change (internal) keys only on
@@ -76,7 +68,58 @@ pub fn prefilter() -> bool {
 /// hand out) would then be missed until a rescan without it.
 pub fn defer_change() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
-    *V.get_or_init(|| std::env::var("ZIPHERD_DEFER_CHANGE").is_ok_and(|v| v.trim() == "1"))
+    *V.get_or_init(|| std::env::var(DEFER_CHANGE).is_ok_and(|v| v.trim() == "1"))
+}
+
+const PREFILTER: &str = "ZIPHERD_PREFILTER";
+const DEFER_CHANGE: &str = "ZIPHERD_DEFER_CHANGE";
+
+/// One environment-only tuning variable, for `zipherd config` and the docs.
+pub struct EnvKnob {
+    pub name: &'static str,
+    pub default: String,
+    /// Accepted values.
+    pub range: String,
+    pub help: &'static str,
+    /// Whether the variable is set in this process's environment.
+    pub set: bool,
+    /// The value in effect (the default when unset or out of range).
+    pub value: String,
+}
+
+/// Every `ZIPHERD_*` tuning variable with its default and the value in effect.
+pub fn env_knobs() -> Vec<EnvKnob> {
+    let set = |name: &str| std::env::var_os(name).is_some();
+    let mut out: Vec<EnvKnob> = NUMERIC
+        .iter()
+        .map(|&(name, default, max, help, value)| EnvKnob {
+            name,
+            default: default.to_string(),
+            range: format!("1 to {max}"),
+            help,
+            set: set(name),
+            value: value().to_string(),
+        })
+        .collect();
+    let flag = |b: bool| if b { "1" } else { "0" }.to_string();
+    out.push(EnvKnob {
+        name: PREFILTER,
+        default: "1".into(),
+        range: "0 or 1".into(),
+        help: "Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off.",
+        set: set(PREFILTER),
+        value: flag(prefilter()),
+    });
+    out.push(EnvKnob {
+        name: DEFER_CHANGE,
+        default: "0".into(),
+        range: "0 or 1".into(),
+        help: "1 tries change keys only on transactions that can hold this seed's change: about 1.7x less \
+               decryption on a restore, but a payment sent straight to a change address is missed until a rescan.",
+        set: set(DEFER_CHANGE),
+        value: flag(defer_change()),
+    });
+    out
 }
 
 /// Ready-note pool (`note_pool_target`, `note_pool_min_zat`): change is split

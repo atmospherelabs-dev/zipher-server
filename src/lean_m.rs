@@ -43,12 +43,16 @@ pub struct LeanBalances {
     /// Mined shielded notes not deep enough yet, plus the change of our own
     /// unmined transactions.
     pub pending: u64,
+    /// Shielded coinbase outputs not yet 100 blocks deep.
+    pub immature: u64,
     /// Shielded payments to us still in the mempool.
     pub incoming: u64,
     pub transparent_spendable: u64,
-    /// Mined UTXOs not deep enough yet (or immature coinbase), plus
-    /// transparent outputs to us from our own unmined transactions.
+    /// Mined UTXOs not deep enough yet, plus transparent outputs to us from
+    /// our own unmined transactions.
     pub transparent_pending: u64,
+    /// Transparent coinbase outputs not yet 100 blocks deep.
+    pub transparent_immature: u64,
     /// Transparent payments to us still in the mempool.
     pub transparent_incoming: u64,
 }
@@ -58,17 +62,29 @@ impl LeanBalances {
     pub fn total(&self) -> u64 {
         self.spendable
             + self.pending
+            + self.immature
             + self.incoming
             + self.transparent_spendable
             + self.transparent_pending
+            + self.transparent_immature
             + self.transparent_incoming
     }
 }
 
 impl Store {
-    fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
+    /// Our sends, without those dropped as invalid (`Store::drop_dead_send`)
+    /// unless `with_dropped`.
+    fn sent_txids_with(&self, with_dropped: bool) -> Result<HashSet<Bytes32>> {
         self.conn
-            .prepare("SELECT txid FROM sent_txs")?
+            .prepare("SELECT txid FROM sent_txs WHERE dropped = 0 OR ?1")?
+            .query_map([with_dropped], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect()
+    }
+
+    pub(crate) fn sent_txids(&self) -> Result<HashSet<Bytes32>> {
+        self.conn
+            .prepare("SELECT txid FROM sent_txs WHERE dropped = 0")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
             .collect()
@@ -92,6 +108,8 @@ impl Store {
         let target_h = tip + 1;
         let target = TargetHeight::from(BlockHeight::from_u32(target_h));
         let mut b = LeanBalances::default();
+        // A note above the anchor cannot be spent yet (as in the SDK summary).
+        let anchor = crate::lean_db::anchor_height(target_h, policy.trusted().get());
         for n in self.notes.iter().filter(|n| n.account == account && n.spent.is_none()) {
             // Spent by our (or a mempool) transaction that can still be mined.
             if n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
@@ -106,14 +124,22 @@ impl Store {
                 None,
                 false,
             );
-            if wait == 0 && n.mature_at(target_h) { b.spendable += n.value_zat } else { b.pending += n.value_zat }
+            if !n.mature_at(target_h) {
+                b.immature += n.value_zat;
+            } else if wait == 0 && n.height <= anchor {
+                b.spendable += n.value_zat;
+            } else {
+                b.pending += n.value_zat;
+            }
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
             if u.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
                 continue;
             }
-            if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
+            if u.coinbase && target_h.saturating_sub(u.height) < crate::lean_t::COINBASE_MATURITY {
+                b.transparent_immature += u.value_zat;
+            } else if u.spendable(target_h, min_conf, CoinbaseFilter::AllTransparentOutputs) {
                 b.transparent_spendable += u.value_zat;
             } else {
                 b.transparent_pending += u.value_zat;
@@ -124,7 +150,8 @@ impl Store {
         let mut q = self.conn.prepare_cached(
             "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
-             WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)",
+             WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)
+               AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)",
         )?;
         let rows = q
             .query_map(rusqlite::params![target_h, account, RECEIVE, CHANGE], |r| {
@@ -176,7 +203,7 @@ impl Store {
     }
 
     /// Hold back our notes and UTXOs that `tx` (not ours) spends.
-    fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
+    pub(crate) fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
         let txid = *tx.txid().as_ref();
         let expiry = u32::from(tx.expiry_height());
         let mut keys: Vec<(Pool, Bytes32)> = vec![];
@@ -189,10 +216,16 @@ impl Store {
         if let Some(b) = tx.ironwood_bundle() {
             keys.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
         }
+        // A hold never moves from a live send of ours to another transaction
+        // (a dropped send seen again, a copy elsewhere): the live one keeps it,
+        // so releasing the other never frees what the live send spends.
+        let ours = self.sent_txids()?;
+        let held_by_other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
         let mut held = 0;
         for k in keys {
             if let Some(&i) = self.by_nf.get(&k)
                 && self.notes[i].spent.is_none()
+                && !held_by_other_send(self.notes[i].pending)
             {
                 self.set_note_pending(i, Some((txid, expiry)));
                 held += 1;
@@ -200,8 +233,11 @@ impl Store {
         }
         let prevouts: Vec<(Bytes32, u32)> = tx
             .transparent_bundle()
-            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
-            .unwrap_or_default();
+            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == *p && held_by_other_send(u.pending)))
+            .collect();
         held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
         self.mark_utxos_pending(txid, expiry, &prevouts)?;
         Ok(held)
@@ -227,13 +263,32 @@ impl Store {
             .map(|u| (u.txid, u.index))
             .collect();
         self.release_utxos(&freed)?;
+        // Holds still waiting for their output, by spenders gone too.
+        let waiting: Vec<(Bytes32, u32, Bytes32)> = self
+            .conn
+            .prepare("SELECT txid, idx, spender FROM held_outpoints")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .map(|r| {
+                let (t, i, sp) = r?;
+                Ok((arr(&t)?, i, arr(&sp)?))
+            })
+            .collect::<Result<_>>()?;
+        for (t, i, spender) in waiting {
+            if !keep(&spender) {
+                self.conn
+                    .execute("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2", rusqlite::params![&t[..], i])?;
+            }
+        }
         let unmined: Vec<Bytes32> = self
             .conn
             .prepare("SELECT txid FROM txs WHERE height IS NULL")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
             .collect::<Result<_>>()?;
-        let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t)).collect();
+        // A send of ours dropped as invalid stays in history (unmined) while
+        // zipherd's send log still watches it; only its holds were released.
+        let all_sent = self.sent_txids_with(true)?;
+        let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t) && !all_sent.contains(t)).collect();
         let t = self.conn.unchecked_transaction()?;
         for id in &gone {
             t.execute("DELETE FROM tx_outputs WHERE txid = ?1", [&id[..]])?;
@@ -255,7 +310,8 @@ pub async fn rebroadcast(client: &NodeClient, store: &mut Store) -> Result<usize
     let rows: Vec<(Vec<u8>, Vec<u8>)> = store
         .conn
         .prepare(
-            "SELECT txid, raw FROM sent_txs WHERE mined_height IS NULL AND (expiry_height = 0 OR expiry_height > ?1)",
+            "SELECT txid, raw FROM sent_txs
+             WHERE mined_height IS NULL AND dropped = 0 AND (expiry_height = 0 OR expiry_height > ?1)",
         )?
         .query_map([tip], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
@@ -461,13 +517,26 @@ mod tests {
             LeanBalances {
                 spendable: 100_000 + 3_000 + 60_000,
                 pending: 20_000 + 7_000 + 44_000,
+                immature: 0,
                 incoming: 11_000,
                 transparent_spendable: 0,
                 transparent_pending: 0,
+                transparent_immature: 0,
                 transparent_incoming: 2_500,
             }
         );
 
+        // Shielded coinbase: immature until 100 blocks deep, then spendable.
+        for (height, value) in [(950u32, 625_000u64), (901 - 1, 312_500)] {
+            let mut cb = note(height, value, 0, None);
+            cb.coinbase = true;
+            cb.nf = [height as u8 ^ 0x55; 32];
+            s.notes.push(cb);
+        }
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.immature, b.spendable), (625_000, 100_000 + 3_000 + 60_000 + 312_500));
+        assert_eq!(b.total(), 100_000 + 3_000 + 60_000 + 312_500 + 625_000 + 20_000 + 7_000 + 44_000 + 11_000 + 2_500);
+        s.notes.truncate(6);
         // The mempool payment and an unrelated spend hold vanish when the
         // transactions leave the mempool unmined; our own send stays.
         s.notes[1].pending = Some(([5; 32], 1_040));

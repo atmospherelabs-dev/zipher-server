@@ -177,6 +177,12 @@ const SHIELDED: AddressKind = AddressKind::Unified { request: UnifiedAddressRequ
 /// indices below for addresses with a transparent receiver).
 pub const SHIELDED_FLOOR: u128 = 1 << 32;
 
+/// Diversifier indices from here up are reserved for the miner address
+/// (`zipherd_mineraddress`): sequential addresses never reach them and they
+/// cannot be asked for by index, so the miner address is never handed out
+/// as a deposit address.
+pub const MINER_INDEX: u128 = 1 << 80;
+
 pub fn div_u128(j: &zip32::DiversifierIndex) -> u128 {
     let mut b = [0u8; 16];
     b[..11].copy_from_slice(j.as_bytes());
@@ -188,6 +194,9 @@ pub fn check_index(kind: AddressKind, index: Option<u128>) -> anyhow::Result<()>
         (_, None) => Ok(()),
         (AddressKind::Transparent | AddressKind::Unified { transparent: true, .. }, Some(j)) if j >= 1 << 31 => {
             anyhow::bail!("an address with a transparent receiver needs a diversifier index below 2^31")
+        }
+        (_, Some(j)) if j >= MINER_INDEX => {
+            anyhow::bail!("diversifier indices from 2^80 up are reserved for the miner address (zipherd_mineraddress)")
         }
         (AddressKind::Unified { transparent: false, .. }, Some(j)) if j < SHIELDED_FLOOR => anyhow::bail!(
             "shielded-only addresses use diversifier indices from 2^32 up (below that, indices belong to addresses \
