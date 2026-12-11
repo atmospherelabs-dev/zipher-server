@@ -2,8 +2,13 @@
 //!
 //! Every send goes through a PCZT, even with a local seed, so an offline,
 //! HSM or FROST signer can later replace [`sign_pczt`] without touching
-//! proposal, storage or broadcast. Sends are serialized by the caller, so no
-//! input locking is needed.
+//! proposal, storage or broadcast. Sends of one wallet are serialized by the
+//! caller (its send lock), so two of them never select the same notes.
+//!
+//! A build is two halves: [`Prepared`] (proposal, size check, witnesses and
+//! the unproved PCZT) needs the wallet store; [`Prepared::finish`] (proving,
+//! signing, extraction: seconds to minutes) needs nothing from it, so the
+//! node store's lock is not held while it runs.
 //!
 //! Inputs come from Orchard and Ironwood notes, or (when the caller opts in
 //! with a revealing privacy policy) from the wallet's transparent UTXOs.
@@ -280,6 +285,46 @@ pub fn build_signed(
     finish(pczt, &usk, &keys, sapling_params)
 }
 
+/// A transaction built as far as the wallet store is needed.
+pub enum Prepared {
+    /// Built completely (the SDK store).
+    Signed(Box<Signed>),
+    /// Still to be proved and signed; the store is not needed for that.
+    Unproved(Box<Unproved>),
+    /// Signed elsewhere: only finalized and checked (its proofs verified).
+    Presigned(Box<pczt::Pczt>),
+}
+
+/// An unproved PCZT (anchors and witnesses included) and what signs it.
+pub struct Unproved {
+    pub pczt: pczt::Pczt,
+    pub usk: UnifiedSpendingKey,
+    /// Secret keys of its transparent inputs, by input index.
+    pub keys: Vec<(usize, secp256k1::SecretKey)>,
+    /// A transaction this one spends from, sent first (the hop of a TEX payment).
+    pub parent: Option<Box<Unproved>>,
+}
+
+impl Prepared {
+    /// Prove, sign and extract (the slow half). Blocking; needs no store.
+    pub fn finish(self, sapling_params: &std::path::Path) -> Result<Signed, SendError> {
+        match self {
+            Prepared::Signed(s) => Ok(*s),
+            Prepared::Unproved(u) => u.finish(sapling_params),
+            Prepared::Presigned(p) => finish_presigned(*p, sapling_params),
+        }
+    }
+}
+
+impl Unproved {
+    pub fn finish(self, sapling_params: &std::path::Path) -> Result<Signed, SendError> {
+        let parent = self.parent.map(|p| p.finish(sapling_params)).transpose()?;
+        let mut signed = finish(self.pczt, &self.usk, &self.keys, sapling_params)?;
+        signed.parent = parent.map(Box::new);
+        Ok(signed)
+    }
+}
+
 /// Prove, sign and extract a PCZT into a [`Signed`] transaction.
 pub(crate) fn finish(
     pczt: pczt::Pczt,
@@ -400,6 +445,10 @@ where
             code::WALLET_ERROR,
             "This payment needs a multi-step transaction, which is not supported yet",
         ));
+    }
+    // Before any witness is computed: refuse what nodes would not relay.
+    if let Ok(shape) = crate::tx_size::Shape::of_proposal(proposal, &network) {
+        crate::tx_size::check_shape(&shape, None)?;
     }
     create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,
@@ -551,6 +600,54 @@ pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> B
     }
 }
 
+/// Whether a node rejection says the transaction's anchor is not a tree root
+/// of the node's best chain, as Zakura and Zebra word it ("unknown
+/// Sapling/Orchard/Ironwood anchor"): the block it was built against was
+/// reorged away (or the node is behind). zcashd reports a missing anchor only
+/// as `bad-txns-shielded-requirements-not-met`, which says nothing about the
+/// anchor, so it is not matched. Such a transaction becomes valid again if a
+/// reorg brings that block back.
+pub fn is_anchor_rejection(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    ["unknown sapling anchor", "unknown orchard anchor", "unknown ironwood anchor", "unknown sprout anchor"]
+        .iter()
+        .any(|m| r.contains(m))
+}
+
+/// What a transaction spends: its shielded nullifiers (tagged by pool) and
+/// transparent prevouts. Two transactions with a common entry can never both
+/// be mined. Orchard-protocol bundles carry dummy spends with random
+/// nullifiers; those never match by chance, so a match is real.
+pub fn spent_inputs(raw: &[u8], branch: zcash_protocol::consensus::BranchId) -> Result<Vec<Vec<u8>>, SendError> {
+    let tx = zcash_primitives::transaction::Transaction::read(raw, branch)
+        .map_err(|e| wallet_err(format!("reading the transaction: {e}")))?;
+    let mut out: Vec<Vec<u8>> = vec![];
+    if let Some(b) = tx.sapling_bundle() {
+        out.extend(b.shielded_spends().iter().map(|s| [&[0u8][..], &s.nullifier().0[..]].concat()));
+    }
+    if let Some(b) = tx.orchard_bundle() {
+        out.extend(b.actions().iter().map(|a| [&[1u8][..], &a.nullifier().to_bytes()[..]].concat()));
+    }
+    if let Some(b) = tx.ironwood_bundle() {
+        out.extend(b.actions().iter().map(|a| [&[2u8][..], &a.nullifier().to_bytes()[..]].concat()));
+    }
+    if let Some(b) = tx.transparent_bundle() {
+        out.extend(
+            b.vin.iter().map(|i| [&[3u8][..], &i.prevout().hash()[..], &i.prevout().n().to_le_bytes()[..]].concat()),
+        );
+    }
+    Ok(out)
+}
+
+/// Whether `candidate` (its spent inputs) shares an input with each of the
+/// transactions in `family`, so that once any one of them is mined none of the
+/// others can be: a replacement must conflict with every live transaction of
+/// its payment, not only the one it directly replaces.
+pub fn shares_an_input_with_each(family: &[Vec<Vec<u8>>], candidate: &[Vec<u8>]) -> bool {
+    let c: std::collections::HashSet<&Vec<u8>> = candidate.iter().collect();
+    family.iter().all(|member| member.iter().any(|i| c.contains(i)))
+}
+
 /// The change strategy for every proposal: ZIP 317 fees, change to Ironwood,
 /// split per the ready-note pool setting ([`crate::tune::note_pool`]). With
 /// the default target of one note this is a single change output, exactly as
@@ -595,6 +692,40 @@ mod tests {
         let e = build_request(Network::TestNetwork, &[r("nonsense", 1000, None)]).err().unwrap();
         assert_eq!(e.code, code::INVALID_ADDRESS);
         assert!(build_request(Network::TestNetwork, &[]).is_err());
+    }
+
+    #[test]
+    fn anchor_rejections_are_recognised() {
+        for r in [
+            "node error: -26: failed to validate transaction: unknown Ironwood anchor: Anchor(..)",
+            "unknown Sapling anchor: 0x00",
+            "Unknown Orchard anchor",
+        ] {
+            assert!(is_anchor_rejection(r), "{r}");
+        }
+        for r in [
+            "insufficient fee",
+            "transaction already in mempool",
+            "bad-txns-inputs-spent",
+            "anchor",
+            "bad-txns-shielded-requirements-not-met",
+            "anchor not found",
+        ] {
+            assert!(!is_anchor_rejection(r), "{r}");
+        }
+    }
+
+    /// O spends {Z, X}; R replaced it spending {X, Y}; R became invalid too. A
+    /// second replacement spending only {Y} conflicts with R but not with O, so
+    /// O and it could both be mined: it must be refused. {X} conflicts with both.
+    #[test]
+    fn a_replacement_must_conflict_with_the_whole_chain() {
+        let (z, x, y) = (vec![1u8], vec![2u8], vec![3u8]);
+        let family = vec![vec![z.clone(), x.clone()], vec![x.clone(), y.clone()]];
+        assert!(!shares_an_input_with_each(&family, std::slice::from_ref(&y)));
+        assert!(shares_an_input_with_each(&family[1..], std::slice::from_ref(&y)), "the predecessor alone");
+        assert!(shares_an_input_with_each(&family, std::slice::from_ref(&x)));
+        assert!(shares_an_input_with_each(&family, &[z, y]));
     }
 
     #[test]

@@ -18,6 +18,11 @@
 //!   cap) leaves the transaction pending, and the batch resumes later.
 //! - A transaction that expires unmined fails its recipients. They are never
 //!   paid again automatically: pay them in a new batch.
+//! - A transaction a reorg made invalid (its anchor block is gone and the
+//!   node refuses it; see `send_rpc::invalidate_if_dead`) is rebuilt under
+//!   its own key with the same recipients. The replacement must spend an input
+//!   of every transaction of that key, so at most one of them is ever mined,
+//!   and the batch follows whichever one the key resolves to.
 
 use std::ops::Range;
 use std::path::Path;
@@ -153,9 +158,12 @@ pub fn request_hash(payees: &[Payee], max_fee_zat: Option<u64>, max_per_tx: usiz
     hex::encode(h.finalize())
 }
 
+/// Every payout transaction's idempotency key starts with this.
+pub const KEY_PREFIX: &str = "zipherd-payout/";
+
 /// The idempotency key transaction `seq` of batch `id` is sent under.
 pub fn send_key(id: &str, seq: usize) -> String {
-    format!("zipherd-payout/{id}/{seq}")
+    format!("{KEY_PREFIX}{id}/{seq}")
 }
 
 pub fn new_batch_id() -> String {
@@ -199,6 +207,18 @@ pub struct BatchRow {
     pub last_error: Option<String>,
     pub attempts: u32,
     pub last_attempt_at: i64,
+    /// Why the batch stopped building until an operator acts (it is not
+    /// retried; `zipherd_cancelpayout` cancels what is left).
+    pub blocked: Option<String>,
+}
+
+/// What [`PayoutDb::resplit`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Resplit {
+    /// Split into transactions with these sequence numbers.
+    Split(Vec<usize>),
+    /// Not split: the batch would go over its fee budget, so it is blocked.
+    OverBudget { planned: u64, cap: u64 },
 }
 
 /// What a create call found.
@@ -240,7 +260,7 @@ impl PayoutDb {
                 planned_fee_zat INTEGER NOT NULL,
                 txid TEXT,
                 fee_zat INTEGER,
-                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled')),
+                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled','split')),
                 error TEXT,
                 PRIMARY KEY (batch_id, seq)
              );
@@ -258,7 +278,134 @@ impl PayoutDb {
                 value TEXT NOT NULL
              );",
         )?;
+        // Databases from before a batch could be blocked.
+        let has_blocked: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('payout_batches') WHERE name = 'blocked'")?.exists([])?;
+        if !has_blocked {
+            conn.execute_batch("ALTER TABLE payout_batches ADD COLUMN blocked TEXT")?;
+        }
+        // Databases from before transactions could be split again at build time.
+        let sql: String =
+            conn.query_row("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'payout_txs'", [], |r| {
+                r.get(0)
+            })?;
+        if !sql.contains("'split'") {
+            // A table rebuild: foreign keys are checked again afterwards.
+            let fk: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
+            conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+            conn.execute_batch(
+                "BEGIN;
+                 CREATE TABLE payout_txs_new (
+                    batch_id TEXT NOT NULL REFERENCES payout_batches(id),
+                    seq INTEGER NOT NULL,
+                    send_key TEXT NOT NULL UNIQUE,
+                    planned_fee_zat INTEGER NOT NULL,
+                    txid TEXT,
+                    fee_zat INTEGER,
+                    state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled','split')),
+                    error TEXT,
+                    PRIMARY KEY (batch_id, seq)
+                 );
+                 INSERT INTO payout_txs_new SELECT batch_id, seq, send_key, planned_fee_zat, txid, fee_zat, state, error
+                    FROM payout_txs;
+                 DROP TABLE payout_txs;
+                 ALTER TABLE payout_txs_new RENAME TO payout_txs;
+                 COMMIT;",
+            )?;
+            if fk {
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            }
+        }
         Ok(Self { conn })
+    }
+
+    /// Split pending transaction `seq` of batch `id` into `parts` (ranges of
+    /// its recipients in index order, with planned fees), because it no longer
+    /// fits in one transaction from the notes spendable now. Atomic: the new
+    /// transactions (sequence numbers after the batch's last, send keys
+    /// `<its key>/<m>`) and the recipients' move are stored together, and `seq`
+    /// becomes `split`, never built. The caller checked that nothing was ever
+    /// recorded under its send key. Returns the new sequence numbers.
+    ///
+    /// When the parts' planned fees, with the fees of the batch's other
+    /// transactions (sent, or planned), would pass its `max_fee_zat`, nothing
+    /// is split: the batch is blocked with the reason instead (a later part
+    /// would fail its fee check on every attempt), and `Resplit::OverBudget`
+    /// is returned.
+    pub fn resplit(&mut self, id: &str, seq: usize, parts: &[(Range<usize>, u64)]) -> Result<Resplit> {
+        let tx = self.conn.transaction()?;
+        let cap: Option<i64> =
+            tx.query_row("SELECT max_fee_zat FROM payout_batches WHERE id = ?1", [id], |r| r.get(0))?;
+        if let Some(cap) = cap {
+            let others: i64 = tx.query_row(
+                "SELECT COALESCE(SUM(CASE WHEN state = 'sent' THEN COALESCE(fee_zat, planned_fee_zat)
+                                          ELSE planned_fee_zat END), 0)
+                 FROM payout_txs WHERE batch_id = ?1 AND seq != ?2 AND state IN ('sent','pending')",
+                params![id, seq as i64],
+                |r| r.get(0),
+            )?;
+            let new: u64 = parts.iter().map(|(_, f)| *f).sum();
+            let planned = u64::try_from(others)?.saturating_add(new);
+            let cap = u64::try_from(cap)?;
+            if planned > cap {
+                let why = format!(
+                    "transaction {} no longer fits in one transaction, and splitting it would bring the batch's \
+                     fees to about {planned} zatoshis, over max_fee_zat {cap}; merge notes and pay the rest in a new \
+                     batch (zipherd_cancelpayout cancels what was not sent)",
+                    seq + 1
+                );
+                tx.execute(
+                    "UPDATE payout_batches SET blocked = ?2, last_error = ?2, updated_at = unixepoch() WHERE id = ?1",
+                    params![id, why],
+                )?;
+                tx.commit()?;
+                return Ok(Resplit::OverBudget { planned, cap });
+            }
+        }
+        let (state, key): (String, String) = tx.query_row(
+            "SELECT state, send_key FROM payout_txs WHERE batch_id = ?1 AND seq = ?2",
+            params![id, seq as i64],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        if state != "pending" {
+            bail!("transaction {seq} of {id} is {state}, not pending");
+        }
+        let idx: Vec<i64> = tx
+            .prepare("SELECT idx FROM payout_recipients WHERE batch_id = ?1 AND seq = ?2 ORDER BY idx")?
+            .query_map(params![id, seq as i64], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let covered: Vec<usize> = parts.iter().flat_map(|(r, _)| r.clone()).collect();
+        if parts.len() < 2 || covered != (0..idx.len()).collect::<Vec<_>>() {
+            bail!("internal error: the new split does not cover every recipient of the transaction exactly once");
+        }
+        let last: i64 = tx.query_row("SELECT MAX(seq) FROM payout_txs WHERE batch_id = ?1", [id], |r| r.get(0))?;
+        let mut out = vec![];
+        for (m, (range, fee)) in parts.iter().enumerate() {
+            let new = last + 1 + m as i64;
+            tx.execute(
+                "INSERT INTO payout_txs (batch_id, seq, send_key, planned_fee_zat, state)
+                 VALUES (?1, ?2, ?3, ?4, 'pending')",
+                params![id, new, format!("{key}/{m}"), i64::try_from(*fee)?],
+            )?;
+            for i in range.clone() {
+                tx.execute(
+                    "UPDATE payout_recipients SET seq = ?3 WHERE batch_id = ?1 AND idx = ?2",
+                    params![id, idx[i], new],
+                )?;
+            }
+            out.push(new as usize);
+        }
+        let list: Vec<String> = out.iter().map(|n| (n + 1).to_string()).collect();
+        tx.execute(
+            "UPDATE payout_txs SET state = 'split', error = ?3 WHERE batch_id = ?1 AND seq = ?2",
+            params![
+                id,
+                seq as i64,
+                format!("split into transactions {} to fit the notes spendable now", list.join(", "))
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Resplit::Split(out))
     }
 
     /// Store a new batch (all of it, atomically), or find the one `key`
@@ -314,7 +461,8 @@ impl PayoutDb {
         Ok(self
             .conn
             .query_row(
-                "SELECT id, idempotency_key, request_hash, max_fee_zat, created_at, last_error, attempts, last_attempt_at
+                "SELECT id, idempotency_key, request_hash, max_fee_zat, created_at, last_error, attempts, last_attempt_at,
+                    blocked
                  FROM payout_batches WHERE id = ?1 OR idempotency_key = ?1",
                 [id_or_key],
                 |r| {
@@ -327,6 +475,7 @@ impl PayoutDb {
                         last_error: r.get(5)?,
                         attempts: r.get(6)?,
                         last_attempt_at: r.get(7)?,
+                        blocked: r.get(8)?,
                     })
                 },
             )
@@ -371,7 +520,7 @@ impl PayoutDb {
     /// Batches with a transaction still to build, oldest first.
     pub fn unfinished(&self) -> Result<Vec<String>> {
         let mut q = self.conn.prepare(
-            "SELECT b.id FROM payout_batches b WHERE EXISTS
+            "SELECT b.id FROM payout_batches b WHERE b.blocked IS NULL AND EXISTS
                (SELECT 1 FROM payout_txs t WHERE t.batch_id = b.id AND t.state = 'pending')
              ORDER BY b.created_at, b.id",
         )?;
@@ -384,6 +533,25 @@ impl PayoutDb {
         let mut q = self.conn.prepare("SELECT id FROM payout_batches ORDER BY created_at, id")?;
         let rows = q.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The batch whose transaction is sent under `send_key`.
+    pub fn batch_of_key(&self, send_key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT batch_id FROM payout_txs WHERE send_key = ?1", [send_key], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// The transaction a sent one's key resolves to now (a replacement, or
+    /// the original mined after all): cache it, and learn its fee again.
+    pub fn set_txid(&self, id: &str, seq: usize, txid: &str, fee_zat: Option<u64>) -> Result<()> {
+        self.conn.execute(
+            "UPDATE payout_txs SET txid = ?3, fee_zat = ?4
+             WHERE batch_id = ?1 AND seq = ?2 AND state = 'sent' AND txid IS NOT ?3",
+            params![id, seq as i64, txid, fee_zat.map(i64::try_from).transpose()?],
+        )?;
+        Ok(())
     }
 
     /// Transaction `seq` was sent as `txid` (only a pending one moves).
@@ -463,8 +631,16 @@ pub struct NextTx {
     /// budget less the fees of the transactions sent and the planned fees of
     /// the ones after it.
     pub max_fee_zat: Option<u64>,
-    /// Transactions in the batch.
+    /// Its position among the batch's transactions (from 1), and how many
+    /// there are; a transaction split into others counts as those.
+    pub number: usize,
     pub total: usize,
+}
+
+/// Position (from 1) of transaction `seq` among `txs` that were not split, and their count.
+fn position(txs: &[TxRow], seq: usize) -> (usize, usize) {
+    let live: Vec<usize> = txs.iter().filter(|t| t.state != "split").map(|t| t.seq).collect();
+    (live.iter().position(|&s| s == seq).map_or(0, |i| i + 1), live.len())
 }
 
 /// Settle what the send log already decided for the batch's pending
@@ -501,8 +677,47 @@ pub fn next_to_build(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Re
             m.saturating_sub(spent.saturating_add(later))
         });
         let recipients = db.recipients(id)?.into_iter().filter(|r| r.seq == t.seq).collect();
-        return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, total: txs.len() }));
+        let (number, total) = position(&txs, t.seq);
+        return Ok(Some(NextTx { seq: t.seq, send_key: t.send_key, recipients, max_fee_zat, number, total }));
     }
+}
+
+/// The sent transactions of batch `id` whose key's current transaction is
+/// invalid (see `Store::keys_to_replace`): each is rebuilt under its key with
+/// the same recipients. The fee cap is the budget less the fees of the other
+/// transactions (sent, or planned if not built yet); the cap is not part of
+/// the key's request, so the retry is the same request.
+pub fn to_replace(db: &PayoutDb, store: &crate::store::Store, id: &str) -> Result<Vec<NextTx>> {
+    let batch = db.batch(id)?.with_context(|| format!("no payout {id}"))?;
+    let invalid: std::collections::HashSet<String> =
+        store.keys_to_replace(&format!("{KEY_PREFIX}{id}/"))?.into_iter().collect();
+    if invalid.is_empty() {
+        return Ok(vec![]);
+    }
+    let txs = db.txs(id)?;
+    let rows = db.recipients(id)?;
+    Ok(txs
+        .iter()
+        .filter(|t| t.state == "sent" && invalid.contains(&t.send_key))
+        .map(|t| {
+            let max_fee_zat = batch.max_fee_zat.map(|m| {
+                let others: u64 = txs
+                    .iter()
+                    .filter(|x| x.seq != t.seq && matches!(x.state.as_str(), "sent" | "pending"))
+                    .map(|x| if x.state == "sent" { x.fee_zat.unwrap_or(x.planned_fee_zat) } else { x.planned_fee_zat })
+                    .sum();
+                m.saturating_sub(others)
+            });
+            NextTx {
+                seq: t.seq,
+                send_key: t.send_key.clone(),
+                recipients: rows.iter().filter(|r| r.seq == t.seq).cloned().collect(),
+                max_fee_zat,
+                number: position(&txs, t.seq).0,
+                total: position(&txs, t.seq).1,
+            }
+        })
+        .collect())
 }
 
 /// Cancel what of a batch was not built: a pending transaction whose send key
@@ -751,6 +966,61 @@ mod tests {
         assert_eq!(recipient_status("cancelled", None), "cancelled");
     }
 
+    /// A sent transaction a reorg made invalid is offered for a rebuild under
+    /// its own key, with its recipients and the budget less the others' fees;
+    /// once the key moves to the replacement (or back to the original, mined
+    /// after all), nothing is left to replace and nothing else is built.
+    #[test]
+    fn an_invalid_payout_transaction_is_rebuilt_under_its_key() {
+        use crate::store::KeyState;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut store = crate::store::Store::open(&path).unwrap();
+        let mut db = PayoutDb::open(&path).unwrap();
+        let payees: Vec<_> = (0..3).map(|i| payee(i, 1_000 + i as u64)).collect();
+        let txs = [(0..2, 10_000), (2..3, 15_000)];
+        let Created::New(id) = db.create("k", "h", Some(40_000), &payees, &txs).unwrap() else { panic!() };
+        let (mut wallet, mut built) = (vec![], 0);
+        let mut sent = vec![];
+        while let Some(n) = next_to_build(&db, &store, &id).unwrap() {
+            let txid = send(&mut store, &mut wallet, &n.send_key, Crash::None, &mut built).unwrap();
+            db.set_sent(&id, n.seq, &txid, Some(11_000 + n.seq as u64)).unwrap();
+            sent.push(txid);
+        }
+        assert_eq!(built, 2);
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty(), "nothing invalid");
+
+        // Transaction 0's anchor block was reorged away; the node refuses it.
+        assert!(store.mark_invalid(&sent[0], "unknown Ironwood anchor").unwrap());
+        let r = to_replace(&db, &store, &id).unwrap();
+        assert_eq!(r.len(), 1);
+        assert_eq!((r[0].seq, r[0].send_key.as_str()), (0, send_key(&id, 0).as_str()));
+        assert_eq!(r[0].recipients.iter().map(|x| x.amount_zat).collect::<Vec<_>>(), vec![1_000, 1_001]);
+        assert_eq!(r[0].max_fee_zat, Some(40_000 - 11_001), "the budget less the other transaction's fee");
+        assert_eq!(db.batch_of_key(&r[0].send_key).unwrap(), Some(id.clone()));
+        assert!(db.unfinished().unwrap().is_empty(), "the resumer finds it through the send log");
+        assert_eq!(store.keys_to_replace(KEY_PREFIX).unwrap(), vec![send_key(&id, 0)]);
+        // The retry is the same request: the key asks for a replacement.
+        assert_eq!(
+            store.claim(&r[0].send_key, "zipherd_payout", "same-request").unwrap(),
+            KeyState::Replace { txid: sent[0].clone() }
+        );
+        store.record_send(Some(&r[0].send_key), "repl", b"raw2", 1_100, Some(&sent[0]), None).unwrap();
+        store.mark_committed("repl").unwrap();
+        db.set_txid(&id, 0, "repl", None).unwrap();
+        assert_eq!(db.txs(&id).unwrap()[0].txid.as_deref(), Some("repl"));
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty(), "replaced once");
+        assert!(next_to_build(&db, &store, &id).unwrap().is_none(), "no other transaction is built");
+
+        // A reorg back mines the original after all: the key, and so the batch, follow it.
+        store.observe(&sent[0], Some(500), 505).unwrap();
+        assert!(matches!(
+            store.key_state(&send_key(&id, 0)).unwrap(),
+            Some(KeyState::InFlight { txid, .. }) if txid == sent[0]
+        ));
+        assert!(to_replace(&db, &store, &id).unwrap().is_empty());
+    }
+
     #[test]
     fn the_fee_budget_shrinks_with_what_was_sent() {
         let dir = tempfile::tempdir().unwrap();
@@ -863,5 +1133,64 @@ mod tests {
             prop_assert_eq!(s.iter().sum::<u64>(), fee);
             prop_assert!(s.iter().max().unwrap() - s.iter().min().unwrap() <= 1);
         }
+    }
+
+    /// Splitting a stored transaction again is atomic and checked: only a
+    /// pending one, into parts covering each of its recipients exactly once.
+    #[test]
+    fn a_pending_transaction_is_split_again_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = PayoutDb::open(&dir.path().join("z.sqlite")).unwrap();
+        let payees: Vec<Payee> = (0..5)
+            .map(|i| Payee { address: format!("a{i}"), amount_zat: 1_000 + i, memo: None, kind: Kind::Shielded })
+            .collect();
+        let Created::New(id) = db.create("k", "h", None, &payees, &[(0..2, 10_000), (2..5, 15_000)]).unwrap() else {
+            panic!()
+        };
+        assert!(db.resplit(&id, 1, &[(0..3, 1)]).is_err(), "one part is no split");
+        assert!(db.resplit(&id, 1, &[(0..1, 1), (2..3, 1)]).is_err(), "every recipient once");
+        assert_eq!(db.txs(&id).unwrap()[1].state, "pending", "untouched after a refused split");
+        let new = db.resplit(&id, 1, &[(0..2, 10_000), (2..3, 10_000)]).unwrap();
+        assert_eq!(new, Resplit::Split(vec![2, 3]));
+        let txs = db.txs(&id).unwrap();
+        assert_eq!(
+            txs.iter().map(|t| t.state.as_str()).collect::<Vec<_>>(),
+            ["pending", "split", "pending", "pending"]
+        );
+        assert_eq!(txs[2].send_key, format!("{}/0", send_key(&id, 1)));
+        let seqs: Vec<usize> = db.recipients(&id).unwrap().iter().map(|r| r.seq).collect();
+        assert_eq!(seqs, [0, 0, 2, 2, 3]);
+        assert!(db.resplit(&id, 1, &[(0..1, 1), (1..3, 1)]).is_err(), "a split transaction is not split again");
+        // Reopening keeps it (and the schema migration is a no-op).
+        drop(db);
+        let db = PayoutDb::open(&dir.path().join("z.sqlite")).unwrap();
+        assert_eq!(db.txs(&id).unwrap().len(), 4);
+    }
+
+    /// A database from before re-splitting gets the `split` state, rows kept.
+    #[test]
+    fn old_payout_tables_are_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("z.sqlite");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE payout_txs (
+                batch_id TEXT NOT NULL, seq INTEGER NOT NULL, send_key TEXT NOT NULL UNIQUE,
+                planned_fee_zat INTEGER NOT NULL, txid TEXT, fee_zat INTEGER,
+                state TEXT NOT NULL CHECK (state IN ('pending','sent','failed','cancelled')), error TEXT,
+                PRIMARY KEY (batch_id, seq));
+             CREATE TABLE payout_batches (
+                id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE, request_hash TEXT NOT NULL,
+                max_fee_zat INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0, last_attempt_at INTEGER NOT NULL DEFAULT 0);
+             INSERT INTO payout_batches (id, idempotency_key, request_hash, created_at, updated_at)
+                VALUES ('b', 'key', 'h', 0, 0);
+             INSERT INTO payout_txs VALUES ('b', 0, 'k0', 10000, NULL, NULL, 'pending', NULL);",
+        )
+        .unwrap();
+        drop(conn);
+        let db = PayoutDb::open(&path).unwrap();
+        assert_eq!(db.txs("b").unwrap()[0].send_key, "k0");
+        db.conn.execute("UPDATE payout_txs SET state = 'split' WHERE seq = 0", []).unwrap();
     }
 }

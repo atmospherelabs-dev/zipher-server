@@ -142,6 +142,7 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_COMPACT_RANGE` | 1000 | 1 to 100000 | Blocks per `GetBlockRange` stream from a compact block source. |
 | `ZIPHERD_COMPACT_INFLIGHT` | 8 | 1 to 64 | `GetBlockRange` streams open at once to a compact block source. |
 | `ZIPHERD_DECRYPT_CHUNK` | 64 | 1 to 65536 | Outputs per batched trial decryption call. |
+| `ZIPHERD_ENHANCE_CHUNK` | 256 | 1 to 100000 | Full transactions per history chunk (each applied under the store lock). |
 | `ZIPHERD_PREFILTER` | 1 | 0 or 1 | Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off. |
 | `ZIPHERD_DEFER_CHANGE` | 0 | 0 or 1 | 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan. |
 
@@ -286,6 +287,7 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_COMPACT_RANGE=1000  (1 to 100000) Blocks per `GetBlockRange` stream from a compact block source.
 # ZIPHERD_COMPACT_INFLIGHT=8  (1 to 64) `GetBlockRange` streams open at once to a compact block source.
 # ZIPHERD_DECRYPT_CHUNK=64  (1 to 65536) Outputs per batched trial decryption call.
+# ZIPHERD_ENHANCE_CHUNK=256  (1 to 100000) Full transactions per history chunk (each applied under the store lock).
 # ZIPHERD_PREFILTER=1  (0 or 1) Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off.
 # ZIPHERD_DEFER_CHANGE=0  (0 or 1) 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan.
 ```

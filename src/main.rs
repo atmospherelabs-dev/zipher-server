@@ -45,7 +45,10 @@ mod secrets;
 mod send;
 mod send_rpc;
 #[cfg(test)]
+mod send_scale;
+#[cfg(test)]
 mod sendprof;
+mod spend_guard;
 mod store;
 mod sync;
 mod transparent_rpc;
