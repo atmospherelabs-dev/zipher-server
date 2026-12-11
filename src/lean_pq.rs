@@ -282,7 +282,9 @@ impl Store {
         reported: &[Utxo],
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
     ) -> Result<usize> {
-        let old: std::collections::HashMap<(Bytes32, u32), (Option<(Bytes32, u32)>, bool)> =
+        // Per known coin: its hold and whether a coinbase paid it.
+        type Known = (Option<(Bytes32, u32)>, bool);
+        let old: std::collections::HashMap<(Bytes32, u32), Known> =
             self.pq_utxos.iter().map(|u| ((u.txid, u.index), (u.pending, u.coinbase))).collect();
         let mut next = vec![];
         let mut newly_used = vec![];
