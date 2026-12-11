@@ -274,7 +274,7 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
         ),
     };
     let tip = crate::rpc::node_tip(state).await;
-    let (address, index, receivers) = crate::rpc::with_w(state, move |w| {
+    let (address, index, receivers) = crate::rpc::issue_address(state, move |w| {
         if let Some(t) = tip {
             w.set_node_tip(t);
         }

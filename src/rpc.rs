@@ -551,7 +551,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             let addr = match params.get(1).and_then(Value::as_str) {
                 None | Some("unified") => {
                     let tip = node_tip(state).await;
-                    with_w(state, move |w| {
+                    issue_address(state, move |w| {
                         if let Some(t) = tip {
                             w.set_node_tip(t);
                         }
@@ -559,7 +559,9 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     })
                     .await?
                 }
-                Some("transparent" | "legacy" | "p2pkh") => with_w(state, |w| w.new_transparent_address()).await?,
+                Some("transparent" | "legacy" | "p2pkh") => {
+                    issue_address(state, |w| w.new_transparent_address()).await?
+                }
                 Some("bonsai" | "pq" | "post_quantum") => {
                     let Some(seed) = state.keystore.seed().await else {
                         return Err(RpcError::new(
@@ -680,6 +682,32 @@ where
     F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
 {
     crate::wstore::with(&state.config, &state.backend, f).await.map_err(RpcError::from)
+}
+
+/// Issue an address with `f`, never below what this wallet issued before
+/// (marks in zipherd's service database, which a rebuilt node store does
+/// not have), and record what it issued.
+pub(crate) async fn issue_address<T, F>(state: &Arc<AppState>, f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    let poisoned = || RpcError::from(anyhow::anyhow!("store poisoned"));
+    let (shielded, transparent) = {
+        let st = state.store.lock().map_err(|_| poisoned())?;
+        (st.address_mark("shielded")?, st.address_mark("transparent")?)
+    };
+    let transparent = u32::try_from(transparent).unwrap_or(u32::MAX);
+    let (out, marks) = with_w(state, move |w| {
+        w.set_address_floor(shielded, transparent);
+        let out = f(w)?;
+        Ok((out, w.address_marks()?))
+    })
+    .await?;
+    let st = state.store.lock().map_err(|_| poisoned())?;
+    st.raise_address_mark("shielded", marks.0)?;
+    st.raise_address_mark("transparent", u128::from(marks.1))?;
+    Ok(out)
 }
 
 /// The node's chain tip, for ZIP 219's decision on Sapling receivers in a

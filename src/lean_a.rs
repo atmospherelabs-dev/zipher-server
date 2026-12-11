@@ -208,6 +208,7 @@ impl Store {
             "DELETE FROM taddrs WHERE account = ?1",
             "DELETE FROM tx_outputs WHERE account = ?1",
             "DELETE FROM ua_addrs WHERE account = ?1",
+            "DELETE FROM ua_paid WHERE account = ?1",
             "DELETE FROM pq_keys WHERE account = ?1",
             "DELETE FROM pq_utxos WHERE account = ?1",
             "DELETE FROM accounts WHERE id = ?1",
