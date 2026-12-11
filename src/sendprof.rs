@@ -102,7 +102,8 @@ fn send_profile() {
         assert!(bound >= raw.len() && bound < raw.len() + raw.len() / 10, "bound {bound} vs real {}", raw.len());
         if round == 3 {
             let signed = crate::send::Signed {
-                pczt,
+                pczt: Some(pczt),
+                pq: None,
                 txid: tx.txid(),
                 raw: raw.clone(),
                 expiry_height: u32::from(tx.expiry_height()),
@@ -148,13 +149,8 @@ fn a_tex_payment_is_a_hop_then_a_transparent_only_payment() {
     .unwrap()
     .to_seed("");
     let seed = SecretVec::new(seed.to_vec());
-    let TransparentAddress::PublicKeyHash(hash) = keys[1]
-        .transparent()
-        .unwrap()
-        .derive_external_ivk()
-        .unwrap()
-        .derive_address(NonHardenedChildIndex::ZERO)
-        .unwrap()
+    let TransparentAddress::PublicKeyHash(hash) =
+        keys[1].p2pkh().unwrap().derive_external_ivk().unwrap().derive_address(NonHardenedChildIndex::ZERO).unwrap()
     else {
         panic!("P2PKH expected")
     };
@@ -397,8 +393,11 @@ fn payouts_and_note_spends_are_reorg_safe() {
         let mut db = LeanDb::new(&mut store, NET);
         let paid = crate::lean_db::build_signed(&mut db, 0, &seed, params, payout()).unwrap();
         assert_anchored(&db, &paid.raw, tip, 3, "payout");
-        let spend =
-            crate::send::Job::SpendNotes { notes, to: zcash_keys::address::Address::Unified(own), max_fee_zat: None };
+        let spend = crate::send::Job::SpendNotes {
+            notes,
+            to: zcash_keys::address::Address::Unified(Box::new(own)),
+            max_fee_zat: None,
+        };
         let moved = crate::lean_db::build_signed(&mut db, 0, &seed, params, spend).unwrap();
         assert_anchored(&db, &moved.raw, tip, 3, "consolidation/sweep");
     }

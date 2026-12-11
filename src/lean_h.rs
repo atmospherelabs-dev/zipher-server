@@ -88,6 +88,8 @@ pub const CHANGE: u8 = 2;
 
 /// Pool codes, as the SDK's views number them.
 pub const P_TRANSPARENT: u8 = 0;
+/// Post-quantum (Bonsai) transparent outputs of v7 transactions.
+pub const P_PQ: u8 = 5;
 
 fn pool_code(p: Pool) -> u8 {
     match p {
@@ -103,6 +105,7 @@ fn pool_name(code: u8) -> &'static str {
         2 => "sapling",
         3 => "orchard",
         4 => "ironwood",
+        5 => "post_quantum",
         _ => "unknown",
     }
 }
@@ -241,6 +244,8 @@ impl Store {
         request: zcash_keys::keys::UnifiedAddressRequest,
         start: Option<u128>,
     ) -> Result<(String, u128)> {
+        let next_height = self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1;
+        let request = crate::parity_rpc::zip219(network, next_height, request)?;
         let row = self.accounts.iter().find(|a| a.id == account).ok_or_else(|| anyhow!("no account {account}"))?;
         let ufvk = UnifiedFullViewingKey::decode(network, &row.ufvk).map_err(|e| anyhow!("{e}"))?;
         let floor = crate::parity_rpc::SHIELDED_FLOOR;
@@ -267,6 +272,21 @@ impl Store {
     }
 
     /// The account that owns transparent output `(txid, index)`, if it is ours.
+    /// Our account and the value of a PQ coin, if it is ours.
+    fn pq_owner(&self, txid: &Bytes32, index: u32) -> Result<Option<(u32, u64)>> {
+        if let Some(u) = self.pq_utxos.iter().find(|u| u.txid == *txid && u.index == index) {
+            return Ok(Some((u.account, u.value_zat)));
+        }
+        let mut q = self.conn.prepare_cached(
+            "SELECT account, value_zat FROM tx_outputs WHERE txid = ?1 AND pool = ?3 AND idx = ?2 AND kind != 1",
+        )?;
+        let mut rows = q.query(rusqlite::params![&txid[..], index, P_PQ])?;
+        Ok(match rows.next()? {
+            Some(r) => Some((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?)?)),
+            None => None,
+        })
+    }
+
     fn transparent_owner(&self, txid: &Bytes32, index: u32) -> Result<Option<(u32, u64)>> {
         if let Some(u) = self.utxos.iter().find(|u| u.txid == *txid && u.index == index) {
             return Ok(Some((self.taddrs[u.addr].account, u.value_zat)));
@@ -338,11 +358,22 @@ impl Store {
             }
         }
         let mut prevout_values: HashMap<(Bytes32, u32), u64> = HashMap::new();
-        let coinbase = tx.transparent_bundle().is_some_and(|b| b.is_coinbase());
+        // Common's test: a coinbase input before v7, the coinbase bundle in v7.
+        let coinbase = tx.is_coinbase();
         if let Some(b) = tx.transparent_bundle().filter(|_| !coinbase) {
             for i in &b.vin {
                 let (h, n) = (*i.prevout().hash(), i.prevout().n());
                 if let Some((acct, v)) = self.transparent_owner(&h, n)? {
+                    funder.get_or_insert(acct);
+                    prevout_values.insert((h, n), v);
+                }
+            }
+        }
+        // Post-quantum coins this transaction spends (v7).
+        if let Some(pq) = tx.pq_parts() {
+            for i in pq.inputs() {
+                let (h, n) = (*i.prevout().hash(), i.prevout().n());
+                if let Some((acct, v)) = self.pq_owner(&h, n)? {
                     funder.get_or_insert(acct);
                     prevout_values.insert((h, n), v);
                 }
@@ -412,6 +443,67 @@ impl Store {
                         account: acct,
                         kind: SEND,
                         address: crate::lean_t::from_script(&script).map(|t| crate::wallet::encode_taddr(&t, *network)),
+                        value_zat: value,
+                        memo: None,
+                    });
+                }
+            }
+        }
+        // Post-quantum outputs (v7): indexed after the legacy outputs. Like a
+        // transparent output, a payment of ours to our own Bonsai address is a
+        // send and a receive; only change of a Bonsai spend is change.
+        let spends_our_pq = tx.pq_parts().is_some_and(|pq| {
+            pq.inputs().iter().any(|i| prevout_values.contains_key(&(*i.prevout().hash(), i.prevout().n())))
+        });
+        if let Some(pq) = tx.pq_parts() {
+            let legacy = tx.transparent_bundle().map_or(0, |b| b.vout.len());
+            let ours: Vec<Bytes32> = pq
+                .outputs()
+                .iter()
+                .map(|o| *o.commitment())
+                .filter(|c| self.pq_key_by_commitment(c).is_some())
+                .collect();
+            for c in &ours {
+                self.mark_pq_used(c)?;
+            }
+            for (j, out) in pq.outputs().iter().enumerate() {
+                let index = u32::try_from(legacy + j)?;
+                let value = u64::from(out.value());
+                if let Some(k) = self.pq_key_by_commitment(out.commitment()) {
+                    let row = OutRow {
+                        pool: P_PQ,
+                        index,
+                        account: k.account,
+                        kind: RECEIVE,
+                        address: Some(k.address.clone()),
+                        value_zat: value,
+                        memo: None,
+                    };
+                    if funder == Some(k.account) && spends_our_pq {
+                        // Change back to a key the payment spends from.
+                        rows.push(OutRow { kind: CHANGE, ..row });
+                    } else {
+                        if let Some(acct) = funder {
+                            rows.push(OutRow { account: acct, kind: SEND, ..row.clone() });
+                        }
+                        rows.push(row);
+                    }
+                } else if let Some(acct) = funder {
+                    let address = (out.scheme() == 1).then(|| {
+                        UnifiedAddress::from_pq_transparent_receiver(
+                            zcash_address::unified::PqScheme::Bonsai,
+                            *out.commitment(),
+                            None,
+                            None,
+                        )
+                        .encode(network)
+                    });
+                    rows.push(OutRow {
+                        pool: P_PQ,
+                        index,
+                        account: acct,
+                        kind: SEND,
+                        address,
                         value_zat: value,
                         memo: None,
                     });
@@ -758,7 +850,7 @@ impl TxKeys {
                             tt,
                             value_zat: note.value().inner(),
                             memo: meaningful_memo(&memo),
-                            address: OutAddress::Sapling(Address::Sapling(note.recipient()).encode(network)),
+                            address: OutAddress::Sapling(Address::Sapling(Box::new(note.recipient())).encode(network)),
                         });
                     }
                 }
@@ -811,7 +903,8 @@ impl TxKeys {
                         memo: meaningful_memo(&memo),
                         address: OutAddress::Orchard {
                             index: k.ivk.diversifier_index(&a),
-                            alone: UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(network)),
+                            alone: UnifiedAddress::from_receivers(Some(a), None, None, None, None)
+                                .map(|ua| ua.encode(network)),
                         },
                     });
                 }
@@ -958,8 +1051,12 @@ pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePl
     // Transparent activity since the last pass, including spent deposits.
     let start =
         store.hist_height().map_or_else(|| store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1), |h| h + 1);
-    let query = (start <= scanned && !store.taddrs.is_empty())
-        .then(|| (store.taddrs.iter().map(|a| a.encoded.clone()).collect(), start));
+    // Our Bonsai addresses are asked about like transparent ones.
+    let query = (start <= scanned && !(store.taddrs.is_empty() && store.pq_keys.is_empty())).then(|| {
+        let addrs =
+            store.taddrs.iter().map(|a| a.encoded.clone()).chain(store.pq_keys.iter().map(|k| k.address.clone()));
+        (addrs.collect(), start)
+    });
     Ok(Some(EnhancePlan {
         scanned,
         tip_hash,
@@ -1539,7 +1636,7 @@ mod tests {
             .iter()
             .map(|(id, usk)| crate::lean::AccountRow {
                 id: *id,
-                ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+                ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
                 ..big::account_row()
             })
             .collect();
@@ -1622,7 +1719,7 @@ mod tests {
         let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
         s.add_account(crate::lean::AccountRow {
             id: 1,
-            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
             ..big::account_row()
         })
         .unwrap();
@@ -1759,7 +1856,7 @@ mod tests {
         assert!(chunk[0].outs.is_empty(), "not ours yet");
         s.add_account(crate::lean::AccountRow {
             id: 1,
-            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
             ..big::account_row()
         })
         .unwrap();
@@ -1799,7 +1896,7 @@ mod tests {
         let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
         s.add_account(crate::lean::AccountRow {
             id: 1,
-            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
             birthday: FIRST + 100,
             ..big::account_row()
         })

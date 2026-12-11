@@ -47,6 +47,18 @@ const HANDLE_MODES: WalletHandleModes = WalletHandleModes {
 };
 
 /// Name of the single account created by `zipherd init`.
+/// A viewing key's text form (encoding can fail since Common 7, for keys with
+/// receivers the encoding cannot carry).
+pub trait UfvkText {
+    fn text<P: zcash_protocol::consensus::Parameters>(&self, params: &P) -> Result<String>;
+}
+
+impl UfvkText for zcash_keys::keys::UnifiedFullViewingKey {
+    fn text<P: zcash_protocol::consensus::Parameters>(&self, params: &P) -> Result<String> {
+        self.encode(params).map_err(|e| anyhow!("encoding a viewing key: {e:?}"))
+    }
+}
+
 pub const DEFAULT_ACCOUNT: &str = "default";
 
 /// A connection for the scanner: a large page cache (256 MiB), which speeds
@@ -183,11 +195,19 @@ pub fn default_account(db: &Db) -> Result<AccountUuid> {
     }
 }
 
-/// A fresh diversified shielded Unified Address (the SDK's `SHIELDED` request).
+/// The height of the next block, as the SDK store last saw the chain (0 before any sync).
+pub(crate) fn next_height(db: &Db) -> Result<u32> {
+    use zcash_client_backend::data_api::WalletRead;
+    Ok(db.chain_height().map_err(|e| anyhow!("{e}"))?.map_or(0, |h| u32::from(h) + 1))
+}
+
+/// A fresh diversified shielded Unified Address (the SDK's `SHIELDED` request,
+/// without Sapling from NU8, ZIP 219).
 pub fn new_address(db: &mut Db, network: Network) -> Result<String> {
     let account = default_account(db)?;
+    let request = crate::parity_rpc::zip219(&network, next_height(db)?, UnifiedAddressRequest::SHIELDED)?;
     let (ua, _idx) = db
-        .get_next_available_address(account, UnifiedAddressRequest::SHIELDED)
+        .get_next_available_address(account, request)
         .map_err(|e| anyhow!("generating address: {e}"))?
         .ok_or_else(|| anyhow!("account cannot generate a shielded address"))?;
     Ok(ua.encode(&network))
@@ -281,6 +301,15 @@ pub struct Balances {
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
     pub transparent_pending: Zatoshis,
+    /// Post-quantum (Bonsai) transparent coins (node store, test networks).
+    pub pq_spendable: Zatoshis,
+    pub pq_pending: Zatoshis,
+    /// Bonsai key profile of the account ("custody" or "regular"), if known.
+    pub pq_profile: Option<&'static str>,
+    /// Background Bonsai key discovery: "running", "done" or "failed".
+    pub pq_discovery: Option<&'static str>,
+    /// A restore found funds under the other key profile too (not shown).
+    pub pq_other_profile_funded: bool,
     /// Transparent coinbase not yet spendable (node store only; zero otherwise).
     pub transparent_immature: Zatoshis,
 }
@@ -294,6 +323,11 @@ impl Default for Balances {
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
+            pq_spendable: Zatoshis::ZERO,
+            pq_pending: Zatoshis::ZERO,
+            pq_profile: None,
+            pq_discovery: None,
+            pq_other_profile_funded: false,
             transparent_immature: Zatoshis::ZERO,
         }
     }
@@ -319,6 +353,11 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,
+        pq_spendable: Zatoshis::ZERO,
+        pq_pending: Zatoshis::ZERO,
+        pq_profile: None,
+        pq_discovery: None,
+        pq_other_profile_funded: false,
         transparent_immature: Zatoshis::ZERO,
     })
 }

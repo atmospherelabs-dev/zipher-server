@@ -163,11 +163,12 @@ pub fn z_listunifiedreceivers(state: &Arc<AppState>, params: &[Value]) -> RpcRes
     };
     let mut out = serde_json::Map::new();
     if let Some(o) = ua.orchard() {
-        let single = UnifiedAddress::from_receivers(Some(*o), None, None).expect("an Orchard receiver is a valid UA");
+        let single = UnifiedAddress::from_receivers(Some(*o), None, None, None, None)
+            .expect("an Orchard receiver is a valid UA");
         out.insert("orchard".into(), json!(single.encode(&network)));
     }
     if let Some(s) = ua.sapling() {
-        out.insert("sapling".into(), json!(Address::Sapling(*s).encode(&network)));
+        out.insert("sapling".into(), json!(Address::Sapling(Box::new(*s)).encode(&network)));
     }
     match ua.transparent() {
         Some(t @ TransparentAddress::PublicKeyHash(_)) => {

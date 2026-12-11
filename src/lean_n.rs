@@ -257,7 +257,7 @@ mod tests {
         s.add_account(AccountRow {
             id: 0,
             name: None,
-            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork),
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork).unwrap(),
             birthday: 1,
             seed_fingerprint: None,
             zip32_index: Some(0),

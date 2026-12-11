@@ -122,6 +122,21 @@ pub enum Job {
     /// Pay `amount` to a TEX address (ZIP 320, its P2PKH hash) through a
     /// one-time transparent hop: two transactions (node store only).
     PayTex { tex: [u8; 20], amount: Zatoshis, policy: ConfirmationsPolicy },
+    /// Pay `amount` to a post-quantum (Bonsai) address from Ironwood notes
+    /// (node store, test networks).
+    PayPq { to: String, amount: Zatoshis, policy: ConfirmationsPolicy },
+    /// Pay `to` (or "shield") `amount` (everything when `None`) from the
+    /// account's legacy transparent or Bonsai coins (`zipherd_pqsend`, node
+    /// store, test networks). `coins` and their raw funding transactions are
+    /// chosen and fetched from the node before the build.
+    PqSend {
+        source: crate::lean_pq::PqSource,
+        to: String,
+        amount: Option<Zatoshis>,
+        min_conf: u32,
+        coins: Vec<crate::lean_pq::CoinRef>,
+        funding: Vec<Vec<u8>>,
+    },
     /// Move transparent funds into the wallet's own shielded pool.
     /// `from = None` means every transparent address of the account.
     Shield { from: Option<Vec<TransparentAddress>>, filter: CoinbaseFilter, threshold: Zatoshis },
@@ -226,6 +241,9 @@ pub fn build_signed(
             )
             .map_err(|e| classify(e.to_string()))?;
             to_pczt(db, network, account_id, &proposal)?
+        }
+        Job::PayPq { .. } | Job::PqSend { .. } => {
+            return Err(SendError::new(code::INVALID_ADDRESS, "Post-quantum payments need the node store"));
         }
         Job::PayTex { .. } => {
             return Err(SendError::new(
@@ -373,13 +391,24 @@ fn extract_signed(pczt: pczt::Pczt, sapling: SaplingProver, est: Option<usize>) 
     if let Some(est) = est {
         crate::tx_size::audit(est, raw.len());
     }
-    Ok(Signed { pczt, txid: tx.txid(), raw, expiry_height: u32::from(tx.expiry_height()), sapling, parent: None })
+    Ok(Signed {
+        pczt: Some(pczt),
+        pq: None,
+        txid: tx.txid(),
+        raw,
+        expiry_height: u32::from(tx.expiry_height()),
+        sapling,
+        parent: None,
+    })
 }
 
 /// A fully signed transaction, not yet in the wallet.
 #[derive(Clone)]
 pub struct Signed {
-    pub pczt: pczt::Pczt,
+    /// The signed request of a regular transaction.
+    pub pczt: Option<pczt::Pczt>,
+    /// What to record for a post-quantum payment (built outside the regular PCZT).
+    pub pq: Option<crate::lean_pq::PqRecord>,
     pub txid: TxId,
     pub raw: Vec<u8>,
     pub expiry_height: u32,
@@ -417,7 +446,7 @@ where
     let txid = extract_and_store_transaction_from_pczt::<_, N>(
         db,
         &network,
-        signed.pczt,
+        signed.pczt.ok_or_else(|| wallet_err("this transaction has no regular signing request"))?,
         sapling_vk.as_ref().map(|(s, o)| (s, o)),
         Some(&vk),
     )

@@ -151,6 +151,18 @@ async fn wallet(dir: &Path, store: Store) -> Arc<AppState> {
     use crate::config::{Chain, Config, FileConfig};
     let config =
         Config::load_from(dir, FileConfig::default(), Some(Chain::Test), Some("http://127.0.0.1:1".into())).unwrap();
+    app_state(config, store, seed()).await
+}
+
+/// A Testnet wallet on `store` whose node backend is `node`, unlocked with `seed`.
+pub(crate) async fn test_wallet(dir: &Path, store: Store, node: &str, seed: SecretVec<u8>) -> Arc<AppState> {
+    use crate::config::{Chain, Config, FileConfig};
+    let file = FileConfig { node_rpc: Some(node.into()), ..FileConfig::default() };
+    let config = Config::load_from(dir, file, Some(Chain::Test), None).unwrap();
+    app_state(config, store, seed).await
+}
+
+async fn app_state(config: crate::config::Config, store: Store, seed: SecretVec<u8>) -> Arc<AppState> {
     std::fs::create_dir_all(&config.datadir).unwrap();
     let (tx, _rx) = tokio::sync::watch::channel(false);
     let sends = crate::store::Store::open(&config.store_path()).unwrap();
@@ -172,7 +184,7 @@ async fn wallet(dir: &Path, store: Store) -> Arc<AppState> {
         backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(store)),
         mining: Default::default(),
     });
-    state.keystore.unlock_with_seed(seed()).await;
+    state.keystore.unlock_with_seed(seed).await;
     state
 }
 
@@ -353,7 +365,7 @@ fn unproved(db: &mut LeanDb<'_>, job: Job) -> crate::send::Signed {
     };
     let txid = crate::offline::txid(&u.pczt).unwrap();
     let expiry_height = *u.pczt.global().expiry_height();
-    crate::send::Signed { pczt: u.pczt, txid, raw: vec![], expiry_height, sapling: None, parent: None }
+    crate::send::Signed { pczt: Some(u.pczt), pq: None, txid, raw: vec![], expiry_height, sapling: None, parent: None }
 }
 
 /// The checks before recording: a note spent or held by another transaction
@@ -808,13 +820,8 @@ async fn a_tex_payment_goes_through_the_unlocked_build() {
     let dir = tempfile::tempdir().unwrap();
     let (store, keys, _) = store(dir.path());
     let s = wallet(dir.path(), store).await;
-    let TransparentAddress::PublicKeyHash(hash) = keys[1]
-        .transparent()
-        .unwrap()
-        .derive_external_ivk()
-        .unwrap()
-        .derive_address(NonHardenedChildIndex::ZERO)
-        .unwrap()
+    let TransparentAddress::PublicKeyHash(hash) =
+        keys[1].p2pkh().unwrap().derive_external_ivk().unwrap().derive_address(NonHardenedChildIndex::ZERO).unwrap()
     else {
         panic!("P2PKH expected")
     };

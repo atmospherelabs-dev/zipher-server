@@ -36,7 +36,7 @@ fn account_row(id: u32, seed: u8) -> AccountRow {
     AccountRow {
         id,
         name: None,
-        ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+        ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
         birthday: 1,
         seed_fingerprint: None,
         zip32_index: Some(0),

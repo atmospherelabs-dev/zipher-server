@@ -126,7 +126,7 @@ pub const KEYS: &[Key] = &[
         Expert,
         None,
         "{ overwinter = 1, sapling = 1, blossom = 1, heartwood = 1, canopy = 1, nu5 = 1, nu6 = 1, nu6_1 = 1, \
-         nu6_2 = 1, nu6_3 = 1, nu7 = 1 }",
+         nu6_2 = 1, nu6_3 = 1, nu7 = 1, nu8 = 1 }",
         "Regtest only: upgrade activation heights, the same as the node's (checked at startup); only the \
          upgrades listed are active. Unset: every upgrade from height 1.",
     ),
@@ -226,6 +226,33 @@ pub const KEYS: &[Key] = &[
         "",
         "Raise it when many issued deposit addresses stay unfunded (10 to 100000); use the same value or larger \
          when restoring.",
+    ),
+    key(
+        "pq_profile",
+        DepositAddresses,
+        Expert,
+        Some("\"custody\""),
+        "",
+        "Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, \"custody\" \
+         (unpruned) or \"regular\" (pruned); a restore adopts the profile the seed's funds are under.",
+    ),
+    key(
+        "pq_gap_limit",
+        DepositAddresses,
+        Expert,
+        Some("20"),
+        "",
+        "Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out \
+         past the last funded one (1 to 1000).",
+    ),
+    key(
+        "nu8_height",
+        NetworkNode,
+        Expert,
+        None,
+        "4720144",
+        "Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the \
+         node's, which moves when a test network forks again; a node that differs is refused.",
     ),
     key(
         "note_pool_target",

@@ -636,6 +636,13 @@ pub struct Store {
     pub taddrs: Vec<crate::lean_t::TAddr>,
     pub(crate) taddr_index: HashMap<Vec<u8>, usize>,
     pub utxos: Vec<crate::lean_t::TUtxo>,
+    /// Post-quantum (Bonsai) keys issued and their coins.
+    pub pq_keys: Vec<crate::lean_pq::PqKey>,
+    pub pq_utxos: Vec<crate::lean_pq::PqUtxo>,
+    /// Background post-quantum key discovery, by account (not stored).
+    pub pq_discovery: HashMap<u32, crate::lean_pq::Discovery>,
+    /// Running discoveries, to cancel on `walletlock`.
+    pub(crate) pq_discovery_tasks: HashMap<u32, tokio::task::AbortHandle>,
     /// Changes whenever `utxos` is replaced (see `lean_t::refresh_shared`).
     pub(crate) utxo_gen: u64,
     /// After a scan, refresh UTXOs, history and the mempool (off for the
@@ -727,6 +734,8 @@ impl Store {
         }
         conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
+        conn.execute_batch(crate::lean_pq::TABLES)?;
+        crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         let mut store = Store {
             conn,
@@ -738,6 +747,10 @@ impl Store {
             taddrs: vec![],
             taddr_index: HashMap::new(),
             utxos: vec![],
+            pq_keys: vec![],
+            pq_utxos: vec![],
+            pq_discovery: HashMap::new(),
+            pq_discovery_tasks: HashMap::new(),
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
             prefer_spends: Default::default(),
@@ -902,7 +915,8 @@ impl Store {
         }
         drop(q);
         self.new_from = self.notes.len();
-        self.load_transparent()
+        self.load_transparent()?;
+        self.load_pq()
     }
 
     /// Height and hash (internal byte order) of the last scanned block.
@@ -1393,6 +1407,8 @@ impl Store {
         fresh.rebroadcast = self.rebroadcast;
         fresh.allow_beyond_restore = self.allow_beyond_restore;
         fresh.tree_gen = self.tree_gen.wrapping_add(1);
+        fresh.pq_discovery = std::mem::take(&mut self.pq_discovery);
+        fresh.pq_discovery_tasks = std::mem::take(&mut self.pq_discovery_tasks);
         *self = fresh;
         Ok(())
     }
@@ -1595,6 +1611,7 @@ pub async fn scan_shared(
     drop(store);
     let t = Instant::now();
     crate::lean_t::refresh_shared(client, network, shared).await?;
+    crate::lean_pq::refresh_shared(client, shared).await?;
     stats.utxo_ms = t.elapsed().as_millis();
     let t = Instant::now();
     let h = crate::lean_h::enhance_shared(client, network, shared).await?;

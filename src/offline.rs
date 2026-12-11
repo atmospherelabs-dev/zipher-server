@@ -24,7 +24,7 @@ use serde::Serialize;
 use zcash_keys::address::UnifiedAddress;
 use zcash_keys::keys::{UnifiedFullViewingKey, UnifiedSpendingKey};
 use zcash_primitives::transaction::txid::{TxIdDigester, to_txid};
-use zcash_protocol::consensus::NetworkConstants;
+use zcash_protocol::consensus::{NetworkConstants, Parameters};
 use zcash_protocol::{PoolType, ShieldedPool};
 use zcash_transparent::address::TransparentAddress;
 use zcash_transparent::keys::{NonHardenedChildIndex, TransparentKeyScope};
@@ -156,7 +156,7 @@ fn bip44_path(
     match path {
         [purpose, coin, acct, scope, index]
             if *purpose == 44 | HARDENED
-                && *coin == network.coin_type() | HARDENED
+                && *coin == network.network_type().coin_type() | HARDENED
                 && *acct == u32::from(*account) | HARDENED
                 && *scope < HARDENED
                 && (!for_output || (*scope <= 1 && *index < MAX_OWN_INDEX)) =>
@@ -177,7 +177,7 @@ fn transparent_owner(
     for_output: bool,
 ) -> Option<(TransparentKeyScope, NonHardenedChildIndex)> {
     let owner = owner?;
-    let account_key = owner.ufvk.transparent()?;
+    let account_key = owner.ufvk.p2pkh()?;
     let script_addr = script_addr?;
     for (pubkey, fp, path) in derivations {
         let Some((scope, index)) = bip44_path(owner, network, fp, path, for_output) else { continue };
@@ -411,7 +411,7 @@ fn analyze(pczt: &pczt::Pczt, network: &Network, owner: Option<&Owner>, strict: 
                     });
                     let address = match named {
                         Some(a) => a.clone(),
-                        None => UnifiedAddress::from_receivers(Some(*recipient), None, None)
+                        None => UnifiedAddress::from_receivers(Some(*recipient), None, None, None, None)
                             .map(|ua| ua.encode(network))
                             .ok_or_else(|| err("cannot encode a shielded receiver"))?,
                     };
@@ -665,7 +665,7 @@ fn transparent_keys(owner: &Owner, paths: Vec<Option<TPath>>) -> Result<Vec<(TPa
             let (scope, index) = path.ok_or_else(|| err(format!("transparent input {i} is not this wallet's")))?;
             let pubkey = owner
                 .ufvk
-                .transparent()
+                .p2pkh()
                 .ok_or_else(|| err("this account has no transparent key"))?
                 .derive_address_pubkey(scope, index)
                 .map_err(|e| err(format!("transparent key derivation failed: {e:?}")))?;

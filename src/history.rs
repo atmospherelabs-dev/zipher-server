@@ -59,6 +59,7 @@ fn pool_name(code: i64) -> &'static str {
         2 => "sapling",
         3 => "orchard",
         4 => "ironwood",
+        5 => "post_quantum",
         _ => "unknown",
     }
 }

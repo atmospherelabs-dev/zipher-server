@@ -4,8 +4,17 @@
 //! it takes `--regtest` or `chain = "regtest"`, and at startup the node must
 //! have the regtest genesis block and the same activation heights
 //! ([`check_node`]).
+//!
+//! On Testnet the NU8 activation height can move: Common sets one, but the
+//! post-quantum transparent upgrade is still a draft and a test network can
+//! fork at another height. With a node backend zipherd reads it from the node
+//! (`getblockchaininfo`) at startup and on every sync pass, so it follows a
+//! test network that moves its fork; `nu8_height` in the configuration pins
+//! it instead. Mainnet never takes it from the node, and regtest takes it
+//! from `[regtest] nu8` like every other upgrade.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -20,7 +29,7 @@ pub const REGTEST_GENESIS: &str = "029f11d80ef9765602235e1bc9727e3eb6ba20839319f
 
 /// The network upgrades a regtest configuration can activate, in order, with
 /// their `[regtest]` key.
-pub const UPGRADES: [(NetworkUpgrade, &str); 11] = [
+pub const UPGRADES: [(NetworkUpgrade, &str); 12] = [
     (NetworkUpgrade::Overwinter, "overwinter"),
     (NetworkUpgrade::Sapling, "sapling"),
     (NetworkUpgrade::Blossom, "blossom"),
@@ -32,7 +41,67 @@ pub const UPGRADES: [(NetworkUpgrade, &str); 11] = [
     (NetworkUpgrade::Nu6_2, "nu6_2"),
     (NetworkUpgrade::Nu6_3, "nu6_3"),
     (NetworkUpgrade::Nu7, "nu7"),
+    (NetworkUpgrade::Nu8, "nu8"),
 ];
+
+/// 0 = not set.
+static NU8_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// Set from the configuration: the node's value is checked, not adopted.
+static PINNED: AtomicBool = AtomicBool::new(false);
+
+/// Pin the NU8 activation height (from `nu8_height`).
+pub fn set_nu8_height(height: u32) {
+    NU8_HEIGHT.store(height, Ordering::SeqCst);
+    PINNED.store(true, Ordering::SeqCst);
+}
+
+fn nu8_height() -> Option<BlockHeight> {
+    match NU8_HEIGHT.load(Ordering::SeqCst) {
+        0 => None,
+        h => Some(BlockHeight::from_u32(h)),
+    }
+}
+
+/// Take the node's NU8 activation height (`None`: the node has no NU8).
+/// A pinned height that differs is an error, since the wallet cannot read the
+/// node's blocks past the fork with it.
+pub fn follow_node(node: Option<u32>) -> Result<()> {
+    let current = NU8_HEIGHT.load(Ordering::SeqCst);
+    if let Some(h) = next_height(current, PINNED.load(Ordering::SeqCst), node)? {
+        if current == 0 {
+            tracing::info!("NU8 (post-quantum transparent) activates at {h} (from the node)");
+        } else {
+            tracing::warn!("the node moved NU8 from {current} to {h} (test network reset); following it");
+        }
+        NU8_HEIGHT.store(h, Ordering::SeqCst);
+    }
+    Ok(())
+}
+
+/// The height to switch to, if any, given the current one (0 = none), whether
+/// the configuration pins it, and what the node reports.
+fn next_height(current: u32, pinned: bool, node: Option<u32>) -> Result<Option<u32>> {
+    let Some(node) = node else { return Ok(None) };
+    if node == current {
+        return Ok(None);
+    }
+    if pinned {
+        bail!(
+            "nu8_height = {current} in the configuration, but the node activates NU8 at {node}; \
+             remove nu8_height to follow the node"
+        );
+    }
+    Ok(Some(node))
+}
+
+/// Read NU8 from `client` when `network` is Testnet (regtest heights are
+/// configured and checked against the node in [`check_node`]).
+pub async fn follow_node_client(network: Network, client: &crate::node_rpc::NodeClient) -> Result<()> {
+    if network != Network::TestNetwork {
+        return Ok(());
+    }
+    follow_node(client.activation_height("NU8").await?)
+}
 
 /// The variant names are Common's `consensus::Network`'s, so code written
 /// against it reads the same.
@@ -80,6 +149,7 @@ fn heights(f: impl Fn(NetworkUpgrade) -> Option<BlockHeight>) -> LocalNetwork {
         nu6_2: f(NetworkUpgrade::Nu6_2),
         nu6_3: f(NetworkUpgrade::Nu6_3),
         nu7: f(NetworkUpgrade::Nu7),
+        nu8: f(NetworkUpgrade::Nu8),
     }
 }
 
@@ -95,6 +165,9 @@ impl Parameters for Network {
     fn activation_height(&self, nu: NetworkUpgrade) -> Option<BlockHeight> {
         match self {
             Network::MainNetwork => consensus::Network::MainNetwork.activation_height(nu),
+            Network::TestNetwork if nu == NetworkUpgrade::Nu8 => {
+                nu8_height().or_else(|| consensus::Network::TestNetwork.activation_height(nu))
+            }
             Network::TestNetwork => consensus::Network::TestNetwork.activation_height(nu),
             Network::Regtest(l) => l.activation_height(nu),
         }
@@ -118,6 +191,7 @@ pub struct RegtestHeights {
     pub nu6_2: Option<u32>,
     pub nu6_3: Option<u32>,
     pub nu7: Option<u32>,
+    pub nu8: Option<u32>,
 }
 
 impl RegtestHeights {
@@ -134,6 +208,7 @@ impl RegtestHeights {
             NetworkUpgrade::Nu6_2 => self.nu6_2,
             NetworkUpgrade::Nu6_3 => self.nu6_3,
             NetworkUpgrade::Nu7 => self.nu7,
+            NetworkUpgrade::Nu8 => self.nu8,
         }
     }
 
@@ -292,6 +367,10 @@ mod tests {
         ] {
             assert_eq!(ours.network_type(), theirs.network_type());
             for (nu, _) in UPGRADES {
+                // Testnet's NU8 follows the node (other tests move it).
+                if nu == NetworkUpgrade::Nu8 && ours == Network::TestNetwork {
+                    continue;
+                }
                 assert_eq!(ours.activation_height(nu), theirs.activation_height(nu));
             }
         }
@@ -310,8 +389,8 @@ mod tests {
         let (ua, _) = ufvk.default_address(UnifiedAddressRequest::AllAvailableKeys).unwrap();
         let encoded = ua.encode(&reg);
         assert!(encoded.starts_with("uregtest1"), "{encoded}");
-        assert!(ufvk.encode(&reg).starts_with("uviewregtest1"));
-        assert_eq!(Address::decode(&reg, &encoded), Some(Address::Unified(ua.clone())));
+        assert!(ufvk.encode(&reg).unwrap().starts_with("uviewregtest1"));
+        assert_eq!(Address::decode(&reg, &encoded), Some(Address::Unified(Box::new(ua.clone()))));
         // Not a Mainnet or Testnet address, and theirs are not regtest's.
         assert_eq!(Address::decode(&Network::TestNetwork, &encoded), None);
         assert_eq!(Address::decode(&Network::MainNetwork, &encoded), None);
@@ -319,7 +398,7 @@ mod tests {
         assert!(test_ua.starts_with("utest1"));
         assert_eq!(Address::decode(&reg, &test_ua), None);
         // Sapling and transparent receivers.
-        let sapling = Address::Sapling(*ua.sapling().unwrap()).encode(&reg);
+        let sapling = Address::Sapling(Box::new(*ua.sapling().unwrap())).encode(&reg);
         assert!(sapling.starts_with("zregtestsapling1"), "{sapling}");
         assert!(Address::decode(&reg, &sapling).is_some());
         assert_eq!(Address::decode(&Network::TestNetwork, &sapling), None);
@@ -395,5 +474,62 @@ mod tests {
         let mut unknown = node("test", REGTEST_GENESIS, &[]);
         unknown.upgrades.insert(0x1234_5678, 1);
         assert!(check_node(&reg, &unknown).unwrap_err().to_string().contains("12345678"));
+    }
+
+    #[test]
+    fn nu8_follows_the_node_unless_pinned() {
+        // Unset: take the node's height; same height: nothing to do.
+        assert_eq!(next_height(0, false, Some(4_714_777)).unwrap(), Some(4_714_777));
+        assert_eq!(next_height(4_714_777, false, Some(4_714_777)).unwrap(), None);
+        // A test network reset moves it.
+        assert_eq!(next_height(4_713_977, false, Some(4_714_777)).unwrap(), Some(4_714_777));
+        // A node without NU8 changes nothing.
+        assert_eq!(next_height(4_713_977, false, None).unwrap(), None);
+        // Pinned by the configuration: a different node height is an error that names both.
+        let e = next_height(4_713_977, true, Some(4_714_777)).unwrap_err().to_string();
+        assert!(e.contains("4713977") && e.contains("4714777"), "{e}");
+        assert_eq!(next_height(4_714_777, true, Some(4_714_777)).unwrap(), None);
+    }
+    #[test]
+    #[ignore]
+    fn bonsai_key_and_signature_timing() {
+        use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqProfile, PqScheme, PqSignRequest, PqSigner, SeedPqSigner};
+        use zcash_protocol::consensus::BlockHeight;
+        set_nu8_height(100);
+        let seed = secrecy::SecretVec::new(vec![7u8; 32]);
+        let net = Network::TestNetwork;
+        for profile in [PqProfile::Regular, PqProfile::HighVolume] {
+            let policy = PqKeyPolicy { scheme: PqScheme::Bonsai, profile };
+            let mut signer = SeedPqSigner::new(&seed, &net, BlockHeight::from_u32(200)).unwrap();
+            let t = std::time::Instant::now();
+            let keys = signer
+                .keygen_public(zip32::AccountId::ZERO, policy, PqKeyIndex::new(0).unwrap()..PqKeyIndex::new(3).unwrap())
+                .unwrap();
+            let keygen = t.elapsed().as_secs_f64() * 1e3 / 3.0;
+            let mut sign_ms = vec![];
+            let mut size = 0;
+            for round in 0..5 {
+                // A fresh signer each time: what a send pays (no cached key state).
+                let mut s = SeedPqSigner::new(&seed, &net, BlockHeight::from_u32(200)).unwrap();
+                let t = std::time::Instant::now();
+                let sigs = s
+                    .sign(&[PqSignRequest {
+                        origin: keys[round % 3].origin,
+                        message: vec![round as u8; 32],
+                        ctx: b"zipherd-bench".to_vec(),
+                    }])
+                    .unwrap();
+                sign_ms.push(t.elapsed().as_secs_f64() * 1e3);
+                size = sigs[0].0.len();
+            }
+            sign_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            println!(
+                "BONSAI {profile:?}: keygen {keygen:.1} ms/key, sign median {:.1} ms (min {:.1}, max {:.1}), signature {size} bytes, public key {} bytes",
+                sign_ms[2],
+                sign_ms[0],
+                sign_ms[4],
+                keys[0].public_key.len()
+            );
+        }
     }
 }

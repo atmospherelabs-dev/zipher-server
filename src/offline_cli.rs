@@ -71,7 +71,7 @@ pub fn export_watch(config: &Config, account: u32) -> Result<()> {
     let index = zip32::AccountId::try_from(account).map_err(|_| anyhow!("bad --account"))?;
     let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, seed.expose_secret(), index)
         .map_err(|e| anyhow!("key derivation failed: {e:?}"))?;
-    let ufvk = usk.to_unified_full_viewing_key().encode(&network);
+    let ufvk = crate::wallet::UfvkText::text(&usk.to_unified_full_viewing_key(), &network)?;
     let fp = zip32::fingerprint::SeedFingerprint::from_seed(seed.expose_secret()).context("seed too short")?;
     let fp = hex::encode(fp.to_bytes());
     let mut out = std::io::stdout().lock();

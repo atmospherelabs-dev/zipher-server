@@ -369,7 +369,7 @@ impl NodeClient {
     /// Many calls in one round trip when the node supports batches. A batch
     /// whose response would exceed the node's size limit (Zakura: 50 MB, which
     /// 50 large testnet blocks reach) is split in half and retried.
-    fn call_many<'a>(&'a self, calls: &'a [(&'a str, Value)]) -> BoxedCalls<'a> {
+    pub(crate) fn call_many<'a>(&'a self, calls: &'a [(&'a str, Value)]) -> BoxedCalls<'a> {
         Box::pin(self.call_many_inner(calls))
     }
 
@@ -431,6 +431,17 @@ impl NodeClient {
         let mut h = hex::decode(display)?;
         h.reverse();
         Ok(h)
+    }
+
+    /// The activation height the node reports for upgrade `name` (e.g. "NU8").
+    pub async fn activation_height(&self, name: &str) -> Result<Option<u32>> {
+        let info = self.call("getblockchaininfo", json!([])).await?;
+        Ok(info["upgrades"].as_object().and_then(|u| {
+            u.values()
+                .find(|v| v["name"].as_str() == Some(name))
+                .and_then(|v| v["activationheight"].as_u64())
+                .and_then(|h| u32::try_from(h).ok())
+        }))
     }
 
     /// The node's network: `getblockchaininfo` (chain name, activation

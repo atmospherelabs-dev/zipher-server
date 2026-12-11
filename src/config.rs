@@ -130,6 +130,13 @@ pub struct FileConfig {
     /// How many issued-but-unfunded deposit addresses may exist (default 1000).
     /// Use the same value or larger when restoring from the seed.
     pub deposit_gap_limit: Option<u32>,
+    /// NU8 (post-quantum transparent) activation height, until Common has one.
+    pub nu8_height: Option<u32>,
+    /// Bonsai key profile of new accounts: "custody" (unpruned, default) or
+    /// "regular" (pruned).
+    pub pq_profile: Option<String>,
+    /// Unfunded Bonsai addresses in a row a restore checks (default 20).
+    pub pq_gap_limit: Option<u32>,
     /// Ready-note pool: keep up to this many spendable shielded notes by
     /// splitting change (1 to 100; default 1, no splitting). Back-to-back
     /// withdrawals then each spend their own note instead of waiting for the
@@ -211,6 +218,9 @@ pub struct Config {
     pub auth: crate::auth::AuthConfig,
     pub sync_interval_secs: u64,
     pub deposit_gap_limit: u32,
+    pub nu8_height: Option<u32>,
+    pub pq_profile: zakura_pq_keys::PqProfile,
+    pub pq_gap_limit: u32,
     /// Ready-note pool target and minimum note value (zatoshis).
     pub note_pool: (usize, u64),
     pub notify: crate::notify::NotifyConfig,
@@ -460,6 +470,17 @@ impl Config {
             rpc_addr: SocketAddr::new(bind, file.rpcport.unwrap_or(chain.default_rpc_port())),
             rpc_credentials,
             sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
+            nu8_height: file.nu8_height,
+            pq_gap_limit: match file.pq_gap_limit {
+                None => crate::lean_pq::DEFAULT_GAP,
+                Some(n) if (1..=1_000).contains(&n) => n,
+                Some(n) => bail!("pq_gap_limit must be from 1 to 1000, not {n}"),
+            },
+            pq_profile: match file.pq_profile.as_deref() {
+                None => zakura_pq_keys::PqProfile::HighVolume,
+                Some(s) => crate::lean_pq::parse_profile(s)
+                    .ok_or_else(|| anyhow::anyhow!("pq_profile must be \"custody\" or \"regular\", not {s:?}"))?,
+            },
             note_pool: match (file.note_pool_target.unwrap_or(1), file.note_pool_min_zat) {
                 (t @ 1..=100, m) => (
                     t as usize,
@@ -769,6 +790,26 @@ mod tests {
     }
 
     #[test]
+    fn post_quantum_defaults_and_bounds() {
+        let load = |extra: &str| {
+            Config::load_from(
+                Path::new("/d"),
+                file(&format!("node_rpc = \"http://127.0.0.1:1\"\n{extra}")),
+                Some(Chain::Test),
+                None,
+            )
+        };
+        let c = load("").unwrap();
+        assert_eq!(c.pq_profile, zakura_pq_keys::PqProfile::HighVolume, "custody (unpruned) by default");
+        assert_eq!(c.pq_gap_limit, 20);
+        assert_eq!(load("pq_profile = \"regular\"").unwrap().pq_profile, zakura_pq_keys::PqProfile::Regular);
+        assert_eq!(load("pq_gap_limit = 5").unwrap().pq_gap_limit, 5);
+        assert!(load("pq_gap_limit = 0").is_err());
+        assert!(load("pq_gap_limit = 1001").is_err());
+        assert!(load("pq_profile = \"fast\"").is_err());
+    }
+
+    #[test]
     fn backend_locality() {
         let mk = |u: &str| {
             Config::load_from(Path::new("/d"), FileConfig::default(), Some(Chain::Test), Some(u.into())).unwrap()
@@ -1036,7 +1077,7 @@ mod tests {
         assert_eq!(n.activation_height(NetworkUpgrade::Nu6), None);
         // Refused: bad heights, unknown upgrades, unknown chains, lightwalletd.
         assert!(load("chain = \"regtest\"\n[regtest]\nnu5 = 0", None).is_err());
-        assert!(toml::from_str::<FileConfig>("[regtest]\nnu8 = 1").is_err());
+        assert!(toml::from_str::<FileConfig>("[regtest]\nnu9 = 1").is_err());
         assert!(toml::from_str::<FileConfig>("chain = \"regnet\"").is_err());
         assert!(toml::from_str::<FileConfig>("chain = \"Regtest\"").is_err());
         let e = load("chain = \"regtest\"\nlightwalletd = \"https://l:443\"", None).unwrap_err().to_string();

@@ -50,7 +50,12 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
         if s.expiry_height != 0 && target > s.expiry_height {
             return Err(changed(format!("it expired at height {}", s.expiry_height)));
         }
-        unspent(store, &s.pczt, &ours, target)?;
+        match (&s.pczt, &s.pq) {
+            (Some(p), _) => unspent(store, p, &ours, target)?,
+            // A post-quantum payment: what it records as spent.
+            (None, Some(r)) => unspent_in(store, r.nullifiers.clone(), r.prevouts.clone(), &ours, target)?,
+            (None, None) => {}
+        }
     }
     Ok(())
 }
@@ -60,6 +65,18 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
 pub fn unspent(store: &Store, pczt: &pczt::Pczt, ours: &[Bytes32], target: u32) -> Result<(), SendError> {
     let (nfs, prevouts) =
         crate::pczt_wallet::spends(pczt).map_err(|e| crate::send::wallet_err(format!("reading the spends: {e:#}")))?;
+    unspent_in(store, nfs, prevouts, ours, target)
+}
+
+/// As [`unspent`], for the notes (by nullifier) and coins (legacy or
+/// post-quantum) a transaction spends.
+fn unspent_in(
+    store: &Store,
+    nfs: Vec<(crate::lean::Pool, Bytes32)>,
+    prevouts: Vec<(Bytes32, u32)>,
+    ours: &[Bytes32],
+    target: u32,
+) -> Result<(), SendError> {
     let held_elsewhere =
         |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, exp)| !ours.contains(&t) && (exp == 0 || exp >= target));
     // Dummy spends (padding) have nullifiers of no note of ours: skipped.
@@ -78,9 +95,15 @@ pub fn unspent(store: &Store, pczt: &pczt::Pczt, ours: &[Bytes32], target: u32) 
         if ours.contains(&txid) {
             continue;
         }
-        match store.utxos.iter().find(|u| u.txid == txid && u.index == index) {
+        let coin = store
+            .utxos
+            .iter()
+            .find(|u| u.txid == txid && u.index == index)
+            .map(|u| u.pending)
+            .or_else(|| store.pq_utxos.iter().find(|u| u.txid == txid && u.index == index).map(|u| u.pending));
+        match coin {
             None => return Err(changed(format!("transparent coin {}:{index} was spent", TxId::from_bytes(txid)))),
-            Some(u) if held_elsewhere(u.pending) => {
+            Some(pending) if held_elsewhere(pending) => {
                 return Err(changed(format!(
                     "transparent coin {}:{index} is held by another transaction",
                     TxId::from_bytes(txid)

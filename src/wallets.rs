@@ -364,6 +364,15 @@ impl Registry {
             return Err(e);
         }
         self.load_and_remember(name).await?;
+        // A new seed has no post-quantum history: record its key profile so
+        // the first unlock need not probe both.
+        let state = self.loaded.read().await.get(name).map(|l| Arc::clone(&l.state));
+        if let Some(h) = state.as_ref().and_then(|s| s.backend.handle()) {
+            let store = h.store.lock().await;
+            if let Some(account) = store.account_of(&h.owner) {
+                store.fix_pq_profile(account, crate::lean_pq::default_profile())?;
+            }
+        }
         Ok(dir)
     }
 
@@ -422,7 +431,10 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         }
         let id = wallet::default_account(&db)?;
         let account = db.get_account(id)?.ok_or_else(|| anyhow!("account missing"))?;
-        let ufvk = account.ufvk().ok_or_else(|| anyhow!("account has no full viewing key"))?.encode(&network);
+        let ufvk = crate::wallet::UfvkText::text(
+            account.ufvk().ok_or_else(|| anyhow!("account has no full viewing key"))?,
+            &network,
+        )?;
         let birthday = u32::from(db.get_account_birthday(id)?);
         let derivation =
             account.source().key_derivation().map(|d| (d.seed_fingerprint().to_bytes(), u32::from(d.account_index())));

@@ -116,7 +116,7 @@ pub(crate) fn account_row() -> AccountRow {
     AccountRow {
         id: 0,
         name: None,
-        ufvk: usk().to_unified_full_viewing_key().encode(&NET),
+        ufvk: usk().to_unified_full_viewing_key().encode(&NET).unwrap(),
         birthday: FIRST,
         seed_fingerprint: None,
         zip32_index: Some(0),
@@ -490,8 +490,10 @@ fn big_apply_rate() {
     let ufvks: HashMap<u32, UnifiedFullViewingKey> = [(0, usk().to_unified_full_viewing_key())].into_iter().collect();
     let t = Instant::now();
     for (tx, _) in &txs {
-        let ufvks: HashMap<u32, UnifiedFullViewingKey> =
-            ufvks.iter().map(|(id, k)| (*id, UnifiedFullViewingKey::decode(&NET, &k.encode(&NET)).unwrap())).collect();
+        let ufvks: HashMap<u32, UnifiedFullViewingKey> = ufvks
+            .iter()
+            .map(|(id, k)| (*id, UnifiedFullViewingKey::decode(&NET, &k.encode(&NET).unwrap()).unwrap()))
+            .collect();
         let d = zcash_client_backend::decrypt_transaction(&NET, Some(FIRST.into()), None, tx, &ufvks);
         assert!(!d.ironwood_outputs().is_empty());
     }

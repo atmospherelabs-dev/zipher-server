@@ -372,7 +372,7 @@ fn now() -> i64 {
 pub fn miner_ua(ufvk: &zcash_keys::keys::UnifiedFullViewingKey, network: crate::net::Network) -> Option<String> {
     let j = zip32::DiversifierIndex::try_from(crate::parity_rpc::MINER_INDEX).ok()?;
     let a = ufvk.orchard()?.address_at(j, orchard::keys::Scope::External);
-    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
+    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None, None, None).map(|ua| ua.encode(&network))
 }
 
 /// Whether `e` counts as a customer receive: not something that arrived at
@@ -389,7 +389,7 @@ pub fn consolidation_ua(
     network: crate::net::Network,
 ) -> Option<String> {
     let a = ufvk.orchard()?.address_at(0u32, orchard::keys::Scope::Internal);
-    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(&network))
+    zcash_keys::address::UnifiedAddress::from_receivers(Some(a), None, None, None, None).map(|ua| ua.encode(&network))
 }
 
 /// The miner address of this wallet (node store), remembered as one of its
@@ -401,7 +401,8 @@ pub(crate) async fn miner_address(state: &Arc<AppState>) -> Result<String, RpcEr
     let store = h.store.lock().await;
     let account = store.account_of(&h.owner).ok_or_else(|| wallet_err("This wallet has no account yet"))?;
     let row = store.accounts.iter().find(|a| a.id == account).ok_or_else(|| wallet_err("no such account"))?;
-    let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&network, &row.ufvk).map_err(|e| wallet_err(&e))?;
+    let ufvk =
+        zcash_keys::keys::UnifiedFullViewingKey::decode(&network, &row.ufvk).map_err(|e| wallet_err(&e.to_string()))?;
     let ua = miner_ua(&ufvk, network).ok_or_else(|| wallet_err("This wallet has no Orchard viewing key"))?;
     let j = zip32::DiversifierIndex::try_from(crate::parity_rpc::MINER_INDEX).expect("below 2^88");
     store.remember_ua(account, &j, &ua)?;

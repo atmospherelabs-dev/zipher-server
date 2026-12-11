@@ -38,6 +38,7 @@ must be readable by its owner only (`chmod 600`).
 | `node_rpc_password` | unset | common | Password for node_rpc_user. |
 | `lightwalletd` | unset | expert | Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). |
 | `proxy` | unset | expert | Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. |
+| `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. |
 
 ## Block source
 
@@ -64,6 +65,8 @@ must be readable by its owner only (`chmod 600`).
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
 | `deposit_gap_limit` | `1000` | common | Raise it when many issued deposit addresses stay unfunded (10 to 100000); use the same value or larger when restoring. |
+| `pq_profile` | `"custody"` | expert | Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under. |
+| `pq_gap_limit` | `20` | expert | Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000). |
 
 ## Sending
 
@@ -176,7 +179,7 @@ node_rpc = "http://127.0.0.1:8232"
 
 # ---- Network and node ----
 # [expert] Regtest only: upgrade activation heights, the same as the node's (checked at startup); only the upgrades listed are active. Unset: every upgrade from height 1. (Unset by default.)
-# regtest = { overwinter = 1, sapling = 1, blossom = 1, heartwood = 1, canopy = 1, nu5 = 1, nu6 = 1, nu6_1 = 1, nu6_2 = 1, nu6_3 = 1, nu7 = 1 }
+# regtest = { overwinter = 1, sapling = 1, blossom = 1, heartwood = 1, canopy = 1, nu5 = 1, nu6 = 1, nu6_1 = 1, nu6_2 = 1, nu6_3 = 1, nu7 = 1, nu8 = 1 }
 # [common] Set when the node uses cookie authentication: the path of its .cookie file. (Unset by default.)
 # node_rpc_cookie = "/path/to/node/.cookie"
 # [common] Set, with node_rpc_password, when the node uses a fixed RPC login instead of a cookie. (Unset by default.)
@@ -187,6 +190,8 @@ node_rpc = "http://127.0.0.1:8232"
 # lightwalletd = "https://lightwalletd.example:443"
 # [expert] Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. (Unset by default.)
 # proxy = "127.0.0.1:9050"
+# [expert] Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. (Unset by default.)
+# nu8_height = 4720144
 
 # ---- Block source ----
 # [common] Zakura only: set when the Zakura node on this host serves its indexer gRPC listener, for the same blocks at far less node CPU (http on loopback only). Zebra's indexer listener lacks the GetBlockRange stream this uses; zipherd checks at startup and refuses to start if the stream is missing. (Unset by default.)
@@ -207,6 +212,10 @@ node_rpc = "http://127.0.0.1:8232"
 # ---- Deposit addresses ----
 # [common] Raise it when many issued deposit addresses stay unfunded (10 to 100000); use the same value or larger when restoring.
 # deposit_gap_limit = 1000
+# [expert] Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under.
+# pq_profile = "custody"
+# [expert] Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000).
+# pq_gap_limit = 20
 
 # ---- Sending ----
 # [common] Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own.

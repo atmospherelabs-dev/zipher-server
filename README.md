@@ -72,6 +72,74 @@ work with few changes, and it is built directly on the
   payment to the `tex` address with the hop's fee, and the hop as a fee-only
   send. If the payment never confirms, the hop's output stays in the wallet as
   transparent funds. Needs the node store.
+- Post-quantum transparent (Bonsai, NU8; **test networks only, alpha**):
+  - Addresses: `getnewaddress "" "bonsai"` issues a key from the unlocked seed
+    and returns its `tu…` address (`tutest…` on Testnet); `validateaddress`
+    reports it as `post_quantum`, `ismine`. Coins are found through the node's
+    address index, reported under `post_quantum` in `getbalances`, and listed
+    in history.
+  - Paying: `sendtoaddress`, `sendmany` and `z_sendmany` pay a Bonsai address
+    from Ironwood notes (it must be the only recipient, with no memo).
+    `zipherd_pqsend "transparent"|"bonsai" "to" amount|"max"` pays from
+    transparent or Bonsai coins; `to` = `"shield"` moves Bonsai coins into the
+    wallet's Ironwood pool. `zipherd_pqsend` is a send like any other: it
+    takes an `Idempotency-Key` (a retry pays once), is recorded in the send
+    log before the wallet commits it, shows in `zipherd_sendstatus` and is
+    rebroadcast until mined or expired. A single-key Bonsai input is 7,903 bytes. From NU8,
+    ZIP 317 counts transparent inputs in 160-byte units (150 before), so one
+    input costs 50 logical actions (0.0025 ZEC at the standard rate; 53 under
+    the old rule).
+  - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
+    `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
+    2^21, which is what a server that signs often needs. Building one takes
+    about 3.5 CPU-seconds, spread over every core (~0.2 s on 16 cores), and
+    every signature rebuilds it; a regular key takes ~30 ms. One seed gives
+    different keys and addresses under each profile, so an account keeps the
+    profile of its first key, and a restore detects which one was used.
+  - Restore: after `walletpassphrase` returns, the wallet derives keys in the
+    background and asks the node which received funds, until `pq_gap_limit`
+    keys in a row have not (default 20); `getbalances` shows
+    `post_quantum.discovery` as `running`, `done` or `failed` (a failure is
+    also logged as a warning; unlock again to retry). No more than
+    `pq_gap_limit` unfunded addresses are handed out past the last funded one.
+    The gap is separate from `deposit_gap_limit` because each custody key is
+    costly to derive: 20 keys take ~5 s on 16 cores. A restore checks both
+    profiles; if both hold funds it keeps the configured one and reports
+    `post_quantum.other_profile_funded`. While a restore has not yet found the
+    account's profile, `getnewaddress "" "bonsai"` asks you to retry shortly.
+    A restored wallet cannot know which addresses were handed out but never
+    paid, so it may hand them out again. Discovery here continues past unpaid
+    addresses (up to the gap); wallets following the libraries' rule stop at
+    the first unpaid one, so restore such a seed in zipherd, not elsewhere.
+    `walletlock` stops a running discovery.
+  - Payments spend the largest coins first, only as many as the amount and fee
+    need, and at most what fits in one transaction under `max_tx_bytes`,
+    keeping 12,000 bytes for outputs and a shielding bundle: 30 Bonsai inputs
+    at the default 250,000, 38 at 320,000; `"max"` sends that many. Zakura
+    nodes from v1.9.2 relay up to 320,000 bytes by default (ZIP 273's limit);
+    v1.9.1 and earlier relay 250,000, so the default stays there and a wallet
+    whose node relays more can raise `max_tx_bytes`.
+  - NU8 height: read from the node at startup and on every sync pass, so the
+    wallet follows a test network that moves its fork (`nu8_height` pins it;
+    a node that disagrees is then an error).
+  - Mainnet is refused: the key derivation is not final, and funds sent to
+    keys derived today could become unrecoverable from the seed.
+  - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
+    coinbase bundle (or Zakura's `coinbase` object), so its transparent and
+    Bonsai outputs wait 100 blocks like any coinbase output.
+  - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
+    for one is refused.
+  - Versions: wallet-libraries `4991bd1` with the Common it pins, `6fb8499`
+    (Common `38ce631` plus the 160-byte transparent input fee rule from NU8),
+    Bonsai `zpq-blake2-160` 0.4.0-rc.2. Common's newer releases (7.0.0-alpha.6
+    to alpha.8) wait for the wallet libraries to adopt them; see the pull
+    request. Addresses are checked against Common's published post-quantum
+    receiver vectors (`testdata/pq_receiver_vectors.json`). Spends are signed under the fixed context
+    `ZcashT`, the same on every network. This follows the Bonsai test network
+    reset: the same seed now gives different Bonsai keys and addresses than
+    builds on earlier versions, and their signatures no longer verify, so
+    Bonsai coins received with an earlier build are not found or spendable by
+    this one.
 - Withdrawal idempotency: send an `Idempotency-Key` HTTP header. A retry with
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key

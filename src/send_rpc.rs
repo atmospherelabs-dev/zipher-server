@@ -57,12 +57,25 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
     let Ok(_one_at_a_time) = state.unlock_lock.try_lock() else {
         return Err(RpcError::new(code::WALLET_ERROR, "Another walletpassphrase call is in progress"));
     };
+    let t_unlock = std::time::Instant::now();
     state.keystore.unlock(&state.config, pass.to_string(), Duration::from_secs(timeout)).await.map_err(
         |e| match e {
             UnlockError::WrongPassphrase => RpcError::new(code::PASSPHRASE_INCORRECT, e.to_string()),
             UnlockError::Other(m) => RpcError::new(code::WALLET_ERROR, m),
         },
     )?;
+    tracing::info!(target: "zipherd::timing", "walletpassphrase: seed decrypted in {:.0} ms", t_unlock.elapsed().as_secs_f64() * 1e3);
+    // With the seed at hand, find post-quantum keys a restore does not know
+    // yet, in the background: custody keys take seconds to derive.
+    if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
+        && crate::lean_pq::allowed(&state.config.chain.network()).is_ok()
+        && let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config)
+    {
+        let account = h.store.lock().await.account_of(&h.owner);
+        if let Some(account) = account {
+            crate::lean_pq::spawn_discovery(client, state.config.chain.network(), h.store.clone(), seed, account).await;
+        }
+    }
     Ok(Value::Null)
 }
 
@@ -101,6 +114,13 @@ pub async fn walletpassphrasechange(state: &Arc<AppState>, params: &[Value]) -> 
 
 pub async fn walletlock(state: &Arc<AppState>) -> Result<Value, RpcError> {
     state.keystore.lock().await;
+    // A background post-quantum discovery holds its own copy of the seed.
+    if let Some(h) = state.backend.handle() {
+        let mut store = h.store.lock().await;
+        if let Some(account) = store.account_of(&h.owner) {
+            store.abort_pq_discovery(account);
+        }
+    }
     Ok(Value::Null)
 }
 
@@ -342,7 +362,19 @@ pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool
     }
 }
 
+/// A unified address whose only payable receiver is post-quantum transparent.
+pub(crate) fn is_pq_only(network: crate::net::Network, address: &str) -> bool {
+    matches!(
+        zcash_keys::address::Address::decode(&network, address),
+        Some(zcash_keys::address::Address::Unified(ua))
+            if ua.pq_transparent().is_some() && !ua.has_orchard() && !ua.has_sapling()
+    )
+}
+
 pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> bool {
+    if is_pq_only(network, address) {
+        return true;
+    }
     zcash_keys::address::Address::decode(&network, address).is_some_and(|a| {
         matches!(a, zcash_keys::address::Address::Transparent(_) | zcash_keys::address::Address::Tex(_))
     })
@@ -544,6 +576,14 @@ pub enum Work {
         to: String,
         max_fee_zat: Option<u64>,
     },
+    /// A post-quantum payment from legacy transparent or Bonsai coins
+    /// (`zipherd_pqsend`, test networks): `amount` `None` sends everything.
+    PqSend {
+        source: crate::lean_pq::PqSource,
+        to: String,
+        amount: Option<zcash_protocol::value::Zatoshis>,
+        min_conf: u32,
+    },
 }
 
 impl Work {
@@ -613,6 +653,10 @@ impl Work {
                 ids.sort();
                 h.update(format!("notes|{to}|{}", ids.join(";")).as_bytes());
             }
+            Work::PqSend { source, to, amount, min_conf } => {
+                let amount = amount.map_or_else(|| "max".to_string(), |a| a.into_u64().to_string());
+                h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
+            }
         }
         hex::encode(h.finalize())
     }
@@ -626,6 +670,20 @@ impl Work {
                         Some(zcash_keys::address::Address::Tex(h)) => Some(h),
                         _ => None,
                     });
+                if let Some(r) = recipients.iter().find(|r| is_pq_only(network, &r.address)) {
+                    if recipients.len() > 1 {
+                        return Err(param_err("A post-quantum address must be the only recipient of a send"));
+                    }
+                    if source != send::Source::Shielded {
+                        return Err(param_err(
+                            "Payments to a post-quantum address from transparent funds use zipherd_pqsend",
+                        ));
+                    }
+                    if r.memo.is_some() {
+                        return Err(param_err("A memo cannot be sent to a post-quantum address"));
+                    }
+                    return Ok(send::Job::PayPq { to: r.address.clone(), amount: r.amount, policy });
+                }
                 match tex {
                     None => send::Job::Pay { request: send::build_request(network, &recipients)?, policy, source },
                     Some(_) if recipients.len() > 1 => {
@@ -660,6 +718,9 @@ impl Work {
                 policy: wallet::default_policy(),
                 max_fee_zat,
             },
+            Work::PqSend { source, to, amount, min_conf } => {
+                send::Job::PqSend { source, to, amount, min_conf, coins: vec![], funding: vec![] }
+            }
             Work::SpendNotes { notes, to, max_fee_zat } => send::Job::SpendNotes {
                 notes,
                 to: zcash_keys::address::Address::decode(&network, &to)
@@ -679,9 +740,11 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
         send::Job::Pay { policy, .. }
         | send::Job::SendMax { policy, .. }
         | send::Job::PayTex { policy, .. }
+        | send::Job::PayPq { policy, .. }
         | send::Job::Payout { policy, .. } => Some(policy.trusted().get()),
         send::Job::Shield { .. } | send::Job::SpendNotes { .. } => Some(wallet::default_policy().trusted().get()),
-        send::Job::Presigned(_) => None,
+        // No shielded spend, so no anchor.
+        send::Job::Presigned(_) | send::Job::PqSend { .. } => None,
     }
 }
 
@@ -745,6 +808,8 @@ pub(crate) async fn build_and_record(
         // commitment-tree roots against before signing.
         let t_anchor = std::time::Instant::now();
         let anchor = match &state.backend {
+            // Transparent and Bonsai coins only: no commitment tree to check.
+            crate::wstore::Backend::Lean(_) if matches!(job, send::Job::PqSend { .. }) => None,
             crate::wstore::Backend::Lean(handle) => {
                 let h = handle.store.lock().await.scanned_height();
                 let node = crate::chain::Backend::from_config(&state.config);
@@ -1146,6 +1211,20 @@ async fn execute_inner(
             }
         }
     };
+    let job = match job {
+        send::Job::PqSend { .. } => match pq_coins(state, job).await {
+            Ok(job) => job,
+            Err(e) => {
+                if let Some(k) = &key
+                    && let Ok(s) = state.store.lock()
+                {
+                    let _ = s.release_key(k);
+                }
+                return Err(e);
+            }
+        },
+        job => job,
+    };
     let (txid, outcome) = match (build_and_broadcast(state, key.clone(), method, job, family).await, &replacing) {
         (Ok(sent), _) => sent,
         (Err(e), None) => {
@@ -1182,6 +1261,38 @@ async fn execute_inner(
         }
     }
     Ok(txid)
+}
+
+/// A post-quantum payment's coins and their raw funding transactions, chosen
+/// under the store's lock and fetched from the node without it (the build
+/// checks again, under the lock, that every coin is still unspent and free).
+async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, RpcError> {
+    let send::Job::PqSend { source, to, amount, min_conf, .. } = job else { return Ok(job) };
+    let err = |e: String| RpcError::new(code::WALLET_ERROR, e);
+    let network = state.config.chain.network();
+    let h = state.backend.handle().ok_or_else(|| err("post-quantum payments need the node store".into()))?;
+    let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config) else {
+        return Err(err("post-quantum payments need a node backend".into()));
+    };
+    let coins = {
+        let s = h.store.lock().await;
+        let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store".into()))?;
+        crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64()))
+            .map_err(|e| err(format!("{e:#}")))?
+    };
+    let funding = futures_util::future::try_join_all(crate::lean_pq::funding_txids(&coins).into_iter().map(|id| {
+        let client = &client;
+        async move {
+            client
+                .fetch_tx(&id)
+                .await
+                .map_err(|e| err(format!("{e:#}")))?
+                .map(|(raw, _)| raw)
+                .ok_or_else(|| err(format!("funding transaction {id} not found")))
+        }
+    }))
+    .await?;
+    Ok(send::Job::PqSend { source, to, amount, min_conf, coins, funding })
 }
 
 /// Broadcasts in a row the node must refuse for an unknown anchor, on separate

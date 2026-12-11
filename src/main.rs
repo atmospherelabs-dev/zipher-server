@@ -20,6 +20,7 @@ mod lean_db;
 mod lean_h;
 mod lean_m;
 mod lean_n;
+mod lean_pq;
 mod lean_t;
 mod message_rpc;
 mod mining;
@@ -30,14 +31,21 @@ mod node_rpc;
 mod node_sync;
 mod notes_rpc;
 mod notify;
+#[cfg(test)]
+mod nu8_tests;
 mod offline;
 mod offline_cli;
 mod parity_rpc;
 mod payout;
 mod pczt_rpc;
 mod pczt_wallet;
+mod pq_rpc;
+#[cfg(test)]
+mod pq_vectors;
 #[cfg(test)]
 mod proptests;
+#[cfg(test)]
+mod proptests_pq;
 mod proxy;
 mod rpc;
 mod sapling_params;
@@ -324,7 +332,26 @@ fn main() -> Result<()> {
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
+    if let Some(h) = config.nu8_height {
+        net::set_nu8_height(h);
+    }
+    lean_pq::set_default_profile(config.pq_profile);
+    lean_pq::set_gap_limit(config.pq_gap_limit);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
+    let rt = tokio::runtime::Runtime::new()?;
+    // Test networks: take NU8 from the node before anything parses blocks or
+    // derives post-quantum keys. Sync passes keep following it.
+    if let Ok(chain::Backend::Node(client)) = chain::Backend::from_config(&config) {
+        let network = config.chain.network();
+        match rt.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(15), net::follow_node_client(network, &client)).await
+        }) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) if config.nu8_height.is_some() => return Err(e),
+            Ok(Err(e)) => tracing::warn!("reading NU8 from the node failed: {e:#}"),
+            Err(_) => tracing::warn!("reading NU8 from the node timed out"),
+        }
+    }
     if !config.backend_is_local() {
         tracing::warn!(
             "backend {} is not on this host or a private network. zipherd trusts its backend for deposits and \
@@ -333,7 +360,6 @@ fn main() -> Result<()> {
         );
     }
     create_private_dir(&config.datadir)?;
-    let rt = tokio::runtime::Runtime::new()?;
     let command = cli.command.unwrap_or(Command::Run);
     if matches!(
         command,
@@ -549,7 +575,7 @@ async fn lean_bench(
     store.add_account(lean::AccountRow {
         id: 0,
         name: None,
-        ufvk: ufvk.encode(&network),
+        ufvk: wallet::UfvkText::text(&ufvk, &network)?,
         birthday: from,
         seed_fingerprint: None,
         zip32_index: None,
@@ -558,7 +584,12 @@ async fn lean_bench(
         // Throwaway keys: trial decryption costs the same whoever owns them.
         let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[i as u8; 32], zip32::AccountId::ZERO)
             .map_err(|e| anyhow::anyhow!("{e:?}"))?;
-        let row = store.ufvk_account_row(&network, &usk.to_unified_full_viewing_key().encode(&network), None, from)?;
+        let row = store.ufvk_account_row(
+            &network,
+            &wallet::UfvkText::text(&usk.to_unified_full_viewing_key(), &network)?,
+            None,
+            from,
+        )?;
         store.add_account(row)?;
     }
     let t = Instant::now();
@@ -1036,7 +1067,7 @@ pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
 async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()> {
     let db_path = config.wallet_db_path();
     let seed_path = config.seed_path();
-    if db_path.exists() || seed_path.exists() {
+    if db_path.exists() || seed_path.exists() || wstore::lean_db_path(&config).exists() {
         bail!("a wallet already exists in {}", config.datadir.display());
     }
 
@@ -1080,6 +1111,12 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
     secrets::read_sealed(&seed_path, passphrase.as_str(), config.chain.bitcoind_name())?;
 
     if !restore {
+        // A new seed has no post-quantum history: its key profile is the
+        // configured one, so the first unlock need not probe both.
+        if wstore::uses_lean(&config) {
+            lean::Store::open(&wstore::lean_db_path(&config))?
+                .fix_pq_profile(wstore::LEAN_ACCOUNT, lean_pq::default_profile())?;
+        }
         let mut out = std::io::stdout().lock();
         writeln!(out, "Recovery phrase (shown once; write it down and store it offline):\n\n{}\n", phrase.as_str())?;
     }
@@ -1098,7 +1135,7 @@ async fn init_watch_only(
     derivation: Option<zcash_client_backend::data_api::Zip32Derivation>,
 ) -> Result<()> {
     let db_path = config.wallet_db_path();
-    if db_path.exists() || config.seed_path().exists() {
+    if db_path.exists() || config.seed_path().exists() || wstore::lean_db_path(&config).exists() {
         bail!("a wallet already exists in {}", config.datadir.display());
     }
     eprintln!("Enter the Unified Full Viewing Key (uview…), then press Enter:");

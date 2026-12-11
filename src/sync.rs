@@ -54,14 +54,13 @@ impl BlockSource for MemoryBlockCache {
         mut with_block: F,
     ) -> Result<(), ChainError<WalletErrT, Self::Error>>
     where
-        F: FnMut(CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
+        F: FnMut(&CompactBlock) -> Result<(), ChainError<WalletErrT, Self::Error>>,
     {
         let start = from_height.map(u32::from).unwrap_or(0);
-        // One block cloned at a time, so a batch is never held twice. The
-        // callback never touches this cache, so holding the lock is safe.
+        // The callback never touches this cache, so holding the lock is safe.
         let guard = self.lock().map_err(ChainError::BlockSource)?;
         for (_, block) in guard.range(start..).take(limit.unwrap_or(usize::MAX)) {
-            with_block(block.clone())?;
+            with_block(block)?;
         }
         Ok(())
     }
@@ -418,6 +417,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
     match crate::chain::Backend::from_config(config)? {
         crate::chain::Backend::Node(client) if backend.lean().is_some() => {
             let shared = backend.lean().expect("checked");
+            crate::net::follow_node_client(config.chain.network(), &client).await?;
             let tip = client.tip().await?;
             status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
             replaced_tip(&client, shared, tip).await?;

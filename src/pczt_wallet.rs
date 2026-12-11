@@ -118,7 +118,7 @@ pub fn prove_unsigned(
 /// addresses (change), so a signer can show it as ours and check it.
 fn add_change_paths(db: &LeanDb<'_>, account: u32, owner: &Owner, pczt: pczt::Pczt) -> Result<pczt::Pczt, SendError> {
     let Some((fp, index)) = owner.derivation else { return Ok(pczt) };
-    let Some(tkey) = owner.ufvk.transparent() else { return Ok(pczt) };
+    let Some(tkey) = owner.ufvk.p2pkh() else { return Ok(pczt) };
     let mut paths = vec![];
     Verifier::new(pczt.clone())
         .with_transparent::<(), _>(|b| {
