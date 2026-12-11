@@ -76,6 +76,8 @@ pub(crate) fn note_keys(store: &Store) -> BTreeSet<NoteKey> {
 fn lean_notes(f: &Fixture, keys: &[UnifiedFullViewingKey]) -> (BTreeSet<NoteKey>, Store) {
     let dir = tempfile::tempdir().unwrap();
     let store = lean_store(f, keys, &dir.path().join("lean.sqlite"));
+    // `z_listunspent` reports `change` from this: a note to the internal key.
+    assert!(store.notes.iter().all(|n| n.is_change == (n.scope == 1)), "is_change follows the key scope");
     // Keep the directory alive with the store.
     std::mem::forget(dir);
     (note_keys(&store), store)
