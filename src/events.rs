@@ -41,6 +41,21 @@ pub struct EventDb {
     conn: Connection,
 }
 
+/// Where the last event scan left off (see `EventDb::scan_start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStart {
+    /// The last height the scan covered.
+    pub cursor: u32,
+    /// Which wallet store it read (`WalletOps::scan_token`).
+    pub token: i64,
+    /// The lowest height of a deposit not confirmed yet or a coinbase not
+    /// matured yet, which the next scan must read however deep it is.
+    pub open_from: Option<u32>,
+}
+
+/// Tracked deposits by key.
+pub type TrackedDeposits = HashMap<DepositKey, DepositState>;
+
 /// What the tracker remembers about one deposit output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepositState {
@@ -243,9 +258,115 @@ impl EventDb {
                 attempts INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at INTEGER NOT NULL DEFAULT 0,
                 last_error TEXT
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS scan_state (
+                key TEXT PRIMARY KEY,
+                value INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS coinbase_tracker_height ON coinbase_tracker(height);",
+        )?;
+        // Trackers made before incremental scans: deposits get the height
+        // they were mined at (filled in by the next full scan, which runs
+        // because such a database has no scan cursor yet).
+        let has_height: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('deposit_tracker') WHERE name = 'height'")?.exists([])?;
+        if !has_height
+            && let Err(e) = conn.execute_batch("ALTER TABLE deposit_tracker ADD COLUMN height INTEGER")
+            // Another process opening the same log added it first.
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS deposit_tracker_height ON deposit_tracker(height);
+             CREATE INDEX IF NOT EXISTS deposit_tracker_open ON deposit_tracker(height) WHERE confirmed = 0;
+             CREATE INDEX IF NOT EXISTS coinbase_tracker_open ON coinbase_tracker(height) WHERE state = 'immature';",
         )?;
         Ok(Self { conn })
+    }
+
+    #[cfg(test)]
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Where the last event scan left off, or `None` when the next scan must
+    /// read the whole history: no scan recorded yet, or deposits tracked
+    /// before heights were recorded (an event log from an older zipherd).
+    pub fn scan_start(&self) -> Result<Option<ScanStart>> {
+        let unknown: bool =
+            self.conn.prepare("SELECT 1 FROM deposit_tracker WHERE height IS NULL LIMIT 1")?.exists([])?;
+        if unknown {
+            return Ok(None);
+        }
+        let get = |key: &str| -> Result<Option<i64>> {
+            Ok(self.conn.query_row("SELECT value FROM scan_state WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        };
+        let (Some(cursor), Some(token)) = (get("cursor")?, get("token")?) else { return Ok(None) };
+        // Both use the partial indexes on open rows.
+        let deposit: Option<u32> =
+            self.conn.query_row("SELECT MIN(height) FROM deposit_tracker WHERE confirmed = 0", [], |r| r.get(0))?;
+        let coinbase: Option<u32> =
+            self.conn
+                .query_row("SELECT MIN(height) FROM coinbase_tracker WHERE state = 'immature'", [], |r| r.get(0))?;
+        let open_from = match (deposit, coinbase) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Ok(Some(ScanStart { cursor: u32::try_from(cursor)?, token, open_from }))
+    }
+
+    /// Record where an event scan left off, and the wallet store it read.
+    pub fn set_scan_cursor(&self, height: u32, token: i64) -> Result<()> {
+        let mut set = self.conn.prepare_cached(
+            "INSERT INTO scan_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        )?;
+        set.execute(params!["cursor", height])?;
+        set.execute(params!["token", token])?;
+        Ok(())
+    }
+
+    /// Tracked deposits that a scan of the history above `floor` must see:
+    /// those mined above `floor`, and those with a key in `keys` (outputs
+    /// the scan sees, wherever the tracker last saw them mined). With the
+    /// height each was last seen mined at.
+    pub fn tracked_deposits_above(
+        &self,
+        floor: u32,
+        keys: &[DepositKey],
+    ) -> Result<(TrackedDeposits, HashMap<DepositKey, Option<u32>>)> {
+        let mut tracked = HashMap::new();
+        let mut heights = HashMap::new();
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<(DepositKey, bool, Option<u32>)> {
+            Ok((DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? }, r.get(3)?, r.get(4)?))
+        };
+        let mut add = |(key, confirmed, height): (DepositKey, bool, Option<u32>)| {
+            heights.insert(key.clone(), height);
+            tracked.insert(key.clone(), DepositState { key, confirmed });
+        };
+        let mut above =
+            self.conn.prepare("SELECT txid, pool, vout, confirmed, height FROM deposit_tracker WHERE height > ?1")?;
+        for r in above.query_map(params![floor], row)? {
+            add(r?);
+        }
+        let mut one = self.conn.prepare_cached(
+            "SELECT txid, pool, vout, confirmed, height FROM deposit_tracker WHERE txid = ?1 AND pool = ?2 AND vout = ?3",
+        )?;
+        for k in keys {
+            if let Some(r) = one.query_row(params![k.txid, k.pool, k.vout], row).optional()? {
+                add(r);
+            }
+        }
+        Ok((tracked, heights))
+    }
+
+    /// Every tracked deposit with the height it was last seen mined at.
+    pub fn tracked_deposit_heights(&self) -> Result<HashMap<DepositKey, Option<u32>>> {
+        let mut stmt = self.conn.prepare("SELECT txid, pool, vout, height FROM deposit_tracker")?;
+        let rows =
+            stmt.query_map([], |r| Ok((DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? }, r.get(3)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     pub fn tracked_deposits(&self) -> Result<HashMap<DepositKey, DepositState>> {
@@ -265,8 +386,27 @@ impl EventDb {
     }
 
     /// Apply deposit changes and append their events atomically.
+    #[cfg(test)]
     pub fn apply_deposits(&mut self, changes: &[(DepositChange, Value)]) -> Result<Vec<i64>> {
+        self.apply_deposits_moved(changes, &[])
+    }
+
+    /// As [`Self::apply_deposits`], also recording, in the same transaction,
+    /// the height tracked deposits are now mined at (`moved`), so scans of
+    /// recent history find them.
+    pub fn apply_deposits_moved(
+        &mut self,
+        changes: &[(DepositChange, Value)],
+        moved: &[(DepositKey, u32)],
+    ) -> Result<Vec<i64>> {
         let tx = self.conn.transaction()?;
+        {
+            let mut upd = tx
+                .prepare_cached("UPDATE deposit_tracker SET height = ?4 WHERE txid = ?1 AND pool = ?2 AND vout = ?3")?;
+            for (k, h) in moved {
+                upd.execute(params![k.txid, k.pool, k.vout, h])?;
+            }
+        }
         let mut ids = Vec::new();
         for (change, payload) in changes {
             let (kind, txid) = match change {
@@ -276,8 +416,9 @@ impl EventDb {
                         params![e.txid, e.pool, e.vout],
                     )?;
                     tx.execute(
-                        "INSERT OR IGNORE INTO deposit_tracker (txid, pool, vout, confirmed) VALUES (?1, ?2, ?3, 0)",
-                        params![e.txid, e.pool, e.vout],
+                        "INSERT INTO deposit_tracker (txid, pool, vout, confirmed, height) VALUES (?1, ?2, ?3, 0, ?4)
+                         ON CONFLICT(txid, pool, vout) DO UPDATE SET height = excluded.height",
+                        params![e.txid, e.pool, e.vout, e.mined_height],
                     )?;
                     ("deposit.detected", e.txid.clone())
                 }
@@ -336,6 +477,36 @@ impl EventDb {
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Tracked coinbase outputs a scan of the history above `floor` must
+    /// see: those mined above `floor`, and those with a key in `keys`.
+    pub fn tracked_coinbase_above(&self, floor: u32, keys: &[DepositKey]) -> Result<HashMap<DepositKey, CoinbaseRow>> {
+        let row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<CoinbaseRow> {
+            Ok(CoinbaseRow {
+                key: DepositKey { txid: r.get(0)?, pool: r.get(1)?, vout: r.get(2)? },
+                height: r.get(3)?,
+                amount_zat: r.get(4)?,
+                address: r.get(5)?,
+                block_time: r.get(6)?,
+                state: r.get(7)?,
+            })
+        };
+        const COLS: &str =
+            "SELECT txid, pool, vout, height, amount_zat, address, block_time, state FROM coinbase_tracker";
+        let mut out = HashMap::new();
+        let mut above = self.conn.prepare(&format!("{COLS} WHERE height > ?1"))?;
+        for r in above.query_map(params![floor], row)? {
+            let r = r?;
+            out.insert(r.key.clone(), r);
+        }
+        let mut one = self.conn.prepare_cached(&format!("{COLS} WHERE txid = ?1 AND pool = ?2 AND vout = ?3"))?;
+        for k in keys {
+            if let Some(r) = one.query_row(params![k.txid, k.pool, k.vout], row).optional()? {
+                out.insert(r.key.clone(), r);
+            }
+        }
+        Ok(out)
     }
 
     /// Apply coinbase changes and append their events atomically.

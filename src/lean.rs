@@ -49,7 +49,7 @@ pub const SHARD_HEIGHT: u8 = 16;
 const SHARD_SIZE: u64 = 1 << SHARD_HEIGHT;
 const TREE_DEPTH: u8 = 32;
 /// Blocks of history kept for rewinding a reorg.
-const REORG_DEPTH: u32 = 100;
+pub(crate) const REORG_DEPTH: u32 = 100;
 
 pub const POOLS: [Pool; 3] = [Pool::Sapling, Pool::Orchard, Pool::Ironwood];
 

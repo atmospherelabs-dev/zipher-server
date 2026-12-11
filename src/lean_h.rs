@@ -539,17 +539,25 @@ impl Store {
     /// History entries of `account` in Bitcoin Core's categories (change is
     /// not listed), oldest first.
     pub fn history(&self, account: u32, filter: Filter<'_>) -> Result<Vec<Entry>> {
-        let (cond, extra): (&str, Option<rusqlite::types::Value>) = match filter {
-            Filter::All => ("1", None),
-            Filter::Since(h) => {
-                ("(t.height IS NULL OR t.height > ?2)", Some(rusqlite::types::Value::Integer(i64::from(h))))
+        // Recent history is read from the transactions by height (CROSS
+        // JOIN keeps `txs` the outer loop, on its height index): otherwise
+        // every output of the wallet is visited, which on a large wallet
+        // holds the store's lock for seconds after each block.
+        let (cond, extra, join): (&str, Option<rusqlite::types::Value>, &str) = match filter {
+            Filter::All => ("1", None, "tx_outputs o JOIN txs t"),
+            Filter::Since(h) => (
+                "(t.height IS NULL OR t.height > ?2)",
+                Some(rusqlite::types::Value::Integer(i64::from(h))),
+                "txs t CROSS JOIN tx_outputs o",
+            ),
+            Filter::Txid(id) => {
+                ("o.txid = ?2", Some(rusqlite::types::Value::Blob(id.to_vec())), "tx_outputs o JOIN txs t")
             }
-            Filter::Txid(id) => ("o.txid = ?2", Some(rusqlite::types::Value::Blob(id.to_vec()))),
         };
         let sql = format!(
             "SELECT o.txid, t.height, t.block_time, t.coinbase, t.expiry, t.fee_zat, o.pool, o.idx, o.kind,
                     o.address, o.value_zat, o.memo
-             FROM tx_outputs o JOIN txs t ON t.txid = o.txid
+             FROM {join} ON t.txid = o.txid
              WHERE o.account = ?1 AND o.kind != 2 AND {cond}
              ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0"
         );

@@ -153,6 +153,10 @@ work with few changes, and it is built directly on the
   deposits still in the mempool (never credit these). Events are
   written before delivery and numbered; delivery is in order and retried with
   backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.
+  After each block only recent history is diffed (from the last height scanned,
+  less `max(deposit_confirmations, 100)` + 100 reorg blocks), so the cost does
+  not grow with the wallet's history; the first scan (or the first after an
+  upgrade) reads all of it once.
   - Signed webhooks: `webhook_url` + `webhook_secret` (32+ chars). Each event is
     one POST with `x-zipherd-event-id`, `x-zipherd-timestamp` and
     `x-zipherd-signature: v1=<hex HMAC-SHA256(secret, "<timestamp>.<body>")>`.
