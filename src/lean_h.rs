@@ -486,7 +486,10 @@ impl Store {
         // One of our sends seen mined. The scan marks sends that spent notes;
         // this also covers sends funded only by transparent UTXOs.
         if let Some(h) = mined.height {
-            t.execute("UPDATE sent_txs SET mined_height = ?1 WHERE txid = ?2", rusqlite::params![h, &txid[..]])?;
+            t.execute(
+                "UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2",
+                rusqlite::params![h, &txid[..]],
+            )?;
         }
         // Rows recorded at broadcast are kept; decrypted rows replace older
         // decrypted rows of the same output.

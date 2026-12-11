@@ -413,10 +413,20 @@ pub async fn scan(
     };
     let tip = read.tip;
 
-    // Withdrawals that reached a final outcome.
-    let settled = store.lock().map_err(|_| anyhow!("store poisoned"))?.settled(tip, FINALITY_MARGIN)?;
+    // Withdrawals that reached a final outcome, and any reported paid that a
+    // reorg deeper than the finality margin undid.
+    let (settled, reorged) = {
+        let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
+        (st.settled(tip, FINALITY_MARGIN)?, st.reorged()?)
+    };
     let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
-    for s in settled {
+    for (txid, key) in &reorged {
+        let payload = json!({"txid": txid, "idempotency_key": key, "state": "reorged"});
+        if ev.withdrawal_outcome(txid, "withdrawal.reorged", &payload)?.is_some() {
+            created += 1;
+        }
+    }
+    for s in &settled {
         let kind = if s.paid { "withdrawal.final_paid" } else { "withdrawal.final_not_paid" };
         let payload = json!({
             "txid": s.txid,
@@ -429,6 +439,11 @@ pub async fn scan(
             created += 1;
         }
     }
+    drop(ev);
+    // Recorded (or already were): later passes skip these payments; one
+    // transaction for the pass.
+    let reorged: Vec<String> = reorged.into_iter().map(|(t, _)| t).collect();
+    store.lock().map_err(|_| anyhow!("store poisoned"))?.mark_reported_all(&settled, &reorged)?;
     Ok(created)
 }
 
@@ -692,6 +707,8 @@ mod tests {
         let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
         ev.cursor("webhook").unwrap();
         ev.withdrawal_outcome(&"ab".repeat(32), "withdrawal.final_paid", &json!({"txid": "ab".repeat(32)})).unwrap();
+        let reorged = json!({"txid": "cd".repeat(32), "idempotency_key": "k", "state": "reorged"});
+        ev.withdrawal_outcome(&"cd".repeat(32), "withdrawal.reorged", &reorged).unwrap();
         let events = Arc::new(Mutex::new(ev));
         let notify = NotifyConfig {
             webhook_url: Some(format!("http://{addr}/")),
@@ -700,11 +717,14 @@ mod tests {
             network: "test",
             ..Default::default()
         };
-        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), 1);
+        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), 2);
         let got = bodies.lock().unwrap().clone();
-        assert_eq!(got.len(), 1);
+        assert_eq!(got.len(), 2);
         assert_eq!(got[0]["network"], json!("test"));
         assert_eq!(got[0]["txid"], json!("ab".repeat(32)));
+        assert_eq!(got[1]["type"], json!("withdrawal.reorged"));
+        assert_eq!(got[1]["network"], json!("test"));
+        assert_eq!(got[1]["idempotency_key"], json!("k"));
     }
 
     // --- Incremental event scans -------------------------------------------

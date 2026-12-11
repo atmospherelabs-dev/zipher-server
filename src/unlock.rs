@@ -95,6 +95,13 @@ impl Keystore {
         Ok(())
     }
 
+    /// Unlock with `seed` directly (tests).
+    #[cfg(test)]
+    pub async fn unlock_with_seed(&self, seed: SecretVec<u8>) {
+        let until = Instant::now() + Duration::from_secs(3600);
+        *self.inner.lock().await = Some(Unlocked { seed, until, until_unix: 0, generation: 0 });
+    }
+
     pub async fn lock(&self) {
         let mut slot = self.inner.lock().await;
         self.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
