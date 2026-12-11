@@ -30,7 +30,7 @@ use crate::net::Network;
 use anyhow::{Result, anyhow};
 use futures_util::StreamExt;
 use serde_json::json;
-use zcash_client_backend::{TransferType, decrypt_transaction};
+use zcash_client_backend::TransferType;
 use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::keys::UnifiedFullViewingKey;
 use zcash_primitives::transaction::Transaction;
@@ -138,6 +138,31 @@ pub struct Mined {
 }
 
 impl Store {
+    /// Run `f` in one SQLite transaction. If it fails or panics, the
+    /// transaction is rolled back and the store read back from disk (memory
+    /// may have changed with the rolled-back rows, e.g. addresses marked used).
+    pub(crate) fn in_transaction<R>(&mut self, f: impl FnOnce(&mut Store) -> Result<R>) -> Result<R> {
+        self.conn.execute_batch("BEGIN")?;
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let r = f(self)?;
+            self.conn.execute_batch("COMMIT")?;
+            Ok(r)
+        }));
+        let failed = !matches!(r, Ok(Ok(_)));
+        if failed {
+            if !self.conn.is_autocommit() {
+                let _ = self.conn.execute_batch("ROLLBACK");
+            }
+            if let Err(re) = self.reload() {
+                tracing::error!("reloading the store after a failed write failed: {re:#}");
+            }
+        }
+        match r {
+            Ok(r) => r,
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    }
+
     /// Remember a Unified Address handed out at a diversifier index, so
     /// receives to it are attributed to that exact string.
     pub fn remember_ua(&self, account: u32, j: &zip32::DiversifierIndex, address: &str) -> Result<()> {
@@ -267,12 +292,34 @@ impl Store {
         mined: &Mined,
         sent: &[OutRow],
     ) -> Result<Vec<OutRow>> {
-        let ufvks: HashMap<u32, UnifiedFullViewingKey> = self
-            .accounts
-            .iter()
-            .map(|a| UnifiedFullViewingKey::decode(network, &a.ufvk).map(|k| (a.id, k)).map_err(|e| anyhow!("{e}")))
-            .collect::<Result<_>>()?;
+        let keys = self.tx_keys(network)?;
+        let outs = keys.decrypt(network, mined.height, self.chain_tip, tx);
+        self.apply_decrypted(network, tx, raw, mined, sent, outs)
+    }
 
+    /// The prepared viewing keys of the current accounts (built once, and
+    /// again only after the accounts change).
+    pub(crate) fn tx_keys(&self, network: &Network) -> Result<std::sync::Arc<TxKeys>> {
+        let mut cache = self.tx_keys.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(k) = cache.as_ref().filter(|k| k.matches(&self.accounts)) {
+            return Ok(k.clone());
+        }
+        let k = std::sync::Arc::new(TxKeys::new(network, &self.accounts)?);
+        *cache = Some(k.clone());
+        Ok(k)
+    }
+
+    /// Classify `tx`, whose outputs `keys.decrypt` found, and store its rows
+    /// (in the caller's SQLite transaction if one is open).
+    pub(crate) fn apply_decrypted(
+        &mut self,
+        network: &Network,
+        tx: &Transaction,
+        raw: &[u8],
+        mined: &Mined,
+        sent: &[OutRow],
+        outs: Vec<Decrypted>,
+    ) -> Result<Vec<OutRow>> {
         // Which of our accounts funded it (spent our notes or our UTXOs).
         let mut funder: Option<u32> = None;
         let mut spends: Vec<(Pool, Bytes32)> = vec![];
@@ -302,69 +349,16 @@ impl Store {
             }
         }
 
-        let tip = self.chain_tip.map(BlockHeight::from_u32);
-        let d = decrypt_transaction(network, mined.height.map(BlockHeight::from_u32), tip, tx, &ufvks);
         let mut rows: Vec<OutRow> = vec![];
-        type Out = (Pool, usize, u32, TransferType, u64, Vec<u8>, Option<String>, Option<orchard::Address>);
-        let shielded: Vec<Out> = d
-            .sapling_outputs()
-            .iter()
-            .map(|o| {
-                let addr = Address::Sapling(o.note().recipient()).encode(network);
-                (
-                    Pool::Sapling,
-                    o.index(),
-                    *o.account(),
-                    o.transfer_type(),
-                    o.note().value().inner(),
-                    o.memo().as_array().to_vec(),
-                    Some(addr),
-                    None,
-                )
-            })
-            .chain(d.orchard_outputs().iter().map(|o| {
-                (
-                    Pool::Orchard,
-                    o.index(),
-                    *o.account(),
-                    o.transfer_type(),
-                    o.note().0.value().inner(),
-                    o.memo().as_array().to_vec(),
-                    None,
-                    Some(o.note().0.recipient()),
-                )
-            }))
-            .chain(d.ironwood_outputs().iter().map(|o| {
-                (
-                    Pool::Ironwood,
-                    o.index(),
-                    *o.account(),
-                    o.transfer_type(),
-                    o.note().0.value().inner(),
-                    o.memo().as_array().to_vec(),
-                    None,
-                    Some(o.note().0.recipient()),
-                )
-            }))
-            .collect();
-        for (pool, index, account, tt, value, memo, sapling_addr, orchard_addr) in shielded {
-            let encode_orchard = |a: orchard::Address| -> Result<Option<String>> {
+        for Decrypted { pool, index, account, tt, value_zat, memo, address } in outs {
+            let address = match address {
+                OutAddress::Sapling(s) => Some(s),
                 // A receive to one of our addresses: the UA we handed out at
                 // that diversifier index, else a UA with just this receiver.
-                if let Some(j) = ufvks
-                    .get(&account)
-                    .and_then(|k| k.orchard())
-                    .and_then(|fvk| fvk.to_ivk(orchard::keys::Scope::External).diversifier_index(&a))
-                    && let Some(s) = self.handed_out_ua(account, &j)?
-                {
-                    return Ok(Some(s));
-                }
-                Ok(UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(network)))
-            };
-            let address = match (sapling_addr, orchard_addr) {
-                (Some(s), _) => Some(s),
-                (None, Some(a)) => encode_orchard(a)?,
-                _ => None,
+                OutAddress::Orchard { index: j, alone } => match j {
+                    Some(j) => self.handed_out_ua(account, &j)?.or(alone),
+                    None => alone,
+                },
             };
             // Back to the account that funded it: change. To our internal key
             // in a transaction we did not fund (someone else spending with the
@@ -376,15 +370,7 @@ impl Store {
             let internal = matches!(tt, TransferType::AccountInternal | TransferType::WalletInternal);
             let (kind, also_send) = classify(tt, funder, account);
             let address = if internal && kind == RECEIVE { None } else { address };
-            let row = OutRow {
-                pool: pool_code(pool),
-                index: index as u32,
-                account,
-                kind,
-                address,
-                value_zat: value,
-                memo: meaningful_memo(&memo),
-            };
+            let row = OutRow { pool: pool_code(pool), index, account, kind, address, value_zat, memo };
             if also_send {
                 rows.push(OutRow { kind: SEND, memo: None, ..row.clone() });
             }
@@ -465,35 +451,36 @@ impl Store {
         };
 
         let txid = *tx.txid().as_ref();
-        let t = self.conn.unchecked_transaction()?;
-        t.execute(
+        // Its own SQLite transaction, unless the caller (a chunk of a history
+        // pass) has one open.
+        let own = if self.conn.is_autocommit() { Some(self.conn.unchecked_transaction()?) } else { None };
+        let t: &rusqlite::Connection = &self.conn;
+        t.prepare_cached(
             "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
              ON CONFLICT(txid) DO UPDATE SET height = excluded.height, block_hash = excluded.block_hash,
                block_time = excluded.block_time, coinbase = excluded.coinbase,
                fee_zat = COALESCE(excluded.fee_zat, txs.fee_zat), raw = excluded.raw",
-            rusqlite::params![
-                &txid[..],
-                mined.height,
-                mined.block_hash.map(|h| h.to_vec()),
-                mined.block_time,
-                coinbase,
-                fee.map(i64::try_from).transpose()?,
-                u32::from(tx.expiry_height()),
-                raw
-            ],
-        )?;
+        )?
+        .execute(rusqlite::params![
+            &txid[..],
+            mined.height,
+            mined.block_hash.map(|h| h.to_vec()),
+            mined.block_time,
+            coinbase,
+            fee.map(i64::try_from).transpose()?,
+            u32::from(tx.expiry_height()),
+            raw
+        ])?;
         // One of our sends seen mined. The scan marks sends that spent notes;
         // this also covers sends funded only by transparent UTXOs.
         if let Some(h) = mined.height {
-            t.execute(
-                "UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2",
-                rusqlite::params![h, &txid[..]],
-            )?;
+            t.prepare_cached("UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2")?
+                .execute(rusqlite::params![h, &txid[..]])?;
         }
         // Rows recorded at broadcast are kept; decrypted rows replace older
         // decrypted rows of the same output.
-        t.execute("DELETE FROM tx_outputs WHERE txid = ?1 AND kind != 1", [&txid[..]])?;
+        t.prepare_cached("DELETE FROM tx_outputs WHERE txid = ?1 AND kind != 1")?.execute([&txid[..]])?;
         {
             let mut q = t.prepare_cached(
                 "INSERT OR IGNORE INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
@@ -512,7 +499,9 @@ impl Store {
                 ])?;
             }
         }
-        t.commit()?;
+        if let Some(own) = own {
+            own.commit()?;
+        }
         Ok(rows)
     }
 
@@ -633,88 +622,248 @@ impl Store {
     pub fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
         Ok(self.conn.query_row("SELECT raw FROM txs WHERE txid = ?1", [txid], |r| r.get(0)).ok())
     }
+}
 
-    /// Transactions this store should fetch in full: those behind our notes
-    /// and spends that are not stored as mined yet.
-    fn txids_to_fetch(&self) -> Result<HashSet<Bytes32>> {
-        let mut want: HashSet<Bytes32> = HashSet::new();
-        for n in &self.notes {
-            want.insert(n.txid);
-            if let Some((_, t)) = n.spent {
-                want.insert(t);
+// ---------------------------------------------------------------------------
+// Decryption with prepared keys
+
+/// Every account's viewing keys, prepared once for decrypting full
+/// transactions. Deriving them (decoding the viewing key, the Orchard
+/// incoming viewing key's commitment, the prepared scalars) costs more than
+/// decrypting a typical transaction, so the store keeps them until its
+/// accounts change.
+pub struct TxKeys {
+    /// The accounts (id, encoded viewing key) they were derived from.
+    of: Vec<(u32, String)>,
+    sapling: Vec<SaplingKeys>,
+    orchard: Vec<OrchardKeys>,
+}
+
+struct SaplingKeys {
+    account: u32,
+    external: sapling::note_encryption::PreparedIncomingViewingKey,
+    internal: sapling::note_encryption::PreparedIncomingViewingKey,
+    ovk: sapling::keys::OutgoingViewingKey,
+}
+
+/// Orchard keys, also used for Ironwood (same key structure).
+struct OrchardKeys {
+    account: u32,
+    external: orchard::keys::PreparedIncomingViewingKey,
+    internal: orchard::keys::PreparedIncomingViewingKey,
+    ovk: orchard::keys::OutgoingViewingKey,
+    /// The external incoming viewing key, to find an address's diversifier index.
+    ivk: orchard::keys::IncomingViewingKey,
+}
+
+/// The recipient of a decrypted output, as far as it can be worked out without the store.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum OutAddress {
+    Sapling(String),
+    /// Its diversifier index under the account's external key (if it is one
+    /// of ours), and a Unified Address with just this receiver.
+    Orchard {
+        index: Option<zip32::DiversifierIndex>,
+        alone: Option<String>,
+    },
+}
+
+/// A shielded output one of our keys decrypted.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Decrypted {
+    pub pool: Pool,
+    pub index: u32,
+    pub account: u32,
+    pub tt: TransferType,
+    pub value_zat: u64,
+    /// The memo, if meaningful.
+    pub memo: Option<Vec<u8>>,
+    pub address: OutAddress,
+}
+
+impl TxKeys {
+    pub fn new(network: &Network, accounts: &[crate::lean::AccountRow]) -> Result<Self> {
+        use zip32::Scope;
+        let mut keys =
+            TxKeys { of: accounts.iter().map(|a| (a.id, a.ufvk.clone())).collect(), sapling: vec![], orchard: vec![] };
+        for a in accounts {
+            let ufvk = UnifiedFullViewingKey::decode(network, &a.ufvk).map_err(|e| anyhow!("account {}: {e}", a.id))?;
+            if let Some(d) = ufvk.sapling() {
+                keys.sapling.push(SaplingKeys {
+                    account: a.id,
+                    external: sapling::note_encryption::PreparedIncomingViewingKey::new(&d.to_ivk(Scope::External)),
+                    internal: sapling::note_encryption::PreparedIncomingViewingKey::new(&d.to_ivk(Scope::Internal)),
+                    ovk: d.fvk().ovk,
+                });
+            }
+            if let Some(f) = ufvk.orchard() {
+                let ivk = f.to_ivk(Scope::External);
+                keys.orchard.push(OrchardKeys {
+                    account: a.id,
+                    external: orchard::keys::PreparedIncomingViewingKey::new(&ivk),
+                    internal: orchard::keys::PreparedIncomingViewingKey::new(&f.to_ivk(Scope::Internal)),
+                    ovk: f.to_ovk(Scope::External),
+                    ivk,
+                });
             }
         }
-        for u in &self.utxos {
-            want.insert(u.txid);
+        Ok(keys)
+    }
+
+    /// Whether these keys are still those of `accounts`.
+    pub fn matches(&self, accounts: &[crate::lean::AccountRow]) -> bool {
+        self.of.len() == accounts.len() && self.of.iter().zip(accounts).all(|((id, k), a)| *id == a.id && *k == a.ufvk)
+    }
+
+    /// Every output of `tx` that one of our keys decrypts: with the external
+    /// key (received), the internal key (change), else recovered with the
+    /// outgoing key (sent). The same rules and order of attempts as the SDK's
+    /// `decrypt_transaction`, which derives its keys anew on every call.
+    pub(crate) fn decrypt(
+        &self,
+        network: &Network,
+        mined_height: Option<u32>,
+        chain_tip: Option<u32>,
+        tx: &Transaction,
+    ) -> Vec<Decrypted> {
+        use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
+        use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+        // As the SDK: the mined height, else the "mempool height" (tip + 1),
+        // else Sapling activation.
+        let height = mined_height
+            .map(BlockHeight::from_u32)
+            .or_else(|| chain_tip.map(|t| BlockHeight::from_u32(t) + 1))
+            .or_else(|| network.activation_height(NetworkUpgrade::Sapling))
+            .unwrap_or_else(|| BlockHeight::from(0));
+        let zip212 = zcash_primitives::transaction::components::sapling::zip212_enforcement(network, height);
+        let mut out = vec![];
+        if let Some(b) = tx.sapling_bundle() {
+            let domain = sapling::note_encryption::SaplingDomain::new(zip212);
+            for k in &self.sapling {
+                for (index, o) in b.shielded_outputs().iter().enumerate() {
+                    let found = try_note_decryption(&domain, &k.external, o)
+                        .map(|r| (r, TransferType::Incoming))
+                        .or_else(|| {
+                            try_note_decryption(&domain, &k.internal, o).map(|r| (r, TransferType::AccountInternal))
+                        })
+                        .or_else(|| {
+                            try_output_recovery_with_ovk(&domain, &k.ovk, o, o.cv(), o.out_ciphertext())
+                                .map(|r| (r, TransferType::Outgoing))
+                        });
+                    if let Some(((note, _, memo), tt)) = found {
+                        out.push(Decrypted {
+                            pool: Pool::Sapling,
+                            index: index as u32,
+                            account: k.account,
+                            tt,
+                            value_zat: note.value().inner(),
+                            memo: meaningful_memo(&memo),
+                            address: OutAddress::Sapling(Address::Sapling(note.recipient()).encode(network)),
+                        });
+                    }
+                }
+            }
         }
-        let mined: HashSet<Bytes32> = self
-            .conn
-            .prepare("SELECT txid FROM txs WHERE height IS NOT NULL")?
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-            .map(|r| arr(&r?))
-            .collect::<Result<_>>()?;
-        want.retain(|t| !mined.contains(t));
-        Ok(want)
+        if let Some(b) = tx.orchard_bundle() {
+            self.decrypt_orchard::<orchard::note_encryption::OrchardVersion>(network, b, Pool::Orchard, &mut out);
+        }
+        if let Some(b) = tx.ironwood_bundle() {
+            self.decrypt_orchard::<orchard::note_encryption::IronwoodVersion>(network, b, Pool::Ironwood, &mut out);
+        }
+        out
+    }
+
+    fn decrypt_orchard<V: orchard::note_encryption::DomainVersion>(
+        &self,
+        network: &Network,
+        bundle: &orchard::bundle::Bundle<orchard::bundle::Authorized, zcash_protocol::value::ZatBalance>,
+        pool: Pool,
+        out: &mut Vec<Decrypted>,
+    ) {
+        use orchard::note_encryption::NoteEncryptionDomain;
+        use zcash_note_encryption::{try_note_decryption, try_output_recovery_with_ovk};
+        for k in &self.orchard {
+            for (index, action) in bundle.actions().iter().enumerate() {
+                let domain = NoteEncryptionDomain::<V>::for_action(action);
+                let found = try_note_decryption(&domain, &k.external, action)
+                    .map(|r| (r, TransferType::Incoming))
+                    .or_else(|| {
+                        try_note_decryption(&domain, &k.internal, action).map(|r| (r, TransferType::AccountInternal))
+                    })
+                    .or_else(|| {
+                        try_output_recovery_with_ovk(
+                            &domain,
+                            &k.ovk,
+                            action,
+                            action.cv_net(),
+                            &action.encrypted_note().out_ciphertext,
+                        )
+                        .map(|r| (r, TransferType::Outgoing))
+                    });
+                if let Some(((note, _, memo), tt)) = found {
+                    let a = note.recipient();
+                    out.push(Decrypted {
+                        pool,
+                        index: index as u32,
+                        account: k.account,
+                        tt,
+                        value_zat: note.value().inner(),
+                        memo: meaningful_memo(&memo),
+                        address: OutAddress::Orchard {
+                            index: k.ivk.diversifier_index(&a),
+                            alone: UnifiedAddress::from_receivers(Some(a), None, None).map(|ua| ua.encode(network)),
+                        },
+                    });
+                }
+            }
+        }
     }
 }
+
+// ---------------------------------------------------------------------------
+// The history pass
 
 /// A fetched transaction: raw bytes and where it was mined.
-type Fetched = (Vec<u8>, Mined);
+pub(crate) type Fetched = (Vec<u8>, Mined);
 
-#[derive(Debug, Default)]
-pub struct EnhanceStats {
-    pub fetched: usize,
-    pub stored: usize,
+/// Where a history pass gets transactions from (the node; a fake in tests).
+pub(crate) trait TxSource: Sync {
+    /// Transactions touching `addrs` mined in `start..=end`.
+    fn address_txids<'a>(
+        &'a self,
+        addrs: &'a [String],
+        start: u32,
+        end: u32,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>>;
+    /// A transaction and where it was mined, if the node has it.
+    fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>>;
 }
 
-/// Fetch and store the full transactions behind our notes, spends and
-/// transparent addresses up to the scanned height.
-/// What a history pass fetches, decided under the store's lock.
-pub struct EnhancePlan {
-    scanned: u32,
-    want: HashSet<Bytes32>,
-    /// Transparent addresses and the first height to ask the node about.
-    query: Option<(Vec<String>, u32)>,
-    /// Transactions already stored as mined (not fetched again).
-    mined: HashSet<Vec<u8>>,
-}
-
-pub fn enhance_plan(store: &Store) -> Result<Option<EnhancePlan>> {
-    let Some(scanned) = store.scanned_height() else { return Ok(None) };
-    let want = store.txids_to_fetch()?;
-    // Transparent activity since the last pass, including spent deposits.
-    let start =
-        store.hist_height().map_or_else(|| store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1), |h| h + 1);
-    let (query, mined) = if start <= scanned && !store.taddrs.is_empty() {
-        let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
-        let mined: HashSet<Vec<u8>> = store
-            .conn
-            .prepare("SELECT txid FROM txs WHERE height IS NOT NULL")?
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-            .collect::<rusqlite::Result<_>>()?;
-        (Some((addrs, start)), mined)
-    } else {
-        (None, HashSet::new())
-    };
-    Ok(Some(EnhancePlan { scanned, want, query, mined }))
-}
-
-/// The node calls of a history pass; needs no lock.
-pub async fn enhance_fetch(client: &NodeClient, plan: &mut EnhancePlan) -> Result<Vec<Result<Option<Fetched>>>> {
-    if let Some((addrs, start)) = &plan.query {
-        let v =
-            client.call("getaddresstxids", json!([{"addresses": addrs, "start": start, "end": plan.scanned}])).await?;
-        for t in v.as_array().map(|a| a.as_slice()).unwrap_or_default() {
-            let b = crate::history::internal_bytes(t.as_str().unwrap_or_default())
-                .ok_or_else(|| anyhow!("getaddresstxids returned a bad txid"))?;
-            plan.want.insert(arr(&b)?);
-        }
-        let mined = &plan.mined;
-        plan.want.retain(|t| !mined.contains(&t[..]));
+impl TxSource for NodeClient {
+    fn address_txids<'a>(
+        &'a self,
+        addrs: &'a [String],
+        start: u32,
+        end: u32,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+        Box::pin(async move {
+            let v = self.call("getaddresstxids", json!([{"addresses": addrs, "start": start, "end": end}])).await?;
+            v.as_array()
+                .map(|a| a.as_slice())
+                .unwrap_or_default()
+                .iter()
+                .map(|t| {
+                    let b = crate::history::internal_bytes(t.as_str().unwrap_or_default())
+                        .ok_or_else(|| anyhow!("getaddresstxids returned a bad txid"))?;
+                    arr(&b)
+                })
+                .collect()
+        })
     }
-    Ok(futures_util::stream::iter(plan.want.clone())
-        .map(|txid| async move {
-            let v = client.call("getrawtransaction", json!([crate::history::display_hex(&txid), 1])).await?;
+
+    fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+        Box::pin(async move {
+            let v = self.call("getrawtransaction", json!([crate::history::display_hex(&txid), 1])).await?;
             let Some(hex) = v["hex"].as_str() else { return Ok(None) };
             let mined = Mined {
                 height: v["height"].as_u64().filter(|h| *h > 0).map(|h| h as u32),
@@ -727,60 +876,471 @@ pub async fn enhance_fetch(client: &NodeClient, plan: &mut EnhancePlan) -> Resul
             };
             Ok(Some((hex::decode(hex)?, mined)))
         })
-        .buffer_unordered(16)
-        .collect()
-        .await)
+    }
 }
 
-pub fn enhance_apply(
-    store: &mut Store,
-    network: Network,
-    plan: &EnhancePlan,
-    fetched: Vec<Result<Option<Fetched>>>,
-) -> Result<EnhanceStats> {
-    let scanned = plan.scanned;
-    let mut stats = EnhanceStats { fetched: plan.want.len(), ..Default::default() };
-    let mut txs = vec![];
-    for f in fetched {
-        if let Some((raw, mined)) = f? {
-            // Only mined transactions up to what we scanned: a later one is
-            // handled after the scan that reaches it.
-            if mined.height.is_some_and(|h| h <= scanned) {
-                txs.push((raw, mined));
+/// Transactions fetched at once from the node.
+const FETCH_INFLIGHT: usize = 16;
+
+/// Raw bytes of transactions of unknown height kept from the first look at
+/// them (beyond this they are fetched again in order).
+const KEEP_UNKNOWN_BYTES: usize = 64 << 20;
+
+/// Attempts per transaction before a node error fails the pass.
+const FETCH_ATTEMPTS: usize = 3;
+
+/// Sizes of a history pass (smaller in tests, to cross chunk boundaries).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// Transactions per chunk (a chunk is extended to the end of its last
+    /// block, so a block is never split).
+    pub chunk: usize,
+    /// Raw bytes of transactions of unknown height kept from the first look.
+    pub keep_unknown: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits { chunk: crate::tune::enhance_chunk(), keep_unknown: KEEP_UNKNOWN_BYTES }
+    }
+}
+
+/// A transaction from `source`, asking again after a failure.
+async fn fetch_one(source: &dyn TxSource, txid: Bytes32) -> Result<Option<Fetched>> {
+    let mut attempt = 1;
+    loop {
+        match source.transaction(txid).await {
+            Err(e) if attempt < FETCH_ATTEMPTS => {
+                tracing::debug!("fetching {}: {e:#}; retrying", crate::history::display_hex(&txid));
+                attempt += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(100 * attempt as u64)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct EnhanceStats {
+    pub fetched: usize,
+    pub stored: usize,
+    /// Chunks applied, and the longest time one held the store.
+    pub chunks: usize,
+    pub max_hold_ms: u128,
+    /// Stopped early because the scanned chain changed under it (a reorg
+    /// rewound the store); the next pass finishes.
+    pub stopped: bool,
+}
+
+/// What a history pass fetches, decided under the store's lock (cheap: the
+/// expensive lookups run on a separate read connection without the lock).
+pub struct EnhancePlan {
+    scanned: u32,
+    /// The block the pass is for: chunks are applied only while it is still
+    /// in the store.
+    tip_hash: Vec<u8>,
+    chain_tip: Option<u32>,
+    /// Transparent addresses and the first height to ask the node about.
+    query: Option<(Vec<String>, u32)>,
+    /// The transactions behind our notes, spends and UTXOs, with their
+    /// heights (those already stored are dropped without the lock).
+    candidates: Vec<(Bytes32, u32)>,
+    /// The store's file, read again without the lock.
+    path: Option<String>,
+    keys: std::sync::Arc<TxKeys>,
+    /// `hist_height` when planned: the pass marks itself done only if it is
+    /// unchanged (adding an account lowers it to have its history fetched).
+    hist_before: Option<u32>,
+}
+
+pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePlan>> {
+    let Some((scanned, tip_hash)) = store.tip_block() else { return Ok(None) };
+    // Transparent activity since the last pass, including spent deposits.
+    let start =
+        store.hist_height().map_or_else(|| store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1), |h| h + 1);
+    let query = (start <= scanned && !store.taddrs.is_empty())
+        .then(|| (store.taddrs.iter().map(|a| a.encoded.clone()).collect(), start));
+    Ok(Some(EnhancePlan {
+        scanned,
+        tip_hash,
+        chain_tip: store.chain_tip,
+        query,
+        candidates: candidates(store),
+        path: store.conn.path().filter(|p| !p.is_empty()).map(str::to_string),
+        keys: store.tx_keys(network)?,
+        hist_before: store.hist_height(),
+    }))
+}
+
+/// The transactions behind our notes and spends (and UTXOs), with the
+/// heights they were mined at. A plain copy: cheap under the lock.
+fn candidates(store: &Store) -> Vec<(Bytes32, u32)> {
+    let mut out = Vec::with_capacity(store.notes.len() * 2 + store.utxos.len());
+    for n in &store.notes {
+        out.push((n.txid, n.height));
+        if let Some((h, t)) = n.spent {
+            out.push((t, h));
+        }
+    }
+    out.extend(store.utxos.iter().map(|u| (u.txid, u.height)));
+    out
+}
+
+/// Transactions stored as mined (read from the height index alone, which
+/// holds every txid: the table rows, raw bytes included, are not touched).
+pub(crate) fn mined_txids(conn: &rusqlite::Connection) -> Result<HashSet<Bytes32>> {
+    conn.prepare("SELECT txid FROM txs WHERE height IS NOT NULL")?
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| arr(&r?))
+        .collect()
+}
+
+/// The store a history pass writes to: held by the caller, or shared and
+/// locked only to apply each chunk.
+pub(crate) enum Target<'a> {
+    Held(&'a mut Store),
+    Shared(&'a crate::lean::SharedStore),
+}
+
+impl Target<'_> {
+    /// Run `f` on the store, off the async runtime when the store is shared.
+    async fn with<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Store) -> R + Send + 'static) -> Result<R> {
+        match self {
+            Target::Held(s) => Ok(f(s)),
+            Target::Shared(shared) => {
+                let mut guard = (*shared).clone().lock_owned().await;
+                Ok(tokio::task::spawn_blocking(move || f(&mut guard)).await?)
             }
         }
     }
-    // Oldest first, so a spend finds the output it spends.
-    txs.sort_by_key(|(_, m)| m.height);
-    for (raw, mined) in txs {
-        let branch = BranchId::for_height(&network, BlockHeight::from_u32(mined.height.unwrap_or(scanned)));
-        let tx = Transaction::read(&raw[..], branch)?;
-        store.apply_tx(&network, &tx, &raw, &mined, &[])?;
-        stats.stored += 1;
+}
+
+/// Run `f` on the saved store: on a read connection of its own when it has
+/// a file (no lock needed), else under the lock.
+async fn read_saved<R: Send + 'static>(
+    target: &mut Target<'_>,
+    path: Option<String>,
+    f: impl FnOnce(&rusqlite::Connection) -> Result<R> + Send + 'static,
+) -> Result<R> {
+    match path {
+        Some(p) => {
+            tokio::task::spawn_blocking(move || {
+                let c = rusqlite::Connection::open_with_flags(
+                    p,
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                f(&c)
+            })
+            .await?
+        }
+        None => target.with(move |s| f(&s.conn)).await?,
     }
-    store.conn.execute(
-        "INSERT INTO meta(key, value) VALUES ('hist_height', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-        [scanned],
-    )?;
+}
+
+/// The transactions of the pass in the order they are applied (oldest first,
+/// so a spend finds the output it spends), and the ones already fetched.
+async fn order(
+    source: &dyn TxSource,
+    target: &mut Target<'_>,
+    plan: &EnhancePlan,
+    limits: Limits,
+) -> Result<(Vec<(u32, Bytes32)>, HashMap<Bytes32, Fetched>)> {
+    let mined = read_saved(target, plan.path.clone(), mined_txids).await?;
+    let mut known: HashMap<Bytes32, u32> = HashMap::new();
+    for &(t, h) in &plan.candidates {
+        if !mined.contains(&t) {
+            let e = known.entry(t).or_insert(h);
+            *e = (*e).min(h);
+        }
+    }
+    // Transactions of our transparent addresses: their heights are learned
+    // by fetching them.
+    let mut unknown: Vec<Bytes32> = vec![];
+    if let Some((addrs, start)) = &plan.query {
+        unknown = source.address_txids(addrs, *start, plan.scanned).await?;
+        unknown.retain(|t| !known.contains_key(t) && !mined.contains(t));
+        unknown.sort_unstable();
+        unknown.dedup();
+    }
+    drop(mined);
+    let mut kept: HashMap<Bytes32, Fetched> = HashMap::new();
+    let mut kept_bytes = 0;
+    let mut looked = futures_util::stream::iter(unknown)
+        .map(|t| async move { (t, fetch_one(source, t).await) })
+        .buffer_unordered(FETCH_INFLIGHT);
+    while let Some((t, r)) = looked.next().await {
+        let Some((raw, mined)) = r? else { continue };
+        let Some(h) = mined.height else { continue };
+        known.insert(t, h);
+        if kept_bytes + raw.len() <= limits.keep_unknown {
+            kept_bytes += raw.len();
+            kept.insert(t, (raw, mined));
+        }
+    }
+    let mut ordered: Vec<(u32, Bytes32)> = known.into_iter().map(|(t, h)| (h, t)).collect();
+    ordered.sort_unstable();
+    Ok((ordered, kept))
+}
+
+/// Fetch, decrypt and store the full transactions behind our notes, spends
+/// and transparent addresses up to the scanned height.
+///
+/// In chunks of [`crate::tune::enhance_chunk`] transactions, oldest first:
+/// the next chunk is fetched while one is decrypted (in parallel, without the
+/// store) and then applied in one SQLite transaction under the store's lock,
+/// so readers wait at most one chunk. A chunk applied is final: after a crash
+/// the next pass fetches only what is not stored yet; the pass is marked done
+/// (`hist_height`) only after its last chunk.
+pub(crate) async fn enhance_with(source: &dyn TxSource, network: Network, target: Target<'_>) -> Result<EnhanceStats> {
+    enhance_limited(source, network, target, Limits::default()).await
+}
+
+pub(crate) async fn enhance_limited(
+    source: &dyn TxSource,
+    network: Network,
+    mut target: Target<'_>,
+    limits: Limits,
+) -> Result<EnhanceStats> {
+    let Some(plan) = target.with(move |s| enhance_plan(s, &network)).await?? else {
+        return Ok(EnhanceStats::default());
+    };
+    let plan = std::sync::Arc::new(plan);
+    let (ordered, mut kept) = order(source, &mut target, &plan, limits).await?;
+    let mut stats = EnhanceStats { fetched: ordered.len(), ..Default::default() };
+    let mut keys = plan.keys.clone();
+    let fetch = |ids: Vec<Bytes32>, kept: Vec<Option<Fetched>>| async move {
+        let mut got: Vec<Fetched> = vec![];
+        let mut want = vec![];
+        for (t, k) in ids.into_iter().zip(kept) {
+            match k {
+                Some(f) => got.push(f),
+                None => want.push(t),
+            }
+        }
+        let fetched: Vec<Result<Option<Fetched>>> = futures_util::stream::iter(want)
+            .map(|t| fetch_one(source, t))
+            .buffer_unordered(FETCH_INFLIGHT)
+            .collect()
+            .await;
+        for f in fetched {
+            got.extend(f?);
+        }
+        Ok::<_, anyhow::Error>(got)
+    };
+    let mut take = |range: &[(u32, Bytes32)]| {
+        let ids: Vec<Bytes32> = range.iter().map(|(_, t)| *t).collect();
+        let k: Vec<Option<Fetched>> = ids.iter().map(|t| kept.remove(t)).collect();
+        (ids, k)
+    };
+    let mut chunks = chunk_ranges(&ordered, limits.chunk).into_iter().map(|r| &ordered[r]);
+    let mut next = chunks.next().map(&mut take);
+    let mut pending = match next.take() {
+        Some((ids, k)) => Some(fetch(ids, k).await?),
+        None => None,
+    };
+    while let Some(got) = pending.take() {
+        // Fetch the next chunk while this one is decrypted and applied.
+        let upcoming = chunks.next().map(&mut take);
+        let process = async {
+            let scanned = plan.scanned;
+            let (k, p) = (keys.clone(), plan.clone());
+            let prepared =
+                tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got)).await??;
+            let (k, p) = (keys.clone(), plan.clone());
+            target.with(move |s| apply_chunk(s, &network, &p, &k, prepared)).await?
+        };
+        let (outcome, fetched) = match upcoming {
+            Some((ids, k)) => {
+                let (o, f) = futures_util::future::join(process, fetch(ids, k)).await;
+                (o, Some(f))
+            }
+            None => (process.await, None),
+        };
+        let Some(outcome) = outcome? else {
+            stats.stopped = true;
+            return Ok(stats);
+        };
+        stats.stored += outcome.stored;
+        stats.chunks += 1;
+        stats.max_hold_ms = stats.max_hold_ms.max(outcome.hold_ms);
+        keys = outcome.keys;
+        pending = fetched.transpose()?;
+    }
+    let p = plan.clone();
+    let done = target.with(move |s| finish_pass(s, &p)).await??;
+    stats.stopped = !done;
     Ok(stats)
+}
+
+/// Mark the pass done (`hist_height`), unless the store left the planned
+/// chain, something moved `hist_height` meanwhile, or the accounts changed
+/// (an account added between chunks wants its transparent history fetched
+/// from its birthday, and this pass did not ask about its addresses): then
+/// the next pass does it. Whether it was marked.
+fn finish_pass(s: &Store, plan: &EnhancePlan) -> Result<bool> {
+    if !still_on(s, plan) || s.hist_height() != plan.hist_before || !plan.keys.matches(&s.accounts) {
+        return Ok(false);
+    }
+    s.conn.execute(
+        "INSERT INTO meta(key, value) VALUES ('hist_height', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [plan.scanned],
+    )?;
+    Ok(true)
+}
+
+/// Split `ordered` (by height) into ranges of about `chunk` transactions,
+/// never splitting a block: transactions of one block are ordered together
+/// (a spender after its parent, which is only known once both are fetched).
+/// A block with thousands of our transactions is therefore one large chunk;
+/// that is rare, and bounded by the block size.
+fn chunk_ranges(ordered: &[(u32, Bytes32)], chunk: usize) -> Vec<std::ops::Range<usize>> {
+    let mut out = vec![];
+    let mut start = 0;
+    while start < ordered.len() {
+        let mut end = (start + chunk.max(1)).min(ordered.len());
+        while end < ordered.len() && ordered[end].0 == ordered[end - 1].0 {
+            end += 1;
+        }
+        out.push(start..end);
+        start = end;
+    }
+    out
+}
+
+/// Order transactions so that within a block a transaction comes after the
+/// ones whose transparent outputs it spends (a TEX hop and its payment can
+/// share a block), else as given. Heights must already be sorted.
+fn parents_first(txs: Vec<Prepared>) -> Vec<Prepared> {
+    let mut out = Vec::with_capacity(txs.len());
+    let mut rest = txs.into_iter().peekable();
+    while let Some(first) = rest.next() {
+        let mut block = vec![first];
+        while rest.peek().is_some_and(|p| p.mined.height == block[0].mined.height) {
+            block.extend(rest.next());
+        }
+        if block.len() == 1 {
+            out.extend(block);
+            continue;
+        }
+        let ids: HashMap<Bytes32, usize> = block.iter().enumerate().map(|(i, p)| (*p.tx.txid().as_ref(), i)).collect();
+        // Parents within the block of each transaction.
+        let parents: Vec<Vec<usize>> = block
+            .iter()
+            .map(|p| {
+                let mut v: Vec<usize> =
+                    p.tx.transparent_bundle()
+                        .map(|b| b.vin.iter().filter_map(|i| ids.get(i.prevout().hash()).copied()).collect())
+                        .unwrap_or_default();
+                v.sort_unstable();
+                v.dedup();
+                v
+            })
+            .collect();
+        let mut placed = vec![false; block.len()];
+        let mut order = Vec::with_capacity(block.len());
+        while order.len() < block.len() {
+            // The first transaction (in the given order) whose parents are
+            // placed; a cycle (impossible on chain) falls back to the given order.
+            let next = (0..block.len())
+                .find(|&i| !placed[i] && parents[i].iter().all(|&j| placed[j] || j == i))
+                .or_else(|| (0..block.len()).find(|&i| !placed[i]))
+                .expect("an unplaced transaction");
+            placed[next] = true;
+            order.push(next);
+        }
+        let mut slots: Vec<Option<Prepared>> = block.into_iter().map(Some).collect();
+        out.extend(order.into_iter().filter_map(|i| slots[i].take()));
+    }
+    out
+}
+
+/// A transaction parsed and decrypted, ready to apply.
+pub(crate) struct Prepared {
+    tx: Transaction,
+    raw: Vec<u8>,
+    mined: Mined,
+    outs: Vec<Decrypted>,
+}
+
+/// Parse and decrypt a chunk in parallel. Only transactions mined up to what
+/// was scanned are kept (a later one is handled after the scan that reaches
+/// it), oldest first.
+fn prepare(
+    network: &Network,
+    keys: &TxKeys,
+    chain_tip: Option<u32>,
+    scanned: u32,
+    fetched: Vec<Fetched>,
+) -> Result<Vec<Prepared>> {
+    use rayon::prelude::*;
+    let mut out: Vec<Prepared> = fetched
+        .into_par_iter()
+        .filter(|(_, m)| m.height.is_some_and(|h| h <= scanned))
+        .map(|(raw, mined)| {
+            let branch = BranchId::for_height(network, BlockHeight::from_u32(mined.height.unwrap_or(scanned)));
+            let tx = Transaction::read(&raw[..], branch)?;
+            let outs = keys.decrypt(network, mined.height, chain_tip, &tx);
+            Ok(Prepared { tx, raw, mined, outs })
+        })
+        .collect::<Result<_>>()?;
+    out.sort_by_key(|p| (p.mined.height, *p.tx.txid().as_ref()));
+    Ok(parents_first(out))
+}
+
+/// Whether the store is still on the chain the pass was planned for.
+fn still_on(s: &Store, plan: &EnhancePlan) -> bool {
+    s.blocks.iter().any(|b| b.0 == plan.scanned && b.1 == plan.tip_hash)
+}
+
+struct ChunkOutcome {
+    stored: usize,
+    hold_ms: u128,
+    /// The keys later chunks use (new ones if the accounts changed).
+    keys: std::sync::Arc<TxKeys>,
+}
+
+/// Apply a decrypted chunk under the store's lock, in one SQLite
+/// transaction. `None` if the store left the planned chain (a reorg rewound
+/// it): nothing is applied and the pass stops.
+fn apply_chunk(
+    s: &mut Store,
+    network: &Network,
+    plan: &EnhancePlan,
+    used: &std::sync::Arc<TxKeys>,
+    mut chunk: Vec<Prepared>,
+) -> Result<Option<ChunkOutcome>> {
+    let t = std::time::Instant::now();
+    if !still_on(s, plan) {
+        return Ok(None);
+    }
+    let keys = s.tx_keys(network)?;
+    if !std::sync::Arc::ptr_eq(&keys, used) {
+        // Accounts were added or removed since the chunk was decrypted: do it
+        // again with the current keys (rare; under the lock).
+        for p in &mut chunk {
+            p.outs = keys.decrypt(network, p.mined.height, plan.chain_tip, &p.tx);
+        }
+    }
+    let stored = chunk.len();
+    s.in_transaction(|s| {
+        chunk.into_iter().try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
+    })?;
+    Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
 }
 
 /// A history pass on a store the caller holds.
 pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -> Result<EnhanceStats> {
-    let Some(mut plan) = enhance_plan(store)? else { return Ok(EnhanceStats::default()) };
-    let fetched = enhance_fetch(client, &mut plan).await?;
-    enhance_apply(store, network, &plan, fetched)
+    enhance_with(client, network, Target::Held(store)).await
 }
 
-/// A history pass on a shared store: the lock is not held while the node is asked.
+/// A history pass on a shared store: the lock is taken to plan and to apply
+/// each chunk, never while the node is asked or transactions are decrypted.
 pub async fn enhance_shared(
     client: &NodeClient,
     network: Network,
     shared: &crate::lean::SharedStore,
 ) -> Result<EnhanceStats> {
-    let Some(mut plan) = enhance_plan(&*shared.lock().await)? else { return Ok(EnhanceStats::default()) };
-    let fetched = enhance_fetch(client, &mut plan).await?;
-    enhance_apply(&mut *shared.lock().await, network, &plan, fetched)
+    enhance_with(client, network, Target::Shared(shared)).await
 }
 
 #[cfg(test)]
@@ -903,5 +1463,420 @@ mod tests {
         put(&s, 5, Some(1_001), false, None, &[(3, 0, RECEIVE, "utest1x", 1, None)]);
         s.rewind_history(995).unwrap();
         assert!(s.history(0, Filter::Txid(&[5; 32])).unwrap().is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // Prepared keys and the chunked history pass
+
+    use crate::lean::big::{self, FIRST, FakeNode, NET};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// `n` payout transactions of the synthetic account at heights FIRST..,
+    /// and a store whose notes point at them (so a history pass fetches them).
+    fn history_setup(dir: &tempfile::TempDir, n: usize) -> (Store, FakeNode) {
+        let mut served = HashMap::new();
+        for (i, (tx, raw)) in big::payouts(n).into_iter().enumerate() {
+            let mined =
+                Mined { height: Some(FIRST + i as u32), block_hash: Some([1; 32]), block_time: Some(1_700_000_000) };
+            served.insert(*tx.txid().as_ref(), (raw, mined));
+        }
+        let node = FakeNode { txs: served, addr: vec![], served: AtomicUsize::new(0), fail_after: None };
+        (history_store(dir, &node), node)
+    }
+
+    /// A store whose notes point at `node`'s transactions.
+    fn history_store(dir: &tempfile::TempDir, node: &FakeNode) -> Store {
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        let n = node.txs.len();
+        let shape = big::Shape { notes: n as u64, unspent_every: 1, txs: n as u64 + 1, raw_len: 0 };
+        let mut txs: Vec<(Bytes32, u32)> = node.txs.iter().map(|(t, (_, m))| (*t, m.height.unwrap())).collect();
+        txs.sort_by_key(|t| t.1);
+        for (i, (txid, height)) in txs.into_iter().enumerate() {
+            let mut note = big::note(i as u64, &shape);
+            (note.txid, note.height, note.spent, note.path) = (txid, height, None, None);
+            s.notes.push(note);
+        }
+        s.by_nf = s.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+        let tip = FIRST + n as u32 + 10;
+        s.blocks.push_back((tip, vec![9; 32], [0; 3]));
+        s.chain_tip = Some(tip);
+        s.persist().unwrap();
+        s
+    }
+
+    /// The history rows (and the pass marker) a store holds.
+    fn history_rows(s: &Store) -> (Vec<String>, Option<u32>) {
+        let rows = s
+            .conn
+            .prepare(
+                "SELECT hex(o.txid) || ':' || t.height || ':' || o.pool || ':' || o.idx || ':' || o.account || ':' || o.kind
+                   || ':' || IFNULL(o.address, '') || ':' || o.value_zat || ':' || IFNULL(hex(o.memo), '')
+                 FROM tx_outputs o JOIN txs t ON t.txid = o.txid ORDER BY 1",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        (rows, s.hist_height())
+    }
+
+    /// (index, account, transfer type, value, memo, recipient)
+    type Seen = (u32, u32, String, u64, Option<Vec<u8>>, orchard::Address);
+
+    #[test]
+    fn prepared_keys_decrypt_like_the_sdk() {
+        use orchard::keys::{FullViewingKey, Scope};
+        use zcash_keys::keys::UnifiedSpendingKey;
+        let accounts: Vec<(u32, UnifiedSpendingKey)> = (0..2u32)
+            .map(|i| {
+                (i, UnifiedSpendingKey::from_seed(&NET, &[7u8; 32], zip32::AccountId::try_from(i).unwrap()).unwrap())
+            })
+            .collect();
+        let rows: Vec<crate::lean::AccountRow> = accounts
+            .iter()
+            .map(|(id, usk)| crate::lean::AccountRow {
+                id: *id,
+                ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+                ..big::account_row()
+            })
+            .collect();
+        let keys = TxKeys::new(&NET, &rows).unwrap();
+        let ufvks: HashMap<u32, UnifiedFullViewingKey> =
+            accounts.iter().map(|(id, usk)| (*id, usk.to_unified_full_viewing_key())).collect();
+        let fvk = |i: usize| FullViewingKey::from(accounts[i].1.orchard());
+        let stranger = FullViewingKey::from(
+            UnifiedSpendingKey::from_seed(&NET, &[3u8; 32], zip32::AccountId::ZERO).unwrap().orchard(),
+        );
+        let txs = [
+            // Account 0 pays a stranger and itself (change), account 1 receives.
+            big::ironwood_tx(&[
+                (Some(fvk(0).to_ovk(Scope::External)), stranger.address_at(5u32, Scope::External), 1_000),
+                (Some(fvk(0).to_ovk(Scope::External)), fvk(0).address_at(0u32, Scope::Internal), 2_000),
+                (None, fvk(1).address_at(7u32, Scope::External), 3_000),
+            ]),
+            // Nothing of ours.
+            big::ironwood_tx(&[(None, stranger.address_at(1u32, Scope::External), 4_000)]),
+        ];
+        for (tx, _) in &txs {
+            for (height, tip) in [(Some(FIRST), None), (None, Some(FIRST)), (None, None)] {
+                let sdk = zcash_client_backend::decrypt_transaction(
+                    &NET,
+                    height.map(BlockHeight::from_u32),
+                    tip.map(BlockHeight::from_u32),
+                    tx,
+                    &ufvks,
+                );
+                let mut want: Vec<Seen> = sdk
+                    .ironwood_outputs()
+                    .iter()
+                    .map(|o| {
+                        let memo = meaningful_memo(o.memo().as_array());
+                        (
+                            o.index() as u32,
+                            *o.account(),
+                            format!("{:?}", o.transfer_type()),
+                            o.note().0.value().inner(),
+                            memo,
+                            o.note().0.recipient(),
+                        )
+                    })
+                    .collect();
+                assert!(sdk.sapling_outputs().is_empty() && sdk.orchard_outputs().is_empty());
+                let mut got: Vec<_> = keys
+                    .decrypt(&NET, height, tip, tx)
+                    .into_iter()
+                    .map(|d| {
+                        assert_eq!(d.pool, Pool::Ironwood);
+                        let OutAddress::Orchard { index, alone } = d.address else {
+                            panic!("an orchard-family address")
+                        };
+                        let ua = alone.unwrap();
+                        let recipient = match zcash_keys::address::Address::decode(&NET, &ua) {
+                            Some(zcash_keys::address::Address::Unified(u)) => *u.orchard().unwrap(),
+                            other => panic!("{other:?}"),
+                        };
+                        // Our own receivers carry their diversifier index.
+                        let ours = keys.orchard.iter().find(|k| k.account == d.account).unwrap();
+                        assert_eq!(index, ours.ivk.diversifier_index(&recipient));
+                        (d.index, d.account, format!("{:?}", d.tt), d.value_zat, d.memo, recipient)
+                    })
+                    .collect();
+                want.sort_by_key(|w| (w.0, w.1));
+                got.sort_by_key(|w| (w.0, w.1));
+                assert_eq!(got, want);
+            }
+        }
+        assert_eq!(keys.decrypt(&NET, Some(FIRST), None, &txs[0].0).len(), 3);
+    }
+
+    #[test]
+    fn prepared_keys_are_kept_until_the_accounts_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        let a = s.tx_keys(&NET).unwrap();
+        assert!(Arc::ptr_eq(&a, &s.tx_keys(&NET).unwrap()), "cached");
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ..big::account_row()
+        })
+        .unwrap();
+        let b = s.tx_keys(&NET).unwrap();
+        assert!(!Arc::ptr_eq(&a, &b) && b.matches(&s.accounts) && !a.matches(&s.accounts));
+        assert_eq!(b.orchard.len(), 2);
+    }
+
+    /// The chunked pass stores exactly what applying every transaction one by
+    /// one (the pass before chunking) stores.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_chunked_history_pass_matches_applying_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 400);
+        let stats = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!((stats.fetched, stats.stored, stats.stopped), (400, 400, false));
+        assert!(stats.chunks >= 2, "{stats:?}");
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut one = history_store(&dir2, &node);
+        let mut all: Vec<&Fetched> = node.txs.values().collect();
+        all.sort_by_key(|(_, m)| m.height);
+        for (raw, mined) in all {
+            let tx = Transaction::read(&raw[..], BranchId::Nu6_3).unwrap();
+            one.apply_tx(&NET, &tx, raw, mined, &[]).unwrap();
+        }
+        let (rows, marker) = history_rows(&s);
+        assert_eq!(rows, history_rows(&one).0);
+        assert_eq!(marker, Some(FIRST + 410));
+        assert!(rows.len() > 400);
+        // A second pass finds nothing left to fetch.
+        let again = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!((again.fetched, again.stored), (0, 0));
+    }
+
+    /// A pass that dies halfway (the node goes away, or zipherd stops) keeps
+    /// the chunks it applied; the next pass, on the store read back from
+    /// disk, fetches only the rest and ends with the same store.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_history_pass_resumes_where_it_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut whole, node) = history_setup(&dir, 600);
+        enhance_with(&node, NET, Target::Held(&mut whole)).await.unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut s = history_store(&dir2, &node);
+        let mut node = node;
+        node.served.store(0, Ordering::SeqCst);
+        node.fail_after = Some(300);
+        assert!(enhance_with(&node, NET, Target::Held(&mut s)).await.is_err());
+        let path = dir2.path().join("lean.sqlite");
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        let (partial, marker) = history_rows(&s);
+        assert!(!partial.is_empty() && marker.is_none(), "chunks before the failure are kept, the pass is not done");
+        node.fail_after = None;
+        node.served.store(0, Ordering::SeqCst);
+        let stats = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert!(stats.fetched < 600 && stats.fetched >= 300 - crate::tune::enhance_chunk(), "{stats:?}");
+        assert_eq!(history_rows(&s), history_rows(&whole));
+    }
+
+    /// RPCs (and `/status`) wait at most one chunk, not the whole pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_store_answers_while_a_large_history_pass_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, node) = history_setup(&dir, 1_500);
+        let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let probe = {
+            let (shared, done) = (shared.clone(), done.clone());
+            tokio::spawn(async move {
+                let mut waits = vec![];
+                while !done.load(Ordering::SeqCst) {
+                    let t = std::time::Instant::now();
+                    let s = shared.lock().await;
+                    waits.push(t.elapsed());
+                    let _ = s.scanned_height();
+                    drop(s);
+                    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+                }
+                waits
+            })
+        };
+        let t = std::time::Instant::now();
+        let stats = enhance_with(&node, NET, Target::Shared(&shared)).await.unwrap();
+        let total = t.elapsed();
+        done.store(true, Ordering::SeqCst);
+        let waits = probe.await.unwrap();
+        let worst = waits.iter().max().copied().unwrap_or_default();
+        eprintln!(
+            "history pass of {} txs: {:?} in {} chunks, longest chunk hold {} ms; {} lock probes, longest wait {:?}",
+            stats.stored,
+            total,
+            stats.chunks,
+            stats.max_hold_ms,
+            waits.len(),
+            worst
+        );
+        assert_eq!(stats.stored, 1_500);
+        assert!(waits.len() >= stats.chunks, "the lock was free between chunks");
+        assert!(worst < total / 3, "longest wait {worst:?} of a {total:?} pass");
+        assert!(u128::from(u32::try_from(worst.as_millis()).unwrap()) <= stats.max_hold_ms * 2 + 200);
+    }
+
+    /// A reorg that rewinds the store during a pass stops it: nothing more is
+    /// applied for the abandoned chain and the pass is not marked done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rewind_during_a_history_pass_stops_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 10);
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        assert!(still_on(&s, &plan));
+        s.blocks.back_mut().unwrap().1 = vec![8; 32];
+        assert!(!still_on(&s, &plan));
+        assert!(apply_chunk(&mut s, &NET, &plan, &plan.keys.clone(), vec![]).unwrap().is_none());
+        // A whole pass on the rewound store runs against its new tip.
+        let stats = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!((stats.stored, stats.stopped), (10, false));
+    }
+
+    /// An account added between chunks is decrypted for in the chunks after it.
+    #[test]
+    fn a_chunk_decrypted_before_an_account_was_added_is_decrypted_again() {
+        use orchard::keys::{FullViewingKey, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = history_setup(&dir, 1);
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        let (tx, raw) =
+            big::ironwood_tx(&[(None, FullViewingKey::from(usk.orchard()).address_at(0u32, Scope::External), 5_000)]);
+        let mined = Mined { height: Some(FIRST), ..Default::default() };
+        let chunk = prepare(&NET, &plan.keys, plan.chain_tip, plan.scanned, vec![(raw, mined)]).unwrap();
+        assert!(chunk[0].outs.is_empty(), "not ours yet");
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            ..big::account_row()
+        })
+        .unwrap();
+        let out = apply_chunk(&mut s, &NET, &plan, &plan.keys.clone(), chunk).unwrap().unwrap();
+        assert_eq!(out.stored, 1);
+        assert_eq!(s.history(1, Filter::Txid(tx.txid().as_ref())).unwrap().len(), 1, "the new account's receive");
+    }
+
+    /// A pass does not mark itself done over a `hist_height` lowered while it
+    /// ran (an account added between chunks wants its transparent history
+    /// fetched from its birthday by the next pass).
+    #[test]
+    fn a_pass_does_not_undo_a_lowered_history_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = history_setup(&dir, 1);
+        s.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', ?1)", [FIRST + 5]).unwrap();
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        // As `reapply_history` does for an account born at FIRST.
+        s.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height'", [FIRST - 1]).unwrap();
+        assert!(!finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), Some(FIRST - 1));
+        // Unchanged, it advances.
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        assert!(finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), Some(plan.scanned));
+    }
+
+    /// An account added while a pass ran (with no marker to lower, or a
+    /// birthday above it) keeps the pass from marking itself done: the pass
+    /// never asked about the new account's addresses.
+    #[test]
+    fn a_pass_planned_before_an_account_was_added_does_not_mark_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = history_setup(&dir, 1);
+        let plan = enhance_plan(&s, &NET).unwrap().unwrap();
+        assert_eq!(s.hist_height(), None);
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET),
+            birthday: FIRST + 100,
+            ..big::account_row()
+        })
+        .unwrap();
+        assert!(!finish_pass(&s, &plan).unwrap());
+        assert_eq!(s.hist_height(), None);
+    }
+
+    /// A transparent payment and the transaction spending its output in the
+    /// same block (our TEX hop, then the payment), known only from
+    /// `getaddresstxids`: the spender is applied after its parent whatever
+    /// their txids, in one chunk, even with the smallest chunks and no
+    /// transaction kept from the height lookup; so the spend is ours.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_parent_and_its_spender_in_one_block_are_applied_in_order() {
+        for (chunk, keep_unknown) in [(1, 0), (256, KEEP_UNKNOWN_BYTES)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, mut node) = history_setup(&dir, 3);
+            s.ensure_gap(&NET).unwrap();
+            let ours = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().script.clone();
+            let h = FIRST + 1;
+            // The parent pays our address; the spender pays someone else. Pick
+            // a pair whose spender sorts first by txid.
+            let (parent, child) = (0..)
+                .find_map(|lock| {
+                    let parent = big::transparent_tx(lock, &[([0xEE; 32], 0)], &[(ours.clone(), 60_000)]);
+                    let pid = *parent.0.txid().as_ref();
+                    let child = big::transparent_tx(lock, &[(pid, 0)], &[(vec![0x6a], 50_000)]);
+                    (*child.0.txid().as_ref() < pid).then_some((parent, child))
+                })
+                .unwrap();
+            let mined = Mined { height: Some(h), block_hash: Some([1; 32]), block_time: Some(0) };
+            for (tx, raw) in [&parent, &child] {
+                node.txs.insert(*tx.txid().as_ref(), (raw.clone(), mined.clone()));
+                node.addr.push(*tx.txid().as_ref());
+            }
+            let stats =
+                enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk, keep_unknown }).await.unwrap();
+            assert_eq!(stats.stored, 5, "{stats:?}");
+            let sends = s.history(0, Filter::Txid(child.0.txid().as_ref())).unwrap();
+            assert_eq!(
+                sends.iter().map(|e| (e.category, e.amount_zat, e.fee_zat)).collect::<Vec<_>>(),
+                vec![("send", -50_000, Some(-10_000))],
+                "chunk {chunk}"
+            );
+        }
+    }
+
+    /// A chunk whose SQLite transaction fails halfway leaves nothing of it:
+    /// rolled back, the store read back from disk; the pass then succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_chunk_that_fails_halfway_is_rolled_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 6);
+        let mut ids: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        ids.sort();
+        let last = ids.last().unwrap().1;
+        s.conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail BEFORE INSERT ON txs WHEN NEW.txid = x'{}' BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+                hex::encode(last)
+            ))
+            .unwrap();
+        let err = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap_err();
+        assert!(format!("{err:#}").contains("injected"), "{err:#}");
+        assert!(s.conn.is_autocommit(), "no transaction left open");
+        assert_eq!(history_rows(&s), (vec![], None), "the whole chunk rolled back");
+        s.conn.execute_batch("DROP TRIGGER fail").unwrap();
+        let stats = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!(stats.stored, 6);
+    }
+
+    #[test]
+    fn chunks_never_split_a_block() {
+        let o: Vec<(u32, Bytes32)> = [1, 1, 1, 2, 3, 3, 4].iter().map(|&h| (h, [0; 32])).collect();
+        assert_eq!(chunk_ranges(&o, 2), vec![0..3, 3..6, 6..7]);
+        assert_eq!(chunk_ranges(&o, 100), vec![0..7]);
+        assert!(chunk_ranges(&[], 2).is_empty());
     }
 }

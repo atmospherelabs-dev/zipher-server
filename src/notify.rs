@@ -1332,7 +1332,7 @@ mod tests {
         // same lock and still reads every stored transaction (reported, not
         // asserted).
         let t = std::time::Instant::now();
-        crate::lean_h::enhance_plan(ops.store).unwrap();
+        crate::lean_h::enhance_plan(ops.store, &net).unwrap();
         println!("200k-entry wallet, one block: history-pass planning holds the wallet lock {:?}", t.elapsed());
         println!(
             "200k-entry wallet, one block: incremental holds the wallet lock {lock_held:?} and records in {record:?}; \
