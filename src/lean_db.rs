@@ -97,7 +97,14 @@ struct PathNote<'a> {
 /// inside the subtree, at least one): our notes' leaves are marked, every
 /// subtree without one of our notes is a single hash taken from the path of a
 /// note beside it. Linear in notes × level, and it hashes nothing.
-fn path_subtree<H: HashSer>(level: u8, index: u64, notes: &[PathNote<'_>]) -> R<PrunableTree<H>> {
+///
+/// Each parent also carries its hash where one is known without hashing:
+/// `known` for this subtree (the shard root from the node, or the hash a note
+/// on the other side holds in its path), and for each child that has notes on
+/// both sides. A subtree left without a hash is never a sibling on any of our
+/// notes' paths, so witnesses and roots read stored hashes instead of
+/// re-hashing every path in the shard on each send.
+fn path_subtree<H: HashSer>(level: u8, index: u64, notes: &[PathNote<'_>], known: Option<H>) -> R<PrunableTree<H>> {
     let read = |b: &Bytes32| -> R<H> { Ok(H::read(&b[..])?) };
     if level == 0 {
         let [n] = notes else {
@@ -115,10 +122,16 @@ fn path_subtree<H: HashSer>(level: u8, index: u64, notes: &[PathNote<'_>]) -> R<
             let n = other.first().ok_or_else(|| LeanError::Other("empty path subtree".into()))?;
             Ok(shardtree::Tree::leaf((read(&n.path[child as usize])?, RetentionFlags::EPHEMERAL)))
         } else {
-            path_subtree::<H>(child, i, mine)
+            // Its hash is what a note on the other side holds at `child`.
+            let known = other.first().map(|n| read(&n.path[child as usize])).transpose()?;
+            path_subtree::<H>(child, i, mine, known)
         }
     };
-    Ok(shardtree::Tree::parent(None, side(left, right, index << 1)?, side(right, left, (index << 1) | 1)?))
+    Ok(shardtree::Tree::parent(
+        known.map(std::sync::Arc::new),
+        side(left, right, index << 1)?,
+        side(right, left, (index << 1) | 1)?,
+    ))
 }
 
 /// A witness tree kept between sends (see `LeanDb::with_tree`).
@@ -292,7 +305,8 @@ impl<'a> LeanDb<'a> {
         for (shard, mut notes) in by_shard {
             notes.sort_unstable_by_key(|n| n.position);
             notes.dedup_by_key(|n| n.position);
-            let node = path_subtree::<H>(SHARD_HEIGHT, shard, &notes)?;
+            let root = s.node_roots[p].get(shard as usize).map(read).transpose()?;
+            let node = path_subtree::<H>(SHARD_HEIGHT, shard, &notes, root)?;
             let located = LocatedTree::from_parts(Address::from_parts(Level::from(SHARD_HEIGHT), shard), node)
                 .map_err(|a| LeanError::Other(format!("bad path tree at {a:?}")))?;
             tree.insert_tree(located, Default::default()).map_err(err)?;
@@ -1878,7 +1892,7 @@ mod path_subtree_tests {
     /// Builds a full subtree of `2^level` distinct leaves, picks `ours`
     /// positions, and checks the one-pass tree built from only their paths
     /// gives the full tree's root and each note's exact path.
-    fn check(level: u8, ours: &[u64]) {
+    fn check(level: u8, ours: &[u64]) -> usize {
         let size = 1u64 << level;
         let mut leaf = H::empty_leaf();
         let mut levels: Vec<Vec<H>> = vec![
@@ -1905,8 +1919,15 @@ mod path_subtree_tests {
             ours.iter().enumerate().map(|(i, &p)| PathNote { position: p, cm: &cms[i], path: &paths[i] }).collect();
         notes.sort_unstable_by_key(|n| n.position);
 
+        // Every hash attached while building equals the hash computed from
+        // the full tree, and without the top hash the root is still exact.
+        let bare = path_subtree::<H>(level, 0, &notes, None).unwrap();
+        let checked = annotations_match(&bare, level, 0, &levels);
+        let bare = LocatedTree::from_parts(Address::from_parts(Level::from(level), 0), bare).unwrap();
+        assert_eq!(bare.root_hash(Position::from(1u64 << level)).unwrap(), root, "root without the top hash");
+
         let t = std::time::Instant::now();
-        let node = path_subtree::<H>(level, 0, &notes).unwrap();
+        let node = path_subtree::<H>(level, 0, &notes, Some(root)).unwrap();
         let built = t.elapsed();
         let located = LocatedTree::from_parts(Address::from_parts(Level::from(level), 0), node).unwrap();
         let end = Position::from(size);
@@ -1926,6 +1947,24 @@ mod path_subtree_tests {
             "marks"
         );
         assert!(built.as_millis() < 2_000, "building took {built:?}");
+        checked
+    }
+
+    /// Walks `t` (the subtree at `level`, `index`) and checks each parent's
+    /// attached hash against the reference levels; returns how many it checked.
+    fn annotations_match(t: &shardtree::PrunableTree<H>, level: u8, index: u64, levels: &[Vec<H>]) -> usize {
+        match &**t {
+            shardtree::Node::Parent { ann, left, right } => {
+                let mut n = 0;
+                if let Some(h) = ann {
+                    assert_eq!(**h, levels[level as usize][index as usize], "hash at level {level} index {index}");
+                    n += 1;
+                }
+                n + annotations_match(left, level - 1, index << 1, levels)
+                    + annotations_match(right, level - 1, (index << 1) | 1, levels)
+            }
+            _ => 0,
+        }
     }
 
     #[test]
@@ -1947,6 +1986,7 @@ mod path_subtree_tests {
         }
         ours.sort_unstable();
         ours.dedup();
-        check(12, &ours);
+        let attached = check(12, &ours);
+        assert!(attached > 100, "only {attached} hashes attached");
     }
 }
