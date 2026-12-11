@@ -457,6 +457,8 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             let tip = client.tip().await?;
             status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
             replaced_tip(&client, shared, tip).await?;
+            // Once per store: v7 coinbase flags an earlier build stored wrong.
+            crate::lean_cb::recheck_logged(&client, config.chain.network(), shared).await;
             let from = {
                 let s = shared.lock().await;
                 match s.scanned_height() {

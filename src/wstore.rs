@@ -80,6 +80,9 @@ pub trait WalletOps {
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
+    /// The node's chain tip, for ZIP 219's decision on Sapling receivers in
+    /// the addresses this call hands out while the store has no tip yet.
+    fn set_node_tip(&mut self, tip: u32);
     fn new_address(&mut self) -> Result<String>;
     fn new_transparent_address(&mut self) -> Result<String>;
     /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
@@ -490,11 +493,13 @@ pub struct SdkOps {
     pub db: wallet::Db,
     path: PathBuf,
     network: Network,
+    /// See [`WalletOps::set_node_tip`].
+    node_tip: Option<u32>,
 }
 
 impl SdkOps {
     pub fn open(path: PathBuf, network: Network) -> Result<Self> {
-        Ok(SdkOps { db: wallet::open(&path, network)?, path, network })
+        Ok(SdkOps { db: wallet::open(&path, network)?, path, network, node_tip: None })
     }
 
     fn account(&self) -> Result<zcash_client_sqlite::AccountUuid> {
@@ -533,8 +538,11 @@ impl WalletOps for SdkOps {
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
         wallet::balances(&self.db, policy)
     }
+    fn set_node_tip(&mut self, tip: u32) {
+        self.node_tip = Some(tip);
+    }
     fn new_address(&mut self) -> Result<String> {
-        wallet::new_address(&mut self.db, self.network)
+        wallet::new_address(&mut self.db, self.network, self.node_tip)
     }
     fn new_transparent_address(&mut self) -> Result<String> {
         wallet::new_transparent_address(&mut self.db, self.network)
@@ -555,7 +563,8 @@ impl WalletOps for SdkOps {
             AddressKind::Transparent => (wallet::TRANSPARENT_REQUEST, true),
             AddressKind::Unified { request, .. } => (request, false),
         };
-        let request = crate::parity_rpc::zip219(&self.network, wallet::next_height(&self.db)?, request)?;
+        let request =
+            crate::parity_rpc::zip219(&self.network, wallet::address_height(&self.db, self.node_tip)?, request)?;
         let (ua, j) = match index {
             None => self
                 .db
@@ -805,6 +814,9 @@ impl WalletOps for LeanOps<'_> {
             transparent_immature: z(b.transparent_immature)?,
         })
     }
+    fn set_node_tip(&mut self, tip: u32) {
+        self.store.node_tip = self.store.node_tip.max(Some(tip));
+    }
     fn new_address(&mut self) -> Result<String> {
         self.store.new_shielded_ua(&self.network, self.id()?)
     }
@@ -826,8 +838,7 @@ impl WalletOps for LeanOps<'_> {
                 (a.encoded, u128::from(a.index))
             }
             AddressKind::Unified { request, transparent: true } => {
-                let next_height = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
-                let request = crate::parity_rpc::zip219(&network, next_height, request)?;
+                let request = crate::parity_rpc::zip219(&network, self.store.address_height(), request)?;
                 let ufvk = self.ufvk()?.ok_or_else(|| anyhow!("account has no viewing key"))?;
                 let a = self.store.transparent_at(&network, self.id()?, index)?;
                 let j = zip32::DiversifierIndex::from(a.index);
