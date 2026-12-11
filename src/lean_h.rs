@@ -387,7 +387,24 @@ impl Store {
                 // A receive to one of our addresses: the UA we handed out at
                 // that diversifier index, else a UA with just this receiver.
                 OutAddress::Orchard { index: j, alone } => match j {
-                    Some(j) => self.handed_out_ua(account, &j)?.or(alone),
+                    Some(j) => match self.handed_out_ua(account, &j)? {
+                        Some(ua) => Some(ua),
+                        None => {
+                            // Paid at an address this store did not hand out
+                            // (a restore, or a store rebuilt from the
+                            // birthday): remember it, so the address sequence
+                            // continues after it instead of handing it out
+                            // again to someone else.
+                            if tt == TransferType::Incoming
+                                && let Some(ua) = &alone
+                                && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
+                                    .contains(&crate::parity_rpc::div_u128(&j))
+                            {
+                                self.remember_ua(account, &j, ua)?;
+                            }
+                            alone
+                        }
+                    },
                     None => alone,
                 },
             };
@@ -1707,6 +1724,48 @@ mod tests {
             }
         }
         assert_eq!(keys.decrypt(&NET, Some(FIRST), None, &txs[0].0).len(), 3);
+    }
+
+    /// A store rebuilt from the birthday (restore, or a store that had to be
+    /// rescanned) does not know which addresses were handed out. One that was
+    /// paid is found by the scan and never handed out again; the sequence
+    /// continues after it.
+    #[test]
+    fn a_paid_address_the_store_did_not_hand_out_is_not_handed_out_again() {
+        use crate::parity_rpc::{MINER_INDEX, SHIELDED_FLOOR};
+        use orchard::keys::{FullViewingKey, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        s.chain_tip = Some(FIRST + 10);
+        let fvk = FullViewingKey::from(big::usk().orchard());
+        let first = s.new_shielded_ua(&NET, 0).unwrap();
+        assert_eq!(s.max_ua_index(0).unwrap(), Some(SHIELDED_FLOOR));
+        // Paid at index 2^32 + 3 (handed out before the rebuild), and change
+        // and a miner-range receive, which must not move the sequence.
+        let paid = SHIELDED_FLOOR + 3;
+        let at = |j: u128| zip32::DiversifierIndex::try_from(j).unwrap();
+        let (tx, raw) = big::ironwood_tx(&[
+            (None, fvk.address_at(at(paid), Scope::External), 5_000),
+            (None, fvk.address_at(0u32, Scope::Internal), 1_000),
+            (None, fvk.address_at(at(MINER_INDEX + 1), Scope::External), 2_000),
+        ]);
+        s.apply_tx(&NET, &tx, &raw, &Mined { height: Some(FIRST + 1), ..Default::default() }, &[]).unwrap();
+        let next: Vec<String> = (0..3).map(|_| s.new_shielded_ua(&NET, 0).unwrap()).collect();
+        let paid_ua = s.handed_out_ua(0, &at(paid)).unwrap().expect("the paid address is remembered");
+        assert!(!next.contains(&paid_ua) && !next.contains(&first), "{next:?}");
+        assert!(s.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap().unwrap() > paid);
+        assert!(s.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap().unwrap() < paid + 50);
+        // The receive is listed at that address.
+        let rows: Vec<Option<String>> = s
+            .conn
+            .prepare("SELECT address FROM tx_outputs WHERE kind = 0 AND value_zat = 5000")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![Some(paid_ua)]);
     }
 
     #[test]
