@@ -41,6 +41,18 @@ pub struct EventDb {
     conn: Connection,
 }
 
+/// Where the last event scan left off (see `EventDb::scan_start`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScanStart {
+    /// The last height the scan covered.
+    pub cursor: u32,
+    /// Which wallet store it read (`WalletOps::scan_token`).
+    pub token: i64,
+    /// The lowest height of a deposit not confirmed yet or a coinbase not
+    /// matured yet, which the next scan must read however deep it is.
+    pub open_from: Option<u32>,
+}
+
 /// Tracked deposits by key.
 pub type TrackedDeposits = HashMap<DepositKey, DepositState>;
 
@@ -258,10 +270,18 @@ impl EventDb {
         // because such a database has no scan cursor yet).
         let has_height: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('deposit_tracker') WHERE name = 'height'")?.exists([])?;
-        if !has_height {
-            conn.execute_batch("ALTER TABLE deposit_tracker ADD COLUMN height INTEGER")?;
+        if !has_height
+            && let Err(e) = conn.execute_batch("ALTER TABLE deposit_tracker ADD COLUMN height INTEGER")
+            // Another process opening the same log added it first.
+            && !e.to_string().contains("duplicate column")
+        {
+            return Err(e.into());
         }
-        conn.execute_batch("CREATE INDEX IF NOT EXISTS deposit_tracker_height ON deposit_tracker(height)")?;
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS deposit_tracker_height ON deposit_tracker(height);
+             CREATE INDEX IF NOT EXISTS deposit_tracker_open ON deposit_tracker(height) WHERE confirmed = 0;
+             CREATE INDEX IF NOT EXISTS coinbase_tracker_open ON coinbase_tracker(height) WHERE state = 'immature';",
+        )?;
         Ok(Self { conn })
     }
 
@@ -270,24 +290,40 @@ impl EventDb {
         &self.conn
     }
 
-    /// The last height an event scan covered, if a scan has recorded one.
-    /// Deposits tracked before heights were recorded force a full scan:
-    /// `None` then.
-    pub fn scan_cursor(&self) -> Result<Option<u32>> {
+    /// Where the last event scan left off, or `None` when the next scan must
+    /// read the whole history: no scan recorded yet, or deposits tracked
+    /// before heights were recorded (an event log from an older zipherd).
+    pub fn scan_start(&self) -> Result<Option<ScanStart>> {
         let unknown: bool =
             self.conn.prepare("SELECT 1 FROM deposit_tracker WHERE height IS NULL LIMIT 1")?.exists([])?;
         if unknown {
             return Ok(None);
         }
-        Ok(self.conn.query_row("SELECT value FROM scan_state WHERE key = 'cursor'", [], |r| r.get(0)).optional()?)
+        let get = |key: &str| -> Result<Option<i64>> {
+            Ok(self.conn.query_row("SELECT value FROM scan_state WHERE key = ?1", [key], |r| r.get(0)).optional()?)
+        };
+        let (Some(cursor), Some(token)) = (get("cursor")?, get("token")?) else { return Ok(None) };
+        // Both use the partial indexes on open rows.
+        let deposit: Option<u32> =
+            self.conn.query_row("SELECT MIN(height) FROM deposit_tracker WHERE confirmed = 0", [], |r| r.get(0))?;
+        let coinbase: Option<u32> =
+            self.conn
+                .query_row("SELECT MIN(height) FROM coinbase_tracker WHERE state = 'immature'", [], |r| r.get(0))?;
+        let open_from = match (deposit, coinbase) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        Ok(Some(ScanStart { cursor: u32::try_from(cursor)?, token, open_from }))
     }
 
-    pub fn set_scan_cursor(&self, height: u32) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO scan_state (key, value) VALUES ('cursor', ?1)
+    /// Record where an event scan left off, and the wallet store it read.
+    pub fn set_scan_cursor(&self, height: u32, token: i64) -> Result<()> {
+        let mut set = self.conn.prepare_cached(
+            "INSERT INTO scan_state (key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![height],
         )?;
+        set.execute(params!["cursor", height])?;
+        set.execute(params!["token", token])?;
         Ok(())
     }
 

@@ -67,6 +67,11 @@ pub trait WalletOps {
     fn history_height(&self) -> Result<Option<u32>> {
         self.scanned_height()
     }
+    /// Identifies this wallet's store and account: it changes when the
+    /// store is rebuilt (deleted and synced again, moved to the node store)
+    /// or the account replaced, so an event scan's cursor from before is not
+    /// trusted (see `notify::scan_floor`).
+    fn scan_token(&self) -> Result<i64>;
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
@@ -349,6 +354,17 @@ pub(crate) fn import_from_sdk(store: &mut Store, config: &Config, account_id: u3
     Ok((uas, taddrs, n))
 }
 
+/// A stable 64-bit digest of `parts`.
+fn token_of(parts: &[&[u8]]) -> i64 {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p);
+    }
+    i64::from_le_bytes(h.finalize()[..8].try_into().expect("8 bytes"))
+}
+
 /// Run `f` on the wallet's store, retrying a busy SDK database.
 pub async fn with<T, F>(config: &Config, backend: &Backend, f: F) -> Result<T>
 where
@@ -444,6 +460,12 @@ impl WalletOps for SdkOps {
     }
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(wallet::fully_scanned_height(&self.db)?.map(u32::from))
+    }
+    /// The account's UUID: a new one whenever the wallet is created again.
+    fn scan_token(&self) -> Result<i64> {
+        let id = self.account()?;
+        let birthday = u32::from(self.db.get_account_birthday(id)?);
+        Ok(token_of(&[b"sdk", id.expose_uuid().as_bytes(), &birthday.to_le_bytes()]))
     }
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
         crate::history::block_hash_at(&self.history_conn()?, height)
@@ -626,6 +648,22 @@ impl WalletOps for LeanOps<'_> {
     }
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
+    }
+    /// A random id kept in the store (made on first use), with the account.
+    fn scan_token(&self) -> Result<i64> {
+        let conn = &self.store.conn;
+        let mut id = [0u8; 8];
+        getrandom::fill(&mut id).map_err(|e| anyhow!("getrandom: {e}"))?;
+        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('store_id', ?1)", [i64::from_le_bytes(id)])?;
+        let store_id: i64 = conn.query_row("SELECT value FROM meta WHERE key = 'store_id'", [], |r| r.get(0))?;
+        let account = self.store.accounts.iter().find(|a| Some(a.id) == self.account);
+        Ok(token_of(&[
+            b"lean",
+            &store_id.to_le_bytes(),
+            &self.account.unwrap_or(u32::MAX).to_le_bytes(),
+            account.map_or(&b""[..], |a| a.ufvk.as_bytes()),
+            &account.map_or(0, |a| a.birthday).to_le_bytes(),
+        ]))
     }
     /// Full transactions are fetched after the scan, up to the height the
     /// last history pass reached.
