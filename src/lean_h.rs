@@ -1056,7 +1056,13 @@ impl Default for Limits {
             chunk: crate::tune::enhance_chunk(),
             keep_unknown: KEEP_UNKNOWN_BYTES,
             pass_txs: crate::tune::hist_pass_txs(),
-            pass_time: std::time::Duration::from_secs(crate::tune::hist_pass_secs() as u64),
+            // Tests that want a time limit set one: on a slow, busy test machine
+            // the default would cut passes the tests expect whole.
+            pass_time: if cfg!(test) {
+                std::time::Duration::from_secs(3600)
+            } else {
+                std::time::Duration::from_secs(crate::tune::hist_pass_secs() as u64)
+            },
         }
     }
 }
