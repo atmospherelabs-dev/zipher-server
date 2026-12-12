@@ -207,7 +207,20 @@ impl Store {
         // Which transparent addresses received funds is chain state too (a
         // payment on the abandoned chain must not widen the restore horizon):
         // the rescan's UTXO and history passes mark them again. Handed-out
-        // addresses stay so (`exposed_at`).
+        // addresses stay so (`exposed_at`), and the highest paid index of
+        // each account and scope is kept as a floor below which no address
+        // is handed out again, also before the rescan finds those funds.
+        let used: Vec<(u32, u8, u32)> = t
+            .prepare("SELECT account, scope, MAX(idx) FROM taddrs WHERE used = 1 GROUP BY account, scope")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (account, scope, idx) in used {
+            t.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+                rusqlite::params![crate::lean_t::used_floor_key(account, scope), idx],
+            )?;
+        }
         t.execute("UPDATE taddrs SET used = 0", [])?;
         // A new store id: event scans do not trust a cursor of the old store.
         for key in ["store_id", "chain_tip", "hist_height", "warmup_until", "scan_from"] {
@@ -599,7 +612,7 @@ async fn rescan_one(client: &crate::node_rpc::NodeClient, network: Network, job:
         // A large history is fetched over several passes.
         let h = shared.lock().await.scanned_height().unwrap_or(tip);
         let st = crate::lean::scan_shared(client, network, h + 1, h, &shared).await?;
-        if st.hist_remaining == 0 || st.hist_stored == 0 {
+        if st.hist_remaining == 0 || !st.hist_advanced {
             break;
         }
         eprintln!("  history: {} full transactions left", st.hist_remaining);

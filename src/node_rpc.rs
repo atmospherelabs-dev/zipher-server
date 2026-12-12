@@ -201,12 +201,26 @@ impl NodeClient {
 
     /// Read raw blocks from the node's indexer gRPC listener (`node_indexer`,
     /// loopback only) instead of hex `getblock` batches.
-    pub fn with_indexer(mut self, url: &str) -> Result<Self> {
-        let endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
+    pub fn with_indexer(self, url: &str) -> Result<Self> {
+        self.with_indexer_ca(url, None)
+    }
+
+    /// As [`Self::with_indexer`]; over https (should the listener be served
+    /// with TLS) the CA certificates of `ca` (`node_rpc_ca_file`) are trusted
+    /// besides the default roots, as for the node's JSON-RPC.
+    pub fn with_indexer_ca(mut self, url: &str, ca: Option<&crate::config::NodeCa>) -> Result<Self> {
+        let mut endpoint = tonic::transport::Endpoint::from_shared(url.to_string())
             .with_context(|| format!("invalid node_indexer URL {url}"))?
             .connect_timeout(Duration::from_secs(10))
             .http2_keep_alive_interval(Duration::from_secs(30))
             .keep_alive_timeout(Duration::from_secs(20));
+        if url.starts_with("https://") {
+            let mut tls = tonic::transport::ClientTlsConfig::new().with_webpki_roots();
+            if let Some(ca) = ca {
+                tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(ca.pem.as_slice()));
+            }
+            endpoint = endpoint.tls_config(tls)?;
+        }
         self.indexer = Some(Box::new(endpoint.connect_lazy()));
         Ok(self)
     }
@@ -1509,6 +1523,8 @@ mod tests {
         // Credentials are sent over it (https, so not refused as plain HTTP).
         let auth = NodeClient::with_tls(&url, Some("u:p".into()), Network::TestNetwork, None, Some(&ca)).unwrap();
         assert_eq!(auth.call("getblockcount", json!([])).await.unwrap(), json!(4242));
+        // The indexer gRPC client takes the same CA over https.
+        assert!(trusted.with_indexer_ca("https://127.0.0.1:8230", Some(&ca)).unwrap().indexer.is_some());
     }
 
     #[tokio::test]

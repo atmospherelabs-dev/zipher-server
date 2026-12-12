@@ -248,13 +248,20 @@ work with few changes, and it is built directly on the
     passes, which follow at once, so balances keep up with new blocks while
     history fills in, and the backfill takes about as long as in one go.
     Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
-    "fetching_transactions": true, "remaining_transactions": n}`, `/status`
-    shows `history_remaining`, and `waitforsync` waits for it. History (and
-    with it `listtransactions` and the deposit events) is complete up to the
-    height the passes reached; events above it are reported as they are
-    fetched, once each. If the backlog stops shrinking for 5 passes in a row,
-    zipherd logs a warning and `/status` shows `history_stalled_passes`
-    (`getwalletinfo`: `scanning.stalled_passes`).
+    "fetching_transactions": true, "remaining_transactions": n,
+    "history_height": h}`, `/status` shows `history_remaining`, and
+    `waitforsync` waits for it. History (and with it `listtransactions` and
+    the deposit events) is complete up to `history_height`; events above it
+    are reported as they are fetched, once each. `listsinceblock` returns a
+    `lastblock` at or below that height, so polling from it misses nothing
+    fetched later; a client paging `z_listtransactions` by height ranges
+    should not move its cursor past `history_height` either. An unmined
+    transaction is reported expired only once history is complete past its
+    expiry height. If the height history is complete to does not move for 5
+    passes in a row, zipherd logs a warning and `/status` shows
+    `history_stalled_passes` (`getwalletinfo`: `scanning.stalled_passes`).
+    Transactions the node does not return are logged and asked for again
+    on later passes, which go on above them.
 
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
@@ -296,12 +303,15 @@ work with few changes, and it is built directly on the
   blocks deep); `getwalletinfo` has `balance`, `unconfirmed_balance` and
   `immature_balance` (shielded). For scripts written for zcashd,
   `z_gettotalbalance ( minconf includeWatchonly )` returns `{"transparent",
-  "private", "total"}` as decimal strings ("1.50", "0.00"), from the same
-  balances as `getbalances`' `trusted` (`transparent` includes Bonsai coins on
-  test networks; immature coinbase and pending funds are left out). Without
-  `minconf` it uses `getbalances`' depths (3 for change, 10 for received funds)
-  rather than zcashd's 1. As in zcashd, a wallet without spending keys reports
-  zero unless `includeWatchonly` is true.
+  "private", "total"}` as decimal strings ("1.50", "0.00"), counted as zcashd
+  does: every unspent output with at least `minconf` confirmations (default
+  1), change and small outputs included; immature coinbase and outputs an
+  unmined transaction of ours spends are left out. `minconf` 0 adds the
+  outputs of unmined transactions to the wallet (our sends' change, payments
+  seen in the mempool). `transparent` includes Bonsai coins on test networks.
+  As in zcashd, a wallet without spending keys reports zero unless
+  `includeWatchonly` is true. On the SDK store (`wallet_store = "sdk"`) it
+  reports `getbalances`' spendable funds at `minconf` (at least 1) instead.
 
   **Behaviour change for mining pools (node store):** immature coinbase used
   to be counted in `untrusted_pending` (and so in `getunconfirmedbalance` and
@@ -523,7 +533,9 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   half-rebuilt store.
 - Which transparent addresses ever received funds is read from the chain
   again too, so a payment seen only on an abandoned chain no longer widens
-  the restore horizon; addresses handed out stay handed out.
+  the restore horizon; addresses handed out stay handed out, and no deposit
+  address at or below the highest one paid before the rescan is handed out
+  again (also before the rescan has found those payments).
 - Until the store is back at the node's tip of when the rescan started,
   balances, history and sends answer -28 "Loading wallet". The first event
   scan afterwards reads the whole history again and reports only real
@@ -562,7 +574,7 @@ balances and history stay incomplete.
 **A node behind TLS with a private CA:** point `node_rpc` at its `https://`
 URL and set `node_rpc_ca_file` to a PEM file of the CA certificates that
 signed it. They are trusted in addition to the default roots, for the node's
-JSON-RPC and for `compact_blocks`. The file is read and checked when the
+JSON-RPC, `compact_blocks` and an https `node_indexer`. The file is read and checked when the
 config loads: `zipherd config` and startup refuse a missing or unreadable file,
 or one without a valid PEM certificate.
 

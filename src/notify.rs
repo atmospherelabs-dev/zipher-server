@@ -1642,4 +1642,48 @@ mod tests {
         record_history(&mut ev, &read(vec![e("a", 150)], 401, Some(401)), &n).unwrap();
         assert_eq!(orphaned(&ev), 1);
     }
+
+    /// a deposit seen in the mempool, then mined at 170 and
+    /// scanned, while history (a backlog over several passes) is complete only
+    /// to 160. Its row stays unmined; once the node's tip passes its expiry
+    /// height it reads `expired`, and the pending deposit is reported dropped.
+    #[test]
+    fn a_mined_deposit_above_the_history_backlog_is_not_dropped() {
+        let (_d, mut store) = catch_up_store(150..=200, Some(185), &[]);
+        store.conn.execute("UPDATE meta SET value = 160 WHERE key = 'hist_height'", []).unwrap();
+        let txid = vec![7u8; 32];
+        store
+            .conn
+            .execute(
+                "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                 VALUES (?1, NULL, NULL, NULL, 0, NULL, 190, x'00')",
+                [&txid],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                 VALUES (?1, 3, 0, 0, 0, 'utest1customer', 1000, NULL)",
+                [&txid],
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        let net = crate::net::Network::TestNetwork;
+        let n = NotifyConfig { deposit_confirmations: 10, mempool_events: true, ..Default::default() };
+        let kinds = |ev: &EventDb| -> Vec<String> {
+            ev.list(0, 100).unwrap().iter().map(|(_, p)| p["type"].as_str().unwrap().to_string()).collect()
+        };
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(kinds(&ev), vec!["deposit.pending".to_string()]);
+        // Blocks keep coming while the backlog is fetched; the node's tip passes 190.
+        store.set_chain_tip(200);
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert!(!kinds(&ev).contains(&"deposit.dropped".to_string()), "{:?}", kinds(&ev));
+    }
 }

@@ -36,7 +36,7 @@ must be readable by its owner only (`chmod 600`).
 | `node_rpc_cookie` | unset | common | Set when the node uses cookie authentication: the path of its .cookie file. |
 | `node_rpc_user` | unset | common | Set, with node_rpc_password, when the node uses a fixed RPC login instead of a cookie. |
 | `node_rpc_password` | unset | common | Password for node_rpc_user. |
-| `node_rpc_ca_file` | unset | expert | Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc and compact_blocks. Checked at startup and by `zipherd config`. |
+| `node_rpc_ca_file` | unset | expert | Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc, compact_blocks and node_indexer. Checked at startup and by `zipherd config`. |
 | `lightwalletd` | unset | expert | Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). |
 | `proxy` | unset | expert | Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. |
 | `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. |
@@ -189,7 +189,7 @@ node_rpc = "http://127.0.0.1:8232"
 # node_rpc_user = "zipherd"
 # [common] Password for node_rpc_user. (Unset by default.)
 # node_rpc_password = "node-rpc-password"
-# [expert] Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc and compact_blocks. Checked at startup and by `zipherd config`. (Unset by default.)
+# [expert] Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc, compact_blocks and node_indexer. Checked at startup and by `zipherd config`. (Unset by default.)
 # node_rpc_ca_file = "/etc/zipherd/node-ca.pem"
 # [expert] Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). (Unset by default.)
 # lightwalletd = "https://lightwalletd.example:443"

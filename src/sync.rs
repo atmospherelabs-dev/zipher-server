@@ -132,8 +132,9 @@ pub struct SyncStatus {
 struct PassOutcome {
     /// Full transactions left for the next passes (node store).
     hist_remaining: usize,
-    /// Full transactions this pass stored.
-    hist_stored: usize,
+    /// The pass moved the height history is complete to (its progress;
+    /// storing transactions alone is not, they may all be retries).
+    hist_advanced: bool,
 }
 
 /// Passes in a row without history progress, while a backlog remains, before
@@ -159,12 +160,12 @@ impl HistoryProgress {
             Some(p) => {
                 status.hist_remaining = p.hist_remaining;
                 status.fetching_transactions = p.hist_remaining > 0;
-                if p.hist_remaining == 0 || p.hist_stored > 0 {
+                if p.hist_remaining == 0 || p.hist_advanced {
                     self.stalled = 0;
                 } else {
                     self.stalled += 1;
                 }
-                p.hist_remaining > 0 && p.hist_stored > 0
+                p.hist_remaining > 0 && p.hist_advanced
             }
             None => {
                 if status.hist_remaining > 0 {
@@ -570,7 +571,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                     stats.hist_remaining
                 );
             }
-            Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_stored: stats.hist_stored })
+            Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_advanced: stats.hist_advanced })
         }
         crate::chain::Backend::Node(client) => {
             let stats =
@@ -803,30 +804,30 @@ mod tests {
     fn a_history_backlog_keeps_fetching_set_until_it_is_empty() {
         let mut st = SyncStatus::default();
         let mut h = HistoryProgress::default();
-        let pass = |left, stored| Some(PassOutcome { hist_remaining: left, hist_stored: stored });
+        let pass = |left, advanced| Some(PassOutcome { hist_remaining: left, hist_advanced: advanced });
         for left in [9_000, 4_000, 1] {
-            assert!(h.record(&mut st, pass(left, 5_000)), "the next pass follows at once");
+            assert!(h.record(&mut st, pass(left, true)), "the next pass follows at once");
             assert!(st.fetching_transactions);
             assert_eq!((st.hist_remaining, st.hist_stalled_passes), (left, 0));
         }
-        assert!(!h.record(&mut st, pass(0, 1)));
+        assert!(!h.record(&mut st, pass(0, true)));
         assert!(!st.fetching_transactions);
         assert_eq!(st.hist_remaining, 0);
         // Nothing left: a quiet pass is not a stall.
-        assert!(!h.record(&mut st, pass(0, 0)));
+        assert!(!h.record(&mut st, pass(0, false)));
         assert_eq!(st.hist_stalled_passes, 0);
         assert!(!h.record(&mut st, None), "a failed pass without a backlog");
         assert_eq!(st.hist_stalled_passes, 0);
 
         // A backlog that stops shrinking: counted, not hurried; failures count too.
-        h.record(&mut st, pass(70, 30));
+        h.record(&mut st, pass(70, true));
         for n in 1..=HIST_STALL_WARN {
-            let hurry = if n % 2 == 0 { h.record(&mut st, None) } else { h.record(&mut st, pass(70, 0)) };
+            let hurry = if n % 2 == 0 { h.record(&mut st, None) } else { h.record(&mut st, pass(70, false)) };
             assert!(!hurry);
             assert_eq!(st.hist_stalled_passes, n);
             assert!(st.fetching_transactions);
         }
-        assert!(h.record(&mut st, pass(40, 30)));
+        assert!(h.record(&mut st, pass(40, true)));
         assert_eq!(st.hist_stalled_passes, 0);
     }
 

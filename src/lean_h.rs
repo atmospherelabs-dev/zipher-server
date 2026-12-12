@@ -714,7 +714,11 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let tip = self.chain_tip.unwrap_or(0);
+        // An unmined transaction is expired once its expiry height is behind
+        // what is known not to hold it: the height history is complete to
+        // (not the node's tip, while a backlog of full transactions is still
+        // being fetched it may have been mined above that height).
+        let tip = self.hist_height().map_or(0, |h| h.min(self.chain_tip.unwrap_or(h)));
         Ok(rows
             .into_iter()
             .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo)| {
@@ -1100,6 +1104,11 @@ pub struct EnhanceStats {
     /// The height history is complete to after this pass (`hist_height`), if
     /// the pass marked it.
     pub complete_to: Option<u32>,
+    /// The pass moved `hist_height` up: the progress a backlog is judged by.
+    pub advanced: bool,
+    /// Transactions of ours the node did not return (they are asked for
+    /// again on later passes, which go on above them meanwhile).
+    pub unfetchable: usize,
 }
 
 /// What a history pass fetches, decided under the store's lock (cheap: the
@@ -1283,7 +1292,7 @@ async fn order(source: &dyn TxSource, target: &mut Target<'_>, plan: &EnhancePla
             look(unknown, &mut learned).await?;
             match learned.values().max().copied() {
                 Some(top) => {
-                    end = top;
+                    end = top.min(plan.scanned);
                     let window: Vec<Bytes32> = source
                         .address_txids(addrs, *start, top)
                         .await?
@@ -1304,11 +1313,18 @@ async fn order(source: &dyn TxSource, target: &mut Target<'_>, plan: &EnhancePla
     let mut ordered: Vec<(u32, Bytes32)> =
         known.into_iter().chain(learned).filter(|&(_, h)| h <= end).map(|(t, h)| (h, t)).collect();
     ordered.sort_unstable();
-    if ordered.len() > budget {
+    // Transactions at or below the height history is already complete to
+    // are ones an earlier pass could not get from the node: asked again
+    // every pass (as before passes had a budget), but outside the budget, so
+    // that however many there are, the pass still moves on above them.
+    let done = plan.hist_before.unwrap_or(0);
+    let retried = ordered.partition_point(|&(h, _)| h <= done);
+    if ordered.len() - retried > budget {
         // Whole blocks: up to the end of the block of the last one in budget.
-        end = ordered[budget - 1].0;
+        end = ordered[retried + budget - 1].0;
         ordered.retain(|&(h, _)| h <= end);
     }
+    let end = end.min(plan.scanned);
     kept.retain(|_, (_, m)| m.height.is_some_and(|h| h <= end));
     Ok(Ordered { txs: ordered, kept, end, backlog })
 }
@@ -1354,10 +1370,14 @@ pub(crate) async fn enhance_limited(
             .buffer_unordered(FETCH_INFLIGHT)
             .collect()
             .await;
+        let mut missing = 0;
         for f in fetched {
-            got.extend(f?);
+            match f? {
+                Some(f) => got.push(f),
+                None => missing += 1,
+            }
         }
-        Ok::<_, anyhow::Error>(got)
+        Ok::<_, anyhow::Error>((got, missing))
     };
     // Each chunk with the height of its last block and how many come up to it.
     let mut take = |range: std::ops::Range<usize>| {
@@ -1372,7 +1392,8 @@ pub(crate) async fn enhance_limited(
     };
     // Where history is complete to, and how many of the pass's are applied.
     let mut done = (end, ordered.len());
-    while let Some(((to, upto), got)) = pending.take() {
+    while let Some(((to, upto), (got, missing))) = pending.take() {
+        stats.unfetchable += missing;
         // Fetch the next chunk while this one is decrypted and applied.
         let upcoming = chunks.next().map(&mut take);
         let process = async {
@@ -1411,6 +1432,14 @@ pub(crate) async fn enhance_limited(
     let marked = target.with(move |s| finish_pass(s, &p, to)).await??;
     stats.stopped = marked.is_none();
     stats.complete_to = marked;
+    stats.advanced = marked.is_some_and(|m| plan.hist_before.is_none_or(|h| m > h));
+    if stats.unfetchable > 0 {
+        tracing::warn!(
+            "the node did not return {} of the wallet's transactions (asked again on later passes); history goes on \
+             above them",
+            stats.unfetchable
+        );
+    }
     stats.remaining = if marked.is_some_and(|m| m >= plan.scanned) { 0 } else { backlog.saturating_sub(applied) };
     Ok(stats)
 }
@@ -1583,7 +1612,9 @@ pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -
         total.chunks += s.chunks;
         total.max_hold_ms = total.max_hold_ms.max(s.max_hold_ms);
         (total.stopped, total.remaining, total.complete_to) = (s.stopped, s.remaining, s.complete_to);
-        if s.remaining == 0 || s.stored == 0 {
+        total.unfetchable = s.unfetchable;
+        total.advanced |= s.advanced;
+        if s.remaining == 0 || !s.advanced {
             return Ok(total);
         }
     }
@@ -1667,6 +1698,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         s.chain_tip = Some(1_050);
+        // History complete to the tip: an unmined transaction past its expiry is expired.
+        s.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', 1050)", []).unwrap();
         put(&s, 1, Some(900), false, None, &[(4, 0, RECEIVE, "utest1deposit", 300_000, Some(b"hello"))]);
         put(&s, 2, Some(990), true, None, &[(0, 0, RECEIVE, "tmMiner", 625_000, None)]);
         // Our send: one payment, one change output.
@@ -1706,7 +1739,6 @@ mod tests {
 
         // A reorg at 995: our send mined above it becomes unmined; the two
         // receives below it stay.
-        s.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', 1050)", []).unwrap();
         s.rewind_history(995).unwrap();
         let h = s.history(0, Filter::All).unwrap();
         let ids: Vec<(String, Option<u32>)> = h.iter().map(|e| (e.txid[..2].to_string(), e.mined_height)).collect();
@@ -2418,6 +2450,98 @@ mod tests {
             }
             assert_eq!(history_rows(&s), history_rows(&whole), "shuffled {shuffled}");
         }
+    }
+
+    /// Transactions the node does not return, more than a pass's budget of
+    /// them: a pass that stores none of them still moves history on (its
+    /// progress is the height, not what it stored), and once history is past
+    /// them they are asked for again outside the budget, so they cannot hold
+    /// it back; everything else is stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transactions_the_node_does_not_return_do_not_freeze_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 600);
+        let mut by_height: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        for (_, t) in &by_height[..200] {
+            node.txs.remove(t);
+        }
+        let runs = passes(&node, &mut s, budget(150)).await;
+        assert_eq!((runs[0].stored, runs[0].unfetchable), (0, 150), "{:?}", runs[0]);
+        assert!(runs.iter().all(|r| r.advanced), "every pass moves on: {runs:?}");
+        assert_eq!(runs.last().unwrap().complete_to, Some(FIRST + 610));
+        assert_eq!(runs.iter().map(|r| r.stored).sum::<usize>(), 400);
+        // A later pass with nothing new still asks for them, and only them.
+        let again = enhance_limited(&node, NET, Target::Held(&mut s), budget(150)).await.unwrap();
+        assert_eq!((again.stored, again.unfetchable, again.remaining), (0, 200, 0));
+        // The held-store loop ends too.
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut held = history_store(&dir2, &node_with(&node, &by_height));
+        let total = enhance_limited(&node, NET, Target::Held(&mut held), budget(150)).await.unwrap();
+        assert!(total.advanced);
+    }
+
+    /// A copy of `node` serving the same transactions (they were taken from
+    /// `by_height`, for a store whose notes point at all of them).
+    fn node_with(node: &FakeNode, by_height: &[(u32, Bytes32)]) -> FakeNode {
+        let mut txs = node.txs.clone();
+        for (h, t) in by_height {
+            txs.entry(*t).or_insert((vec![], Mined { height: Some(*h), block_hash: None, block_time: None }));
+        }
+        FakeNode { txs, addr: vec![], served: AtomicUsize::new(0), fail_after: None }
+    }
+
+    /// A node that lists transactions of our addresses above the store's
+    /// scanned height (its index moved on, or a reorg): the pass ends at the
+    /// scanned height at most, never marking history complete above it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_never_marks_history_above_the_scanned_height() {
+        struct Unfiltered<'a>(&'a FakeNode);
+        impl TxSource for Unfiltered<'_> {
+            fn address_txids<'a>(
+                &'a self,
+                _: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+                Box::pin(async { Ok(self.0.addr.clone()) })
+            }
+            fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+                self.0.transaction(txid)
+            }
+        }
+        let all = history_setup(&tempfile::tempdir().unwrap(), 300).1;
+        let mut by_height: Vec<(u32, Bytes32)> = all.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let noted = FakeNode {
+            txs: by_height[..100].iter().map(|(_, t)| (*t, all.txs[t].clone())).collect(),
+            addr: vec![],
+            served: AtomicUsize::new(0),
+            fail_after: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = history_store(&dir, &noted);
+        let scanned = FIRST + 99;
+        s.blocks.back_mut().unwrap().0 = scanned;
+        s.ensure_gap(&NET).unwrap();
+        s.persist().unwrap();
+        let node = FakeNode {
+            txs: all.txs.clone(),
+            addr: by_height[100..].iter().map(|(_, t)| *t).collect(),
+            served: AtomicUsize::new(0),
+            fail_after: None,
+        };
+        let mut stored = 0;
+        for _ in 0..10 {
+            let st = enhance_limited(&Unfiltered(&node), NET, Target::Held(&mut s), budget(50)).await.unwrap();
+            assert!(st.complete_to.is_some_and(|c| c <= scanned), "{st:?}");
+            stored += st.stored;
+            if st.remaining == 0 {
+                break;
+            }
+        }
+        assert_eq!(s.hist_height(), Some(scanned));
+        assert_eq!(stored, 100, "only what is at or below the scanned height");
     }
 
     /// Our own sends' change (and their other outputs to us) is decrypted

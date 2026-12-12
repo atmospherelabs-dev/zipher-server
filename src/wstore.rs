@@ -76,8 +76,19 @@ pub trait WalletOps {
     /// trusted (see `notify::scan_floor`).
     fn scan_token(&self) -> Result<i64>;
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>>;
+    /// The highest block at or below `height` whose hash the wallet knows,
+    /// for a checkpoint (`listsinceblock`'s `lastblock`).
+    fn known_block_at_or_below(&self, height: u32) -> Result<Option<(u32, String)>> {
+        Ok(self.block_hash_hex(height)?.map(|h| (height, h)))
+    }
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>>;
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances>;
+    /// zcashd's `z_gettotalbalance` sums in zatoshis, (transparent, private):
+    /// every unspent output with at least `minconf` confirmations (0: also
+    /// unmined ones). `None` where the store cannot tell (the SDK store).
+    fn total_balance(&self, _minconf: u32) -> Result<Option<(u64, u64)>> {
+        Ok(None)
+    }
     /// The node's chain tip, for ZIP 219's decision on Sapling receivers in
     /// the addresses this call hands out while the store has no tip yet.
     fn set_node_tip(&mut self, tip: u32);
@@ -800,6 +811,24 @@ impl WalletOps for LeanOps<'_> {
     fn block_hash_hex(&self, height: u32) -> Result<Option<String>> {
         self.store.block_hash_at(height)
     }
+    fn known_block_at_or_below(&self, height: u32) -> Result<Option<(u32, String)>> {
+        // The blocks kept for reorgs, else the highest block holding a
+        // transaction of ours (the store keeps no other hashes).
+        if let Some(b) = self.store.blocks.iter().rev().find(|b| b.0 <= height) {
+            return Ok(Some((b.0, crate::history::display_hex(&b.1))));
+        }
+        let row: Option<(u32, Vec<u8>)> = self
+            .store
+            .conn
+            .query_row(
+                "SELECT height, block_hash FROM txs WHERE height <= ?1 AND block_hash IS NOT NULL
+                 ORDER BY height DESC LIMIT 1",
+                [height],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        Ok(row.map(|(h, hash)| (h, crate::history::display_hex(&hash))))
+    }
     fn height_of_block(&self, display_hash: &str) -> Result<Option<u32>> {
         let Some(internal) = crate::history::internal_bytes(display_hash) else { return Ok(None) };
         if let Some(b) = self.store.blocks.iter().find(|b| b.1 == internal) {
@@ -810,6 +839,17 @@ impl WalletOps for LeanOps<'_> {
             .conn
             .query_row("SELECT height FROM txs WHERE block_hash = ?1 LIMIT 1", [&internal[..]], |r| r.get(0))
             .ok())
+    }
+    fn total_balance(&self, minconf: u32) -> Result<Option<(u64, u64)>> {
+        self.ready()?;
+        let id = self.id()?;
+        let (transparent, private) = self.store.total_balance(id, minconf)?;
+        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let (pq_spendable, pq_pending) = self.store.pq_balance(id, target);
+        // Bonsai coins are counted as transparent (test networks); their
+        // depth rule is the store's own.
+        let pq = if minconf == 0 { pq_spendable + pq_pending } else { pq_spendable };
+        Ok(Some((transparent + pq, private)))
     }
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
         self.ready()?;

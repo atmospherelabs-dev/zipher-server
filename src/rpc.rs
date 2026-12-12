@@ -635,29 +635,35 @@ fn format_money(zat: u64) -> String {
 }
 
 /// `z_gettotalbalance ( minconf includeWatchonly )`, for scripts written for
-/// zcashd: `{"transparent", "private", "total"}` as decimal strings. The
-/// values are `getbalances`' spendable buckets: `transparent` is the
-/// transparent funds (with Bonsai coins on test networks) and `private` the
-/// shielded ones, each at `minconf` confirmations (default: `getbalances`'
-/// ZIP 315 depths). As in zcashd, a wallet without spending keys reports
-/// zero unless `includeWatchonly` is true.
+/// zcashd: `{"transparent", "private", "total"}` as decimal strings. As in
+/// zcashd: every unspent output with at least `minconf` confirmations
+/// (default 1), change and small outputs included, immature coinbase and
+/// outputs our unmined transactions spend left out; `minconf` 0 adds the
+/// outputs of unmined transactions to us. `transparent` includes Bonsai
+/// coins (test networks). A wallet without spending keys reports zero
+/// unless `includeWatchonly` is true. On the SDK store it falls back to
+/// `getbalances`' spendable funds at `minconf` (at least 1).
 async fn z_gettotalbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     if params.len() > 2 {
         return Err(RpcError::new(code::INVALID_PARAMETER, "z_gettotalbalance ( minconf includeWatchonly )"));
     }
-    let minconf = opt_u32(params, 0, "minconf")?;
+    let minconf = opt_u32(params, 0, "minconf")?.unwrap_or(1);
     let include_watchonly = match params.get(1) {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeWatchonly must be a boolean")),
     };
-    let policy =
-        wallet::confirmations_policy(minconf).map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
     let (transparent, private) = if state.config.is_watch_only() && !include_watchonly {
         (0, 0)
     } else {
-        let b = with_w(state, move |w| w.balances(policy)).await?;
-        (b.transparent_spendable.into_u64() + b.pq_spendable.into_u64(), b.spendable.into_u64())
+        with_w(state, move |w| match w.total_balance(minconf)? {
+            Some(t) => Ok(t),
+            None => {
+                let b = w.balances(wallet::confirmations_policy(Some(minconf.max(1)))?)?;
+                Ok((b.transparent_spendable.into_u64() + b.pq_spendable.into_u64(), b.spendable.into_u64()))
+            }
+        })
+        .await?
     };
     Ok(json!({
         "transparent": format_money(transparent),
@@ -813,8 +819,12 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
 }
 
 async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
-    let (balances, scanned) = with_w(state, |w| {
-        Ok((w.balances(wallet::confirmations_policy(None)?)?, w.scanned_height()?.map(BlockHeight::from_u32)))
+    let (balances, scanned, complete) = with_w(state, |w| {
+        Ok((
+            w.balances(wallet::confirmations_policy(None)?)?,
+            w.scanned_height()?.map(BlockHeight::from_u32),
+            w.history_height()?,
+        ))
     })
     .await?;
     let (tip, fetching, remaining, stalled) = {
@@ -829,6 +839,9 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
             let mut v = json!({"progress": 1.0, "fetching_transactions": true});
             if remaining > 0 {
                 v["remaining_transactions"] = json!(remaining);
+                // History (listtransactions, z_listtransactions ranges) is
+                // complete up to here; read above it again later.
+                v["history_height"] = json!(complete);
             }
             if stalled > 0 {
                 v["stalled_passes"] = json!(stalled);
@@ -1152,6 +1165,58 @@ mod tests {
         assert_eq!(marks(&s).1, 500);
     }
 
+    /// while a history backlog remains (history complete to
+    /// 940, blocks scanned to 1000), `listsinceblock` hands out `lastblock` at
+    /// the scanned tip. The deposit mined at 950 is fetched by a later pass,
+    /// and a client polling from that `lastblock` never sees it.
+    #[tokio::test]
+    async fn listsinceblock_does_not_skip_history_fetched_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let (row, outs) = {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            // The blocks kept for reorgs (the last 100), below the tip.
+            for h in (900..1_000u32).rev() {
+                lean.blocks.push_front((h, vec![(h % 251) as u8; 32], [0, 0, 0]));
+            }
+            // Not fetched yet: history is complete to 940.
+            let row: (Vec<u8>, String) = lean
+                .conn
+                .query_row("SELECT txid, address FROM tx_outputs", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            lean.conn.execute("DELETE FROM tx_outputs", []).unwrap();
+            lean.conn.execute("DELETE FROM txs", []).unwrap();
+            lean.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('hist_height', 940)", []).unwrap();
+            (row.0, row.1)
+        };
+        let first = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        assert_eq!(first["result"]["transactions"], json!([]), "{first}");
+        let last = first["result"]["lastblock"].as_str().unwrap().to_string();
+        // A later pass fetches the deposit at 950.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw) VALUES (?1, 950, ?2, 1700000000, 0, NULL, 0, x'00')",
+                    rusqlite::params![row, vec![0xcdu8; 32]],
+                )
+                .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 0, 0, ?2, 50000)",
+                    rusqlite::params![row, outs],
+                )
+                .unwrap();
+            lean.conn.execute("UPDATE meta SET value = 1000 WHERE key = 'hist_height'", []).unwrap();
+        }
+        let next = call(format!(r#"{{"method":"listsinceblock","params":["{last}"],"id":1}}"#)).await;
+        assert_eq!(next["result"]["transactions"].as_array().map(|a| a.len()), Some(1), "deposit missed: {next}");
+    }
+
     #[tokio::test]
     async fn wallet_rpcs_on_the_lean_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1211,7 +1276,9 @@ mod tests {
         assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "0.00", "total": "0.0005"}));
         let t = call(r#"{"method":"z_gettotalbalance","params":[60,true],"id":1}"#.into()).await;
         assert_eq!(t["result"]["transparent"], json!("0.00"), "51 confirmations, 60 asked");
-        for bad in [r#"[0]"#, r#"[1,"yes"]"#, r#"[1,true,false]"#] {
+        let t = call(r#"{"method":"z_gettotalbalance","params":[0,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"]["transparent"], json!("0.0005"), "minconf 0 is accepted: {t}");
+        for bad in [r#"[-1]"#, r#"[1,"yes"]"#, r#"[1,true,false]"#] {
             let t = call(format!(r#"{{"method":"z_gettotalbalance","params":{bad},"id":1}}"#)).await;
             assert!(t["error"]["code"].is_i64(), "{bad}: {t}");
         }
@@ -1341,8 +1408,34 @@ mod tests {
         assert_eq!(l["result"][0]["spendable"], json!(true));
         let u = call(r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(u["result"][0]["spendable"], json!(true), "{u}");
+        // zcashd's sums: everything at 1 confirmation (the change 2 deep
+        // too), not getbalances' trusted funds; immature coinbase left out.
         let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "1.505", "total": "1.5055"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[10],"id":1}"#).await;
         assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "1.50", "total": "1.5005"}));
+        // minconf 0: a payment to us still in the mempool counts too.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, NULL, NULL, NULL, 0, NULL, 0, x'00')",
+                    [vec![0x77u8; 32]],
+                )
+                .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, 3, 0, 0, 0, ?2, 7000, NULL)",
+                    rusqlite::params![vec![0x77u8; 32], ua],
+                )
+                .unwrap();
+        }
+        let t = call(r#"{"method":"z_gettotalbalance","params":[0],"id":1}"#).await;
+        assert_eq!(t["result"]["private"], json!("1.50507"), "{t}");
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
+        assert_eq!(t["result"]["private"], json!("1.505"), "{t}");
     }
 
     /// A named wallet in the default wallet's node store: its own account

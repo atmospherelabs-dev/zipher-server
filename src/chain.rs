@@ -37,7 +37,7 @@ impl Backend {
                     config.node_rpc_ca.as_ref(),
                 )?;
                 let client = match &config.node_indexer {
-                    Some(i) => client.with_indexer(i)?,
+                    Some(i) => client.with_indexer_ca(i, config.node_rpc_ca.as_ref())?,
                     None => client,
                 };
                 Backend::Node(match &config.compact_blocks {
