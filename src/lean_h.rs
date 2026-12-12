@@ -1770,7 +1770,7 @@ async fn round(
         for range in ranges {
             let (to, upto) = (ordered[range.end - 1].0, range.end);
             let wait = std::time::Instant::now();
-            let mut got: Vec<Fetched> = Vec::with_capacity(range.len());
+            let mut got: Vec<(Bytes32, Fetched)> = Vec::with_capacity(range.len());
             let mut ids = Vec::with_capacity(range.len());
             let mut missing = 0;
             for _ in range {
@@ -1778,7 +1778,7 @@ async fn round(
                     Some(Ok((t, f))) => {
                         ids.push(t);
                         match f {
-                            Some(f) => got.push(f),
+                            Some(f) => got.push((t, f)),
                             None => missing += 1,
                         }
                         continue;
@@ -1792,7 +1792,7 @@ async fn round(
             wait_ms += wait.elapsed().as_millis();
             let (scanned, k, p) = (plan.scanned, keys.clone(), plan.clone());
             let t = std::time::Instant::now();
-            let mut prepared =
+            let (prepared, wrong) =
                 match tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got))
                     .await
                     .map_err(anyhow::Error::from)
@@ -1805,16 +1805,9 @@ async fn round(
                     }
                 };
             decrypt_ms += t.elapsed().as_millis();
-            // A copy that is not the transaction asked for (a node answering
-            // wrong) is dropped: the one asked for counts as not returned,
-            // and history holds below it.
-            let asked: HashSet<Bytes32> = ids.iter().copied().collect();
-            let before = prepared.len();
-            prepared.retain(|p| asked.contains(p.tx.txid().as_ref()));
-            if prepared.len() < before {
+            if wrong > 0 {
                 tracing::warn!(
-                    "the node answered {} request(s) for a transaction with another one; treated as not returned",
-                    before - prepared.len()
+                    "the node answered {wrong} request(s) for a transaction with another one; treated as not returned"
                 );
             }
             if dtx.send(Ok(Decrypted { to, upto, ids, prepared, missing })).await.is_err() {
@@ -2031,21 +2024,29 @@ fn prepare(
     keys: &TxKeys,
     chain_tip: Option<u32>,
     scanned: u32,
-    fetched: Vec<Fetched>,
-) -> Result<Vec<Prepared>> {
+    fetched: Vec<(Bytes32, Fetched)>,
+) -> Result<(Vec<Prepared>, usize)> {
     use rayon::prelude::*;
-    let mut out: Vec<Prepared> = fetched
+    let parsed: Vec<Option<Prepared>> = fetched
         .into_par_iter()
-        .filter(|(_, m)| m.height.is_some_and(|h| h <= scanned))
-        .map(|(raw, mined)| {
+        .filter(|(_, (_, m))| m.height.is_some_and(|h| h <= scanned))
+        .map(|(asked, (raw, mined))| {
             let branch = BranchId::for_height(network, BlockHeight::from_u32(mined.height.unwrap_or(scanned)));
             let tx = Transaction::read(&raw[..], branch)?;
+            // A copy of another transaction than the one asked for (a node
+            // answering wrong) is not used: the one asked for counts as not
+            // returned, and history holds below it.
+            if *tx.txid().as_ref() != asked {
+                return Ok(None);
+            }
             let outs = keys.decrypt(network, mined.height, chain_tip, &tx);
-            Ok(Prepared { tx, raw, mined, outs })
+            Ok(Some(Prepared { tx, raw, mined, outs }))
         })
         .collect::<Result<_>>()?;
+    let wrong = parsed.iter().filter(|p| p.is_none()).count();
+    let mut out: Vec<Prepared> = parsed.into_iter().flatten().collect();
     out.sort_by_key(|p| (p.mined.height, *p.tx.txid().as_ref()));
-    Ok(parents_first(out))
+    Ok((parents_first(out), wrong))
 }
 
 /// Whether the store is still on the chain the pass was planned for.
@@ -2687,7 +2688,10 @@ mod tests {
         let (tx, raw) =
             big::ironwood_tx(&[(None, FullViewingKey::from(usk.orchard()).address_at(0u32, Scope::External), 5_000)]);
         let mined = Mined { height: Some(FIRST), ..Default::default() };
-        let chunk = prepare(&NET, &plan.keys, plan.chain_tip, plan.scanned, vec![(raw, mined)]).unwrap();
+        let txid = *tx.txid().as_ref();
+        let (chunk, wrong) =
+            prepare(&NET, &plan.keys, plan.chain_tip, plan.scanned, vec![(txid, (raw, mined))]).unwrap();
+        assert_eq!(wrong, 0);
         assert!(chunk[0].outs.is_empty(), "not ours yet");
         s.add_account(crate::lean::AccountRow {
             id: 1,
@@ -2897,6 +2901,26 @@ mod tests {
     /// another transaction's bytes (a buggy or hostile node) makes the pass
     /// fail with an error, not panic (which would kill the sync task and
     /// leave wal_autocheckpoint at 0).
+    /// the node answers txid X with the bytes of Y, another
+    /// transaction of the same chunk. Y's real copy and the wrong one (with
+    /// X's mined height) are both kept; Y must keep its own height.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wrong_copy_of_another_asked_tx_does_not_move_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 100);
+        let mut by_height: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let (hy, y) = by_height[0];
+        let (hx, x) = by_height[5];
+        assert_ne!(hx, hy);
+        let raw_y = node.txs[&y].0.clone();
+        node.txs.get_mut(&x).unwrap().0 = raw_y;
+        enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk: 64, ..Limits::default() }).await.unwrap();
+        let h: Option<u32> =
+            s.conn.query_row("SELECT height FROM txs WHERE txid = ?1", [&y[..]], |r| r.get(0)).unwrap();
+        assert_eq!(h, Some(hy), "y stored at x's height {hx}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_wrong_transaction_from_the_node_is_an_error_not_a_panic() {
         let dir = tempfile::tempdir().unwrap();
