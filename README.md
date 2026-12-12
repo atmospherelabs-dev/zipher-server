@@ -58,8 +58,11 @@ work with few changes, and it is built directly on the
   Note selection (node store, `note_selection`): by default (`best_fit`) a
   payment spends the smallest single note that covers the amount and the
   ZIP-317 fee, in the first allowed pool that can pay it; when no single note
-  does, the largest notes first (the fewest, so the fewest actions and the
-  lowest fee), the last one the smallest that completes the sum. Small
+  does, that pool's largest notes first, the last one the smallest that
+  completes the sum. Staying in one pool can take a few more notes (actions,
+  fee) than largest-first across pools; a selection over the per-transaction
+  note limit falls back to largest-first across pools, and when no single
+  pool can pay, it is largest-first across pools. Small
   payments then leave large notes spendable instead of turning one into
   unconfirmed change. `largest_first` keeps the earlier behaviour. Notes held
   by unmined sends or open PCZTs, notes above the anchor or short of `minconf`,

@@ -9,16 +9,20 @@
 //!
 //! - `best_fit` (default): in the first pool (in the SDK's preference order)
 //!   whose notes cover the target, the smallest single note that covers it.
-//!   When no single note does, the largest notes first (the fewest notes,
-//!   so the fewest actions and the lowest ZIP 317 fee), the last one being
-//!   the smallest that still completes the sum. A small payment then leaves
-//!   the large notes spendable instead of turning one of them into
-//!   unconfirmed change.
+//!   When no single note does, that pool's largest notes first (the fewest
+//!   notes of that pool), the last one being the smallest that still
+//!   completes the sum. A small payment then leaves the large notes
+//!   spendable instead of turning one of them into unconfirmed change.
+//!   It stays within one pool when one pool can pay, which may take a few
+//!   more notes (actions, fee) than largest-first across pools would; when
+//!   no single pool can pay, it is largest-first across pools.
 //! - `largest_first`: the largest notes first across the allowed pools, as
 //!   zipherd did before.
 //!
-//! Both never take more notes than largest-first would, so the size limit
-//! (`max_tx_bytes`) and the too-many-notes refusal behave as before.
+//! Within one pool, best fit never takes more notes than largest-first. A
+//! best fit needing more notes than one transaction can spend falls back
+//! to largest-first across pools, so the size limit (`max_tx_bytes`) and
+//! the too-many-notes refusal behave as before.
 
 use std::sync::OnceLock;
 
