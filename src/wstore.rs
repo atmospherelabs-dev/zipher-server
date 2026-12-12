@@ -892,6 +892,7 @@ impl WalletOps for LeanOps<'_> {
             pq_discovery: self.store.pq_discovery.get(&self.id()?).map(|d| d.name()),
             pq_other_profile_funded: self.store.pq_other_profile_funded(self.id()?)?,
             transparent_immature: z(b.transparent_immature)?,
+            held: Some(b.held),
         })
     }
     fn set_node_tip(&mut self, tip: u32) {

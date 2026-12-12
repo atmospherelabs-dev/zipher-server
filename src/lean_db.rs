@@ -1157,21 +1157,43 @@ impl InputSource for LeanDb<'_> {
         };
         match target_value {
             TargetValue::AtLeast(want) => {
-                // Largest first (the fewest notes, so the smallest transaction),
-                // skipping notes worth no more than the marginal fee. A
-                // replacement first takes, for each transaction it replaces,
-                // one note that transaction spends (as few as cover them all),
-                // then the largest notes: taking all their inputs first could
-                // make it too large to ever build.
+                // Skip notes worth no more than the marginal fee.
                 notes.retain(|n| n.value_zat > 5_000);
                 notes.sort_by(|a, b| b.value_zat.cmp(&a.value_zat).then(a.position.cmp(&b.position)));
                 let masks: Vec<usize> = notes.iter().map(|n| self.preferred_note(n)).collect();
                 let first = cover_first(&masks);
-                if !first.is_empty() {
-                    let mut ordered: Vec<&lean::Note> = first.iter().map(|&i| notes[i]).collect();
-                    ordered.extend(notes.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, n)| *n));
-                    notes = ordered;
+                if first.is_empty() {
+                    // `note_selection` (`note_select`): by default the
+                    // smallest note that covers the target, else the fewest.
+                    let rank = |p: Pool| sources.iter().position(|s| *s == p.protocol()).unwrap_or(sources.len());
+                    let cands: Vec<crate::note_select::Cand> = notes
+                        .iter()
+                        .map(|n| crate::note_select::Cand {
+                            pool: rank(n.pool),
+                            value: n.value_zat,
+                            position: n.position,
+                        })
+                        .collect();
+                    let want = u64::from(want);
+                    let picked =
+                        crate::note_select::choose(&cands, want, sources.len(), cap, crate::note_select::mode());
+                    let sum: u64 = picked.iter().map(|&i| cands[i].value).sum();
+                    if let Some(cap) = cap
+                        && picked.len() > cap
+                        && sum >= want
+                    {
+                        return too_many(picked.len(), &notes, cap);
+                    }
+                    let chosen = picked.iter().map(|&i| notes[i]).collect();
+                    return self.to_received_notes(chosen);
                 }
+                // A replacement first takes, for each transaction it replaces,
+                // one note that transaction spends (as few as cover them all),
+                // then the largest notes: taking all their inputs first could
+                // make it too large to ever build.
+                let mut ordered: Vec<&lean::Note> = first.iter().map(|&i| notes[i]).collect();
+                ordered.extend(notes.iter().enumerate().filter(|(i, _)| !first.contains(i)).map(|(_, n)| *n));
+                notes = ordered;
                 let mut sum = 0u64;
                 let mut take = 0;
                 for n in &notes {

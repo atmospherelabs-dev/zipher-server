@@ -27,8 +27,20 @@ use crate::send_rpc::{Ctx, Work, hooks};
 
 const PHRASE: &str = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
 const ZEC: u64 = 100_000_000;
-/// The fixture's largest note of account 0 (0.9308 ZEC), what a small send selects first.
+/// The fixture's largest note of account 0 (0.9308 ZEC).
 const BIG: u64 = 93_080_000;
+
+/// Position of the note a shielded payment of `zat` to `to` spends first,
+/// as selection picks it now (`note_selection`).
+fn first_pick(store: &mut Store, to: &str, zat: u64) -> u64 {
+    let request = crate::send::build_request(NET, &recipients(&[to.to_string()], zat)).unwrap();
+    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+    let signed = unproved(&mut LeanDb::new(store, NET), job);
+    let (nfs, _) = crate::pczt_wallet::spends(signed.pczt.as_ref().unwrap()).unwrap();
+    let picked: Vec<u64> = nfs.iter().filter_map(|k| store.by_nf.get(k)).map(|&i| store.notes[i].position).collect();
+    assert_eq!(picked.len(), 1, "one note pays {zat}");
+    picked[0]
+}
 
 fn seed() -> SecretVec<u8> {
     SecretVec::new(Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed("").to_vec())
@@ -328,10 +340,10 @@ async fn an_oversized_request_is_refused_before_building() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_whose_note_is_taken_while_proving_is_built_again() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, keys, _) = store(dir.path());
-    let big = store.notes.iter().find(|n| n.account == 0 && n.value_zat == BIG).unwrap().position;
-    let s = wallet(dir.path(), store).await;
+    let (mut store, keys, _) = store(dir.path());
     let to = ua(&keys, 0);
+    let big = first_pick(&mut store, &to, 50_000);
+    let s = wallet(dir.path(), store).await;
     let task = tokio::spawn({
         let s = Arc::clone(&s);
         async move { send(&s, &to, 50_000).await }
@@ -381,7 +393,11 @@ fn a_build_is_recorded_only_if_nothing_it_spends_changed() {
     let g = generation(&store);
     let signed = unproved(&mut LeanDb::new(&mut store, NET), job);
     still_valid(&store, g, &signed).unwrap();
-    let big = store.notes.iter().position(|n| n.account == 0 && n.value_zat == BIG).unwrap();
+    // The note the build spends.
+    let big = {
+        let (nfs, _) = crate::pczt_wallet::spends(signed.pczt.as_ref().unwrap()).unwrap();
+        nfs.iter().find_map(|k| store.by_nf.get(k).copied()).unwrap()
+    };
 
     store.notes[big].spent = Some((tip, [3; 32]));
     let e = still_valid(&store, g, &signed).err().unwrap();
@@ -463,8 +479,10 @@ fn the_proposal_shape_is_the_built_shape() {
     assert_eq!(est, Shape::of(&pczt), "spending {} notes", notes.len());
 }
 
-/// Selection takes the largest notes first: a request the small notes cannot
-/// pay in one transaction is paid from a few larger ones when there are any.
+/// No single note covers the request: selection takes the largest notes
+/// first (the fewest), so a request the small notes cannot pay in one
+/// transaction is paid from a few larger ones when there are any; the last
+/// one is the smallest note that completes the sum.
 #[test]
 fn selection_prefers_the_fewest_largest_notes() {
     let dir = tempfile::tempdir().unwrap();
@@ -478,8 +496,10 @@ fn selection_prefers_the_fewest_largest_notes() {
         .unwrap();
     println!("proposed over {} notes in {:?}", store.notes.len(), t.elapsed());
     let spent = p.steps().first().shielded_inputs().unwrap().notes();
-    assert_eq!(spent.len(), 11, "100 ZEC and the fee from 10 ZEC notes");
-    assert!(spent.iter().all(|n| u64::from(n.note().value()) == 10 * ZEC));
+    assert_eq!(spent.len(), 11, "100 ZEC and the fee from 11 notes");
+    let values: Vec<u64> = spent.iter().map(|n| u64::from(n.note().value())).collect();
+    assert_eq!(values.iter().filter(|v| **v == 10 * ZEC).count(), 10, "{values:?}");
+    assert!(values[10] < ZEC / 10, "the fee from a small note, not an 11th large one: {values:?}");
     assert!(crate::tx_size::fits(&crate::tx_size::Shape::of_proposal(&p, &NET).unwrap()));
 }
 
@@ -737,15 +757,16 @@ fn family_of(s: &AppState, txid: &str) -> Vec<(String, String)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_replacement_whose_inputs_come_back_is_never_recorded() {
     let dir = tempfile::tempdir().unwrap();
-    let (store, keys, tip) = store(dir.path());
-    let s = wallet(dir.path(), store).await;
+    let (mut store, keys, tip) = store(dir.path());
     let to = ua(&keys, 0);
+    let picked = first_pick(&mut store, &to, 50_000);
+    let s = wallet(dir.path(), store).await;
     let (o, raw) = invalid_send(&s, &to).await;
     let started = hooks::started(&s);
     let Err(e) = replace_with(&s, &to, vec![(o, raw)], || async {
         // O seen again: its inputs are held by it (expiry ahead).
         let mut l = lean(&s).lock().await;
-        let i = l.notes.iter().position(|n| n.account == 0 && n.value_zat == BIG).unwrap();
+        let i = l.notes.iter().position(|n| n.position == picked).unwrap();
         l.set_note_pending(i, Some((*o.as_ref(), tip + 40)));
     })
     .await
@@ -843,6 +864,7 @@ async fn sendpczt_whose_note_was_taken_is_refused() {
         zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
             .unwrap();
     store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let picked = first_pick(&mut store, &ua(&keys, 0), 50_000);
     let s = wallet(dir.path(), store).await;
     let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
     let (v, _) = call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await;
@@ -853,7 +875,7 @@ async fn sendpczt_whose_note_was_taken_is_refused() {
     {
         // Spent by another copy of the wallet, mined.
         let mut l = lean(&s).lock().await;
-        let i = l.notes.iter().position(|n| n.account == 0 && n.value_zat == BIG).unwrap();
+        let i = l.notes.iter().position(|n| n.position == picked).unwrap();
         l.notes[i].spent = Some((tip, [5; 32]));
     }
     let (v, _) = call(&s, "sendpczt", json!([signed])).await;
@@ -1024,4 +1046,160 @@ fn a_replacement_takes_one_input_of_each_replaced_send_then_the_largest_notes() 
         p.steps().first().shielded_inputs().unwrap().notes().iter().map(|n| u64::from(n.note().value())).collect();
     assert_eq!(spent.iter().filter(|v| **v == ZEC / 10).count(), 1, "one input of the replaced send: {spent:?}");
     assert!(spent.len() <= 12, "{spent:?}");
+}
+
+/// The notes and fee of a payout proposal for `to`, each paid `zat`.
+fn propose_to(db: &mut LeanDb<'_>, to: &[String], zat: u64) -> (Vec<(LeanNoteRef, u64)>, u64) {
+    let req = crate::send::build_request(NET, &recipients(to, zat)).unwrap();
+    let p = crate::lean_db::propose_payout(db, 0, req, crate::wallet::default_policy()).unwrap();
+    assert!(crate::tx_size::fits(&crate::tx_size::Shape::of_proposal(&p, &NET).unwrap()));
+    let notes = p
+        .steps()
+        .first()
+        .shielded_inputs()
+        .unwrap()
+        .notes()
+        .iter()
+        .map(|n| (*n.internal_note_id(), u64::from(n.note().value())))
+        .collect();
+    (notes, crate::lean_db::proposal_fee(&p))
+}
+
+/// The reported case: ten 0.01 payments from a wallet of ~31,000 small notes
+/// and two very large ones spend one small note (the smallest that covers
+/// the payments and the fee), not a large one, so the large notes stay
+/// spendable. A held note is never chosen; once its hold expires it is
+/// chosen again.
+#[test]
+fn a_tiny_payment_spends_a_small_note_and_never_a_held_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    add_notes(&mut store, &small_notes(), tip);
+    add_notes(&mut store, &[3_600 * ZEC, 3_597 * ZEC], tip);
+    let to = addresses(&keys, 10);
+    let mut db = LeanDb::new(&mut store, NET);
+    let (notes, fee) = propose_to(&mut db, &to, ZEC / 100);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let (picked, value) = notes[0];
+    // ZIP 317: 11 Orchard-family actions (10 payments and the change).
+    assert_eq!(fee, 11 * 5_000);
+    let need = ZEC / 10 + fee;
+    assert!(value >= need && value < ZEC, "{value}");
+    let free = |db: &LeanDb<'_>, v: u64| {
+        db.store.spendable(tip + 1).any(|n| n.account == 0 && n.value_zat >= need && n.value_zat < v)
+    };
+    assert!(!free(&db, value), "no smaller note covers it");
+
+    // Held by an unmined send (or a PCZT): never chosen, and no other held
+    // note either; the next smallest is.
+    let at = |db: &LeanDb<'_>, r: LeanNoteRef| {
+        db.store.notes.iter().position(|n| n.pool as u8 == r.pool && n.position == r.position).unwrap()
+    };
+    let i = at(&db, picked);
+    db.store.set_note_pending(i, Some(([7; 32], tip + 1_000)));
+    let (again, _) = propose_to(&mut db, &to, ZEC / 100);
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0].0, picked, "a held note is not selected");
+    assert!(again[0].1 >= value && again[0].1 < ZEC, "{again:?}");
+    let j = at(&db, again[0].0);
+    assert!(db.store.notes[j].pending.is_none());
+    // Its hold expired (the transaction can no longer be mined): free again.
+    db.store.set_note_pending(i, Some(([7; 32], tip)));
+    let (freed, _) = propose_to(&mut db, &to, ZEC / 100);
+    assert_eq!(freed[0].0, picked, "an expired hold releases the note");
+}
+
+/// A payout batch planned as several transactions (as `zipherd_payout` and
+/// its dry run plan it): each transaction takes one small note of its own,
+/// none takes a large note, and every plan is fundable and fits.
+#[test]
+fn payout_batches_spend_small_notes_of_their_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    add_notes(&mut store, &small_notes()[..8_000], tip);
+    add_notes(&mut store, &[3_600 * ZEC], tip);
+    let entries: Vec<Value> =
+        addresses(&keys, 30).iter().map(|a| json!({"address": a, "amount_zat": ZEC / 100})).collect();
+    let payees = parse_payees(NET, &entries).unwrap();
+    let ranges = vec![0..10, 10..20, 20..30];
+    let mut db = LeanDb::new(&mut store, NET);
+    let (txs, plans) = plan_split(&mut db, 0, &payees, &ranges);
+    assert_eq!(txs, ranges);
+    assert!(plans.iter().all(|p| p.fundable && !p.too_large && p.error.is_none()), "{plans:?}");
+    let mut seen = std::collections::HashSet::new();
+    for r in &ranges {
+        let to: Vec<String> = payees[r.clone()].iter().map(|p| p.address.clone()).collect();
+        let (notes, _) = propose_to(&mut db, &to, ZEC / 100);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].1 < ZEC, "a small note: {notes:?}");
+        assert!(seen.insert(notes[0].0), "each transaction its own note");
+        db.exclude.insert(notes[0].0);
+    }
+}
+
+/// `walletcreatefundedpczt` with `{"dryrun": true}` reports the inputs, fee
+/// and size without proving, holding or keeping anything. A real call holds
+/// its inputs, and the wallet says so: `getbalances` `held.pczt`,
+/// `zipherd_notesummary` `held_by.pczt`, and `z_listunspent` with
+/// `includeHeld`. Abandoning it releases them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pczt_dry_run_holds_nothing_and_a_real_one_shows_as_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, _) = store(dir.path());
+    let fp =
+        zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
+            .unwrap();
+    store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let s = wallet(dir.path(), store).await;
+    let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
+    let (before, _) = call(&s, "getbalances", json!([])).await;
+    assert_eq!(before["result"]["held"]["total"], json!(0.0), "{before}");
+
+    let (v, _) =
+        call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts, null, null, null, {"dryrun": true}])).await;
+    let r = &v["result"];
+    assert_eq!(r["dryrun"], json!(true), "{v}");
+    assert!(r.get("pczt").is_none() && r.get("txid").is_none(), "{v}");
+    assert!(r["fee"].as_f64().unwrap() > 0.0 && r["size_estimate"].as_u64().unwrap() > 0, "{v}");
+    let inputs = r["inputs"].as_array().unwrap();
+    assert!(!inputs.is_empty(), "{v}");
+    assert_eq!(hooks::started(&s), 0, "nothing proved");
+    assert!(lean(&s).lock().await.notes.iter().all(|n| n.pending.is_none()), "nothing held");
+    let (l, _) = call(&s, "listpczts", json!([])).await;
+    assert_eq!(l["result"], json!([]), "nothing kept");
+    let (after, _) = call(&s, "getbalances", json!([])).await;
+    assert_eq!(after["result"], before["result"]);
+    let (e, _) =
+        call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts, null, null, null, {"dry": true}])).await;
+    assert!(e["error"]["message"].as_str().unwrap().contains("unknown option"), "{e}");
+
+    // The real call: what the dry run reported is now held.
+    let (v, _) = call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await;
+    let txid = v["result"]["txid"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+    assert_eq!(v["result"]["inputs"], r["inputs"], "the same selection");
+    let input: f64 = inputs.iter().map(|i| i["amount"].as_f64().unwrap()).sum();
+    let (b, _) = call(&s, "getbalances", json!([])).await;
+    let held = &b["result"]["held"];
+    assert_eq!(held["pczt"].as_f64().unwrap(), input, "{b}");
+    assert_eq!(held["total"], held["pczt"]);
+    assert_eq!((held["unmined_sends"].as_f64(), held["mempool"].as_f64()), (Some(0.0), Some(0.0)));
+    let trusted = |v: &Value| v["result"]["mine"]["trusted"].as_f64().unwrap();
+    assert!((trusted(&before) - trusted(&b) - input).abs() < 1e-9, "{before} {b}");
+    let (sum, _) = call(&s, "zipherd_notesummary", json!([])).await;
+    assert_eq!(sum["result"]["held_by"]["pczt"]["amount"].as_f64().unwrap(), input, "{sum}");
+    let (u, _) = call(&s, "z_listunspent", json!([0, 9_999_999, true, null, null, true])).await;
+    let rows: Vec<&Value> = u["result"].as_array().unwrap().iter().filter(|n| n["held"] == json!(true)).collect();
+    assert_eq!(rows.len(), inputs.len(), "{u}");
+    assert!(rows.iter().all(|n| n["heldBy"] == "pczt" && n["heldTxid"] == json!(txid) && n["spendable"] == false));
+    // An empty address list means every address, as in zcashd.
+    let (e, _) = call(&s, "z_listunspent", json!([0, 9_999_999, true, [], null, true])).await;
+    assert_eq!(e["result"], u["result"], "{e}");
+    let (u, _) = call(&s, "z_listunspent", json!([0, 9_999_999, true])).await;
+    let listed = u["result"].as_array().unwrap();
+    assert!(!listed.is_empty() && listed.iter().all(|n| n.get("held").is_none()), "left out by default: {u}");
+
+    let (a, _) = call(&s, "abandonpczt", json!([txid])).await;
+    assert!(a["result"]["released"].as_u64().unwrap() >= 1, "{a}");
+    let (b, _) = call(&s, "getbalances", json!([])).await;
+    assert_eq!(b["result"], before["result"], "released");
 }

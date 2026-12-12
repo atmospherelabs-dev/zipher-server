@@ -55,10 +55,77 @@ pub struct LeanBalances {
     pub transparent_immature: u64,
     /// Transparent payments to us still in the mempool.
     pub transparent_incoming: u64,
+    /// Notes and coins spent by a transaction that is not mined yet and can
+    /// still be: in none of the buckets above (an unmined send's change is
+    /// in `pending`).
+    pub held: HeldBy,
+}
+
+/// Why an unspent note or coin may not be spent now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldReason {
+    /// Our send, not mined yet.
+    UnminedSend,
+    /// An unsigned PCZT of ours (`walletcreatefundedpczt`), until it is
+    /// sent, abandoned or expires.
+    Pczt,
+    /// A transaction seen in the mempool that we did not send (another copy
+    /// of the wallet).
+    Mempool,
+}
+
+impl HeldReason {
+    pub fn name(self) -> &'static str {
+        match self {
+            HeldReason::UnminedSend => "unmined_send",
+            HeldReason::Pczt => "pczt",
+            HeldReason::Mempool => "mempool",
+        }
+    }
+
+    /// SQL for the reason of a note held by `txid_col`: 0 our unmined send,
+    /// 1 an open PCZT, 2 a mempool transaction.
+    pub(crate) fn sql(txid_col: &str) -> String {
+        format!(
+            "CASE WHEN {txid_col} IN (SELECT txid FROM sent_txs WHERE dropped = 0) THEN 0
+                  WHEN {txid_col} IN (SELECT txid FROM pczt_holds) THEN 1 ELSE 2 END"
+        )
+    }
+
+    pub(crate) fn from_sql(v: u8) -> Self {
+        match v {
+            0 => HeldReason::UnminedSend,
+            1 => HeldReason::Pczt,
+            _ => HeldReason::Mempool,
+        }
+    }
+}
+
+/// Held value in zatoshis, by reason (shielded and transparent together).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeldBy {
+    pub unmined_sends: u64,
+    pub pczt: u64,
+    pub mempool: u64,
+}
+
+impl HeldBy {
+    pub fn total(&self) -> u64 {
+        self.unmined_sends + self.pczt + self.mempool
+    }
+
+    fn add(&mut self, reason: HeldReason, v: u64) {
+        match reason {
+            HeldReason::UnminedSend => self.unmined_sends += v,
+            HeldReason::Pczt => self.pczt += v,
+            HeldReason::Mempool => self.mempool += v,
+        }
+    }
 }
 
 impl LeanBalances {
-    /// Everything that is ours or about to be, shielded and transparent.
+    /// Everything that is ours or about to be, shielded and transparent
+    /// (not `held`: what an unmined transaction spends).
     pub fn total(&self) -> u64 {
         self.spendable
             + self.pending
@@ -94,7 +161,22 @@ impl Store {
     /// the transaction is in no mempool yet.
     fn pczt_holds(&self) -> Result<HashSet<Bytes32>> {
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
-        self.conn.execute("DELETE FROM pczt_holds WHERE expiry_height < ?1", [tip])?;
+        // Expired: it can no longer be mined (the next block is past its
+        // expiry height), so what it held is released (`drop_gone`).
+        let expired: Vec<(Vec<u8>, u32)> = self
+            .conn
+            .prepare("SELECT txid, expiry_height FROM pczt_holds WHERE expiry_height <= ?1")?
+            .query_map([tip], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (txid, expiry) in &expired {
+            let mut id = arr(txid)?;
+            id.reverse();
+            tracing::info!(
+                "unsigned PCZT {} expired at height {expiry} without being sent; its inputs are released",
+                hex::encode(id)
+            );
+        }
+        self.conn.execute("DELETE FROM pczt_holds WHERE expiry_height <= ?1", [tip])?;
         self.conn
             .prepare("SELECT txid FROM pczt_holds")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
@@ -108,11 +190,30 @@ impl Store {
         let target_h = tip + 1;
         let target = TargetHeight::from(BlockHeight::from_u32(target_h));
         let mut b = LeanBalances::default();
+        let sent = self.sent_txids()?;
+        let pczts: HashSet<Bytes32> = self
+            .conn
+            .prepare_cached("SELECT txid FROM pczt_holds")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect::<Result<_>>()?;
+        let reason = |t: &Bytes32| {
+            if sent.contains(t) {
+                HeldReason::UnminedSend
+            } else if pczts.contains(t) {
+                HeldReason::Pczt
+            } else {
+                HeldReason::Mempool
+            }
+        };
         // A note above the anchor cannot be spent yet (as in the SDK summary).
         let anchor = crate::lean_db::anchor_height(target_h, policy.trusted().get());
         for n in self.notes.iter().filter(|n| n.account == account && n.spent.is_none()) {
             // Spent by our (or a mempool) transaction that can still be mined.
-            if n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
+            if let Some((t, exp)) = n.pending
+                && (exp == 0 || exp >= target_h)
+            {
+                b.held.add(reason(&t), n.value_zat);
                 continue;
             }
             let wait = policy.confirmations_until_spendable(
@@ -134,7 +235,10 @@ impl Store {
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
-            if u.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target_h) {
+            if let Some((t, exp)) = u.pending
+                && (exp == 0 || exp >= target_h)
+            {
+                b.held.add(reason(&t), u.value_zat);
                 continue;
             }
             if u.coinbase && target_h.saturating_sub(u.height) < crate::lean_t::COINBASE_MATURITY {
@@ -576,6 +680,7 @@ mod tests {
                 transparent_pending: 0,
                 transparent_immature: 0,
                 transparent_incoming: 2_500,
+                held: HeldBy { unmined_sends: s.notes[4].value_zat, ..Default::default() },
             }
         );
 
@@ -626,5 +731,88 @@ mod tests {
         assert_eq!(b.pending, before.pending + 85_000);
         assert_eq!(b.incoming, before.incoming);
         assert_eq!(b.total(), before.total() - 15_000, "only the fee leaves the wallet");
+    }
+
+    /// What unmined transactions hold is reported by reason, outside every
+    /// other bucket; a PCZT's hold ends at its expiry height (the next block
+    /// could no longer include it), and the mempool pass then drops its
+    /// record, logs it and releases its notes.
+    #[test]
+    fn held_value_by_reason_and_pczt_holds_expire() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        s.add_account(AccountRow {
+            id: 0,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork).unwrap(),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.chain_tip = Some(1_000);
+        let note = |i: u8, value: u64, pending: Option<(Bytes32, u32)>| crate::lean::Note {
+            pool: Pool::Ironwood,
+            txid: [i; 32],
+            index: 0,
+            height: 900,
+            position: u64::from(i),
+            value_zat: value,
+            nf: [i; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending,
+        };
+        let (send, pczt, other) = ([0xa1; 32], [0xa2; 32], [0xa3; 32]);
+        s.notes = vec![
+            note(1, 100_000, None),
+            note(2, 3_597 * 100_000_000, Some((pczt, 1_010))),
+            note(3, 20_000, Some((send, 1_040))),
+            note(4, 30_000, Some((other, 1_040))),
+        ];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn.execute("INSERT INTO pczt_holds(txid, expiry_height) VALUES (?1, 1010)", [&pczt[..]]).unwrap();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.held, HeldBy { unmined_sends: 20_000, pczt: 3_597 * 100_000_000, mempool: 30_000 });
+        assert_eq!(b.spendable, 100_000, "held value is in no other bucket");
+        assert_eq!(b.total(), 100_000);
+
+        // The other transaction left the mempool: released. The PCZT and
+        // our send keep their holds.
+        let empty = HashSet::new();
+        s.drop_gone(&empty, &empty).unwrap();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.held, HeldBy { unmined_sends: 20_000, pczt: 3_597 * 100_000_000, mempool: 0 });
+
+        // At its expiry height the PCZT can no longer be mined at the next
+        // block: its note counts as spendable again at once, and the mempool
+        // pass forgets the hold.
+        s.chain_tip = Some(1_010);
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.held.pczt, 0);
+        assert_eq!(b.spendable, 100_000 + 30_000 + 3_597 * 100_000_000);
+        assert!(s.spendable(1_011).any(|n| n.position == 2), "selectable again");
+        s.drop_gone(&empty, &empty).unwrap();
+        let rows: i64 = s.conn.query_row("SELECT count(*) FROM pczt_holds", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0, "the expired PCZT's record is dropped");
+        assert_eq!(s.notes[1].pending, None, "and its note released");
+        assert_eq!(s.notes[2].pending, Some((send, 1_040)), "our send keeps its hold");
     }
 }

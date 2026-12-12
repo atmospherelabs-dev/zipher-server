@@ -5,8 +5,12 @@
 //! Differences from zcashd's `z_listunspent`:
 //! - only mined notes are listed: with `minconf` 0 a note still in the
 //!   mempool is not returned (`getbalances`/`listtransactions` show it);
-//! - notes held by an unmined spend (ours or one seen in the mempool) are
-//!   left out, as zcashd leaves out notes its own unmined transactions spend;
+//! - notes held by an unmined spend (our send, an open PCZT of ours, or one
+//!   seen in the mempool) are left out, as zcashd leaves out notes its own
+//!   unmined transactions spend; a sixth argument `includeHeld` (extension)
+//!   lists them too, with `spendable` false, `held` true, `heldBy`
+//!   (`"unmined_send"`, `"pczt"` or `"mempool"`), `heldTxid` and
+//!   `heldUntil` (the holding transaction's expiry height);
 //! - `change` is true for a note to the wallet's internal (change) key;
 //! - `address` is the address the note was paid to as recorded in history
 //!   (omitted for change, and until the transaction's history row exists),
@@ -62,7 +66,13 @@ fn note_json(n: &NoteRow, tip: u32, spendable: bool) -> Value {
     let index_name = if n.pool == Pool::Sapling { "outindex" } else { "actionindex" };
     obj.insert(index_name.into(), json!(n.index));
     obj.insert("confirmations".into(), json!(tip.saturating_sub(n.height) + 1));
-    obj.insert("spendable".into(), json!(spendable));
+    obj.insert("spendable".into(), json!(spendable && n.held.is_none()));
+    if let Some((reason, txid, expiry)) = n.held {
+        obj.insert("held".into(), json!(true));
+        obj.insert("heldBy".into(), json!(reason.name()));
+        obj.insert("heldTxid".into(), json!(TxId::from_bytes(txid).to_string()));
+        obj.insert("heldUntil".into(), json!(expiry));
+    }
     if !n.is_change
         && let Some(a) = &n.address
     {
@@ -81,7 +91,9 @@ fn note_json(n: &NoteRow, tip: u32, spendable: bool) -> Value {
 
 fn parse_addresses(state: &AppState, v: Option<&Value>) -> Result<Option<Vec<String>>, RpcError> {
     let list = match v {
+        // As in zcashd (and `listunspent`), an empty list means every address.
         None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(None),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "addresses must be an array of shielded addresses")),
     };
@@ -106,7 +118,7 @@ fn parse_addresses(state: &AppState, v: Option<&Value>) -> Result<Option<Vec<Str
     Ok(Some(out))
 }
 
-/// `z_listunspent ( minconf maxconf includeWatchonly ["address",...] )`.
+/// `z_listunspent ( minconf maxconf includeWatchonly ["address",...] asOfHeight includeHeld )`.
 pub async fn z_listunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let minconf = opt_u32(params.first(), 1, "minconf")?;
     let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
@@ -122,13 +134,18 @@ pub async fn z_listunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResult
     if params.get(4).is_some_and(|v| !v.is_null()) {
         return Err(RpcError::new(code::INVALID_PARAMETER, "asOfHeight is not supported"));
     }
+    let include_held = match params.get(5) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeHeld must be a boolean")),
+    };
     // As in zcashd, a wallet without spending keys lists its notes only
     // with includeWatchonly, and marks them not spendable.
     let watch_only = state.config.is_watch_only();
     if watch_only && !include_watchonly {
         return Ok(json!([]));
     }
-    let filter = NoteFilter { minconf, maxconf, addresses };
+    let filter = NoteFilter { minconf, maxconf, addresses, include_held };
     let (tip, rows) = with_w(state, move |w| w.unspent_notes(&filter)).await?;
     Ok(Value::Array(rows.iter().map(|n| note_json(n, tip, !watch_only)).collect()))
 }
@@ -171,6 +188,11 @@ fn summary_json(s: &NoteSummary) -> Value {
         "pending": tally_json(s.pending),
         "immature": tally_json(s.immature),
         "held": tally_json(s.held),
+        "held_by": {
+            "unmined_sends": tally_json(s.held_by.unmined_sends),
+            "pczt": tally_json(s.held_by.pczt),
+            "mempool": tally_json(s.held_by.mempool),
+        },
     })
 }
 
@@ -187,6 +209,34 @@ pub async fn zipherd_notesummary(state: &Arc<AppState>, params: &[Value]) -> Rpc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_note_says_why_and_is_not_spendable() {
+        let mut n = NoteRow {
+            pool: Pool::Ironwood,
+            txid: [1; 32],
+            index: 0,
+            height: 990,
+            value_zat: 359_700_000_000,
+            is_change: false,
+            coinbase: false,
+            address: None,
+            memo: None,
+            held: None,
+        };
+        let free = note_json(&n, 1_000, true);
+        assert_eq!(free["spendable"], json!(true));
+        assert!(free.get("held").is_none() && free.get("heldBy").is_none(), "zcashd's shape when not held");
+        let mut txid = [0u8; 32];
+        txid[31] = 0xab;
+        n.held = Some((crate::lean_m::HeldReason::Pczt, txid, 2_152));
+        let held = note_json(&n, 1_000, true);
+        assert_eq!(held["spendable"], json!(false));
+        assert_eq!(held["held"], json!(true));
+        assert_eq!(held["heldBy"], json!("pczt"));
+        assert!(held["heldTxid"].as_str().unwrap().starts_with("ab00"), "displayed byte order: {held}");
+        assert_eq!(held["heldUntil"], json!(2_152));
+    }
 
     #[test]
     fn memo_is_padded_to_the_field() {

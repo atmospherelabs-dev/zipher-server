@@ -3,6 +3,10 @@
 //! - `walletcreatefundedpczt` builds and proves an unsigned transaction from
 //!   the wallet's viewing key (a watch-only wallet is enough), holds its
 //!   inputs, keeps the wallet's copy and returns the copy for the signer.
+//!   The inputs stay held (out of the spendable balance, under
+//!   `getbalances` `held.pczt`) until `sendpczt`, `abandonpczt` or the
+//!   expiry height. With `{"dryrun": true}` it only reports what it would
+//!   spend (inputs, fee, size) and holds and keeps nothing.
 //! - `decodepczt` says what a PCZT pays.
 //! - `sendpczt` takes the signed PCZT back, combines it into the wallet's copy,
 //!   then stores and broadcasts it like any send (idempotent, rebroadcast,
@@ -53,12 +57,16 @@ fn summary_json(s: &crate::offline::Summary) -> Value {
     })
 }
 
-/// `walletcreatefundedpczt "fromaddress" [{"address":..,"amount":..,"memo":"hex"},..] ( minconf "privacyPolicy" expiryblocks )`
+/// `walletcreatefundedpczt "fromaddress" [{"address":..,"amount":..,"memo":"hex"},..] ( minconf "privacyPolicy" expiryblocks {"dryrun":bool} )`
 /// → `{"pczt": base64, "txid", "fee", "expiry_height", "inputs", "outputs"}`.
 ///
 /// `fromaddress` and the policy work as in `z_sendmany` (`ANY_TADDR` spends
 /// transparent coins). The inputs stay held until the PCZT is sent, abandoned
-/// or expires (`expiryblocks`, default 1152, about a day).
+/// or expires (`expiryblocks`, default 1152, about a day): no other send can
+/// spend them meanwhile. A dry run (`{"dryrun": true}`) returns
+/// `{"dryrun": true, "fee", "expiry_height", "size_estimate", "inputs",
+/// "outputs"}` without proving, holding or keeping anything; a later real
+/// call selects again from the wallet as it is then.
 pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let from = params
         .first()
@@ -77,6 +85,20 @@ pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> 
             .and_then(|n| u32::try_from(n).ok())
             .filter(|n| (20..=MAX_EXPIRY_BLOCKS).contains(n))
             .ok_or_else(|| param_err(format!("expiryblocks must be from 20 to {MAX_EXPIRY_BLOCKS}")))?,
+    };
+    let dryrun = match params.get(5) {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(o)) => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "dryrun") {
+                return Err(param_err(format!("unknown option {k:?} (supported: dryrun)")));
+            }
+            match o.get("dryrun") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "dryrun must be a boolean")),
+            }
+        }
+        Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "options must be an object")),
     };
     let network = state.config.chain.network();
     let mut recipients = Vec::with_capacity(entries.len());
@@ -102,6 +124,9 @@ pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> 
         return Err(param_err("TEX recipients are not supported for offline signing yet"));
     }
 
+    if dryrun {
+        return dry_run(state, job, expiry_blocks).await;
+    }
     // Serialized with sends, so two transactions never pick the same coins.
     let _guard = Arc::clone(&state.send_lock).lock_owned().await;
     let tip = state.status.read().await.node_tip.map(u32::from).unwrap_or(0);
@@ -122,6 +147,25 @@ pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> 
         created.txid,
         created.expiry
     );
+    Ok(out)
+}
+
+/// What `walletcreatefundedpczt` would build for `job`: the same selection,
+/// fee and size checks, without proving, holding or keeping anything.
+async fn dry_run(state: &Arc<AppState>, job: send::Job, expiry_blocks: u32) -> Result<Value, RpcError> {
+    let network = state.config.chain.network();
+    let (summary, est) = crate::wstore::with_once(&state.config, &state.backend, move |w| {
+        Ok(w.prepare_unsigned(job, expiry_blocks)
+            .and_then(|p| pczt_wallet::summarize_unproved(&p, &network).map(|s| (s, p.est_bytes))))
+    })
+    .await
+    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("{e:#}")))??;
+    let mut out = summary_json(&summary);
+    let o = out.as_object_mut().expect("object");
+    // A real call builds a different transaction (fresh randomness).
+    o.remove("txid");
+    o.insert("dryrun".into(), json!(true));
+    o.insert("size_estimate".into(), json!(est));
     Ok(out)
 }
 

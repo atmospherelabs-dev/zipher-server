@@ -318,6 +318,9 @@ pub struct Balances {
     pub pq_other_profile_funded: bool,
     /// Transparent coinbase not yet spendable (node store only; zero otherwise).
     pub transparent_immature: Zatoshis,
+    /// What unmined sends, open PCZTs and mempool transactions hold, by
+    /// reason (node store only; `None` otherwise). In no other bucket.
+    pub held: Option<crate::lean_m::HeldBy>,
 }
 
 impl Default for Balances {
@@ -335,6 +338,7 @@ impl Default for Balances {
             pq_discovery: None,
             pq_other_profile_funded: false,
             transparent_immature: Zatoshis::ZERO,
+            held: None,
         }
     }
 }
@@ -365,6 +369,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         pq_discovery: None,
         pq_other_profile_funded: false,
         transparent_immature: Zatoshis::ZERO,
+        held: None,
     })
 }
 
