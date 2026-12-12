@@ -91,7 +91,9 @@ fn note_json(n: &NoteRow, tip: u32, spendable: bool) -> Value {
 
 fn parse_addresses(state: &AppState, v: Option<&Value>) -> Result<Option<Vec<String>>, RpcError> {
     let list = match v {
+        // As in zcashd (and `listunspent`), an empty list means every address.
         None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(None),
         Some(Value::Array(a)) => a,
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "addresses must be an array of shielded addresses")),
     };

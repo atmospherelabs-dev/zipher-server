@@ -141,11 +141,21 @@ pub async fn listsinceblock(state: &Arc<AppState>, params: &[Value]) -> Result<V
         };
         let entries = w.history(filter)?;
         let txs = entries.iter().map(|e| history::entry_json(w, e, tip, true)).collect::<anyhow::Result<Vec<_>>>()?;
-        let last_height = (tip + 1).saturating_sub(u32::try_from(target).unwrap_or(u32::MAX));
+        // The checkpoint is where history is complete, not the scanned tip:
+        // while full transactions are still being fetched (a backlog over
+        // several passes), what a later pass adds below the tip would
+        // otherwise be skipped by the next call. Confirmations still count
+        // from the tip. No complete height yet: no checkpoint (null), so the
+        // next call reads everything.
+        let complete = match w.history_height()? {
+            Some(h) => h.min(tip),
+            None => return Ok(json!({"transactions": txs, "removed": [], "lastblock": null})),
+        };
+        let last_height = (complete + 1).saturating_sub(u32::try_from(target).unwrap_or(u32::MAX));
         Ok(json!({
             "transactions": txs,
             "removed": [],
-            "lastblock": w.block_hash_hex(last_height)?,
+            "lastblock": w.known_block_at_or_below(last_height)?.map(|(_, hash)| hash),
         }))
     })
     .await

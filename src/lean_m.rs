@@ -306,6 +306,59 @@ impl Store {
         Ok(b)
     }
 
+    /// `z_gettotalbalance`'s sums for `account`, (transparent, private), in
+    /// zatoshis, as zcashd counts them: every unspent output of the wallet
+    /// with at least `minconf` confirmations, whatever its size or whether it
+    /// is change; immature coinbase and outputs our unmined transactions
+    /// spend are left out. With `minconf` 0 the outputs of unmined
+    /// transactions to us count too (our sends' change and payments seen in
+    /// the mempool).
+    pub fn total_balance(&self, account: u32, minconf: u32) -> Result<(u64, u64)> {
+        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let target = tip + 1;
+        let deep = |height: u32| minconf == 0 || (height > 0 && target.saturating_sub(height) >= minconf);
+        let held = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= target);
+        let private: u64 = self
+            .notes
+            .iter()
+            .filter(|n| n.account == account && n.spent.is_none() && !held(n.pending))
+            .filter(|n| n.mature_at(target) && deep(n.height))
+            .map(|n| n.value_zat)
+            .sum();
+        let mut transparent: u64 = self
+            .utxos
+            .iter()
+            .filter(|u| self.taddrs[u.addr].account == account && !held(u.pending))
+            .filter(|u| !u.coinbase || target.saturating_sub(u.height) >= crate::lean_t::COINBASE_MATURITY)
+            .filter(|u| deep(u.height))
+            .map(|u| u.value_zat)
+            .sum();
+        let mut private = private;
+        if minconf == 0 {
+            let mined: HashSet<&[u8]> =
+                self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+            let rows: Vec<(u8, i64, Vec<u8>)> = self
+                .conn
+                .prepare_cached(
+                    "SELECT o.pool, o.value_zat, t.txid FROM tx_outputs o JOIN txs t ON t.txid = o.txid
+                     WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2
+                       AND o.kind IN (?3, ?4) AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)",
+                )?
+                .query_map(rusqlite::params![target, account, RECEIVE, CHANGE], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            for (pool, value, txid) in rows {
+                if mined.contains(&txid[..]) {
+                    continue;
+                }
+                let v = u64::try_from(value)?;
+                if pool == P_TRANSPARENT { transparent += v } else { private += v }
+            }
+        }
+        Ok((transparent, private))
+    }
+
     /// Hold back our notes and UTXOs that `tx` (not ours) spends.
     pub(crate) fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
         let txid = *tx.txid().as_ref();

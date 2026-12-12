@@ -485,16 +485,40 @@ pub async fn scan(
 
 /// Deliver pending events to every configured target. Returns events delivered.
 pub async fn deliver(notify: &NotifyConfig, events: &Arc<Mutex<EventDb>>, http: &reqwest::Client) -> Result<usize> {
+    // Batches of `DELIVERY_BATCH` until caught up (a batch comes back short,
+    // or delivery failed and waits for its retry) or `DELIVERY_TIME` is
+    // spent: a large catch-up (a history backlog recording thousands of
+    // events) is delivered as fast as the receiver takes it, not one batch
+    // per sync loop.
+    let started = std::time::Instant::now();
     let mut delivered = 0;
     if let (Some(url), Some(secret)) = (&notify.webhook_url, &notify.webhook_secret) {
-        delivered += deliver_webhooks(url, secret, notify.wallet.as_deref(), notify.network, events, http).await?;
+        loop {
+            let n = deliver_webhooks(url, secret, notify.wallet.as_deref(), notify.network, events, http).await?;
+            delivered += n;
+            if n < DELIVERY_BATCH || started.elapsed() >= DELIVERY_TIME {
+                break;
+            }
+        }
     }
     if let Some(template) = &notify.walletnotify {
         let wallet = notify.wallet.as_deref().unwrap_or(crate::wallet::DEFAULT_ACCOUNT);
-        delivered += deliver_walletnotify(template, wallet, events).await?;
+        loop {
+            let n = deliver_walletnotify(template, wallet, events).await?;
+            delivered += n;
+            if n < DELIVERY_BATCH || started.elapsed() >= DELIVERY_TIME {
+                break;
+            }
+        }
     }
     Ok(delivered)
 }
+
+/// Events read from the log per delivery batch.
+const DELIVERY_BATCH: usize = 50;
+
+/// Longest one delivery round keeps going while events are waiting.
+const DELIVERY_TIME: Duration = Duration::from_secs(10);
 
 fn now() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
@@ -514,7 +538,7 @@ async fn deliver_webhooks(
         if next_at > now() {
             return Ok(0);
         }
-        ev.list(cursor, 50)?
+        ev.list(cursor, DELIVERY_BATCH)?
     };
     let mut sent = 0;
     for (id, payload) in pending {
@@ -562,7 +586,7 @@ async fn deliver_walletnotify(template: &str, wallet: &str, events: &Arc<Mutex<E
     let pending = {
         let ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
         let (cursor, ..) = ev.cursor("walletnotify")?;
-        ev.list(cursor, 50)?
+        ev.list(cursor, DELIVERY_BATCH)?
     };
     let mut ran = 0;
     for (id, payload) in pending {
@@ -735,6 +759,73 @@ mod tests {
         }
     }
 
+    /// A history backlog fetched over several sync passes: the history height
+    /// (`complete`) rises a step per pass while the store is at the node's
+    /// tip. Each deposit is reported as the pass that fetched it is read,
+    /// once, none reversed, and the events are those of one pass fetching it
+    /// all.
+    #[test]
+    fn a_history_backlog_fetched_over_several_passes_reports_each_deposit_once() {
+        let e = |i: u32| Entry {
+            txid: format!("{i:064x}"),
+            mined_height: Some(100 + i * 10),
+            block_time: None,
+            expired: false,
+            coinbase: false,
+            category: "receive",
+            address: Some("addr".into()),
+            amount_zat: 1000 + i64::from(i),
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let all: Vec<Entry> = (0..50).map(e).collect();
+        let (tip, n) = (700, NotifyConfig { deposit_confirmations: 10, ..Default::default() });
+        // What an event scan reads when history is complete to `complete`.
+        let scan = |ev: &mut EventDb, complete: u32| {
+            let floor = scan_floor(ev.scan_start().unwrap(), 1, tip, n.deposit_confirmations);
+            let entries = all
+                .iter()
+                .filter(|x| x.mined_height.unwrap() <= complete && floor.is_none_or(|f| x.mined_height.unwrap() > f))
+                .cloned()
+                .collect();
+            let read = HistoryRead {
+                entries,
+                floor,
+                tip,
+                complete: Some(complete),
+                node_tip: Some(tip),
+                miner: None,
+                token: 1,
+            };
+            record_history(ev, &read, &n).unwrap()
+        };
+        let events = |ev: &EventDb| {
+            let mut v: Vec<(String, String)> = ev
+                .list(0, 1000)
+                .unwrap()
+                .iter()
+                .map(|(_, p)| (p["type"].as_str().unwrap().to_string(), p["txid"].as_str().unwrap_or("").to_string()))
+                .collect();
+            v.sort();
+            v
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut once = EventDb::open(&dir.path().join("once.sqlite")).unwrap();
+        scan(&mut once, tip);
+        scan(&mut once, tip);
+        let mut steps = EventDb::open(&dir.path().join("steps.sqlite")).unwrap();
+        for complete in [180, 180, 330, 470, 471, 599, tip, tip] {
+            scan(&mut steps, complete);
+        }
+        assert_eq!(events(&steps), events(&once));
+        assert!(events(&once).iter().all(|(t, _)| t != "deposit.reversed"));
+        for kind in ["deposit.detected", "deposit.confirmed"] {
+            assert_eq!(events(&once).iter().filter(|(t, _)| t == kind).count(), 50, "{kind}");
+        }
+    }
+
     #[test]
     fn memos_are_excluded_unless_enabled() {
         let e = Entry {
@@ -810,6 +901,49 @@ mod tests {
         assert_eq!(got[1]["type"], json!("withdrawal.reorged"));
         assert_eq!(got[1]["network"], json!("test"));
         assert_eq!(got[1]["idempotency_key"], json!("k"));
+    }
+
+    /// A catch-up's worth of events (a history backlog records thousands) is
+    /// delivered in one round, batch after batch, in order, not one batch per
+    /// sync loop.
+    #[tokio::test]
+    async fn a_large_event_backlog_is_delivered_in_one_round() {
+        use axum::{Router, routing::post};
+        let ids = Arc::new(Mutex::new(Vec::<i64>::new()));
+        let seen = ids.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |headers: axum::http::HeaderMap| {
+                let seen = seen.clone();
+                async move {
+                    let id = headers["x-zipherd-event-id"].to_str().unwrap().parse().unwrap();
+                    seen.lock().unwrap().push(id);
+                    "ok"
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        ev.cursor("webhook").unwrap();
+        for i in 0..(DELIVERY_BATCH * 4 + 7) {
+            let txid = format!("{i:064x}");
+            ev.withdrawal_outcome(&txid, "withdrawal.final_paid", &json!({"txid": txid})).unwrap();
+        }
+        let events = Arc::new(Mutex::new(ev));
+        let notify = NotifyConfig {
+            webhook_url: Some(format!("http://{addr}/")),
+            webhook_secret: Some("s".repeat(32)),
+            network: "test",
+            ..Default::default()
+        };
+        let n = DELIVERY_BATCH * 4 + 7;
+        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), n);
+        let got = ids.lock().unwrap().clone();
+        assert_eq!(got, (1..=n as i64).collect::<Vec<_>>(), "all of them, in order");
+        assert_eq!(deliver(&notify, &events, &reqwest::Client::new()).await.unwrap(), 0);
     }
 
     // --- Incremental event scans -------------------------------------------
@@ -1574,5 +1708,49 @@ mod tests {
         record_history(&mut ev, &read(vec![e("a", 150)], 400, Some(400)), &n).unwrap();
         record_history(&mut ev, &read(vec![e("a", 150)], 401, Some(401)), &n).unwrap();
         assert_eq!(orphaned(&ev), 1);
+    }
+
+    /// a deposit seen in the mempool, then mined at 170 and
+    /// scanned, while history (a backlog over several passes) is complete only
+    /// to 160. Its row stays unmined; once the node's tip passes its expiry
+    /// height it reads `expired`, and the pending deposit is reported dropped.
+    #[test]
+    fn a_mined_deposit_above_the_history_backlog_is_not_dropped() {
+        let (_d, mut store) = catch_up_store(150..=200, Some(185), &[]);
+        store.conn.execute("UPDATE meta SET value = 160 WHERE key = 'hist_height'", []).unwrap();
+        let txid = vec![7u8; 32];
+        store
+            .conn
+            .execute(
+                "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                 VALUES (?1, NULL, NULL, NULL, 0, NULL, 190, x'00')",
+                [&txid],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                 VALUES (?1, 3, 0, 0, 0, 'utest1customer', 1000, NULL)",
+                [&txid],
+            )
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        let net = crate::net::Network::TestNetwork;
+        let n = NotifyConfig { deposit_confirmations: 10, mempool_events: true, ..Default::default() };
+        let kinds = |ev: &EventDb| -> Vec<String> {
+            ev.list(0, 100).unwrap().iter().map(|(_, p)| p["type"].as_str().unwrap().to_string()).collect()
+        };
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert_eq!(kinds(&ev), vec!["deposit.pending".to_string()]);
+        // Blocks keep coming while the backlog is fetched; the node's tip passes 190.
+        store.set_chain_tip(200);
+        let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
+        let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
+        record_history(&mut ev, &read, &n).unwrap();
+        assert!(!kinds(&ev).contains(&"deposit.dropped".to_string()), "{:?}", kinds(&ev));
     }
 }

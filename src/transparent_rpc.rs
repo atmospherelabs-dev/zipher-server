@@ -62,10 +62,13 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
     }))
 }
 
+/// `None` for every address: omitted, null, `"*"` or an empty array (as in
+/// Bitcoin Core and zcashd, an empty list filters nothing).
 fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<TransparentAddress>>, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s == "*" => Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => Ok(None),
         Some(Value::String(s)) => match Address::decode(&network, s) {
             Some(Address::Transparent(t)) => Ok(Some(vec![t])),
             _ => Err(RpcError::new(code::INVALID_ADDRESS, format!("Not a transparent address of this network: {s}"))),
@@ -106,6 +109,9 @@ pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
     }
     let network = state.config.chain.network();
     let filter = parse_taddrs(network, params.get(2))?;
+    // A wallet without spending keys cannot spend them (zcashd and Bitcoin
+    // Core report watch-only outputs so); they stay solvable.
+    let spendable = !state.config.is_watch_only();
     crate::rpc::with_w(state, move |w| {
         let ours: Vec<TransparentAddress> = w.transparent_receivers()?.into_keys().collect();
         let addrs: Vec<TransparentAddress> = match filter.clone() {
@@ -126,7 +132,7 @@ pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
                 "amount": wallet::zec_amount(o.value),
                 "confirmations": o.confirmations,
                 "generated": o.coinbase,
-                "spendable": true,
+                "spendable": spendable,
                 "solvable": true,
                 "safe": true,
             }));
@@ -226,6 +232,8 @@ mod tests {
         assert!(parse_taddrs(n, Some(&json!("*"))).unwrap().is_none());
         assert_eq!(parse_taddrs(n, Some(&json!(TADDR))).unwrap().unwrap().len(), 1);
         assert_eq!(parse_taddrs(n, Some(&json!([TADDR, TADDR]))).unwrap().unwrap().len(), 2);
+        // An empty array is every address, as in Bitcoin Core and zcashd.
+        assert!(parse_taddrs(n, Some(&json!([]))).unwrap().is_none());
         assert_eq!(parse_taddrs(n, Some(&json!("nonsense"))).unwrap_err().code, code::INVALID_ADDRESS);
         assert_eq!(parse_taddrs(Network::MainNetwork, Some(&json!(TADDR))).unwrap_err().code, code::INVALID_ADDRESS);
     }
