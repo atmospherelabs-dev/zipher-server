@@ -199,7 +199,10 @@ work with few changes, and it is built directly on the
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
   lists confirmed transparent outputs with depth and coinbase flag;
   `getbalances` reports a `transparent` section; `validateaddress` reports type
-  and `ismine`. `zipherd_shield` (extension) shields all transparent funds into
+  and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
+  array; an empty array means every address, as in Bitcoin Core and zcashd.
+  On a wallet without spending keys (watch-only, offline signing) its outputs
+  are `spendable: false` and `solvable: true`. `zipherd_shield` (extension) shields all transparent funds into
   the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
   operation). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
@@ -237,6 +240,41 @@ work with few changes, and it is built directly on the
   transactions are fetched from the backend after each sync so memos and raw
   bytes are available. Payments between the wallet's own addresses are treated
   as internal and not listed.
+  - Large histories (node store): a sync pass fetches about 15 seconds'
+    worth of full transactions (`ZIPHERD_HIST_PASS_SECS`; at most
+    `ZIPHERD_HIST_PASS_TXS`, default 1,000,000), oldest first and in whole blocks, after
+    scanning new blocks. A larger backlog, such as the first sync of a
+    watch-only wallet with ~280,000 transactions, continues in the next
+    passes, which follow at once, so balances keep up with new blocks while
+    history fills in, and the backfill takes about as long as in one go.
+    Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
+    "fetching_transactions": true, "remaining_transactions": n,
+    "history_height": h}`, `/status` shows `history_remaining`, and
+    `waitforsync` waits for it. History (and with it `listtransactions` and
+    the deposit events) is complete up to `history_height`; events above it
+    are reported as they are fetched, once each. History is never marked
+    complete past a transaction of the wallet it has not fetched, so
+    whatever a later pass stores lies above `history_height`. (One
+    exception: a store whose history an older build already marked complete
+    past such a transaction; that one is retried and logged, and stored
+    below `history_height` if the node returns it.)
+    `listsinceblock` returns a `lastblock` at or below that height, so
+    polling from it misses nothing a later pass stores; a client paging
+    `z_listtransactions` by height ranges should not move its cursor past
+    `history_height` either. An unmined transaction is reported expired only
+    once history is complete past its expiry height. If the node gives no
+    mined copy of one of the wallet's transactions, history stops just below
+    its height until it does: the transaction is asked for again every pass
+    and logged with its txid and height. If the height history is complete
+    to does not move for 5 passes in a row, zipherd logs a warning and
+    `/status` shows `history_stalled_passes` (`getwalletinfo`:
+    `scanning.stalled_passes`). While history lags the scan, a new
+    transparent deposit address is first checked with the node's address
+    index, and one that was ever paid (a payment swept since shows only in
+    history) is skipped; check and issue happen in one step, so concurrent
+    requests cannot get an unchecked address. If the node cannot be asked,
+    or every address up to the gap limit was paid, the request fails rather
+    than hand out an unchecked address.
 
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
@@ -247,7 +285,8 @@ work with few changes, and it is built directly on the
   [Mining](#mining)), and with
   `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
   deposits still in the mempool (never credit these). Events are
-  written before delivery and numbered; delivery is in order and retried with
+  written before delivery and numbered; delivery is in order (pending events
+  go out batch after batch, up to 10 s per sync loop) and retried with
   backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.
   After each block only recent history is diffed (from the last height scanned,
   less `max(deposit_confirmations, 100)` + 100 reorg blocks), so the cost does
@@ -276,7 +315,17 @@ work with few changes, and it is built directly on the
 - Balances: `getbalances` reports `mine` (shielded) and `transparent`, each
   with `trusted`, `untrusted_pending` and `immature` (coinbase less than 100
   blocks deep); `getwalletinfo` has `balance`, `unconfirmed_balance` and
-  `immature_balance` (shielded).
+  `immature_balance` (shielded). For scripts written for zcashd,
+  `z_gettotalbalance ( minconf includeWatchonly )` returns `{"transparent",
+  "private", "total"}` as decimal strings ("1.50", "0.00"), counted as zcashd
+  does: every unspent output with at least `minconf` confirmations (default
+  1), change and small outputs included; immature coinbase and outputs an
+  unmined transaction of ours spends are left out. `minconf` 0 adds the
+  outputs of unmined transactions to the wallet (our sends' change, payments
+  seen in the mempool). `transparent` includes Bonsai coins on test networks.
+  As in zcashd, a wallet without spending keys reports zero unless
+  `includeWatchonly` is true. On the SDK store (`wallet_store = "sdk"`) it
+  reports `getbalances`' spendable funds at `minconf` (at least 1) instead.
 
   **Behaviour change for mining pools (node store):** immature coinbase used
   to be counted in `untrusted_pending` (and so in `getunconfirmedbalance` and
@@ -493,7 +542,17 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   (`lean.sqlite.pre-rescan-<time>`; to undo, stop zipherd and move it back,
   deleting `lean.sqlite-wal` and `-shm`). The reset itself is one SQLite
   transaction. Progress is printed as it scans; if it stops, run it again or
-  start zipherd, which continues the scan.
+  start zipherd, which continues the scan. Run again before it finished, it
+  points at the copy made before the first attempt, not at a copy of the
+  half-rebuilt store.
+- Which transparent addresses ever received funds is read from the chain
+  again too, so a payment seen only on an abandoned chain no longer widens
+  the restore horizon; addresses handed out stay handed out. Until the rescan
+  has reached the node's tip, no deposit address at or below the highest
+  one paid before it is handed out; after that, which were paid is read from
+  the rebuilt store, and from the node's address index while history is
+  still being fetched, so a payment seen only on the abandoned chain no
+  longer holds new addresses back.
 - Until the store is back at the node's tip of when the rescan started,
   balances, history and sends answer -28 "Loading wallet". The first event
   scan afterwards reads the whole history again and reports only real
@@ -520,6 +579,21 @@ The default backend is a Zakura or Zebra node's JSON-RPC (`node_rpc`): compact
 blocks, tree states, shard roots, UTXOs and the mempool come from it, and
 transactions are broadcast through it. A lightwalletd-compatible gRPC endpoint
 (`lightwalletd`) remains as a fallback with the SDK store.
+
+**The node needs its transparent address index.** Transparent and Bonsai
+funds and the history of transparent addresses come from the node's
+`getaddressutxos` and `getaddresstxids`, and full transactions from
+`getrawtransaction`. A node that refuses those calls, such as a pruned node or
+one synced from a checkpoint without the index over the wallet's history,
+does not work: sync passes fail with the node's error, and transparent
+balances and history stay incomplete.
+
+**A node behind TLS with a private CA:** point `node_rpc` at its `https://`
+URL and set `node_rpc_ca_file` to a PEM file of the CA certificates that
+signed it. They are trusted in addition to the default roots, for the node's
+JSON-RPC, `compact_blocks` and an https `node_indexer`. The file is read and checked when the
+config loads: `zipherd config` and startup refuse a missing or unreadable file,
+or one without a valid PEM certificate.
 
 **Optional node indexer stream, Zakura only** (`node_indexer =
 "http://127.0.0.1:8230"`, next to `node_rpc`): read raw blocks from Zakura's

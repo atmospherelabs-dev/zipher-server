@@ -21,6 +21,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+/// The `meta` key of [`Store::used_floor`].
+pub(crate) fn used_floor_key(account: u32, scope: u8) -> String {
+    format!("taddr_used_floor:{account}:{scope}")
+}
+
 use crate::net::Network;
 use anyhow::{Result, anyhow, bail};
 use futures_util::StreamExt;
@@ -208,13 +213,41 @@ impl Store {
     }
 
     /// The highest index of `account`'s `scope` addresses that was handed out
-    /// or received funds.
+    /// or received funds, including funds seen before a rescan
+    /// ([`Self::used_floor`]).
     fn last_used(&self, account: u32, scope: u8) -> Option<u32> {
-        self.taddrs
+        let seen = self
+            .taddrs
             .iter()
             .filter(|a| a.account == account && a.scope == scope && (a.used || a.exposed_at.is_some()))
             .map(|a| a.index)
-            .max()
+            .max();
+        seen.max(self.used_floor(account, scope))
+    }
+
+    /// The highest index of `account`'s `scope` addresses that had received
+    /// funds when a rescan reset the `used` flags: never handed out again,
+    /// even before the rescan has found those funds again (a restored wallet
+    /// knows its paid addresses only from the chain).
+    pub(crate) fn used_floor(&self, account: u32, scope: u8) -> Option<u32> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [used_floor_key(account, scope)], |r| r.get(0))
+            .ok()
+    }
+
+    /// The index [`Self::next_taddr`] hands out next (before its horizon check).
+    pub(crate) fn next_taddr_index(&self, account: u32, scope: u8) -> Result<u32> {
+        let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
+        if scope == EXTERNAL {
+            // Never below what this wallet issued before (a rebuilt store).
+            next = next.max(self.address_floor.get(&account).map_or(0, |f| f.1));
+            // Skip transparent-range indices a Unified Address already took
+            // (shielded-only addresses live from 2^32 up).
+            if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {
+                next = next.max(u32::try_from(j + 1).map_err(|_| anyhow!("address index out of range"))?);
+            }
+        }
+        Ok(next)
     }
 
     /// The highest deposit index a restore from the seed finds: it scans until
@@ -314,16 +347,7 @@ impl Store {
     /// Hand out the next unused address of `scope` and mark it exposed at the
     /// current chain tip.
     pub fn next_taddr(&mut self, network: &Network, account: u32, scope: u8) -> Result<TAddr> {
-        let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
-        if scope == EXTERNAL {
-            // Never below what this wallet issued before (a rebuilt store).
-            next = next.max(self.address_floor.get(&account).map_or(0, |f| f.1));
-            // Skip transparent-range indices a Unified Address already took
-            // (shielded-only addresses live from 2^32 up).
-            if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {
-                next = next.max(u32::try_from(j + 1).map_err(|_| anyhow!("address index out of range"))?);
-            }
-        }
+        let next = self.next_taddr_index(account, scope)?;
         // A deposit address past the restore horizon would be credited by this
         // running wallet but not found by a restore from the seed.
         if scope == EXTERNAL && !self.allow_beyond_restore {

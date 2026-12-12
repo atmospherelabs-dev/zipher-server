@@ -14,7 +14,7 @@ use zcash_protocol::consensus::BlockHeight;
 
 pub type Client = CompactTxStreamerClient<Channel>;
 
-fn endpoint(url: &str) -> Result<(Endpoint, bool)> {
+fn endpoint(url: &str, ca: Option<&[u8]>) -> Result<(Endpoint, bool)> {
     let mut endpoint = Endpoint::from_shared(url.to_string())
         .with_context(|| format!("invalid lightwalletd URL {url}"))?
         .connect_timeout(Duration::from_secs(15))
@@ -22,7 +22,12 @@ fn endpoint(url: &str) -> Result<(Endpoint, bool)> {
         .http2_keep_alive_interval(Duration::from_secs(30))
         .keep_alive_timeout(Duration::from_secs(20));
     if url.starts_with("https://") {
-        endpoint = endpoint.tls_config(ClientTlsConfig::new().with_webpki_roots())?;
+        let mut tls = ClientTlsConfig::new().with_webpki_roots();
+        // Extra CAs (`node_rpc_ca_file`), trusted besides the default roots.
+        if let Some(pem) = ca {
+            tls = tls.ca_certificate(tonic::transport::Certificate::from_pem(pem));
+        }
+        endpoint = endpoint.tls_config(tls)?;
     }
     let local = endpoint.uri().host().is_some_and(crate::proxy::is_loopback);
     Ok((endpoint, local))
@@ -30,7 +35,7 @@ fn endpoint(url: &str) -> Result<(Endpoint, bool)> {
 
 /// Connect, through the SOCKS5 `proxy` unless the server is on this machine.
 pub async fn connect(url: &str, proxy: Option<&str>) -> Result<Client> {
-    let (endpoint, local) = endpoint(url)?;
+    let (endpoint, local) = endpoint(url, None)?;
     let channel = match proxy {
         Some(p) if !local => endpoint.connect_with_connector(crate::proxy::grpc_connector(p.to_string())).await,
         _ => endpoint.connect().await,
@@ -41,8 +46,9 @@ pub async fn connect(url: &str, proxy: Option<&str>) -> Result<Client> {
 
 /// As [`connect`], but the connection is made on first use (and remade after
 /// a failure), so a client can be built where no runtime is running yet.
-pub fn connect_lazy(url: &str, proxy: Option<&str>) -> Result<Client> {
-    let (endpoint, local) = endpoint(url)?;
+/// `ca`: PEM CA certificates trusted besides the default roots.
+pub fn connect_lazy(url: &str, proxy: Option<&str>, ca: Option<&[u8]>) -> Result<Client> {
+    let (endpoint, local) = endpoint(url, ca)?;
     let channel = match proxy {
         Some(p) if !local => endpoint.connect_with_connector_lazy(crate::proxy::grpc_connector(p.to_string())),
         _ => endpoint.connect_lazy(),

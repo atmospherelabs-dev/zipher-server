@@ -204,6 +204,24 @@ impl Store {
         t.execute("DELETE FROM txs WHERE height IS NOT NULL AND txid NOT IN (SELECT txid FROM sent_txs)", [])?;
         t.execute("UPDATE txs SET height = NULL, block_hash = NULL, block_time = NULL", [])?;
         t.execute("UPDATE sent_txs SET mined_height = NULL", [])?;
+        // Which transparent addresses received funds is chain state too (a
+        // payment on the abandoned chain must not widen the restore horizon):
+        // the rescan's UTXO and history passes mark them again. Handed-out
+        // addresses stay so (`exposed_at`), and the highest paid index of
+        // each account and scope is kept as a floor below which no address
+        // is handed out again, also before the rescan finds those funds.
+        let used: Vec<(u32, u8, u32)> = t
+            .prepare("SELECT account, scope, MAX(idx) FROM taddrs WHERE used = 1 GROUP BY account, scope")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (account, scope, idx) in used {
+            t.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+                rusqlite::params![crate::lean_t::used_floor_key(account, scope), idx],
+            )?;
+        }
+        t.execute("UPDATE taddrs SET used = 0", [])?;
         // A new store id: event scans do not trust a cursor of the old store.
         for key in ["store_id", "chain_tip", "hist_height", "warmup_until", "scan_from"] {
             t.execute("DELETE FROM meta WHERE key = ?1", [key])?;
@@ -286,9 +304,35 @@ impl Store {
     pub(crate) fn finish_rescan(&mut self) -> Result<()> {
         if self.warmup_until().is_some_and(|w| self.scanned_height().is_some_and(|h| h >= w)) {
             self.rehold_notes()?;
-            self.conn.execute("DELETE FROM meta WHERE key IN ('warmup_until', 'scan_from')", [])?;
+            self.conn.execute("DELETE FROM meta WHERE key IN ('warmup_until', 'scan_from', 'rescan_backup')", [])?;
+            // The chain is scanned again: which addresses are paid is read from
+            // it (`used`, by the UTXO and history passes) and from what this
+            // store handed out (`exposed_at`), so a payment seen only on the
+            // abandoned chain no longer pushes new addresses out. Until history
+            // has caught up, a new transparent address is first checked with
+            // the node (`lean_t::skip_paid`).
+            self.conn.execute("DELETE FROM meta WHERE key LIKE 'taddr_used_floor:%'", [])?;
         }
         Ok(())
+    }
+
+    /// Record the stamp of the copy made before this rescan (until it
+    /// finishes), so a rescan run again points at it.
+    pub(crate) fn set_rescan_backup(&self, stamp: u64) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('rescan_backup', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [stamp as i64],
+        )?;
+        Ok(())
+    }
+
+    /// The stamp of the copy made before a rescan that has not finished.
+    pub(crate) fn unfinished_rescan_backup(&self) -> Option<u64> {
+        self.warmup_until()?;
+        let v: i64 =
+            self.conn.query_row("SELECT value FROM meta WHERE key = 'rescan_backup'", [], |r| r.get(0)).ok()?;
+        u64::try_from(v).ok()
     }
 }
 
@@ -409,16 +453,21 @@ fn jobs(config: &Config, target: &Target) -> Result<Vec<Job>> {
     })
 }
 
-/// A consistent copy of the store at `path`, next to it.
-fn backup(path: &Path) -> Result<PathBuf> {
-    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
-    let to = path.with_file_name(format!(
+/// The copy of the store at `path` a rescan stamped `stamp` made.
+fn backup_path(path: &Path, stamp: u64) -> PathBuf {
+    path.with_file_name(format!(
         "{}.pre-rescan-{stamp}",
         path.file_name().and_then(|n| n.to_str()).unwrap_or("lean.sqlite")
-    ));
-    if to.exists() {
-        bail!("{} already exists", to.display());
+    ))
+}
+
+/// A consistent copy of the store at `path`, next to it, and its stamp.
+fn backup(path: &Path) -> Result<(PathBuf, u64)> {
+    let mut stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?.as_secs();
+    while backup_path(path, stamp).exists() {
+        stamp += 1;
     }
+    let to = backup_path(path, stamp);
     let conn = rusqlite::Connection::open(path)?;
     conn.execute("VACUUM INTO ?1", [to.to_str().context("backup path is not UTF-8")?])
         .with_context(|| format!("copying {} to {}", path.display(), to.display()))?;
@@ -427,7 +476,20 @@ fn backup(path: &Path) -> Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o600))?;
     }
-    Ok(to)
+    Ok((to, stamp))
+}
+
+/// The copy that undoes the rescan about to start on the store at `path`,
+/// and its stamp, and whether it was made now. A rescan that did not finish
+/// (stopped, crashed) left the store half rebuilt: running it again keeps
+/// pointing at the copy made before the first attempt, not a copy of that
+/// half-rebuilt store.
+fn undo_copy(path: &Path) -> Result<(PathBuf, u64, bool)> {
+    let earlier = Store::open(path)?.unfinished_rescan_backup().map(|s| (backup_path(path, s), s));
+    match earlier {
+        Some((p, stamp)) if p.exists() => Ok((p, stamp, false)),
+        _ => backup(path).map(|(p, s)| (p, s, true)),
+    }
 }
 
 /// Blocks per progress line.
@@ -484,9 +546,14 @@ async fn rescan_one(client: &crate::node_rpc::NodeClient, network: Network, job:
         store.accounts.iter().map(|a| a.name.clone().unwrap_or_else(|| format!("account {}", a.id))).collect();
     eprintln!("Rescanning {} ({}) for {}", job.label, job.path.display(), names.join(", "));
     drop(store);
-    let saved = backup(&job.path)?;
+    let (saved, stamp, new) = undo_copy(&job.path)?;
     eprintln!(
-        "Saved a copy of the store as {} (to undo: stop zipherd, move it back to {}, and delete {}-wal and {}-shm)",
+        "{} {} (to undo: stop zipherd, move it back to {}, and delete {}-wal and {}-shm)",
+        if new {
+            "Saved a copy of the store as"
+        } else {
+            "The last rescan of this store did not finish; the copy from before it is"
+        },
         saved.display(),
         job.path.display(),
         job.path.display(),
@@ -494,6 +561,7 @@ async fn rescan_one(client: &crate::node_rpc::NodeClient, network: Network, job:
     );
     let mut store = Store::open(&job.path)?;
     let r = store.reset_chain(&network, start, tip)?;
+    store.set_rescan_backup(stamp)?;
     eprintln!(
         "Discarded the chain state (scanned to {}; {} notes, {} transparent and {} Bonsai coins, {} history rows); \
          kept {} accounts, their addresses, {} recorded sends and {} note and {} coin holds",
@@ -546,10 +614,15 @@ async fn rescan_one(client: &crate::node_rpc::NodeClient, network: Network, job:
         );
     }
     eprintln!("  fetching transparent coins, full transactions (history) and the mempool");
-    {
-        shared.lock().await.post_scan = true;
+    shared.lock().await.post_scan = true;
+    loop {
+        // A large history is fetched over several passes.
         let h = shared.lock().await.scanned_height().unwrap_or(tip);
-        crate::lean::scan_shared(client, network, h + 1, h, &shared).await?;
+        let st = crate::lean::scan_shared(client, network, h + 1, h, &shared).await?;
+        if st.hist_remaining == 0 || !st.hist_advanced {
+            break;
+        }
+        eprintln!("  history: {} full transactions left", st.hist_remaining);
     }
     let mut store = std::sync::Arc::try_unwrap(shared).map_err(|_| anyhow!("store still shared"))?.into_inner();
     store.finish_rescan()?;

@@ -2,6 +2,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
@@ -89,6 +90,9 @@ pub struct FileConfig {
     pub node_rpc_cookie: Option<PathBuf>,
     pub node_rpc_user: Option<String>,
     pub node_rpc_password: Option<String>,
+    /// PEM file of CA certificates trusted for the node's TLS, in addition
+    /// to the default roots (a node behind TLS with a private CA).
+    pub node_rpc_ca_file: Option<PathBuf>,
     /// Optional fallback: a lightwalletd-compatible gRPC endpoint instead of
     /// the node. Set either this or `node_rpc`, not both.
     pub lightwalletd: Option<String>,
@@ -231,6 +235,8 @@ pub struct Config {
     pub compact_blocks: Option<String>,
     /// The node's indexer gRPC listener (`node_indexer`).
     pub node_indexer: Option<String>,
+    /// Extra CA certificates for the node's TLS (`node_rpc_ca_file`).
+    pub node_rpc_ca: Option<NodeCa>,
     /// Keep the SDK store next to a node (`wallet_store = "sdk"`); the default
     /// there is the lean store.
     pub wallet_store_sdk: bool,
@@ -239,6 +245,85 @@ pub struct Config {
     pub shared_node_store: bool,
     /// Opt-in consolidation and coinbase sweep (default wallet only).
     pub mining: crate::mining::MiningConfig,
+}
+
+/// CA certificates (PEM) trusted for the node's TLS besides the default
+/// roots: for its JSON-RPC and the `compact_blocks` server next to it.
+#[derive(Clone)]
+pub struct NodeCa {
+    pub path: PathBuf,
+    pub pem: Arc<Vec<u8>>,
+}
+
+impl std::fmt::Debug for NodeCa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "NodeCa({})", self.path.display())
+    }
+}
+
+impl NodeCa {
+    /// Read and check `path`: a readable file with at least one PEM
+    /// certificate, each of which parses.
+    pub fn load(path: &Path) -> Result<Self> {
+        let pem =
+            std::fs::read(path).with_context(|| format!("node_rpc_ca_file {}: cannot read it", path.display()))?;
+        let n = Self::certificates(&pem)
+            .with_context(|| format!("node_rpc_ca_file {}: not valid PEM certificates", path.display()))?
+            .len();
+        if n == 0 {
+            bail!(
+                "node_rpc_ca_file {}: no certificate in it (expected PEM, \"-----BEGIN CERTIFICATE-----\")",
+                path.display()
+            );
+        }
+        Ok(NodeCa { path: path.to_path_buf(), pem: Arc::new(pem) })
+    }
+
+    /// The DER bytes of each certificate block. Each must be one whole DER
+    /// SEQUENCE, so a damaged or truncated certificate is an error here
+    /// rather than a TLS failure later.
+    pub fn der_certificates(pem: &[u8]) -> Result<Vec<Vec<u8>>> {
+        use base64::Engine as _;
+        const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+        const END: &str = "-----END CERTIFICATE-----";
+        let text = std::str::from_utf8(pem).context("not text")?;
+        let mut out = vec![];
+        let mut rest = text;
+        while let Some(i) = rest.find(BEGIN) {
+            let body = &rest[i + BEGIN.len()..];
+            let j = body.find(END).ok_or_else(|| anyhow::anyhow!("certificate {} has no END line", out.len() + 1))?;
+            let b64: String = body[..j].split_whitespace().collect();
+            let der = base64::engine::general_purpose::STANDARD
+                .decode(b64)
+                .with_context(|| format!("certificate {} is not base64", out.len() + 1))?;
+            if !whole_der_sequence(&der) {
+                bail!("certificate {} is damaged (not one DER structure)", out.len() + 1);
+            }
+            out.push(der);
+            rest = &body[j + END.len()..];
+        }
+        Ok(out)
+    }
+
+    /// The certificates, for reqwest.
+    pub fn certificates(pem: &[u8]) -> Result<Vec<reqwest::Certificate>> {
+        Self::der_certificates(pem)?.iter().map(|d| Ok(reqwest::Certificate::from_der(d)?)).collect()
+    }
+}
+
+/// Whether `der` is exactly one DER SEQUENCE (tag, definite length, content).
+fn whole_der_sequence(der: &[u8]) -> bool {
+    let (Some(&0x30), Some(&first)) = (der.first(), der.get(1)) else { return false };
+    let (len, header) = if first < 0x80 {
+        (first as usize, 2)
+    } else {
+        let n = (first & 0x7f) as usize;
+        if n == 0 || n > 4 || der.len() < 2 + n {
+            return false;
+        }
+        (der[2..2 + n].iter().fold(0usize, |a, &b| (a << 8) | b as usize), 2 + n)
+    };
+    der.len() == header + len
 }
 
 /// Where chain data comes from.
@@ -437,6 +522,15 @@ impl Config {
             }
             (_, None) => None,
         };
+        let node_rpc_ca = match (&backend, file.node_rpc_ca_file) {
+            (BackendConfig::Lightwalletd(_), Some(_)) => {
+                bail!(
+                    "node_rpc_ca_file needs node_rpc: remove node_rpc_ca_file, or use node_rpc instead of lightwalletd"
+                )
+            }
+            (_, Some(path)) => Some(NodeCa::load(&path)?),
+            (_, None) => None,
+        };
         let node_store = matches!(backend, BackendConfig::Node { .. }) && file.wallet_store.as_deref() != Some("sdk");
         let mining = crate::mining::MiningConfig::from_keys(
             crate::mining::MiningKeys {
@@ -453,6 +547,7 @@ impl Config {
             mining,
             compact_blocks,
             node_indexer,
+            node_rpc_ca,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
             shared_node_store: file.shared_node_store.unwrap_or(true),
             auth,
@@ -679,6 +774,32 @@ mod tests {
 
     fn file(toml_text: &str) -> FileConfig {
         toml::from_str(toml_text).unwrap()
+    }
+
+    /// `node_rpc_ca_file`: read and checked when the config loads (so
+    /// `zipherd config` and startup say what is wrong), only next to a node.
+    #[test]
+    fn node_rpc_ca_file_is_checked_when_loaded() {
+        let load = |extra: &str| Config::load_from(Path::new("/d"), file(extra), None, None);
+        assert!(load("").unwrap().node_rpc_ca.is_none());
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tls/ca.pem");
+        let c = load(&format!("node_rpc_ca_file = {ca:?}")).unwrap();
+        assert_eq!(c.node_rpc_ca.as_ref().unwrap().path, ca);
+        assert_eq!(NodeCa::certificates(&c.node_rpc_ca.unwrap().pem).unwrap().len(), 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.pem");
+        let e = format!("{:#}", load(&format!("node_rpc_ca_file = {missing:?}")).unwrap_err());
+        assert!(e.contains("node_rpc_ca_file") && e.contains("cannot read"), "{e}");
+        let junk = dir.path().join("junk.pem");
+        std::fs::write(&junk, "not a certificate\n").unwrap();
+        let e = format!("{:#}", load(&format!("node_rpc_ca_file = {junk:?}")).unwrap_err());
+        assert!(e.contains("no certificate"), "{e}");
+        let broken = dir.path().join("broken.pem");
+        std::fs::write(&broken, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n").unwrap();
+        assert!(load(&format!("node_rpc_ca_file = {broken:?}")).is_err(), "a damaged certificate");
+        let e = load(&format!("lightwalletd = \"https://x:443\"\nnode_rpc_ca_file = {ca:?}")).unwrap_err();
+        assert!(format!("{e:#}").contains("needs node_rpc"), "{e:#}");
     }
 
     #[test]

@@ -863,6 +863,44 @@ async fn sendpczt_whose_note_was_taken_is_refused() {
     assert_eq!(hooks::started(&s), 1 + 3);
 }
 
+/// `sendpczt` while a rescan is catching up (`warmup_until` above the
+/// scanned height): refused with -28 "Loading wallet" like every other send,
+/// nothing recorded, and the PCZT stays open to send once caught up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sendpczt_during_a_rescan_catch_up_is_refused_with_loading_wallet() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    let fp =
+        zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
+            .unwrap();
+    store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let s = wallet(dir.path(), store).await;
+    let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
+    let (v, _) = call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await;
+    let text = v["result"]["pczt"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let txid = v["result"]["txid"].as_str().unwrap().to_string();
+    let (signed, _) =
+        crate::offline::sign(crate::pczt_wallet::decode(text).unwrap(), &NET, &seed(), zip32::AccountId::ZERO).unwrap();
+    let signed = crate::pczt_wallet::encode(signed).unwrap();
+    lean(&s)
+        .lock()
+        .await
+        .conn
+        .execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('warmup_until', ?1)", [tip + 50])
+        .unwrap();
+    let (v, _) = call(&s, "sendpczt", json!([signed.clone()])).await;
+    assert_eq!(v["error"]["code"], json!(crate::rpc::code::IN_WARMUP), "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("Loading wallet"), "{v}");
+    assert!(s.store.lock().unwrap().unsettled(0).unwrap().is_empty(), "nothing recorded");
+    let (l, _) = call(&s, "listpczts", json!([])).await;
+    assert_eq!(l["result"][0]["txid"], json!(txid));
+    assert_eq!(l["result"][0]["state"], json!("open"), "{l}");
+    // Caught up: the same PCZT goes out.
+    lean(&s).lock().await.conn.execute("DELETE FROM meta WHERE key = 'warmup_until'", []).unwrap();
+    let (v, _) = call(&s, "sendpczt", json!([signed])).await;
+    assert_eq!(v["result"], json!(txid), "{v}");
+}
+
 /// A payout transaction planned when the wallet had larger notes, built after
 /// it fragmented: too large now, it is split again durably (parts under
 /// derived keys `<key>/0`, `<key>/1`…, every recipient in exactly one), and a

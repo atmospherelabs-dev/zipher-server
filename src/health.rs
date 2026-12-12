@@ -63,6 +63,9 @@ pub struct WalletHealth {
     pub tip: Option<u32>,
     pub scanned: Option<u32>,
     pub fetching: bool,
+    /// History backlog (full transactions) and passes it has not shrunk.
+    pub hist_remaining: usize,
+    pub hist_stalled_passes: u32,
     pub locked: bool,
     pub last_error: Option<String>,
 }
@@ -109,6 +112,8 @@ async fn snapshot(registry: &Registry, cfg: &HealthConfig) -> Snapshot {
                 "scanned": w.scanned,
                 "scan_lag": w.tip.zip(w.scanned).map(|(t, s)| t.saturating_sub(s)),
                 "fetching_transactions": w.fetching,
+                "history_remaining": w.hist_remaining,
+                "history_stalled_passes": w.hist_stalled_passes,
                 "locked": w.locked,
                 "last_error": w.last_error,
             }),

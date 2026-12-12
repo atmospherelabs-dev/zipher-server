@@ -139,6 +139,8 @@ impl Registry {
                     tip: s.node_tip.map(u32::from),
                     scanned: s.scanned,
                     fetching: s.fetching_transactions,
+                    hist_remaining: s.hist_remaining,
+                    hist_stalled_passes: s.hist_stalled_passes,
                     locked,
                     last_error: s.last_error,
                 },
@@ -258,6 +260,8 @@ impl Registry {
             }
             None => (crate::wstore::Backend::Sdk, sync::SharedStatus::default()),
         };
+
+        seed_address_marks(&config, &backend, &store).await;
 
         // The wallet stops on its own signal or the daemon's.
         let (stop, stop_rx) = watch::channel(false);
@@ -475,6 +479,31 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         ),
     }
     Ok(())
+}
+
+/// Raise the issued-address marks in zipherd's service database to what the
+/// wallet's store has handed out. A wallet from before the marks existed has
+/// none until it issues an address; without them a rebuilt store could hand
+/// an address out again. Run when a wallet loads; marks are never lowered.
+pub(crate) async fn seed_address_marks(
+    config: &Config,
+    backend: &crate::wstore::Backend,
+    store: &Arc<std::sync::Mutex<store::Store>>,
+) {
+    let marks =
+        crate::wstore::with(config, backend, |w| if w.has_account()? { w.address_marks().map(Some) } else { Ok(None) })
+            .await;
+    let result = match marks {
+        Ok(Some((shielded, transparent))) => store.lock().map_err(|_| anyhow!("store poisoned")).and_then(|st| {
+            st.raise_address_mark("shielded", shielded)?;
+            st.raise_address_mark("transparent", u128::from(transparent))
+        }),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = result {
+        tracing::warn!("recording the addresses this wallet issued failed: {e:#}");
+    }
 }
 
 #[cfg(test)]

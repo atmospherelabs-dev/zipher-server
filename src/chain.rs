@@ -29,13 +29,19 @@ impl Backend {
                     (Some(path), _) => Some(NodeClient::read_cookie(path)?),
                     (None, up) => up.clone(),
                 };
-                let client = NodeClient::with_proxy(url, auth, config.chain.network(), config.proxy.as_deref())?;
+                let client = NodeClient::with_tls(
+                    url,
+                    auth,
+                    config.chain.network(),
+                    config.proxy.as_deref(),
+                    config.node_rpc_ca.as_ref(),
+                )?;
                 let client = match &config.node_indexer {
-                    Some(i) => client.with_indexer(i)?,
+                    Some(i) => client.with_indexer_ca(i, config.node_rpc_ca.as_ref())?,
                     None => client,
                 };
                 Backend::Node(match &config.compact_blocks {
-                    Some(c) => client.with_compact_source(c, config.proxy.as_deref())?,
+                    Some(c) => client.with_compact_source(c, config.proxy.as_deref(), config.node_rpc_ca.as_ref())?,
                     None => client,
                 })
             }

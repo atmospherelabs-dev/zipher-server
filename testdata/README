@@ -12,3 +12,9 @@ v7_coinbase_bonsai.json: a v7 (NU8) coinbase as a Zakura node returns it,
 raw and verbose: block 4,723,902 of the Bonsai test network (a fork of
 Testnet with NU8 at 4,720,144). Its verbose `vin` is empty and it carries a
 `coinbase` object. Checked by src/nu8_tests.rs.
+
+tls/: a private test CA (ca.pem; its key was discarded) and a server
+certificate it signed for 127.0.0.1 and localhost (server.pem, with its
+key server.key), valid for 100 years. Test-only: they serve a local TLS
+listener in the `node_rpc_ca_file` tests (src/node_rpc.rs) and protect
+nothing.

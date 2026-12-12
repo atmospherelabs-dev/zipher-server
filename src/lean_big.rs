@@ -331,10 +331,14 @@ impl crate::lean_h::TxSource for FakeNode {
     fn address_txids<'a>(
         &'a self,
         _: &'a [String],
-        _: u32,
-        _: u32,
+        start: u32,
+        end: u32,
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
-        Box::pin(async { Ok(self.addr.clone()) })
+        // In the given order, those mined in `start..=end` (or of unknown height).
+        let height = |t: &Bytes32| self.txs.get(t).and_then(|(_, m)| m.height);
+        Box::pin(async move {
+            Ok(self.addr.iter().filter(|t| height(t).is_none_or(|h| (start..=end).contains(&h))).copied().collect())
+        })
     }
     fn transaction(
         &self,

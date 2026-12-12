@@ -442,6 +442,10 @@ const METHODS: &[(&str, &str)] = &[
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
     ("getbalance", "getbalance ( \"*\" minconf )"),
     ("getbalances", "getbalances"),
+    (
+        "z_gettotalbalance",
+        "z_gettotalbalance ( minconf includeWatchonly )  (zcashd's: transparent, private and total as decimal strings)",
+    ),
     ("getbestblockhash", "getbestblockhash"),
     ("getblockchaininfo", "getblockchaininfo"),
     ("getblockcount", "getblockcount"),
@@ -560,7 +564,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     .await?
                 }
                 Some("transparent" | "legacy" | "p2pkh") => {
-                    issue_address(state, |w| w.new_transparent_address()).await?
+                    issue_transparent(state, |w| w.new_transparent_address()).await?
                 }
                 Some("bonsai" | "pq" | "post_quantum") => {
                     let Some(seed) = state.keystore.seed().await else {
@@ -595,6 +599,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             let b = with_w(state, move |w| w.balances(policy)).await?;
             Ok(json!(wallet::zec_amount(b.spendable)))
         }
+        "z_gettotalbalance" => z_gettotalbalance(state, params).await,
         "getbalances" => {
             let b = with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
             Ok(json!({"mine": {
@@ -617,6 +622,54 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
     }
+}
+
+/// zcashd's `FormatMoney`: ZEC with up to 8 decimals, trailing zeros trimmed
+/// to at least two ("0.00", "1.50", "0.0005").
+fn format_money(zat: u64) -> String {
+    let mut s = format!("{}.{:08}", zat / 100_000_000, zat % 100_000_000);
+    while s.ends_with('0') && s.len() - s.find('.').expect("a point") > 3 {
+        s.pop();
+    }
+    s
+}
+
+/// `z_gettotalbalance ( minconf includeWatchonly )`, for scripts written for
+/// zcashd: `{"transparent", "private", "total"}` as decimal strings. As in
+/// zcashd: every unspent output with at least `minconf` confirmations
+/// (default 1), change and small outputs included, immature coinbase and
+/// outputs our unmined transactions spend left out; `minconf` 0 adds the
+/// outputs of unmined transactions to us. `transparent` includes Bonsai
+/// coins (test networks). A wallet without spending keys reports zero
+/// unless `includeWatchonly` is true. On the SDK store it falls back to
+/// `getbalances`' spendable funds at `minconf` (at least 1).
+async fn z_gettotalbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    if params.len() > 2 {
+        return Err(RpcError::new(code::INVALID_PARAMETER, "z_gettotalbalance ( minconf includeWatchonly )"));
+    }
+    let minconf = opt_u32(params, 0, "minconf")?.unwrap_or(1);
+    let include_watchonly = match params.get(1) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeWatchonly must be a boolean")),
+    };
+    let (transparent, private) = if state.config.is_watch_only() && !include_watchonly {
+        (0, 0)
+    } else {
+        with_w(state, move |w| match w.total_balance(minconf)? {
+            Some(t) => Ok(t),
+            None => {
+                let b = w.balances(wallet::confirmations_policy(Some(minconf.max(1)))?)?;
+                Ok((b.transparent_spendable.into_u64() + b.pq_spendable.into_u64(), b.spendable.into_u64()))
+            }
+        })
+        .await?
+    };
+    Ok(json!({
+        "transparent": format_money(transparent),
+        "private": format_money(private),
+        "total": format_money(transparent + private),
+    }))
 }
 
 /// `zipherd_listevents ( after_id limit )` → events after `after_id`, oldest
@@ -710,6 +763,77 @@ where
     Ok(out)
 }
 
+/// Issue with `f` a transparent deposit address, or the next index of an
+/// address kind that may carry one, as [`issue_address`] does. While the
+/// wallet's history lags its scan (a backlog, or the moment between a pass's
+/// scan and its history step), a deposit address paid and swept before
+/// shows only in history, so the candidate is first checked with the node's
+/// address index (see [`skip_paid_with`]). Check and issue run in one turn
+/// of the store's transparent-issuance lock, so concurrent requests cannot
+/// issue an address none of them checked. With history caught up the check
+/// is one look at the store and the node is not asked.
+pub(crate) async fn issue_transparent<T, F>(state: &Arc<AppState>, f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    match (state.backend.handle(), crate::chain::Backend::from_config(&state.config)?) {
+        (Some(_), crate::chain::Backend::Node(client)) => issue_transparent_with(state, &client, f).await,
+        _ => issue_address(state, f).await,
+    }
+}
+
+/// [`issue_transparent`], asking `node`.
+pub(crate) async fn issue_transparent_with<T, F>(
+    state: &Arc<AppState>,
+    node: &dyn crate::lean_h::TxSource,
+    f: F,
+) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    let Some(handle) = state.backend.handle() else { return issue_address(state, f).await };
+    let _turn = handle.taddr_issue.clone().lock_owned().await;
+    skip_paid_with(state, node).await?;
+    issue_address(state, f).await
+}
+
+/// While history lags the scan, check the next deposit address with the
+/// node's address index; one with any history is marked used and the next
+/// one checked. Called by [`issue_transparent_with`] under its lock.
+pub(crate) async fn skip_paid_with(state: &Arc<AppState>, node: &dyn crate::lean_h::TxSource) -> Result<(), RpcError> {
+    let floor = {
+        let st = state.store.lock().map_err(|_| RpcError::from(anyhow::anyhow!("store poisoned")))?;
+        (st.address_mark("shielded")?, u32::try_from(st.address_mark("transparent")?).unwrap_or(u32::MAX))
+    };
+    let limit = crate::wallet::gap_limits().external();
+    for _ in 0..limit {
+        let candidate = with_w(state, move |w| {
+            w.set_address_floor(floor.0, floor.1);
+            w.next_transparent_candidate()
+        })
+        .await?;
+        let Some((address, scanned)) = candidate else { return Ok(()) };
+        let seen = node
+            .address_txids(std::slice::from_ref(&address), 1, scanned)
+            .await
+            .map_err(|e| RpcError::from(e.context("checking the next deposit address with the node")))?;
+        if seen.is_empty() {
+            return Ok(());
+        }
+        tracing::info!("deposit address {address} has history the wallet has not fetched yet: not handing it out");
+        with_w(state, move |w| w.mark_transparent_used(&address)).await?;
+    }
+    Err(RpcError::new(
+        code::WALLET_ERROR,
+        format!(
+            "the next {limit} deposit addresses all have history on the node that the wallet has not fetched yet; \
+             retry once its history has caught up (getwalletinfo scanning.history_height)"
+        ),
+    ))
+}
+
 /// The node's chain tip, for ZIP 219's decision on Sapling receivers in a
 /// new address: the sync's last view, or before the first pass (when the
 /// store may have no tip yet) the node's answer. `None` if the node cannot
@@ -766,18 +890,35 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
 }
 
 async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
-    let (balances, scanned) = with_w(state, |w| {
-        Ok((w.balances(wallet::confirmations_policy(None)?)?, w.scanned_height()?.map(BlockHeight::from_u32)))
+    let (balances, scanned, complete) = with_w(state, |w| {
+        Ok((
+            w.balances(wallet::confirmations_policy(None)?)?,
+            w.scanned_height()?.map(BlockHeight::from_u32),
+            w.history_height()?,
+        ))
     })
     .await?;
-    let (tip, fetching) = {
+    let (tip, fetching, remaining, stalled) = {
         let s = state.status.read().await;
-        (s.node_tip, s.fetching_transactions)
+        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes)
     };
     let scanning = match (scanned, tip) {
         (Some(s), Some(t)) if s < t => json!({"progress": u32::from(s) as f64 / u32::from(t) as f64}),
-        // Blocks are scanned; full transactions found in them are still being fetched.
-        _ if fetching => json!({"progress": 1.0, "fetching_transactions": true}),
+        // Blocks are scanned; full transactions found in them are still being
+        // fetched (on the node store, a backlog fetched over several passes).
+        _ if fetching => {
+            let mut v = json!({"progress": 1.0, "fetching_transactions": true});
+            if remaining > 0 {
+                v["remaining_transactions"] = json!(remaining);
+                // History (listtransactions, z_listtransactions ranges) is
+                // complete up to here; read above it again later.
+                v["history_height"] = json!(complete);
+            }
+            if stalled > 0 {
+                v["stalled_passes"] = json!(stalled);
+            }
+            v
+        }
         _ => json!(false),
     };
     Ok(json!({
@@ -922,6 +1063,8 @@ mod tests {
         .unwrap();
         lean.blocks.push_back((1_000, vec![0xab; 32], [0, 0, 0]));
         lean.chain_tip = Some(1_000);
+        // History caught up with the scan (no backlog).
+        lean.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', 1000)", []).unwrap();
         lean.ensure_gap(&network).unwrap();
         // A deposit of 50,000 zat to deposit index 0, mined at 950 (51 confirmations).
         let a0 = lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
@@ -1048,6 +1191,230 @@ mod tests {
         assert!(r["error"]["message"].as_str().unwrap().contains("both"), "{r}");
     }
 
+    #[test]
+    fn money_is_formatted_as_zcashd_does() {
+        for (zat, s) in [
+            (0, "0.00"),
+            (1, "0.00000001"),
+            (50_000, "0.0005"),
+            (150_000_000, "1.50"),
+            (2_100_000_000_000_000, "21000000.00"),
+        ] {
+            assert_eq!(format_money(zat), s);
+        }
+    }
+
+    /// Two getnewaddress calls during a backlog: were the check and the issue
+    /// separate, both could check the same candidate (index 1, unpaid) and
+    /// the second issue index 2, paid and swept, which nothing checked. Check
+    /// and issue are one turn, so the second checks index 2 and skips it.
+    /// And a run of paid candidates longer than the gap limit is refused, not
+    /// issued unchecked.
+    #[tokio::test]
+    async fn concurrent_getnewaddress_does_not_skip_the_check() {
+        struct Index(Vec<String>);
+        impl crate::lean_h::TxSource for Index {
+            fn address_txids<'a>(
+                &'a self,
+                addrs: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                let hit = addrs.iter().any(|a| self.0.contains(a));
+                Box::pin(async move { Ok(if hit { vec![[3u8; 32]] } else { vec![] }) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let a2 = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn.execute("UPDATE meta SET value = 900 WHERE key = 'hist_height'", []).unwrap();
+            lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 2).unwrap().encoded.clone()
+        };
+        let node = Index(vec![a2.clone()]);
+        // Both requests at once.
+        let (first, second) = tokio::join!(
+            issue_transparent_with(&s, &node, |w| w.new_transparent_address()),
+            issue_transparent_with(&s, &node, |w| w.new_transparent_address()),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first, a2);
+        assert_ne!(second, a2, "handed out a paid address");
+        assert_ne!(first, second);
+
+        // Every candidate paid: refused once the gap limit is checked.
+        struct Everything;
+        impl crate::lean_h::TxSource for Everything {
+            fn address_txids<'a>(
+                &'a self,
+                _: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                Box::pin(async { Ok(vec![[3u8; 32]]) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let e = issue_transparent_with(&s, &Everything, |w| w.new_transparent_address()).await.unwrap_err();
+        assert_eq!(e.code, code::WALLET_ERROR);
+        assert!(e.message.contains("history"), "{}", e.message);
+    }
+
+    /// A restored wallet whose history lags its scan (a backlog): a deposit
+    /// address paid and swept before shows only in history, not yet fetched.
+    /// Before a new transparent address is handed out, the next candidate is
+    /// checked with the node's address index; paid ones are skipped (marked
+    /// used). With history caught up, the node is not asked.
+    #[tokio::test]
+    async fn a_paid_and_swept_deposit_address_is_not_handed_out_during_a_backlog() {
+        use std::sync::Mutex as StdMutex;
+        /// A node whose address index has history for `paid`, recording each ask.
+        struct Index {
+            paid: Vec<String>,
+            asked: StdMutex<Vec<String>>,
+        }
+        impl crate::lean_h::TxSource for Index {
+            fn address_txids<'a>(
+                &'a self,
+                addrs: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                self.asked.lock().unwrap().extend(addrs.iter().cloned());
+                let hit = addrs.iter().any(|a| self.paid.contains(a));
+                Box::pin(async move { Ok(if hit { vec![[3u8; 32]] } else { vec![] }) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let taddrs: Vec<String> = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            (0..4).map(|i| lean.taddrs.iter().find(|a| a.scope == 0 && a.index == i).unwrap().encoded.clone()).collect()
+        };
+        let addr = |i: usize| taddrs[i].clone();
+        // Index 0 is funded now; 1 and 2 were paid and swept, which only history shows.
+        let node = Index { paid: vec![addr(1), addr(2)], asked: Default::default() };
+        // Caught up: no question to the node.
+        crate::rpc::skip_paid_with(&s, &node).await.unwrap();
+        assert!(node.asked.lock().unwrap().is_empty());
+        // A backlog: history complete to 900 only.
+        s.backend
+            .lean()
+            .unwrap()
+            .lock()
+            .await
+            .conn
+            .execute("UPDATE meta SET value = 900 WHERE key = 'hist_height'", [])
+            .unwrap();
+        crate::rpc::skip_paid_with(&s, &node).await.unwrap();
+        assert_eq!(*node.asked.lock().unwrap(), vec![addr(1), addr(2), addr(3)]);
+        let next = with_w(&s, |w| w.new_transparent_address()).await.unwrap();
+        assert_eq!(next, addr(3), "paid 1 and 2 skipped");
+    }
+
+    /// A wallet from before zipherd kept issued-address marks in its service
+    /// database (addresses handed out by the store alone): loading it seeds
+    /// the marks from the store, never lowering them, so a rebuilt store does
+    /// not hand those addresses out again.
+    #[tokio::test]
+    async fn loading_a_wallet_seeds_its_address_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let network = s.config.chain.network();
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            for _ in 0..3 {
+                lean.new_shielded_ua(&network, 0).unwrap();
+            }
+            for _ in 0..2 {
+                lean.next_taddr(&network, 0, crate::lean_t::EXTERNAL).unwrap();
+            }
+        }
+        let marks = |s: &Arc<AppState>| {
+            let st = s.store.lock().unwrap();
+            (st.address_mark("shielded").unwrap(), st.address_mark("transparent").unwrap())
+        };
+        assert_eq!(marks(&s), (0, 0), "issued outside issue_address: no marks yet");
+        crate::wallets::seed_address_marks(&s.config, &s.backend, &s.store).await;
+        let want = with_w(&s, |w| w.address_marks()).await.unwrap();
+        assert_eq!(marks(&s), (want.0, u128::from(want.1)));
+        assert_eq!(want.0, crate::parity_rpc::SHIELDED_FLOOR + 3);
+        assert!(want.1 >= 2, "{want:?}");
+        // Never lowered.
+        s.store.lock().unwrap().raise_address_mark("transparent", 500).unwrap();
+        crate::wallets::seed_address_marks(&s.config, &s.backend, &s.store).await;
+        assert_eq!(marks(&s).1, 500);
+    }
+
+    /// while a history backlog remains (history complete to
+    /// 940, blocks scanned to 1000), `listsinceblock` hands out `lastblock` at
+    /// the scanned tip. The deposit mined at 950 is fetched by a later pass,
+    /// and a client polling from that `lastblock` never sees it.
+    #[tokio::test]
+    async fn listsinceblock_does_not_skip_history_fetched_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let (row, outs) = {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            // The blocks kept for reorgs (the last 100), below the tip.
+            for h in (900..1_000u32).rev() {
+                lean.blocks.push_front((h, vec![(h % 251) as u8; 32], [0, 0, 0]));
+            }
+            // Not fetched yet: history is complete to 940.
+            let row: (Vec<u8>, String) = lean
+                .conn
+                .query_row("SELECT txid, address FROM tx_outputs", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            lean.conn.execute("DELETE FROM tx_outputs", []).unwrap();
+            lean.conn.execute("DELETE FROM txs", []).unwrap();
+            lean.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('hist_height', 940)", []).unwrap();
+            (row.0, row.1)
+        };
+        let first = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        assert_eq!(first["result"]["transactions"], json!([]), "{first}");
+        let last = first["result"]["lastblock"].as_str().unwrap().to_string();
+        // A later pass fetches the deposit at 950.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw) VALUES (?1, 950, ?2, 1700000000, 0, NULL, 0, x'00')",
+                    rusqlite::params![row, vec![0xcdu8; 32]],
+                )
+                .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 0, 0, ?2, 50000)",
+                    rusqlite::params![row, outs],
+                )
+                .unwrap();
+            lean.conn.execute("UPDATE meta SET value = 1000 WHERE key = 'hist_height'", []).unwrap();
+        }
+        let next = call(format!(r#"{{"method":"listsinceblock","params":["{last}"],"id":1}}"#)).await;
+        assert_eq!(next["result"]["transactions"].as_array().map(|a| a.len()), Some(1), "deposit missed: {next}");
+    }
+
     #[tokio::test]
     async fn wallet_rpcs_on_the_lean_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1089,6 +1456,31 @@ mod tests {
         assert_eq!(u["result"][0]["amount"], json!(0.0005));
         assert_eq!(u["result"][0]["confirmations"], json!(51));
         assert_eq!(u["result"][0]["address"], json!(deposit));
+        // No spending keys here: watch-only outputs are not spendable, still solvable.
+        assert_eq!(u["result"][0]["spendable"], json!(false));
+        assert_eq!(u["result"][0]["solvable"], json!(true));
+        // An empty address list filters nothing (Bitcoin Core, zcashd).
+        let empty = call(r#"{"method":"listunspent","params":[1,9999999,[]],"id":1}"#.into()).await;
+        assert_eq!(empty["result"], u["result"]);
+        let other = call(
+            r#"{"method":"listunspent","params":[1,9999999,["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]],"id":1}"#.into(),
+        )
+        .await;
+        assert_eq!(other["result"], json!([]));
+        // zcashd's z_gettotalbalance: decimal strings; watch-only funds only when asked for.
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#.into()).await;
+        assert_eq!(t["result"], json!({"transparent": "0.00", "private": "0.00", "total": "0.00"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[1,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "0.00", "total": "0.0005"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[60,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"]["transparent"], json!("0.00"), "51 confirmations, 60 asked");
+        let t = call(r#"{"method":"z_gettotalbalance","params":[0,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"]["transparent"], json!("0.0005"), "minconf 0 is accepted: {t}");
+        for bad in [r#"[-1]"#, r#"[1,"yes"]"#, r#"[1,true,false]"#] {
+            let t = call(format!(r#"{{"method":"z_gettotalbalance","params":{bad},"id":1}}"#)).await;
+            assert!(t["error"]["code"].is_i64(), "{bad}: {t}");
+        }
+        assert!(call(r#"{"method":"help","params":["z_gettotalbalance"],"id":1}"#.into()).await["result"].is_string());
         let b = call(r#"{"method":"getbalances","id":1}"#.into()).await;
         assert_eq!(b["result"]["transparent"]["trusted"], json!(0.0005));
         assert_eq!(b["result"]["mine"]["trusted"], json!(0.0));
@@ -1212,6 +1604,36 @@ mod tests {
         std::fs::write(s.config.seed_path(), b"{}").unwrap();
         let l = call(r#"{"method":"z_listunspent","id":1}"#).await;
         assert_eq!(l["result"][0]["spendable"], json!(true));
+        let u = call(r#"{"method":"listunspent","id":1}"#).await;
+        assert_eq!(u["result"][0]["spendable"], json!(true), "{u}");
+        // zcashd's sums: everything at 1 confirmation (the change 2 deep
+        // too), not getbalances' trusted funds; immature coinbase left out.
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "1.505", "total": "1.5055"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[10],"id":1}"#).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "1.50", "total": "1.5005"}));
+        // minconf 0: a payment to us still in the mempool counts too.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, NULL, NULL, NULL, 0, NULL, 0, x'00')",
+                    [vec![0x77u8; 32]],
+                )
+                .unwrap();
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, 3, 0, 0, 0, ?2, 7000, NULL)",
+                    rusqlite::params![vec![0x77u8; 32], ua],
+                )
+                .unwrap();
+        }
+        let t = call(r#"{"method":"z_gettotalbalance","params":[0],"id":1}"#).await;
+        assert_eq!(t["result"]["private"], json!("1.50507"), "{t}");
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
+        assert_eq!(t["result"]["private"], json!("1.505"), "{t}");
     }
 
     /// A named wallet in the default wallet's node store: its own account

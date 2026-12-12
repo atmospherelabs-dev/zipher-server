@@ -1391,6 +1391,13 @@ pub struct ScanStats {
     pub utxo_ms: u128,
     pub hist_ms: u128,
     pub hist_fetched: usize,
+    /// Full transactions stored by this pass's history step.
+    pub hist_stored: usize,
+    /// The history step moved the height history is complete to.
+    pub hist_advanced: bool,
+    /// Full transactions left for the next passes (a backlog larger than one
+    /// pass's budget): the sync runs the next pass at once.
+    pub hist_remaining: usize,
     /// The longest a history chunk held the store's lock.
     pub hist_max_hold_ms: u128,
     pub mempool_ms: u128,
@@ -1647,6 +1654,9 @@ pub async fn scan_shared(
     let t = Instant::now();
     let h = crate::lean_h::enhance_shared(client, network, shared).await?;
     stats.hist_fetched = h.fetched;
+    stats.hist_stored = h.stored;
+    stats.hist_advanced = h.advanced;
+    stats.hist_remaining = h.remaining;
     stats.hist_max_hold_ms = h.max_hold_ms;
     stats.hist_ms = t.elapsed().as_millis();
     // The pass's buffers (compact blocks, full transactions) are free now.
