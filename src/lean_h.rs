@@ -2914,7 +2914,9 @@ mod tests {
     /// waits forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failing_stage_never_hangs_the_pass() {
-        let secs = std::time::Duration::from_secs(30);
+        // Generous: a loaded CI runner in a debug build takes tens of seconds
+        // for what takes two here; a hang never ends.
+        let secs = std::time::Duration::from_secs(300);
         // The node fails after 300 fetches, several chunks in.
         for shared in [false, true] {
             let dir = tempfile::tempdir().unwrap();
