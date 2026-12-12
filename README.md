@@ -240,13 +240,21 @@ work with few changes, and it is built directly on the
   transactions are fetched from the backend after each sync so memos and raw
   bytes are available. Payments between the wallet's own addresses are treated
   as internal and not listed.
-  - Large histories (node store): a sync pass fetches about 15 seconds'
-    worth of full transactions (`ZIPHERD_HIST_PASS_SECS`; at most
-    `ZIPHERD_HIST_PASS_TXS`, default 1,000,000), oldest first and in whole blocks, after
-    scanning new blocks. A larger backlog, such as the first sync of a
-    watch-only wallet with ~280,000 transactions, continues in the next
-    passes, which follow at once, so balances keep up with new blocks while
-    history fills in, and the backfill takes about as long as in one go.
+  - Large histories (node store): after scanning new blocks, a sync pass
+    fetches full transactions oldest first, in whole blocks, with fetching
+    from the node, decrypting and applying overlapped. After 15 seconds
+    (`ZIPHERD_HIST_PASS_SECS`) it gives way to the scan as soon as the node
+    has a new block (asked every few seconds), and after 60 seconds
+    (`ZIPHERD_HIST_PASS_MAX_SECS`) in any case, for the mempool, sends and
+    events; at most `ZIPHERD_HIST_PASS_TXS` (default 1,000,000) are fetched
+    per round. A larger backlog, such as the first sync of a watch-only
+    wallet with ~280,000 transactions, continues in the next pass at once,
+    so balances keep up with new blocks while history fills in. The node's
+    address index is read once for a backlog (then only for new blocks),
+    and transaction heights looked up once are kept between passes. Each
+    pass logs one line with what it stored and how long it took (at debug
+    level, per step: planning, address index, height lookups, waiting for
+    the node, decrypting, applying).
     Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
     "fetching_transactions": true, "remaining_transactions": n,
     "history_height": h}`, `/status` shows `history_remaining`, and

@@ -384,9 +384,10 @@ pub async fn run_forever(
         if let Err(e) = settle_sends(&config, &backend, &store, &send_lock, &shutdown).await {
             tracing::warn!("send settlement failed: {e:#}");
         }
+        let t = Instant::now();
         match crate::notify::scan(&config, &config.notify, &backend, &store, &events).await {
             Ok(0) => {}
-            Ok(n) => tracing::info!("recorded {n} new events"),
+            Ok(n) => tracing::info!("recorded {n} new events in {} ms", t.elapsed().as_millis()),
             Err(e) => tracing::warn!("event scan failed: {e:#}"),
         }
         if let Err(e) = crate::notify::deliver(&config.notify, &events, &http).await {
@@ -564,12 +565,14 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                     stats.mempool_ms
                 );
             }
-            if stats.hist_remaining > 0 {
+            if stats.hist_stored > 0 || stats.hist_remaining > 0 {
                 tracing::info!(
-                    "history: stored {} full transactions, {} left for the next passes",
+                    "history: stored {} full transactions in {} ms, {} left",
                     stats.hist_stored,
+                    stats.hist_steps.total_ms,
                     stats.hist_remaining
                 );
+                tracing::debug!("history pass: {}", stats.hist_steps);
             }
             Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_advanced: stats.hist_advanced })
         }

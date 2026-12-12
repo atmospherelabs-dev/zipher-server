@@ -637,6 +637,9 @@ pub struct Store {
     /// ever issued, kept outside this store (zipherd's service database), so
     /// a rebuilt store never issues an address again (not stored here).
     pub address_floor: HashMap<u32, (u128, u32)>,
+    /// What history passes learned from the node's address index, kept
+    /// between passes (memory only; dropped on a rewind or reload).
+    pub(crate) hist_cache: Option<crate::lean_h::HistCache>,
     /// Our transactions seen mined since the last persist: (txid, height).
     mined_ours: Vec<(Bytes32, u32)>,
     pub notes: Vec<Note>,
@@ -753,6 +756,7 @@ impl Store {
             chain_tip: None,
             node_tip: None,
             address_floor: HashMap::new(),
+            hist_cache: None,
             mined_ours: vec![],
             notes: vec![],
             by_nf: HashMap::new(),
@@ -1395,6 +1399,8 @@ pub struct ScanStats {
     pub hist_stored: usize,
     /// The history step moved the height history is complete to.
     pub hist_advanced: bool,
+    /// Where the history step's time went.
+    pub hist_steps: crate::lean_h::Steps,
     /// Full transactions left for the next passes (a backlog larger than one
     /// pass's budget): the sync runs the next pass at once.
     pub hist_remaining: usize,
@@ -1656,6 +1662,7 @@ pub async fn scan_shared(
     stats.hist_fetched = h.fetched;
     stats.hist_stored = h.stored;
     stats.hist_advanced = h.advanced;
+    stats.hist_steps = h.steps;
     stats.hist_remaining = h.remaining;
     stats.hist_max_hold_ms = h.max_hold_ms;
     stats.hist_ms = t.elapsed().as_millis();
