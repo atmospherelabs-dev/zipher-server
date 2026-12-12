@@ -1596,6 +1596,38 @@ impl Gate {
     }
 }
 
+/// Checkpoints a store's WAL every [`Checkpointer::EVERY`] from a connection
+/// and thread of its own (passive: it never waits for the writer), until
+/// dropped.
+struct Checkpointer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Checkpointer {
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn start(path: String) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            let Ok(conn) = rusqlite::Connection::open(&path) else { return };
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Self::EVERY);
+                if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
+                    tracing::debug!("history checkpoint: {e}");
+                }
+            }
+        });
+        Checkpointer { stop }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// One round's stats, and whether it stopped early to give way.
 struct Round {
     fetched: usize,
@@ -1691,6 +1723,16 @@ async fn round(
     // Every transaction of the round is fetched by one stream, in order,
     // [`FETCH_INFLIGHT`] at a time, a few chunks ahead of the one being
     // decrypted and applied: the node is kept busy across chunk edges.
+    // The store's WAL is copied into the database by a checkpointer of its
+    // own while the round writes, not by the chunk commits under the lock
+    // (whose cost would grow with the database).
+    let _checkpointer = match plan.path.clone() {
+        Some(path) => {
+            target.with(|s| s.conn.execute_batch("PRAGMA wal_autocheckpoint = 0")).await??;
+            Some(Checkpointer::start(path))
+        }
+        None => None,
+    };
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<(Bytes32, Option<Fetched>)>>(limits.chunk.max(1) * 2);
     let ids: Vec<(Bytes32, Option<Fetched>)> = ordered.iter().map(|(_, t)| (*t, kept.remove(t))).collect();
     drop(kept);
@@ -1824,6 +1866,9 @@ async fn round(
         Ok(Some(done))
     };
     let ((), (), done) = futures_util::future::join3(producer, decrypter, applier).await;
+    if plan.path.is_some() {
+        target.with(|s| s.conn.execute_batch("PRAGMA wal_autocheckpoint = 1000")).await??;
+    }
     steps.fetch_wait_ms += wait_ms;
     steps.decrypt_ms += decrypt_ms;
     r.steps = steps;
@@ -2822,6 +2867,25 @@ mod tests {
         assert_eq!(runs.last().unwrap().complete_to, Some(tip));
         assert!(runs.iter().all(|r| r.chunks == 1));
         assert!(mined_txids(&s.conn).unwrap().contains(&txid));
+    }
+
+    /// A round leaves the WAL to a checkpointer of its own while it writes
+    /// and gives the store its automatic checkpoints back afterwards, also
+    /// when the round fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_round_gives_the_store_its_checkpoints_back() {
+        let auto = |s: &Store| s.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 300);
+        assert_eq!(auto(&s), 1000);
+        node.fail_after = Some(150);
+        assert!(enhance_with(&node, NET, Target::Held(&mut s)).await.is_err());
+        assert_eq!(auto(&s), 1000, "after a failed round");
+        node.fail_after = None;
+        let st = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!(st.remaining, 0);
+        assert_eq!(auto(&s), 1000);
+        assert_eq!(mined_txids(&s.conn).unwrap().len(), 300);
     }
 
     /// `node` as seen through a node whose tip is `tip`, recording what the

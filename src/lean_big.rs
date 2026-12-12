@@ -630,6 +630,12 @@ fn big_history_backfill_in_passes() {
         s.blocks.push_back((tip, vec![9; 32], [0; 3]));
         s.ensure_gap(&NET).unwrap();
         s.persist().unwrap();
+        if let Ok(kb) = std::env::var("ZIPHERD_BENCH_CACHE_KB") {
+            s.conn.execute_batch(&format!("PRAGMA cache_size = -{kb}")).unwrap();
+        }
+        if let Ok(p) = std::env::var("ZIPHERD_BENCH_WAL_PAGES") {
+            s.conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = {p}")).unwrap();
+        }
         s
     };
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
@@ -650,6 +656,9 @@ fn big_history_backfill_in_passes() {
                 .block_on(crate::lean_h::enhance_limited(&slow, NET, crate::lean_h::Target::Shared(&shared), limits))
                 .unwrap();
             stored += st.stored;
+            if std::env::var_os("ZIPHERD_BENCH_PER_PASS").is_some() {
+                eprintln!("  pass {passes}: {} stored, {}", st.stored, st.steps);
+            }
             steps.rounds += st.steps.rounds;
             for (a, b) in [
                 (&mut steps.plan_ms, st.steps.plan_ms),
@@ -673,6 +682,10 @@ fn big_history_backfill_in_passes() {
         );
     };
     let base = crate::lean_h::Limits { pass_time: sec(3600), pass_max: sec(3600), ..Default::default() };
+    if std::env::var_os("ZIPHERD_BENCH_ONLY_PASSES").is_some() {
+        run("passes of n/8 txs", None, crate::lean_h::Limits { pass_txs: n / 8, ..base });
+        return;
+    }
     run("one unbounded pass", None, crate::lean_h::Limits { pass_txs: usize::MAX, ..base });
     run("passes of n/8 txs", None, crate::lean_h::Limits { pass_txs: n / 8, ..base });
     let timed = crate::lean_h::Limits { pass_txs: 1_000_000, pass_time: sec(1), pass_max: sec(4), ..base };
