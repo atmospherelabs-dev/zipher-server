@@ -279,6 +279,16 @@ pub const KEYS: &[Key] = &[
         "Largest transaction a send may build, in bytes; 0 turns the check off.",
     ),
     key(
+        "note_selection",
+        Sending,
+        Expert,
+        Some("\"best_fit\""),
+        "",
+        "How a send picks its notes (node store): \"best_fit\" spends the smallest note that covers the payment \
+         and fee (else the fewest notes, largest first), so large notes stay spendable; \"largest_first\" spends \
+         the largest notes first.",
+    ),
+    key(
         "consolidate_min_notes",
         Mining,
         Expert,

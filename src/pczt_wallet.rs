@@ -69,6 +69,8 @@ pub struct Unproved {
     pub pczt: pczt::Pczt,
     pub expiry: u32,
     pub owner: Owner,
+    /// Upper bound of the transaction's size in bytes (`tx_size`).
+    pub est_bytes: usize,
 }
 
 /// The half of [`build_unsigned`] that needs the store: proposal, size
@@ -98,8 +100,14 @@ pub fn prepare_unsigned(
     let expiry = tip + 1 + expiry_blocks;
     let pczt = crate::lean_db::propose_pczt(db, account, job, Some(BlockHeight::from_u32(expiry)))?;
     let pczt = add_change_paths(db, account, &owner, pczt)?;
-    crate::tx_size::check(&pczt)?;
-    Ok(Unproved { pczt, expiry, owner })
+    let est_bytes = crate::tx_size::check(&pczt)?;
+    Ok(Unproved { pczt, expiry, owner, est_bytes })
+}
+
+/// What an unproved PCZT would spend and pay, for a dry run: nothing is
+/// proved, held or kept.
+pub fn summarize_unproved(p: &Unproved, network: &crate::net::Network) -> Result<Summary, SendError> {
+    offline::summarize(&p.pczt, network, Some(&p.owner), false).map_err(wallet_err)
 }
 
 /// Prove an unsigned PCZT and summarize it (needs no store).

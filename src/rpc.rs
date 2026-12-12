@@ -361,11 +361,11 @@ const METHODS: &[(&str, &str)] = &[
     ("listunspent", "listunspent ( minconf maxconf [\"address\",...] )  (transparent outputs)"),
     (
         "z_listunspent",
-        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] )  (unspent shielded notes, node store; only mined notes, notes held by an unmined spend left out, no asOfHeight)",
+        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] null includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; no asOfHeight)",
     ),
     (
         "zipherd_notesummary",
-        "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held; node store)",
+        "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held, and held_by reason; node store)",
     ),
     ("validateaddress", "validateaddress \"address\""),
     (
@@ -388,7 +388,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "walletcreatefundedpczt",
-        "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks )  (unsigned, for an offline signer)",
+        "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks {\"dryrun\":true} )  (unsigned, for an offline signer; its inputs stay held until sendpczt, abandonpczt or expiry; dryrun holds nothing)",
     ),
     ("decodepczt", "decodepczt \"pczt\""),
     ("sendpczt", "sendpczt \"signed-pczt\""),
@@ -441,7 +441,10 @@ const METHODS: &[(&str, &str)] = &[
     ("getdifficulty", "getdifficulty  (forwarded to the node)"),
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
     ("getbalance", "getbalance ( \"*\" minconf )"),
-    ("getbalances", "getbalances"),
+    (
+        "getbalances",
+        "getbalances  (node store: \"held\" is what unmined sends, open PCZTs and mempool spends hold, in no other bucket)",
+    ),
     ("getbestblockhash", "getbestblockhash"),
     ("getblockchaininfo", "getblockchaininfo"),
     ("getblockcount", "getblockcount"),
@@ -597,7 +600,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         }
         "getbalances" => {
             let b = with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
-            Ok(json!({"mine": {
+            let mut out = json!({"mine": {
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
                 "immature": wallet::zec_amount(b.immature),
@@ -613,7 +616,19 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                 "key_profile": b.pq_profile,
                 "discovery": b.pq_discovery,
                 "other_profile_funded": b.pq_other_profile_funded,
-            }}))
+            }});
+            // Node store: inputs of transactions not mined yet, in none of
+            // the buckets above (an unmined send's change is untrusted_pending).
+            if let Some(h) = b.held {
+                let z = |v: u64| wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(v));
+                out["held"] = json!({
+                    "total": z(h.total()),
+                    "unmined_sends": z(h.unmined_sends),
+                    "pczt": z(h.pczt),
+                    "mempool": z(h.mempool),
+                });
+            }
+            Ok(out)
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
     }

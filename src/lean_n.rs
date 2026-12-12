@@ -9,8 +9,9 @@
 //! was fetched after the scan.
 //!
 //! A note's state follows `Store::balances` exactly:
-//! - **held**: spent by an unmined transaction that can still be mined (ours,
-//!   or one seen in the mempool); not listed by `z_listunspent`;
+//! - **held**: spent by an unmined transaction that can still be mined (our
+//!   send, an open PCZT of ours, or one seen in the mempool); listed by
+//!   `z_listunspent` only with its `includeHeld` extension;
 //! - **immature**: shielded coinbase less than 100 blocks deep;
 //! - **spendable**: deep enough under the confirmation policy (ZIP 315: 3
 //!   confirmations for the wallet's own change, 10 for received funds);
@@ -48,6 +49,9 @@ pub struct NoteRow {
     /// `None` until the transaction's history row is recorded; then the
     /// memo (trailing zeros trimmed), `Some(None)` for an empty memo.
     pub memo: Option<Option<Vec<u8>>>,
+    /// Spent by a transaction that is not mined yet and can still be: why,
+    /// its txid and its expiry height (listed only with `include_held`).
+    pub held: Option<(crate::lean_m::HeldReason, Bytes32, u32)>,
 }
 
 /// Which notes `z_listunspent` returns.
@@ -57,6 +61,8 @@ pub struct NoteFilter {
     pub maxconf: u32,
     /// Only notes paid to one of these (encoded) addresses.
     pub addresses: Option<Vec<String>>,
+    /// Also list notes held by an unmined spend (with `held` set).
+    pub include_held: bool,
 }
 
 /// Count and value.
@@ -82,8 +88,19 @@ pub struct NoteSummary {
     pub pending: Tally,
     pub immature: Tally,
     pub held: Tally,
+    /// `held` by reason: our unmined sends, open PCZTs, others' mempool
+    /// transactions.
+    pub held_by: HeldTallies,
     /// Unspent transparent outputs of the account.
     pub transparent: Tally,
+}
+
+/// Held notes by reason.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct HeldTallies {
+    pub unmined_sends: Tally,
+    pub pczt: Tally,
+    pub mempool: Tally,
 }
 
 /// The state of a note as SQL, given `?2` = target height (tip + 1), `?3` /
@@ -127,36 +144,57 @@ impl Store {
         let max_height = target - i64::from(filter.minconf);
         let min_height = target - i64::from(filter.maxconf);
         let addresses = filter.addresses.as_ref().map(serde_json::to_string).transpose()?;
-        let mut q = self.conn.prepare_cached(
-            "SELECT n.pool, n.txid, n.idx, n.height, n.value_zat, n.scope = 1, n.coinbase, o.kind, o.address, o.memo
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT n.pool, n.txid, n.idx, n.height, n.value_zat, n.scope = 1, n.coinbase, o.kind, o.address, o.memo,
+               n.pending_txid, n.pending_expiry, {}
              FROM notes n
              LEFT JOIN tx_outputs o
                ON o.txid = n.txid AND o.pool = n.pool + 2 AND o.idx = n.idx AND o.account = n.account
               AND o.kind IN (?6, ?7)
              WHERE n.account = ?1 AND n.spent_height IS NULL
-               AND NOT (n.pending_expiry IS NOT NULL AND (n.pending_expiry = 0 OR n.pending_expiry >= ?2))
+               AND (?8 OR NOT (n.pending_expiry IS NOT NULL AND (n.pending_expiry = 0 OR n.pending_expiry >= ?2)))
                AND n.height BETWEEN ?3 AND ?4
                AND (?5 IS NULL OR o.address IN (SELECT value FROM json_each(?5)))
              ORDER BY n.height, n.pool, n.position",
-        )?;
+            crate::lean_m::HeldReason::sql("n.pending_txid")
+        ))?;
         let rows = q
-            .query_map(rusqlite::params![account, target, min_height, max_height, addresses, RECEIVE, CHANGE], |r| {
-                Ok((
-                    r.get::<_, u8>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, u32>(2)?,
-                    r.get::<_, u32>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, bool>(5)?,
-                    r.get::<_, bool>(6)?,
-                    r.get::<_, Option<u8>>(7)?,
-                    r.get::<_, Option<String>>(8)?,
-                    r.get::<_, Option<Vec<u8>>>(9)?,
-                ))
-            })?
+            .query_map(
+                rusqlite::params![
+                    account,
+                    target,
+                    min_height,
+                    max_height,
+                    addresses,
+                    RECEIVE,
+                    CHANGE,
+                    filter.include_held
+                ],
+                |r| {
+                    Ok((
+                        r.get::<_, u8>(0)?,
+                        r.get::<_, Vec<u8>>(1)?,
+                        r.get::<_, u32>(2)?,
+                        r.get::<_, u32>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, bool>(5)?,
+                        r.get::<_, bool>(6)?,
+                        r.get::<_, Option<u8>>(7)?,
+                        r.get::<_, Option<String>>(8)?,
+                        r.get::<_, Option<Vec<u8>>>(9)?,
+                        (r.get::<_, Option<Vec<u8>>>(10)?, r.get::<_, Option<u32>>(11)?, r.get::<_, u8>(12)?),
+                    ))
+                },
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter()
-            .map(|(pool, txid, index, height, value, is_change, coinbase, kind, address, memo)| {
+            .map(|(pool, txid, index, height, value, is_change, coinbase, kind, address, memo, pending)| {
+                let held = match pending {
+                    (Some(t), Some(exp), reason) if exp == 0 || i64::from(exp) >= target => {
+                        Some((crate::lean_m::HeldReason::from_sql(reason), arr(&t)?, exp))
+                    }
+                    _ => None,
+                };
                 Ok(NoteRow {
                     pool: crate::lean::POOLS
                         .get(pool as usize)
@@ -170,6 +208,7 @@ impl Store {
                     coinbase,
                     address,
                     memo: kind.map(|_| memo),
+                    held,
                 })
             })
             .collect()
@@ -227,6 +266,27 @@ impl Store {
                 Ok(out)
             })?;
         let t = |i: usize| tally(cols[i].0, cols[i].1);
+        let mut held_by = HeldTallies::default();
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT {} AS reason, COUNT(*), TOTAL(value_zat) FROM notes
+             WHERE account = ?1 AND spent_height IS NULL
+               AND pending_expiry IS NOT NULL AND (pending_expiry = 0 OR pending_expiry >= ?2)
+             GROUP BY reason",
+            crate::lean_m::HeldReason::sql("pending_txid")
+        ))?;
+        let rows = q
+            .query_map(rusqlite::params![account, target], |r| {
+                Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?, r.get::<_, f64>(2)? as i64))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (reason, count, value) in rows {
+            let slot = match crate::lean_m::HeldReason::from_sql(reason) {
+                crate::lean_m::HeldReason::UnminedSend => &mut held_by.unmined_sends,
+                crate::lean_m::HeldReason::Pczt => &mut held_by.pczt,
+                crate::lean_m::HeldReason::Mempool => &mut held_by.mempool,
+            };
+            *slot = tally(count, value)?;
+        }
         Ok(NoteSummary {
             tip,
             total: t(0)?,
@@ -238,6 +298,7 @@ impl Store {
             pending: t(12)?,
             immature: t(13)?,
             held: t(14)?,
+            held_by,
             transparent: t(15)?,
         })
     }
@@ -394,7 +455,9 @@ mod tests {
                 )
                 .unwrap();
         }
-        let all = s.unspent_notes(0, &NoteFilter { minconf: 0, maxconf: 9_999_999, addresses: None }).unwrap();
+        let all = s
+            .unspent_notes(0, &NoteFilter { minconf: 0, maxconf: 9_999_999, addresses: None, include_held: false })
+            .unwrap();
         let ids: Vec<u8> = all.iter().map(|n| n.txid[0]).collect();
         assert_eq!(ids, vec![8, 10, 7, 1, 5, 6, 2, 3, 4], "unspent, not held, oldest first");
         let n1 = all.iter().find(|n| n.txid[0] == 1).unwrap();
@@ -406,22 +469,86 @@ mod tests {
         assert_eq!(n5.memo, None, "no history row yet: memo unknown");
         assert!(all.iter().find(|n| n.txid[0] == 7).unwrap().coinbase);
         // minconf 10: heights up to 991.
-        let deep = s.unspent_notes(0, &NoteFilter { minconf: 10, maxconf: 9_999_999, addresses: None }).unwrap();
+        let deep = s
+            .unspent_notes(0, &NoteFilter { minconf: 10, maxconf: 9_999_999, addresses: None, include_held: false })
+            .unwrap();
         assert_eq!(deep.iter().map(|n| n.txid[0]).collect::<Vec<_>>(), vec![8, 10, 7, 1, 5]);
         // maxconf 2: heights 999 and up.
-        let shallow = s.unspent_notes(0, &NoteFilter { minconf: 1, maxconf: 2, addresses: None }).unwrap();
+        let shallow =
+            s.unspent_notes(0, &NoteFilter { minconf: 1, maxconf: 2, addresses: None, include_held: false }).unwrap();
         assert_eq!(shallow.iter().map(|n| n.txid[0]).collect::<Vec<_>>(), vec![4]);
         let at = s
             .unspent_notes(
                 0,
-                &NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: Some(vec!["utest1b".into(), "x".into()]) },
+                &NoteFilter {
+                    minconf: 1,
+                    maxconf: 9_999_999,
+                    addresses: Some(vec!["utest1b".into(), "x".into()]),
+                    include_held: false,
+                },
             )
             .unwrap();
         assert_eq!(at.len(), 1);
         assert_eq!(at[0].txid[0], 2);
         assert!(
-            s.unspent_notes(1, &NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: None }).unwrap().len() == 1
+            s.unspent_notes(1, &NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: None, include_held: false })
+                .unwrap()
+                .len()
+                == 1
         );
+    }
+
+    /// Held notes by reason: in the summary, and listed only on request,
+    /// each with why, by which transaction and until when.
+    #[test]
+    fn held_notes_by_reason() {
+        use crate::lean_m::HeldReason;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(dir.path());
+        s.notes = mixed();
+        // Note 9 is held by [9; 32], our send; note 2 by an open PCZT; note
+        // 4 by a transaction seen in the mempool.
+        s.notes[1].pending = Some(([0xb2; 32], 1_010));
+        s.notes[3].pending = Some(([0xb4; 32], 1_040));
+        s.persist().unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                [vec![9u8; 32]],
+            )
+            .unwrap();
+        s.conn.execute("INSERT INTO pczt_holds(txid, expiry_height) VALUES (?1, 1010)", [vec![0xb2u8; 32]]).unwrap();
+        let sum = s.note_summary(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(sum.held, Tally { count: 3, value_zat: 50_000 + 20_000 + 7_000 });
+        assert_eq!(
+            sum.held_by,
+            HeldTallies {
+                unmined_sends: Tally { count: 1, value_zat: 50_000 },
+                pczt: Tally { count: 1, value_zat: 20_000 },
+                mempool: Tally { count: 1, value_zat: 7_000 },
+            }
+        );
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.held.unmined_sends + b.held.pczt + b.held.mempool, sum.held.value_zat);
+
+        let all = NoteFilter { minconf: 0, maxconf: 9_999_999, addresses: None, include_held: false };
+        let listed = s.unspent_notes(0, &all).unwrap();
+        assert!(listed.iter().all(|n| n.held.is_none()));
+        assert!(!listed.iter().any(|n| [2, 4, 9].contains(&n.txid[0])), "held notes are left out by default");
+        let with = s.unspent_notes(0, &NoteFilter { include_held: true, ..all }).unwrap();
+        assert_eq!(with.len(), listed.len() + 3);
+        let held: Vec<(u8, HeldReason, u8, u32)> =
+            with.iter().filter_map(|n| n.held.map(|(r, t, e)| (n.txid[0], r, t[0], e))).collect();
+        assert_eq!(
+            held,
+            vec![
+                (9, HeldReason::UnminedSend, 9, 1_040),
+                (2, HeldReason::Pczt, 0xb2, 1_010),
+                (4, HeldReason::Mempool, 0xb4, 1_040),
+            ]
+        );
+        // An expired hold is no hold: note 10 is listed as free.
+        assert!(with.iter().find(|n| n.txid[0] == 10).unwrap().held.is_none());
     }
 
     /// A pool-sized wallet: many spent notes, thousands unspent. Each call is
@@ -454,7 +581,9 @@ mod tests {
         }
         let t = std::time::Instant::now();
         let sum = s.note_summary(0, crate::wallet::default_policy()).unwrap();
-        let list = s.unspent_notes(0, &NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: None }).unwrap();
+        let list = s
+            .unspent_notes(0, &NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: None, include_held: false })
+            .unwrap();
         let elapsed = t.elapsed();
         assert_eq!(sum.total.count, u64::from(unspent));
         assert_eq!(list.len(), unspent as usize);

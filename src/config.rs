@@ -171,6 +171,10 @@ pub struct FileConfig {
     /// Largest transaction a send may build, in bytes (default 250000, what
     /// nodes relay; 0 turns the check off). Checked before proving.
     pub max_tx_bytes: Option<usize>,
+    /// How a send picks its notes (node store): "best_fit" (default, the
+    /// smallest note that covers the payment, else the fewest notes) or
+    /// "largest_first".
+    pub note_selection: Option<String>,
     /// Named wallets keep their accounts in the default wallet's node store
     /// and share its scan (default true). False gives each new named wallet a
     /// store and a scan of its own, as before.
@@ -236,6 +240,7 @@ pub struct Config {
     pub wallet_store_sdk: bool,
     pub health: Option<crate::health::HealthConfig>,
     pub max_tx_bytes: usize,
+    pub note_selection: crate::note_select::NoteSelection,
     pub shared_node_store: bool,
     /// Opt-in consolidation and coinbase sweep (default wallet only).
     pub mining: crate::mining::MiningConfig,
@@ -454,6 +459,12 @@ impl Config {
             compact_blocks,
             node_indexer,
             max_tx_bytes: file.max_tx_bytes.unwrap_or(crate::tx_size::DEFAULT_MAX_TX_BYTES),
+            note_selection: match file.note_selection.as_deref() {
+                None => crate::note_select::NoteSelection::default(),
+                Some(s) => crate::note_select::NoteSelection::parse(s).ok_or_else(|| {
+                    anyhow::anyhow!("note_selection must be \"best_fit\" or \"largest_first\", not {s:?}")
+                })?,
+            },
             shared_node_store: file.shared_node_store.unwrap_or(true),
             auth,
             health,
