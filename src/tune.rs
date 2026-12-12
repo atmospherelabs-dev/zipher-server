@@ -51,6 +51,12 @@ knobs! {
         "Outputs per batched trial decryption call.";
     enhance_chunk, "ZIPHERD_ENHANCE_CHUNK", 256, 100_000,
         "Full transactions per history chunk (each applied under the store lock).";
+    hist_pass_txs, "ZIPHERD_HIST_PASS_TXS", 5_000, 10_000_000,
+        "Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, \
+         which follow at once, so new blocks are scanned in between.";
+    hist_pass_secs, "ZIPHERD_HIST_PASS_SECS", 30, 86_400,
+        "Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the \
+         next pass.";
 }
 
 /// Batched trial decryption over a whole scan batch before the per-block

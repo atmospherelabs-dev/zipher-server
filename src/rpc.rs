@@ -442,6 +442,10 @@ const METHODS: &[(&str, &str)] = &[
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
     ("getbalance", "getbalance ( \"*\" minconf )"),
     ("getbalances", "getbalances"),
+    (
+        "z_gettotalbalance",
+        "z_gettotalbalance ( minconf includeWatchonly )  (zcashd's: transparent, private and total as decimal strings)",
+    ),
     ("getbestblockhash", "getbestblockhash"),
     ("getblockchaininfo", "getblockchaininfo"),
     ("getblockcount", "getblockcount"),
@@ -595,6 +599,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             let b = with_w(state, move |w| w.balances(policy)).await?;
             Ok(json!(wallet::zec_amount(b.spendable)))
         }
+        "z_gettotalbalance" => z_gettotalbalance(state, params).await,
         "getbalances" => {
             let b = with_w(state, |w| w.balances(wallet::confirmations_policy(None)?)).await?;
             Ok(json!({"mine": {
@@ -617,6 +622,48 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         }
         _ => Err(RpcError::new(code::METHOD_NOT_FOUND, "Method not found")),
     }
+}
+
+/// zcashd's `FormatMoney`: ZEC with up to 8 decimals, trailing zeros trimmed
+/// to at least two ("0.00", "1.50", "0.0005").
+fn format_money(zat: u64) -> String {
+    let mut s = format!("{}.{:08}", zat / 100_000_000, zat % 100_000_000);
+    while s.ends_with('0') && s.len() - s.find('.').expect("a point") > 3 {
+        s.pop();
+    }
+    s
+}
+
+/// `z_gettotalbalance ( minconf includeWatchonly )`, for scripts written for
+/// zcashd: `{"transparent", "private", "total"}` as decimal strings. The
+/// values are `getbalances`' spendable buckets: `transparent` is the
+/// transparent funds (with Bonsai coins on test networks) and `private` the
+/// shielded ones, each at `minconf` confirmations (default: `getbalances`'
+/// ZIP 315 depths). As in zcashd, a wallet without spending keys reports
+/// zero unless `includeWatchonly` is true.
+async fn z_gettotalbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    if params.len() > 2 {
+        return Err(RpcError::new(code::INVALID_PARAMETER, "z_gettotalbalance ( minconf includeWatchonly )"));
+    }
+    let minconf = opt_u32(params, 0, "minconf")?;
+    let include_watchonly = match params.get(1) {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeWatchonly must be a boolean")),
+    };
+    let policy =
+        wallet::confirmations_policy(minconf).map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
+    let (transparent, private) = if state.config.is_watch_only() && !include_watchonly {
+        (0, 0)
+    } else {
+        let b = with_w(state, move |w| w.balances(policy)).await?;
+        (b.transparent_spendable.into_u64() + b.pq_spendable.into_u64(), b.spendable.into_u64())
+    };
+    Ok(json!({
+        "transparent": format_money(transparent),
+        "private": format_money(private),
+        "total": format_money(transparent + private),
+    }))
 }
 
 /// `zipherd_listevents ( after_id limit )` → events after `after_id`, oldest
@@ -770,14 +817,24 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
         Ok((w.balances(wallet::confirmations_policy(None)?)?, w.scanned_height()?.map(BlockHeight::from_u32)))
     })
     .await?;
-    let (tip, fetching) = {
+    let (tip, fetching, remaining, stalled) = {
         let s = state.status.read().await;
-        (s.node_tip, s.fetching_transactions)
+        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes)
     };
     let scanning = match (scanned, tip) {
         (Some(s), Some(t)) if s < t => json!({"progress": u32::from(s) as f64 / u32::from(t) as f64}),
-        // Blocks are scanned; full transactions found in them are still being fetched.
-        _ if fetching => json!({"progress": 1.0, "fetching_transactions": true}),
+        // Blocks are scanned; full transactions found in them are still being
+        // fetched (on the node store, a backlog fetched over several passes).
+        _ if fetching => {
+            let mut v = json!({"progress": 1.0, "fetching_transactions": true});
+            if remaining > 0 {
+                v["remaining_transactions"] = json!(remaining);
+            }
+            if stalled > 0 {
+                v["stalled_passes"] = json!(stalled);
+            }
+            v
+        }
         _ => json!(false),
     };
     Ok(json!({
@@ -1048,6 +1105,53 @@ mod tests {
         assert!(r["error"]["message"].as_str().unwrap().contains("both"), "{r}");
     }
 
+    #[test]
+    fn money_is_formatted_as_zcashd_does() {
+        for (zat, s) in [
+            (0, "0.00"),
+            (1, "0.00000001"),
+            (50_000, "0.0005"),
+            (150_000_000, "1.50"),
+            (2_100_000_000_000_000, "21000000.00"),
+        ] {
+            assert_eq!(format_money(zat), s);
+        }
+    }
+
+    /// A wallet from before zipherd kept issued-address marks in its service
+    /// database (addresses handed out by the store alone): loading it seeds
+    /// the marks from the store, never lowering them, so a rebuilt store does
+    /// not hand those addresses out again.
+    #[tokio::test]
+    async fn loading_a_wallet_seeds_its_address_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let network = s.config.chain.network();
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            for _ in 0..3 {
+                lean.new_shielded_ua(&network, 0).unwrap();
+            }
+            for _ in 0..2 {
+                lean.next_taddr(&network, 0, crate::lean_t::EXTERNAL).unwrap();
+            }
+        }
+        let marks = |s: &Arc<AppState>| {
+            let st = s.store.lock().unwrap();
+            (st.address_mark("shielded").unwrap(), st.address_mark("transparent").unwrap())
+        };
+        assert_eq!(marks(&s), (0, 0), "issued outside issue_address: no marks yet");
+        crate::wallets::seed_address_marks(&s.config, &s.backend, &s.store).await;
+        let want = with_w(&s, |w| w.address_marks()).await.unwrap();
+        assert_eq!(marks(&s), (want.0, u128::from(want.1)));
+        assert_eq!(want.0, crate::parity_rpc::SHIELDED_FLOOR + 3);
+        assert!(want.1 >= 2, "{want:?}");
+        // Never lowered.
+        s.store.lock().unwrap().raise_address_mark("transparent", 500).unwrap();
+        crate::wallets::seed_address_marks(&s.config, &s.backend, &s.store).await;
+        assert_eq!(marks(&s).1, 500);
+    }
+
     #[tokio::test]
     async fn wallet_rpcs_on_the_lean_store() {
         let dir = tempfile::tempdir().unwrap();
@@ -1089,6 +1193,29 @@ mod tests {
         assert_eq!(u["result"][0]["amount"], json!(0.0005));
         assert_eq!(u["result"][0]["confirmations"], json!(51));
         assert_eq!(u["result"][0]["address"], json!(deposit));
+        // No spending keys here: watch-only outputs are not spendable, still solvable.
+        assert_eq!(u["result"][0]["spendable"], json!(false));
+        assert_eq!(u["result"][0]["solvable"], json!(true));
+        // An empty address list filters nothing (Bitcoin Core, zcashd).
+        let empty = call(r#"{"method":"listunspent","params":[1,9999999,[]],"id":1}"#.into()).await;
+        assert_eq!(empty["result"], u["result"]);
+        let other = call(
+            r#"{"method":"listunspent","params":[1,9999999,["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]],"id":1}"#.into(),
+        )
+        .await;
+        assert_eq!(other["result"], json!([]));
+        // zcashd's z_gettotalbalance: decimal strings; watch-only funds only when asked for.
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#.into()).await;
+        assert_eq!(t["result"], json!({"transparent": "0.00", "private": "0.00", "total": "0.00"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[1,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "0.00", "total": "0.0005"}));
+        let t = call(r#"{"method":"z_gettotalbalance","params":[60,true],"id":1}"#.into()).await;
+        assert_eq!(t["result"]["transparent"], json!("0.00"), "51 confirmations, 60 asked");
+        for bad in [r#"[0]"#, r#"[1,"yes"]"#, r#"[1,true,false]"#] {
+            let t = call(format!(r#"{{"method":"z_gettotalbalance","params":{bad},"id":1}}"#)).await;
+            assert!(t["error"]["code"].is_i64(), "{bad}: {t}");
+        }
+        assert!(call(r#"{"method":"help","params":["z_gettotalbalance"],"id":1}"#.into()).await["result"].is_string());
         let b = call(r#"{"method":"getbalances","id":1}"#.into()).await;
         assert_eq!(b["result"]["transparent"]["trusted"], json!(0.0005));
         assert_eq!(b["result"]["mine"]["trusted"], json!(0.0));
@@ -1212,6 +1339,10 @@ mod tests {
         std::fs::write(s.config.seed_path(), b"{}").unwrap();
         let l = call(r#"{"method":"z_listunspent","id":1}"#).await;
         assert_eq!(l["result"][0]["spendable"], json!(true));
+        let u = call(r#"{"method":"listunspent","id":1}"#).await;
+        assert_eq!(u["result"][0]["spendable"], json!(true), "{u}");
+        let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
+        assert_eq!(t["result"], json!({"transparent": "0.0005", "private": "1.50", "total": "1.5005"}));
     }
 
     /// A named wallet in the default wallet's node store: its own account

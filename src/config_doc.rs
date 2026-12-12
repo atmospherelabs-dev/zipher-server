@@ -160,6 +160,16 @@ pub const KEYS: &[Key] = &[
     ),
     secret("node_rpc_password", NetworkNode, Common, "\"node-rpc-password\"", "Password for node_rpc_user."),
     key(
+        "node_rpc_ca_file",
+        NetworkNode,
+        Expert,
+        None,
+        "\"/etc/zipherd/node-ca.pem\"",
+        "Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates \
+         trusted in addition to the default roots, for node_rpc and compact_blocks. Checked at startup and by \
+         `zipherd config`.",
+    ),
+    key(
         "lightwalletd",
         NetworkNode,
         Expert,

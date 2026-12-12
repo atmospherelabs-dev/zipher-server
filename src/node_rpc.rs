@@ -154,16 +154,35 @@ impl NodeClient {
     /// HTTPS or to a loopback/private host.
     #[cfg(test)]
     pub fn new(url: &str, auth: Option<String>, network: Network) -> Result<Self> {
-        Self::with_proxy(url, auth, network, None)
+        Self::with_tls(url, auth, network, None, None)
     }
 
     /// As [`NodeClient::new`], reaching a non-local node through a SOCKS5 proxy.
+    #[cfg(test)]
     pub fn with_proxy(url: &str, auth: Option<String>, network: Network, proxy: Option<&str>) -> Result<Self> {
+        Self::with_tls(url, auth, network, proxy, None)
+    }
+
+    /// As [`NodeClient::with_proxy`], also trusting the CA certificates of
+    /// `ca` (`node_rpc_ca_file`) besides the default roots.
+    pub fn with_tls(
+        url: &str,
+        auth: Option<String>,
+        network: Network,
+        proxy: Option<&str>,
+        ca: Option<&crate::config::NodeCa>,
+    ) -> Result<Self> {
         let parsed = reqwest::Url::parse(url).with_context(|| format!("invalid node RPC URL {url}"))?;
         if auth.is_some() && parsed.scheme() != "https" && !host_is_local(&parsed) {
             bail!("refusing to send node RPC credentials over plain HTTP to {url}; use https or a local address");
         }
-        let http = crate::proxy::http_builder(proxy)?
+        let mut builder = crate::proxy::http_builder(proxy)?;
+        if let Some(ca) = ca {
+            for cert in crate::config::NodeCa::certificates(&ca.pem)? {
+                builder = builder.add_root_certificate(cert);
+            }
+        }
+        let http = builder
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(120))
@@ -326,8 +345,13 @@ impl NodeClient {
 
     /// Read compact blocks from a lightwalletd-compatible server (see
     /// `compact_blocks` in the config) and check each range against the node.
-    pub fn with_compact_source(mut self, url: &str, proxy: Option<&str>) -> Result<Self> {
-        self.compact = Some(crate::node::connect_lazy(url, proxy)?);
+    pub fn with_compact_source(
+        mut self,
+        url: &str,
+        proxy: Option<&str>,
+        ca: Option<&crate::config::NodeCa>,
+    ) -> Result<Self> {
+        self.compact = Some(crate::node::connect_lazy(url, proxy, ca.map(|c| c.pem.as_slice()))?);
         Ok(self)
     }
 
@@ -1406,6 +1430,85 @@ mod tests {
             (m.sapling_commitment_tree_size, m.orchard_commitment_tree_size, m.ironwood_commitment_tree_size),
             (3, 4, 5)
         );
+    }
+
+    /// A JSON-RPC node behind TLS whose certificate a private CA signed
+    /// (`testdata/tls`): every request answers `result`. Its URL.
+    async fn tls_node(result: Value) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{self, pki_types::pem::PemObject};
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tls");
+        let certs = rustls::pki_types::CertificateDer::pem_file_iter(dir.join("server.pem"))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        let key = rustls::pki_types::PrivateKeyDer::from_pem_file(dir.join("server.key")).unwrap();
+        #[allow(deprecated)] // the provider reqwest uses here
+        let provider = rustls::crypto::ring::default_provider();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, result) = (acceptor.clone(), result.clone());
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else { return };
+                    // One request: headers, then Content-Length bytes of body.
+                    let mut got = vec![];
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        let Ok(n) = tls.read(&mut buf).await else { return };
+                        if n == 0 {
+                            return;
+                        }
+                        got.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&got).to_lowercase();
+                        if let Some(end) = text.find("\r\n\r\n") {
+                            let len = text
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            if got.len() >= end + 4 + len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = json!({"jsonrpc": "2.0", "id": 1, "result": result}).to_string();
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = tls.write_all(reply.as_bytes()).await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        format!("https://127.0.0.1:{}/", addr.port())
+    }
+
+    /// `node_rpc_ca_file`: a node behind TLS with a private CA is refused
+    /// with the default roots, and reached once its CA is trusted (in
+    /// addition to the default roots, not instead of them).
+    #[tokio::test]
+    async fn a_node_behind_a_private_ca_is_reached_with_node_rpc_ca_file() {
+        let url = tls_node(json!(4242)).await;
+        let plain = NodeClient::new(&url, None, Network::TestNetwork).unwrap();
+        let e = plain.call("getblockcount", json!([])).await.unwrap_err();
+        assert!(format!("{e:#}").to_lowercase().contains("certificate"), "{e:#}");
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tls");
+        let ca = crate::config::NodeCa::load(&dir.join("ca.pem")).unwrap();
+        let trusted = NodeClient::with_tls(&url, None, Network::TestNetwork, None, Some(&ca)).unwrap();
+        assert_eq!(trusted.call("getblockcount", json!([])).await.unwrap(), json!(4242));
+        // Credentials are sent over it (https, so not refused as plain HTTP).
+        let auth = NodeClient::with_tls(&url, Some("u:p".into()), Network::TestNetwork, None, Some(&ca)).unwrap();
+        assert_eq!(auth.call("getblockcount", json!([])).await.unwrap(), json!(4242));
     }
 
     #[tokio::test]

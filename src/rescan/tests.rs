@@ -217,6 +217,89 @@ fn a_rescan_starts_at_or_below_the_birthday() {
     assert_eq!(s.start_height(), Some(from + 10));
 }
 
+/// A rescan run again after one that did not finish (stopped, crashed)
+/// points its undo hint at the copy made before the first attempt, not at a
+/// copy of the half-rebuilt store; once a rescan finished, the next one makes
+/// a new copy.
+#[test]
+fn a_rescan_run_again_points_at_the_copy_from_before_the_first() {
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let from = f.blocks[0].height as u32;
+    let path = dir.path().join("lean.sqlite");
+    let mut s = Store::open(&path).unwrap();
+    s.add_account(account(0, "default", &keys[0], from)).unwrap();
+    drop(s);
+    let copies = || {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().contains(".pre-rescan-"))
+            .collect();
+        v.sort();
+        v
+    };
+    let start = |path: &Path| {
+        let (copy, stamp, new) = undo_copy(path).unwrap();
+        let mut s = Store::open(path).unwrap();
+        s.reset_chain(&NET, from, from + 100).unwrap();
+        s.set_rescan_backup(stamp).unwrap();
+        (copy, new)
+    };
+    let (first, new) = start(&path);
+    assert!(new && first.exists());
+    // It stops halfway; run again (twice): the same copy, none of the half-rebuilt store.
+    for _ in 0..2 {
+        assert_eq!(start(&path), (first.clone(), false));
+    }
+    assert_eq!(copies(), vec![first.clone()]);
+    // The copy is from before the rescan: the store it saved had no reset in it.
+    assert_eq!(Store::open(&first).unwrap().warmup_until(), None);
+    // Finished: the bookkeeping goes, and the next rescan copies again.
+    let mut s = Store::open(&path).unwrap();
+    rescan_fixture(&mut s, &f, from + 100);
+    s.finish_rescan().unwrap();
+    assert_eq!(s.unfinished_rescan_backup(), None);
+    drop(s);
+    let (second, new) = start(&path);
+    assert!(new && second != first);
+    // An earlier copy deleted by hand: a new one, rather than pointing at nothing.
+    std::fs::remove_file(&second).unwrap();
+    let (third, new) = start(&path);
+    assert!(new && third.exists());
+}
+
+/// Which transparent addresses received funds is chain state: a rescan
+/// clears it (the rescan's UTXO and history passes mark them again from the
+/// node's chain), so a payment seen only on an abandoned chain does not keep
+/// widening the restore horizon. Addresses handed out stay handed out.
+#[test]
+fn transparent_used_flags_do_not_survive_a_rescan() {
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let from = f.blocks[0].height as u32;
+    let path = dir.path().join("lean.sqlite");
+    let mut s = Store::open(&path).unwrap();
+    s.add_account(account(0, "default", &keys[0], from)).unwrap();
+    s.ensure_gap(&NET).unwrap();
+    let fresh_horizon = s.restore_horizon(0);
+    // Funded on a fork (index 700), and one address handed out (index 3).
+    let funded = s.taddrs.iter().find(|a| a.scope == 0 && a.index == 700).unwrap().script.clone();
+    s.mark_taddr_used(&funded).unwrap();
+    s.import_exposed(&NET, 0, 0, 3, from).unwrap();
+    assert_eq!(s.restore_horizon(0), 700 + crate::wallet::gap_limits().external());
+    let derived = s.taddrs.len();
+    s.reset_chain(&NET, from, from + 100).unwrap();
+    assert!(s.taddrs.iter().all(|a| !a.used), "in memory");
+    assert_eq!(s.restore_horizon(0), fresh_horizon);
+    let s = Store::open(&path).unwrap();
+    assert!(s.taddrs.iter().all(|a| !a.used), "on disk");
+    assert_eq!(s.taddrs.len(), derived, "addresses kept, still watched");
+    assert!(s.taddrs.iter().any(|a| a.scope == 0 && a.index == 3 && a.exposed_at.is_some()), "handed out stays");
+}
+
 #[test]
 fn the_data_directory_lock_is_exclusive() {
     let dir = tempfile::tempdir().unwrap();

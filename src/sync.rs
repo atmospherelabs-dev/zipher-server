@@ -119,6 +119,73 @@ pub struct SyncStatus {
     /// The wallet's scanned height after the last successful pass (what the
     /// health endpoints read, so probes never wait on the store).
     pub scanned: Option<u32>,
+    /// Full transactions the node store still has to fetch for history
+    /// (a backlog larger than one pass's budget, see [`HistoryProgress`]).
+    pub hist_remaining: usize,
+    /// Passes in a row in which that backlog did not shrink (a failed pass
+    /// counts); zero while history makes progress.
+    pub hist_stalled_passes: u32,
+}
+
+/// What a sync pass left to do.
+#[derive(Debug, Default, Clone, Copy)]
+struct PassOutcome {
+    /// Full transactions left for the next passes (node store).
+    hist_remaining: usize,
+    /// Full transactions this pass stored.
+    hist_stored: usize,
+}
+
+/// Passes in a row without history progress, while a backlog remains, before
+/// zipherd warns (and every this many passes after that).
+const HIST_STALL_WARN: u32 = 5;
+
+/// A node store's history backfill across passes. A large backlog (a first
+/// sync of a busy wallet) is fetched a budget per pass, so every pass scans
+/// new blocks first and balances stay current; the next pass follows at once
+/// while the backlog shrinks. Meanwhile `fetching_transactions` is set (and
+/// `getwalletinfo` reports `scanning`), and a backlog that stops shrinking is
+/// reported.
+#[derive(Debug, Default)]
+struct HistoryProgress {
+    stalled: u32,
+}
+
+impl HistoryProgress {
+    /// Record a pass (`None`: it failed). Returns whether the next pass should
+    /// follow at once (a backlog remains and this pass reduced it).
+    fn record(&mut self, status: &mut SyncStatus, pass: Option<PassOutcome>) -> bool {
+        let hurry = match pass {
+            Some(p) => {
+                status.hist_remaining = p.hist_remaining;
+                status.fetching_transactions = p.hist_remaining > 0;
+                if p.hist_remaining == 0 || p.hist_stored > 0 {
+                    self.stalled = 0;
+                } else {
+                    self.stalled += 1;
+                }
+                p.hist_remaining > 0 && p.hist_stored > 0
+            }
+            None => {
+                if status.hist_remaining > 0 {
+                    self.stalled += 1;
+                }
+                false
+            }
+        };
+        status.hist_stalled_passes = self.stalled;
+        if self.stalled > 0 && self.stalled.is_multiple_of(HIST_STALL_WARN) {
+            tracing::warn!(
+                "history fetching has made no progress for {} passes ({} transactions left): balances and \
+                 listtransactions may be incomplete; check that the node answers getrawtransaction and \
+                 getaddresstxids{}",
+                self.stalled,
+                status.hist_remaining,
+                status.last_error.as_deref().map(|e| format!(" (last error: {e})")).unwrap_or_default()
+            );
+        }
+        hurry
+    }
 }
 
 pub type SharedStatus = Arc<RwLock<SyncStatus>>;
@@ -226,7 +293,9 @@ pub async fn run_forever(
     let mut passes = backend.handle().map(|h| h.passes.subscribe());
     let follower = backend.handle().is_some_and(|h| !h.scanner);
     let mut guard = NetworkGuard::default();
+    let mut history = HistoryProgress::default();
     loop {
+        let mut hurry = false;
         // A watch-only wallet waiting for `z_importviewingkey` has nothing to
         // scan, unless it scans a store other wallets' accounts share.
         let own = matches!(crate::wstore::with(&config, &backend, |w| w.has_account()).await, Ok(true));
@@ -255,12 +324,14 @@ pub async fn run_forever(
                 guard.failed();
             }
             match result {
-                Ok(()) if backend.lean().is_some() => {
-                    // The lean scan already fetched full transactions and the mempool.
+                Ok(outcome) if backend.lean().is_some() => {
+                    // The lean scan already fetched full transactions (up to its
+                    // budget) and the mempool.
                     mark_synced(&status).await;
                     backoff = Duration::from_secs(config.sync_interval_secs);
+                    hurry = history.record(&mut *status.write().await, Some(outcome));
                 }
-                Ok(()) => {
+                Ok(_) => {
                     mark_synced(&status).await;
                     if let Ok(h) = crate::wstore::with(&config, &backend, |w| w.scanned_height()).await {
                         status.write().await.scanned = h;
@@ -286,7 +357,10 @@ pub async fn run_forever(
                 }
                 Err(e) => {
                     tracing::warn!("sync pass failed: {e:#}");
-                    status.write().await.last_error = Some(format!("{e:#}"));
+                    let mut st = status.write().await;
+                    st.last_error = Some(format!("{e:#}"));
+                    history.record(&mut st, None);
+                    drop(st);
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                 }
             }
@@ -318,8 +392,10 @@ pub async fn run_forever(
             tracing::warn!("event delivery failed: {e:#}");
         }
         let healthy = backoff == Duration::from_secs(config.sync_interval_secs);
+        // A history backlog left by the pass: the next one follows at once.
+        let wait = if hurry { Duration::ZERO } else { backoff };
         tokio::select! {
-            _ = tokio::time::sleep(backoff) => {}
+            _ = tokio::time::sleep(wait) => {}
             _ = shutdown.changed() => {}
             _ = changed(&mut passes), if follower => {}
             _ = node_changed(&config, &backend), if healthy => {}
@@ -450,7 +526,7 @@ async fn mark_synced(status: &SharedStatus) {
     s.last_error = None;
 }
 
-async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::Backend) -> Result<()> {
+async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::Backend) -> Result<PassOutcome> {
     match crate::chain::Backend::from_config(config)? {
         crate::chain::Backend::Node(client) if backend.lean().is_some() => {
             let shared = backend.lean().expect("checked");
@@ -487,7 +563,14 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                     stats.mempool_ms
                 );
             }
-            Ok(())
+            if stats.hist_remaining > 0 {
+                tracing::info!(
+                    "history: stored {} full transactions, {} left for the next passes",
+                    stats.hist_stored,
+                    stats.hist_remaining
+                );
+            }
+            Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_stored: stats.hist_stored })
         }
         crate::chain::Backend::Node(client) => {
             let stats =
@@ -506,9 +589,11 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                     st.parse_us.swap(0, Relaxed) / 1000,
                 );
             }
-            Ok(())
+            Ok(PassOutcome::default())
         }
-        crate::chain::Backend::Lightwalletd(url, _) => lwd_pass(config, status, &url).await,
+        crate::chain::Backend::Lightwalletd(url, _) => {
+            lwd_pass(config, status, &url).await.map(|()| PassOutcome::default())
+        }
     }
 }
 
@@ -708,6 +793,42 @@ mod tests {
 
     use super::*;
     use zcash_client_backend::data_api::scanning::ScanPriority;
+
+    /// A history backlog fetched over several passes: `fetching_transactions`
+    /// (and `getwalletinfo`'s `scanning`) stays set with the count left until
+    /// the backlog is empty; each pass that shrinks it has the next follow at
+    /// once; passes that do not (or fail) are counted as stalled, and progress
+    /// clears that.
+    #[test]
+    fn a_history_backlog_keeps_fetching_set_until_it_is_empty() {
+        let mut st = SyncStatus::default();
+        let mut h = HistoryProgress::default();
+        let pass = |left, stored| Some(PassOutcome { hist_remaining: left, hist_stored: stored });
+        for left in [9_000, 4_000, 1] {
+            assert!(h.record(&mut st, pass(left, 5_000)), "the next pass follows at once");
+            assert!(st.fetching_transactions);
+            assert_eq!((st.hist_remaining, st.hist_stalled_passes), (left, 0));
+        }
+        assert!(!h.record(&mut st, pass(0, 1)));
+        assert!(!st.fetching_transactions);
+        assert_eq!(st.hist_remaining, 0);
+        // Nothing left: a quiet pass is not a stall.
+        assert!(!h.record(&mut st, pass(0, 0)));
+        assert_eq!(st.hist_stalled_passes, 0);
+        assert!(!h.record(&mut st, None), "a failed pass without a backlog");
+        assert_eq!(st.hist_stalled_passes, 0);
+
+        // A backlog that stops shrinking: counted, not hurried; failures count too.
+        h.record(&mut st, pass(70, 30));
+        for n in 1..=HIST_STALL_WARN {
+            let hurry = if n % 2 == 0 { h.record(&mut st, None) } else { h.record(&mut st, pass(70, 0)) };
+            assert!(!hurry);
+            assert_eq!(st.hist_stalled_passes, n);
+            assert!(st.fetching_transactions);
+        }
+        assert!(h.record(&mut st, pass(40, 30)));
+        assert_eq!(st.hist_stalled_passes, 0);
+    }
 
     fn block(h: u64) -> CompactBlock {
         CompactBlock { height: h, ..Default::default() }

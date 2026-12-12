@@ -36,6 +36,7 @@ must be readable by its owner only (`chmod 600`).
 | `node_rpc_cookie` | unset | common | Set when the node uses cookie authentication: the path of its .cookie file. |
 | `node_rpc_user` | unset | common | Set, with node_rpc_password, when the node uses a fixed RPC login instead of a cookie. |
 | `node_rpc_password` | unset | common | Password for node_rpc_user. |
+| `node_rpc_ca_file` | unset | expert | Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc and compact_blocks. Checked at startup and by `zipherd config`. |
 | `lightwalletd` | unset | expert | Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). |
 | `proxy` | unset | expert | Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. |
 | `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. |
@@ -146,6 +147,8 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_COMPACT_INFLIGHT` | 8 | 1 to 64 | `GetBlockRange` streams open at once to a compact block source. |
 | `ZIPHERD_DECRYPT_CHUNK` | 64 | 1 to 65536 | Outputs per batched trial decryption call. |
 | `ZIPHERD_ENHANCE_CHUNK` | 256 | 1 to 100000 | Full transactions per history chunk (each applied under the store lock). |
+| `ZIPHERD_HIST_PASS_TXS` | 5000 | 1 to 10000000 | Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between. |
+| `ZIPHERD_HIST_PASS_SECS` | 30 | 1 to 86400 | Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass. |
 | `ZIPHERD_PREFILTER` | 1 | 0 or 1 | Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off. |
 | `ZIPHERD_DEFER_CHANGE` | 0 | 0 or 1 | 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan. |
 
@@ -186,6 +189,8 @@ node_rpc = "http://127.0.0.1:8232"
 # node_rpc_user = "zipherd"
 # [common] Password for node_rpc_user. (Unset by default.)
 # node_rpc_password = "node-rpc-password"
+# [expert] Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc and compact_blocks. Checked at startup and by `zipherd config`. (Unset by default.)
+# node_rpc_ca_file = "/etc/zipherd/node-ca.pem"
 # [expert] Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). (Unset by default.)
 # lightwalletd = "https://lightwalletd.example:443"
 # [expert] Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. (Unset by default.)
@@ -297,6 +302,8 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_COMPACT_INFLIGHT=8  (1 to 64) `GetBlockRange` streams open at once to a compact block source.
 # ZIPHERD_DECRYPT_CHUNK=64  (1 to 65536) Outputs per batched trial decryption call.
 # ZIPHERD_ENHANCE_CHUNK=256  (1 to 100000) Full transactions per history chunk (each applied under the store lock).
+# ZIPHERD_HIST_PASS_TXS=5000  (1 to 10000000) Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between.
+# ZIPHERD_HIST_PASS_SECS=30  (1 to 86400) Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass.
 # ZIPHERD_PREFILTER=1  (0 or 1) Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off.
 # ZIPHERD_DEFER_CHANGE=0  (0 or 1) 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan.
 ```

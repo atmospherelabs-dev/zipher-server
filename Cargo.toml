@@ -83,6 +83,7 @@ proptest = "1"
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }
 http-body-util = "0.1"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [profile.release]
 lto = "thin"

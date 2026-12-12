@@ -735,6 +735,73 @@ mod tests {
         }
     }
 
+    /// A history backlog fetched over several sync passes: the history height
+    /// (`complete`) rises a step per pass while the store is at the node's
+    /// tip. Each deposit is reported as the pass that fetched it is read,
+    /// once, none reversed, and the events are those of one pass fetching it
+    /// all.
+    #[test]
+    fn a_history_backlog_fetched_over_several_passes_reports_each_deposit_once() {
+        let e = |i: u32| Entry {
+            txid: format!("{i:064x}"),
+            mined_height: Some(100 + i * 10),
+            block_time: None,
+            expired: false,
+            coinbase: false,
+            category: "receive",
+            address: Some("addr".into()),
+            amount_zat: 1000 + i64::from(i),
+            fee_zat: None,
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let all: Vec<Entry> = (0..50).map(e).collect();
+        let (tip, n) = (700, NotifyConfig { deposit_confirmations: 10, ..Default::default() });
+        // What an event scan reads when history is complete to `complete`.
+        let scan = |ev: &mut EventDb, complete: u32| {
+            let floor = scan_floor(ev.scan_start().unwrap(), 1, tip, n.deposit_confirmations);
+            let entries = all
+                .iter()
+                .filter(|x| x.mined_height.unwrap() <= complete && floor.is_none_or(|f| x.mined_height.unwrap() > f))
+                .cloned()
+                .collect();
+            let read = HistoryRead {
+                entries,
+                floor,
+                tip,
+                complete: Some(complete),
+                node_tip: Some(tip),
+                miner: None,
+                token: 1,
+            };
+            record_history(ev, &read, &n).unwrap()
+        };
+        let events = |ev: &EventDb| {
+            let mut v: Vec<(String, String)> = ev
+                .list(0, 1000)
+                .unwrap()
+                .iter()
+                .map(|(_, p)| (p["type"].as_str().unwrap().to_string(), p["txid"].as_str().unwrap_or("").to_string()))
+                .collect();
+            v.sort();
+            v
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut once = EventDb::open(&dir.path().join("once.sqlite")).unwrap();
+        scan(&mut once, tip);
+        scan(&mut once, tip);
+        let mut steps = EventDb::open(&dir.path().join("steps.sqlite")).unwrap();
+        for complete in [180, 180, 330, 470, 471, 599, tip, tip] {
+            scan(&mut steps, complete);
+        }
+        assert_eq!(events(&steps), events(&once));
+        assert!(events(&once).iter().all(|(t, _)| t != "deposit.reversed"));
+        for kind in ["deposit.detected", "deposit.confirmed"] {
+            assert_eq!(events(&once).iter().filter(|(t, _)| t == kind).count(), 50, "{kind}");
+        }
+    }
+
     #[test]
     fn memos_are_excluded_unless_enabled() {
         let e = Entry {
