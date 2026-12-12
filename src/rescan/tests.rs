@@ -566,3 +566,29 @@ fn a_rescan_does_not_hand_out_a_paid_address_again() {
     let next = s.next_taddr(&NET, 0, crate::lean_t::EXTERNAL).unwrap();
     assert!(next.index >= 5, "handed out index {}, which was already paid", next.index);
 }
+
+/// a payment seen only on an abandoned fork (the last index of the first gap, past
+/// nothing on the real chain) is what a rescan is run to forget. The kept
+/// floor still pushes the next deposit address past the real restore horizon,
+/// so getnewaddress is refused even after the rescan and its history finish.
+#[test]
+fn a_fork_only_payment_does_not_block_new_addresses_after_a_rescan() {
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let from = f.blocks[0].height as u32;
+    let path = dir.path().join("lean.sqlite");
+    let mut s = Store::open(&path).unwrap();
+    s.add_account(account(0, "default", &keys[0], from)).unwrap();
+    s.ensure_gap(&NET).unwrap();
+    let gap = crate::wallet::gap_limits().external();
+    let i = gap - 1;
+    let script = s.taddrs.iter().find(|a| a.scope == 0 && a.index == i).unwrap().script.clone();
+    s.mark_taddr_used(&script).unwrap();
+    s.reset_chain(&NET, from, from + 100).unwrap();
+    // The rescan finished; the real chain never paid index `i`.
+    rescan_fixture(&mut s, &f, from + 100);
+    s.finish_rescan().unwrap();
+    let r = s.next_taddr(&NET, 0, crate::lean_t::EXTERNAL);
+    assert!(r.is_ok(), "gap {gap}: {:#}", r.unwrap_err());
+}

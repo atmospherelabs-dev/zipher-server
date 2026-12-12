@@ -103,6 +103,17 @@ pub trait WalletOps {
     }
     fn new_address(&mut self) -> Result<String>;
     fn new_transparent_address(&mut self) -> Result<String>;
+    /// While history lags the scan (node store), the deposit address the next
+    /// transparent address would be, and the scanned height: whether it was
+    /// paid is checked with the node first (a payment already spent shows
+    /// only in history, which may not have reached it). `None` otherwise.
+    fn next_transparent_candidate(&mut self) -> Result<Option<(String, u32)>> {
+        Ok(None)
+    }
+    /// The node has history for `address`: mark it used (not handed out).
+    fn mark_transparent_used(&mut self, _address: &str) -> Result<()> {
+        Ok(())
+    }
     /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
     fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String>;
     /// `z_getaddressforaccount`: an address of `kind` at `index` (or the next
@@ -934,6 +945,31 @@ impl WalletOps for LeanOps<'_> {
         };
         let types = receiver_types(&network, &encoded);
         Ok((encoded, j, types))
+    }
+    fn next_transparent_candidate(&mut self) -> Result<Option<(String, u32)>> {
+        let Some(scanned) = self.store.scanned_height() else { return Ok(None) };
+        if self.history_height()?.is_some_and(|h| h >= scanned) {
+            return Ok(None);
+        }
+        let id = self.id()?;
+        self.store.ensure_gap(&self.network)?;
+        let i = self.store.next_taddr_index(id, crate::lean_t::EXTERNAL)?;
+        Ok(self
+            .store
+            .taddrs
+            .iter()
+            .find(|a| a.account == id && a.scope == crate::lean_t::EXTERNAL && a.index == i)
+            .map(|a| (a.encoded.clone(), scanned)))
+    }
+    fn mark_transparent_used(&mut self, address: &str) -> Result<()> {
+        let id = self.id()?;
+        let script =
+            self.store.taddrs.iter().find(|a| a.account == id && a.encoded == address).map(|a| a.script.clone());
+        if let Some(script) = script {
+            self.store.mark_taddr_used(&script)?;
+            self.store.ensure_gap(&self.network)?;
+        }
+        Ok(())
     }
     fn new_transparent_address(&mut self) -> Result<String> {
         use zcash_client_backend::data_api::WalletWrite;

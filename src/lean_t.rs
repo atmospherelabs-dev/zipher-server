@@ -235,6 +235,21 @@ impl Store {
             .ok()
     }
 
+    /// The index [`Self::next_taddr`] hands out next (before its horizon check).
+    pub(crate) fn next_taddr_index(&self, account: u32, scope: u8) -> Result<u32> {
+        let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
+        if scope == EXTERNAL {
+            // Never below what this wallet issued before (a rebuilt store).
+            next = next.max(self.address_floor.get(&account).map_or(0, |f| f.1));
+            // Skip transparent-range indices a Unified Address already took
+            // (shielded-only addresses live from 2^32 up).
+            if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {
+                next = next.max(u32::try_from(j + 1).map_err(|_| anyhow!("address index out of range"))?);
+            }
+        }
+        Ok(next)
+    }
+
     /// The highest deposit index a restore from the seed finds: it scans until
     /// `gap` addresses in a row have no funds (BIP 44), so the gap past the
     /// last funded index.
@@ -332,16 +347,7 @@ impl Store {
     /// Hand out the next unused address of `scope` and mark it exposed at the
     /// current chain tip.
     pub fn next_taddr(&mut self, network: &Network, account: u32, scope: u8) -> Result<TAddr> {
-        let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
-        if scope == EXTERNAL {
-            // Never below what this wallet issued before (a rebuilt store).
-            next = next.max(self.address_floor.get(&account).map_or(0, |f| f.1));
-            // Skip transparent-range indices a Unified Address already took
-            // (shielded-only addresses live from 2^32 up).
-            if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {
-                next = next.max(u32::try_from(j + 1).map_err(|_| anyhow!("address index out of range"))?);
-            }
-        }
+        let next = self.next_taddr_index(account, scope)?;
         // A deposit address past the restore horizon would be credited by this
         // running wallet but not found by a restore from the seed.
         if scope == EXTERNAL && !self.allow_beyond_restore {

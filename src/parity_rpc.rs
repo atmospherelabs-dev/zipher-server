@@ -274,6 +274,11 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
         ),
     };
     let tip = crate::rpc::node_tip(state).await;
+    if index.is_none() {
+        // The next index: it may be a transparent one (receiver or not, the
+        // index is shared).
+        crate::rpc::skip_paid_transparent(state).await?;
+    }
     let (address, index, receivers) = crate::rpc::issue_address(state, move |w| {
         if let Some(t) = tip {
             w.set_node_tip(t);

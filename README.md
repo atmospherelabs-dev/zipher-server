@@ -252,16 +252,23 @@ work with few changes, and it is built directly on the
     "history_height": h}`, `/status` shows `history_remaining`, and
     `waitforsync` waits for it. History (and with it `listtransactions` and
     the deposit events) is complete up to `history_height`; events above it
-    are reported as they are fetched, once each. `listsinceblock` returns a
-    `lastblock` at or below that height, so polling from it misses nothing
-    fetched later; a client paging `z_listtransactions` by height ranges
-    should not move its cursor past `history_height` either. An unmined
-    transaction is reported expired only once history is complete past its
-    expiry height. If the height history is complete to does not move for 5
-    passes in a row, zipherd logs a warning and `/status` shows
-    `history_stalled_passes` (`getwalletinfo`: `scanning.stalled_passes`).
-    Transactions the node does not return are logged and asked for again
-    on later passes, which go on above them.
+    are reported as they are fetched, once each. History is never marked
+    complete past a transaction of the wallet it has not fetched, so
+    whatever a later pass stores lies above `history_height`.
+    `listsinceblock` returns a `lastblock` at or below that height, so
+    polling from it misses nothing a later pass stores; a client paging
+    `z_listtransactions` by height ranges should not move its cursor past
+    `history_height` either. An unmined transaction is reported expired only
+    once history is complete past its expiry height. If the node gives no
+    mined copy of one of the wallet's transactions, history stops just below
+    its height until it does: the transaction is asked for again every pass
+    and logged with its txid and height. If the height history is complete
+    to does not move for 5 passes in a row, zipherd logs a warning and
+    `/status` shows `history_stalled_passes` (`getwalletinfo`:
+    `scanning.stalled_passes`). While history lags the scan, a new
+    transparent deposit address is first checked with the node's address
+    index, and one that was ever paid (a payment swept since shows only in
+    history) is skipped.
 
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at
@@ -533,9 +540,12 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   half-rebuilt store.
 - Which transparent addresses ever received funds is read from the chain
   again too, so a payment seen only on an abandoned chain no longer widens
-  the restore horizon; addresses handed out stay handed out, and no deposit
-  address at or below the highest one paid before the rescan is handed out
-  again (also before the rescan has found those payments).
+  the restore horizon; addresses handed out stay handed out. Until the rescan
+  has reached the node's tip, no deposit address at or below the highest
+  one paid before it is handed out; after that, which were paid is read from
+  the rebuilt store, and from the node's address index while history is
+  still being fetched, so a payment seen only on the abandoned chain no
+  longer holds new addresses back.
 - Until the store is back at the node's tip of when the rescan started,
   balances, history and sends answer -28 "Loading wallet". The first event
   scan afterwards reads the whole history again and reports only real

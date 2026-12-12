@@ -564,6 +564,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     .await?
                 }
                 Some("transparent" | "legacy" | "p2pkh") => {
+                    skip_paid_transparent(state).await?;
                     issue_address(state, |w| w.new_transparent_address()).await?
                 }
                 Some("bonsai" | "pq" | "post_quantum") => {
@@ -761,6 +762,47 @@ where
     st.raise_address_mark("shielded", marks.0)?;
     st.raise_address_mark("transparent", u128::from(marks.1))?;
     Ok(out)
+}
+
+/// Before a new transparent deposit address is picked while the wallet's
+/// history lags its scan (a backlog, or the moment between a pass's scan and
+/// its history step): a deposit address paid and swept before shows only in
+/// history, so the candidate is checked with the node's address index first;
+/// one with any history is marked used and the next one checked. With
+/// history caught up, nothing is asked.
+pub(crate) async fn skip_paid_transparent(state: &Arc<AppState>) -> Result<(), RpcError> {
+    if state.backend.lean().is_none() {
+        return Ok(());
+    }
+    let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(&state.config)? else {
+        return Ok(());
+    };
+    skip_paid_with(state, &client).await
+}
+
+pub(crate) async fn skip_paid_with(state: &Arc<AppState>, node: &dyn crate::lean_h::TxSource) -> Result<(), RpcError> {
+    let floor = {
+        let st = state.store.lock().map_err(|_| RpcError::from(anyhow::anyhow!("store poisoned")))?;
+        (st.address_mark("shielded")?, u32::try_from(st.address_mark("transparent")?).unwrap_or(u32::MAX))
+    };
+    for _ in 0..=crate::wallet::gap_limits().external() {
+        let candidate = with_w(state, move |w| {
+            w.set_address_floor(floor.0, floor.1);
+            w.next_transparent_candidate()
+        })
+        .await?;
+        let Some((address, scanned)) = candidate else { return Ok(()) };
+        let seen = node
+            .address_txids(std::slice::from_ref(&address), 1, scanned)
+            .await
+            .map_err(|e| RpcError::from(e.context("checking the next deposit address with the node")))?;
+        if seen.is_empty() {
+            return Ok(());
+        }
+        tracing::info!("deposit address {address} has history the wallet has not fetched yet: not handing it out");
+        with_w(state, move |w| w.mark_transparent_used(&address)).await?;
+    }
+    Ok(())
 }
 
 /// The node's chain tip, for ZIP 219's decision on Sapling receivers in a
@@ -992,6 +1034,8 @@ mod tests {
         .unwrap();
         lean.blocks.push_back((1_000, vec![0xab; 32], [0, 0, 0]));
         lean.chain_tip = Some(1_000);
+        // History caught up with the scan (no backlog).
+        lean.conn.execute("INSERT INTO meta(key, value) VALUES ('hist_height', 1000)", []).unwrap();
         lean.ensure_gap(&network).unwrap();
         // A deposit of 50,000 zat to deposit index 0, mined at 950 (51 confirmations).
         let a0 = lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
@@ -1129,6 +1173,64 @@ mod tests {
         ] {
             assert_eq!(format_money(zat), s);
         }
+    }
+
+    /// A restored wallet whose history lags its scan (a backlog): a deposit
+    /// address paid and swept before shows only in history, not yet fetched.
+    /// Before a new transparent address is handed out, the next candidate is
+    /// checked with the node's address index; paid ones are skipped (marked
+    /// used). With history caught up, the node is not asked.
+    #[tokio::test]
+    async fn a_paid_and_swept_deposit_address_is_not_handed_out_during_a_backlog() {
+        use std::sync::Mutex as StdMutex;
+        /// A node whose address index has history for `paid`, recording each ask.
+        struct Index {
+            paid: Vec<String>,
+            asked: StdMutex<Vec<String>>,
+        }
+        impl crate::lean_h::TxSource for Index {
+            fn address_txids<'a>(
+                &'a self,
+                addrs: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                self.asked.lock().unwrap().extend(addrs.iter().cloned());
+                let hit = addrs.iter().any(|a| self.paid.contains(a));
+                Box::pin(async move { Ok(if hit { vec![[3u8; 32]] } else { vec![] }) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let taddrs: Vec<String> = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            (0..4).map(|i| lean.taddrs.iter().find(|a| a.scope == 0 && a.index == i).unwrap().encoded.clone()).collect()
+        };
+        let addr = |i: usize| taddrs[i].clone();
+        // Index 0 is funded now; 1 and 2 were paid and swept, which only history shows.
+        let node = Index { paid: vec![addr(1), addr(2)], asked: Default::default() };
+        // Caught up: no question to the node.
+        crate::rpc::skip_paid_with(&s, &node).await.unwrap();
+        assert!(node.asked.lock().unwrap().is_empty());
+        // A backlog: history complete to 900 only.
+        s.backend
+            .lean()
+            .unwrap()
+            .lock()
+            .await
+            .conn
+            .execute("UPDATE meta SET value = 900 WHERE key = 'hist_height'", [])
+            .unwrap();
+        crate::rpc::skip_paid_with(&s, &node).await.unwrap();
+        assert_eq!(*node.asked.lock().unwrap(), vec![addr(1), addr(2), addr(3)]);
+        let next = with_w(&s, |w| w.new_transparent_address()).await.unwrap();
+        assert_eq!(next, addr(3), "paid 1 and 2 skipped");
     }
 
     /// A wallet from before zipherd kept issued-address marks in its service
