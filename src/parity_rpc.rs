@@ -274,18 +274,18 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
         ),
     };
     let tip = crate::rpc::node_tip(state).await;
-    if index.is_none() {
-        // The next index: it may be a transparent one (receiver or not, the
-        // index is shared).
-        crate::rpc::skip_paid_transparent(state).await?;
-    }
-    let (address, index, receivers) = crate::rpc::issue_address(state, move |w| {
+    let issue = move |w: &mut dyn crate::wstore::WalletOps| {
         if let Some(t) = tip {
             w.set_node_tip(t);
         }
         w.address_for_account(kind, index)
-    })
-    .await?;
+    };
+    let (address, index, receivers) = match index {
+        // The next index: it may be a transparent one (receiver or not, the
+        // index is shared), so it is checked as a deposit address.
+        None => crate::rpc::issue_transparent(state, issue).await?,
+        Some(_) => crate::rpc::issue_address(state, issue).await?,
+    };
     Ok(json!({
         "account": 0,
         "diversifier_index": index,

@@ -253,6 +253,10 @@ pub struct LeanHandle {
     /// Bumped by the scanner after every pass, so the wallets following it
     /// look for new events at once.
     pub passes: std::sync::Arc<tokio::sync::watch::Sender<u64>>,
+    /// Taken to check the next transparent deposit address with the node and
+    /// issue it in one turn (`rpc::issue_transparent`), so two requests
+    /// cannot both pass the check of one address and issue the next.
+    pub taddr_issue: std::sync::Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LeanHandle {
@@ -263,12 +267,19 @@ impl LeanHandle {
             owner: wallet::DEFAULT_ACCOUNT.to_string(),
             scanner: true,
             passes: std::sync::Arc::new(tokio::sync::watch::channel(0).0),
+            taddr_issue: Default::default(),
         }
     }
 
     /// Wallet `name`'s view of the store `self` scans.
     pub fn follower(&self, name: &str) -> Self {
-        Self { store: self.store.clone(), owner: owner_name(name), scanner: false, passes: self.passes.clone() }
+        Self {
+            store: self.store.clone(),
+            owner: owner_name(name),
+            scanner: false,
+            passes: self.passes.clone(),
+            taddr_issue: self.taddr_issue.clone(),
+        }
     }
 }
 

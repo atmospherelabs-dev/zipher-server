@@ -254,7 +254,10 @@ work with few changes, and it is built directly on the
     the deposit events) is complete up to `history_height`; events above it
     are reported as they are fetched, once each. History is never marked
     complete past a transaction of the wallet it has not fetched, so
-    whatever a later pass stores lies above `history_height`.
+    whatever a later pass stores lies above `history_height`. (One
+    exception: a store whose history an older build already marked complete
+    past such a transaction; that one is retried and logged, and stored
+    below `history_height` if the node returns it.)
     `listsinceblock` returns a `lastblock` at or below that height, so
     polling from it misses nothing a later pass stores; a client paging
     `z_listtransactions` by height ranges should not move its cursor past
@@ -268,7 +271,10 @@ work with few changes, and it is built directly on the
     `scanning.stalled_passes`). While history lags the scan, a new
     transparent deposit address is first checked with the node's address
     index, and one that was ever paid (a payment swept since shows only in
-    history) is skipped.
+    history) is skipped; check and issue happen in one step, so concurrent
+    requests cannot get an unchecked address. If the node cannot be asked,
+    or every address up to the gap limit was paid, the request fails rather
+    than hand out an unchecked address.
 
 - Notifications (the event log): `deposit.detected` (mined),
   `deposit.confirmed` (reached `deposit_confirmations`, default 10; coinbase at

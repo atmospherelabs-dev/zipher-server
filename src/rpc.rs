@@ -564,8 +564,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     .await?
                 }
                 Some("transparent" | "legacy" | "p2pkh") => {
-                    skip_paid_transparent(state).await?;
-                    issue_address(state, |w| w.new_transparent_address()).await?
+                    issue_transparent(state, |w| w.new_transparent_address()).await?
                 }
                 Some("bonsai" | "pq" | "post_quantum") => {
                     let Some(seed) = state.keystore.seed().await else {
@@ -764,28 +763,52 @@ where
     Ok(out)
 }
 
-/// Before a new transparent deposit address is picked while the wallet's
-/// history lags its scan (a backlog, or the moment between a pass's scan and
-/// its history step): a deposit address paid and swept before shows only in
-/// history, so the candidate is checked with the node's address index first;
-/// one with any history is marked used and the next one checked. With
-/// history caught up, nothing is asked.
-pub(crate) async fn skip_paid_transparent(state: &Arc<AppState>) -> Result<(), RpcError> {
-    if state.backend.lean().is_none() {
-        return Ok(());
+/// Issue with `f` a transparent deposit address, or the next index of an
+/// address kind that may carry one, as [`issue_address`] does. While the
+/// wallet's history lags its scan (a backlog, or the moment between a pass's
+/// scan and its history step), a deposit address paid and swept before
+/// shows only in history, so the candidate is first checked with the node's
+/// address index (see [`skip_paid_with`]). Check and issue run in one turn
+/// of the store's transparent-issuance lock, so concurrent requests cannot
+/// issue an address none of them checked. With history caught up the check
+/// is one look at the store and the node is not asked.
+pub(crate) async fn issue_transparent<T, F>(state: &Arc<AppState>, f: F) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    match (state.backend.handle(), crate::chain::Backend::from_config(&state.config)?) {
+        (Some(_), crate::chain::Backend::Node(client)) => issue_transparent_with(state, &client, f).await,
+        _ => issue_address(state, f).await,
     }
-    let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(&state.config)? else {
-        return Ok(());
-    };
-    skip_paid_with(state, &client).await
 }
 
+/// [`issue_transparent`], asking `node`.
+pub(crate) async fn issue_transparent_with<T, F>(
+    state: &Arc<AppState>,
+    node: &dyn crate::lean_h::TxSource,
+    f: F,
+) -> Result<T, RpcError>
+where
+    T: Send + 'static,
+    F: Fn(&mut dyn crate::wstore::WalletOps) -> Result<T> + Send + 'static,
+{
+    let Some(handle) = state.backend.handle() else { return issue_address(state, f).await };
+    let _turn = handle.taddr_issue.clone().lock_owned().await;
+    skip_paid_with(state, node).await?;
+    issue_address(state, f).await
+}
+
+/// While history lags the scan, check the next deposit address with the
+/// node's address index; one with any history is marked used and the next
+/// one checked. Called by [`issue_transparent_with`] under its lock.
 pub(crate) async fn skip_paid_with(state: &Arc<AppState>, node: &dyn crate::lean_h::TxSource) -> Result<(), RpcError> {
     let floor = {
         let st = state.store.lock().map_err(|_| RpcError::from(anyhow::anyhow!("store poisoned")))?;
         (st.address_mark("shielded")?, u32::try_from(st.address_mark("transparent")?).unwrap_or(u32::MAX))
     };
-    for _ in 0..=crate::wallet::gap_limits().external() {
+    let limit = crate::wallet::gap_limits().external();
+    for _ in 0..limit {
         let candidate = with_w(state, move |w| {
             w.set_address_floor(floor.0, floor.1);
             w.next_transparent_candidate()
@@ -802,7 +825,13 @@ pub(crate) async fn skip_paid_with(state: &Arc<AppState>, node: &dyn crate::lean
         tracing::info!("deposit address {address} has history the wallet has not fetched yet: not handing it out");
         with_w(state, move |w| w.mark_transparent_used(&address)).await?;
     }
-    Ok(())
+    Err(RpcError::new(
+        code::WALLET_ERROR,
+        format!(
+            "the next {limit} deposit addresses all have history on the node that the wallet has not fetched yet; \
+             retry once its history has caught up (getwalletinfo scanning.history_height)"
+        ),
+    ))
 }
 
 /// The node's chain tip, for ZIP 219's decision on Sapling receivers in a
@@ -1173,6 +1202,73 @@ mod tests {
         ] {
             assert_eq!(format_money(zat), s);
         }
+    }
+
+    /// Two getnewaddress calls during a backlog: were the check and the issue
+    /// separate, both could check the same candidate (index 1, unpaid) and
+    /// the second issue index 2, paid and swept, which nothing checked. Check
+    /// and issue are one turn, so the second checks index 2 and skips it.
+    /// And a run of paid candidates longer than the gap limit is refused, not
+    /// issued unchecked.
+    #[tokio::test]
+    async fn concurrent_getnewaddress_does_not_skip_the_check() {
+        struct Index(Vec<String>);
+        impl crate::lean_h::TxSource for Index {
+            fn address_txids<'a>(
+                &'a self,
+                addrs: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                let hit = addrs.iter().any(|a| self.0.contains(a));
+                Box::pin(async move { Ok(if hit { vec![[3u8; 32]] } else { vec![] }) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let a2 = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn.execute("UPDATE meta SET value = 900 WHERE key = 'hist_height'", []).unwrap();
+            lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 2).unwrap().encoded.clone()
+        };
+        let node = Index(vec![a2.clone()]);
+        // Both requests at once.
+        let (first, second) = tokio::join!(
+            issue_transparent_with(&s, &node, |w| w.new_transparent_address()),
+            issue_transparent_with(&s, &node, |w| w.new_transparent_address()),
+        );
+        let (first, second) = (first.unwrap(), second.unwrap());
+        assert_ne!(first, a2);
+        assert_ne!(second, a2, "handed out a paid address");
+        assert_ne!(first, second);
+
+        // Every candidate paid: refused once the gap limit is checked.
+        struct Everything;
+        impl crate::lean_h::TxSource for Everything {
+            fn address_txids<'a>(
+                &'a self,
+                _: &'a [String],
+                _: u32,
+                _: u32,
+            ) -> futures_util::future::BoxFuture<'a, anyhow::Result<Vec<[u8; 32]>>> {
+                Box::pin(async { Ok(vec![[3u8; 32]]) })
+            }
+            fn transaction(
+                &self,
+                _: [u8; 32],
+            ) -> futures_util::future::BoxFuture<'_, anyhow::Result<Option<crate::lean_h::Fetched>>> {
+                Box::pin(async { Ok(None) })
+            }
+        }
+        let e = issue_transparent_with(&s, &Everything, |w| w.new_transparent_address()).await.unwrap_err();
+        assert_eq!(e.code, code::WALLET_ERROR);
+        assert!(e.message.contains("history"), "{}", e.message);
     }
 
     /// A restored wallet whose history lags its scan (a backlog): a deposit
