@@ -1567,7 +1567,13 @@ impl Gate {
     /// Whether another round may follow in the same pass: within
     /// [`Limits::pass_max`] and the node says it has no block past
     /// `scanned` (unknown: no).
-    async fn quiet(&mut self, source: &dyn TxSource, limits: Limits, started: std::time::Instant, scanned: u32) -> bool {
+    async fn quiet(
+        &mut self,
+        source: &dyn TxSource,
+        limits: Limits,
+        started: std::time::Instant,
+        scanned: u32,
+    ) -> bool {
         started.elapsed() < limits.pass_max && self.no_new_block(source, scanned).await
     }
 

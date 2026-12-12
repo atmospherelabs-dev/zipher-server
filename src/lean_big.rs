@@ -581,7 +581,10 @@ impl crate::lean_h::TxSource for SlowNode<'_> {
             self.node.address_txids(addrs, start, end).await
         })
     }
-    fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<crate::lean_h::Fetched>>> {
+    fn transaction(
+        &self,
+        txid: Bytes32,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<crate::lean_h::Fetched>>> {
         Box::pin(async move {
             tokio::time::sleep(std::time::Duration::from_millis(self.tx_ms)).await;
             self.node.transaction(txid).await
