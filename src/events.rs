@@ -212,7 +212,16 @@ pub fn diff_coinbase(tracked: &HashMap<DepositKey, CoinbaseRow>, current: &[Entr
 }
 
 impl EventDb {
+    /// Open (and create or upgrade) the event log. Several processes or
+    /// wallets may open one log at once: switching it to WAL and upgrading
+    /// its tables can then meet `SQLITE_BUSY` that the busy timeout does not
+    /// cover (a lock upgrade), so the whole opening, which only creates what
+    /// is missing, is tried again.
     pub fn open(path: &Path) -> Result<Self> {
+        crate::wallet::retry_busy(|e: &anyhow::Error| format!("{e:#}"), || Self::open_once(path))
+    }
+
+    fn open_once(path: &Path) -> Result<Self> {
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;

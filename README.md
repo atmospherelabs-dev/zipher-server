@@ -271,7 +271,11 @@ work with few changes, and it is built directly on the
     and transaction heights looked up once are kept between passes. Each
     pass logs one line with what it stored and how long it took (at debug
     level, per step: planning, address index, height lookups, waiting for
-    the node, decrypting, applying).
+    the node, decrypting, applying). While such a backlog keeps passes
+    back to back, events are recorded and webhooks and `walletnotify` run
+    at most once a minute (in batches), and `zipherd_listevents` shows
+    them as they are recorded; `listsinceblock` and `listtransactions`
+    answer as usual.
     Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
     "fetching_transactions": true, "remaining_transactions": n,
     "history_height": h}`, `/status` shows `history_remaining`, and

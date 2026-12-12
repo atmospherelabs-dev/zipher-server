@@ -1725,14 +1725,9 @@ async fn round(
     // decrypted and applied: the node is kept busy across chunk edges.
     // The store's WAL is copied into the database by a checkpointer of its
     // own while the round writes, not by the chunk commits under the lock
-    // (whose cost would grow with the database).
-    let _checkpointer = match plan.path.clone() {
-        Some(path) => {
-            target.with(|s| s.conn.execute_batch("PRAGMA wal_autocheckpoint = 0")).await??;
-            Some(Checkpointer::start(path))
-        }
-        None => None,
-    };
+    // (whose cost would grow with the database); see `apply_chunk`. It
+    // stops when the round ends, however it ends.
+    let _checkpointer = plan.path.clone().map(Checkpointer::start);
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<(Bytes32, Option<Fetched>)>>(limits.chunk.max(1) * 2);
     let ids: Vec<(Bytes32, Option<Fetched>)> = ordered.iter().map(|(_, t)| (*t, kept.remove(t))).collect();
     drop(kept);
@@ -1797,18 +1792,31 @@ async fn round(
             wait_ms += wait.elapsed().as_millis();
             let (scanned, k, p) = (plan.scanned, keys.clone(), plan.clone());
             let t = std::time::Instant::now();
-            let prepared = match tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r)
-            {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = dtx.send(Err(e)).await;
-                    return;
-                }
-            };
+            let mut prepared =
+                match tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = dtx.send(Err(e)).await;
+                        return;
+                    }
+                };
             decrypt_ms += t.elapsed().as_millis();
+            // A copy that is not the transaction asked for (a node answering
+            // wrong) is dropped: the one asked for counts as not returned,
+            // and history holds below it.
+            let asked: HashSet<Bytes32> = ids.iter().copied().collect();
+            let before = prepared.len();
+            prepared.retain(|p| asked.contains(p.tx.txid().as_ref()));
+            if prepared.len() < before {
+                tracing::warn!(
+                    "the node answered {} request(s) for a transaction with another one; treated as not returned",
+                    before - prepared.len()
+                );
+            }
             if dtx.send(Ok(Decrypted { to, upto, ids, prepared, missing })).await.is_err() {
                 return;
             }
@@ -1828,7 +1836,8 @@ async fn round(
             let have: HashSet<Bytes32> = prepared.iter().map(|p| *p.tx.txid().as_ref()).collect();
             for p in &prepared {
                 let t = *p.tx.txid().as_ref();
-                let (placed, now) = (height_of[&t], p.mined.height.unwrap_or(0));
+                let Some(&placed) = height_of.get(&t) else { continue };
+                let now = p.mined.height.unwrap_or(0);
                 if now != placed && looked_up.contains(&t) {
                     moved.push((t, now));
                     let low = placed.min(now);
@@ -1841,7 +1850,7 @@ async fn round(
             steps.apply_ms += t.elapsed().as_millis();
             // Not returned, or not as mined at or below the scanned height.
             for t in ids.iter().filter(|t| !have.contains(*t)) {
-                let h = height_of[t];
+                let Some(&h) = height_of.get(t) else { continue };
                 if lowest_missing.is_none_or(|(l, _)| h < l) {
                     lowest_missing = Some((h, *t));
                 }
@@ -1866,9 +1875,6 @@ async fn round(
         Ok(Some(done))
     };
     let ((), (), done) = futures_util::future::join3(producer, decrypter, applier).await;
-    if plan.path.is_some() {
-        target.with(|s| s.conn.execute_batch("PRAGMA wal_autocheckpoint = 1000")).await??;
-    }
     steps.fetch_wait_ms += wait_ms;
     steps.decrypt_ms += decrypt_ms;
     r.steps = steps;
@@ -2077,9 +2083,27 @@ fn apply_chunk(
         }
     }
     let stored = chunk.len();
-    s.in_transaction(|s| {
-        chunk.into_iter().try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
-    })?;
+    // The round's checkpointer copies the WAL meanwhile (with a file);
+    // automatic checkpoints are off only for this commit, and back on
+    // whatever happens in it, a panic included.
+    let file = s.conn.path().is_some_and(|p| !p.is_empty());
+    if file {
+        s.conn.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.in_transaction(|s| {
+            chunk
+                .into_iter()
+                .try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
+        })
+    }));
+    if file && let Err(e) = s.conn.execute_batch("PRAGMA wal_autocheckpoint = 1000") {
+        tracing::error!("restoring the store's automatic checkpoints failed: {e}");
+    }
+    match r {
+        Ok(r) => r?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
     Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
 }
 
@@ -2867,6 +2891,29 @@ mod tests {
         assert_eq!(runs.last().unwrap().complete_to, Some(tip));
         assert!(runs.iter().all(|r| r.chunks == 1));
         assert!(mined_txids(&s.conn).unwrap().contains(&txid));
+    }
+
+    /// a node that answers getrawtransaction for one txid with
+    /// another transaction's bytes (a buggy or hostile node) makes the pass
+    /// fail with an error, not panic (which would kill the sync task and
+    /// leave wal_autocheckpoint at 0).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wrong_transaction_from_the_node_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 600);
+        let mut by_height: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let (_, first) = by_height[0];
+        let (_, far) = by_height[500];
+        let other = node.txs[&far].clone();
+        node.txs.insert(first, other);
+        let pass = tokio::spawn(async move {
+            enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk: 64, pass_txs: 150, ..Limits::default() })
+                .await
+                .map(|_| ())
+        });
+        let r = pass.await;
+        assert!(r.is_ok(), "the pass panicked: {r:?}");
     }
 
     /// A round leaves the WAL to a checkpointer of its own while it writes

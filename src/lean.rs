@@ -704,6 +704,7 @@ impl Store {
         let conn = rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;
+             PRAGMA journal_size_limit=67108864;
              CREATE TABLE IF NOT EXISTS notes(
                pool INTEGER NOT NULL, txid BLOB NOT NULL, idx INTEGER NOT NULL,
                height INTEGER NOT NULL, position INTEGER NOT NULL, value_zat INTEGER NOT NULL,
