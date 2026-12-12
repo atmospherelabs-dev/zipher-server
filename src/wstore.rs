@@ -81,6 +81,15 @@ pub trait WalletOps {
     /// The node's chain tip, for ZIP 219's decision on Sapling receivers in
     /// the addresses this call hands out while the store has no tip yet.
     fn set_node_tip(&mut self, tip: u32);
+    /// The lowest shielded and transparent index the next new address may
+    /// take (one past the highest this wallet ever issued, from zipherd's
+    /// service database): a rebuilt store does not issue an address again.
+    fn set_address_floor(&mut self, _shielded: u128, _transparent: u32) {}
+    /// One past the highest shielded and transparent index this wallet has
+    /// issued, for the service database ([`Self::set_address_floor`]).
+    fn address_marks(&self) -> Result<(u128, u32)> {
+        Ok((0, 0))
+    }
     fn new_address(&mut self) -> Result<String>;
     fn new_transparent_address(&mut self) -> Result<String>;
     /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
@@ -819,6 +828,27 @@ impl WalletOps for LeanOps<'_> {
     }
     fn set_node_tip(&mut self, tip: u32) {
         self.store.node_tip = self.store.node_tip.max(Some(tip));
+    }
+    fn set_address_floor(&mut self, shielded: u128, transparent: u32) {
+        if let Ok(id) = self.id() {
+            let f = self.store.address_floor.entry(id).or_default();
+            *f = (f.0.max(shielded), f.1.max(transparent));
+        }
+    }
+    fn address_marks(&self) -> Result<(u128, u32)> {
+        use crate::parity_rpc::{MINER_INDEX, SHIELDED_FLOOR};
+        let id = self.id()?;
+        let shielded = self.store.max_ua_index_in(id, SHIELDED_FLOOR..MINER_INDEX)?.map_or(0, |j| j + 1);
+        let unified = self.store.max_ua_index_in(id, 0..(1u128 << 31))?.map_or(0, |j| j + 1);
+        let transparent = self
+            .store
+            .taddrs
+            .iter()
+            .filter(|a| a.account == id && a.scope == crate::lean_t::EXTERNAL && a.exposed_at.is_some())
+            .map(|a| a.index + 1)
+            .max()
+            .unwrap_or(0);
+        Ok((shielded, transparent.max(u32::try_from(unified)?)))
     }
     fn new_address(&mut self) -> Result<String> {
         self.store.new_shielded_ua(&self.network, self.id()?)

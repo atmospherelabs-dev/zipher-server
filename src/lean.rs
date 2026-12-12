@@ -632,6 +632,11 @@ pub struct Store {
     /// the first sync the store has no tip, and ZIP 219 must still know
     /// whether NU8 is active for the next block.
     pub node_tip: Option<u32>,
+    /// Per account, the lowest shielded (diversifier) and transparent (child)
+    /// index the next new address may take: one past the highest the wallet
+    /// ever issued, kept outside this store (zipherd's service database), so
+    /// a rebuilt store never issues an address again (not stored here).
+    pub address_floor: HashMap<u32, (u128, u32)>,
     /// Our transactions seen mined since the last persist: (txid, height).
     mined_ours: Vec<(Bytes32, u32)>,
     pub notes: Vec<Note>,
@@ -746,6 +751,7 @@ impl Store {
             accounts: vec![],
             chain_tip: None,
             node_tip: None,
+            address_floor: HashMap::new(),
             mined_ours: vec![],
             notes: vec![],
             by_nf: HashMap::new(),

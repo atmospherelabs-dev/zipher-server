@@ -134,7 +134,11 @@ impl Store {
             std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
         }
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS idempotency_keys (
+            "CREATE TABLE IF NOT EXISTS address_marks (
+                kind TEXT PRIMARY KEY,
+                next TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS idempotency_keys (
                 key TEXT PRIMARY KEY,
                 method TEXT NOT NULL,
                 request_hash TEXT NOT NULL,
@@ -322,6 +326,27 @@ impl Store {
     }
 
     /// Open PCZTs that have not expired at `tip`.
+    /// One past the highest address index of `kind` ("shielded" or
+    /// "transparent") the wallet has issued. Kept here, outside the node
+    /// store, so a rebuilt node store does not issue an address again.
+    pub fn address_mark(&self, kind: &str) -> Result<u128> {
+        let v: Option<String> =
+            self.conn.query_row("SELECT next FROM address_marks WHERE kind = ?1", [kind], |r| r.get(0)).optional()?;
+        Ok(v.map(|s| s.parse()).transpose()?.unwrap_or(0))
+    }
+
+    /// Raise the mark of `kind` to `next` (never lowers it).
+    pub fn raise_address_mark(&self, kind: &str, next: u128) -> Result<()> {
+        if next > self.address_mark(kind)? {
+            self.conn.execute(
+                "INSERT INTO address_marks(kind, next) VALUES (?1, ?2)
+                 ON CONFLICT(kind) DO UPDATE SET next = excluded.next",
+                rusqlite::params![kind, next.to_string()],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn open_pczts(&self, tip: u32) -> Result<u32> {
         Ok(self.conn.query_row(
             "SELECT count(*) FROM pczts WHERE state IN ('open','sending') AND expiry_height > ?1",

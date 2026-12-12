@@ -316,6 +316,8 @@ impl Store {
     pub fn next_taddr(&mut self, network: &Network, account: u32, scope: u8) -> Result<TAddr> {
         let mut next = self.last_used(account, scope).map_or(0, |i| i + 1);
         if scope == EXTERNAL {
+            // Never below what this wallet issued before (a rebuilt store).
+            next = next.max(self.address_floor.get(&account).map_or(0, |f| f.1));
             // Skip transparent-range indices a Unified Address already took
             // (shielded-only addresses live from 2^32 up).
             if let Some(j) = self.max_ua_index_in(account, 0..(1u128 << 31))? {

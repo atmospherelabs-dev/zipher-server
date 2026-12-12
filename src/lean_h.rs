@@ -52,6 +52,9 @@ pub(crate) const TABLES: &str = "
       PRIMARY KEY(txid, pool, idx, account, kind)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS ua_addrs(
       account INTEGER NOT NULL, div_index BLOB NOT NULL, address TEXT NOT NULL,
+      PRIMARY KEY(account, div_index)) WITHOUT ROWID;
+    CREATE TABLE IF NOT EXISTS ua_paid(
+      account INTEGER NOT NULL, div_index BLOB NOT NULL,
       PRIMARY KEY(account, div_index)) WITHOUT ROWID;";
 
 /// How a decrypted shielded output of `account` is recorded, given the
@@ -176,6 +179,16 @@ impl Store {
         Ok(())
     }
 
+    /// A diversifier index at which `account` was paid though this store did
+    /// not hand it out: new addresses continue after it.
+    pub fn reserve_paid_index(&self, account: u32, j: &zip32::DiversifierIndex) -> Result<()> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO ua_paid(account, div_index) VALUES (?1, ?2)",
+            rusqlite::params![account, &j.as_bytes()[..]],
+        )?;
+        Ok(())
+    }
+
     /// Shielded addresses at which `account` received funds (as attributed in
     /// its history).
     pub fn received_shielded_addresses(&self, account: u32) -> Result<Vec<String>> {
@@ -204,9 +217,19 @@ impl Store {
     }
 
     /// The highest diversifier index in `range` of a Unified Address `account`
-    /// handed out.
+    /// handed out, or at which it was paid (see [`Self::reserve_paid_index`]).
     pub fn max_ua_index_in(&self, account: u32, range: std::ops::Range<u128>) -> Result<Option<u128>> {
-        Ok(self.ua_indices(account)?.into_iter().filter(|j| range.contains(j)).max())
+        let paid: Vec<Vec<u8>> = self
+            .conn
+            .prepare("SELECT div_index FROM ua_paid WHERE account = ?1")?
+            .query_map([account], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let paid = paid.iter().filter_map(|b| <[u8; 11]>::try_from(&b[..]).ok()).map(|b| {
+            let mut v = [0u8; 16];
+            v[..11].copy_from_slice(&b);
+            u128::from_le_bytes(v)
+        });
+        Ok(self.ua_indices(account)?.into_iter().chain(paid).filter(|j| range.contains(j)).max())
     }
 
     pub(crate) fn ua_indices(&self, account: u32) -> Result<Vec<u128>> {
@@ -258,7 +281,13 @@ impl Store {
             Some(j) if j < floor => anyhow::bail!("shielded-only addresses use diversifier indices from 2^32 up"),
             Some(j) => j,
             // The miner address's reserved range never moves the sequence.
-            None => self.max_ua_index_in(account, floor..crate::parity_rpc::MINER_INDEX)?.map_or(floor, |i| i + 1),
+            None => {
+                let next =
+                    self.max_ua_index_in(account, floor..crate::parity_rpc::MINER_INDEX)?.map_or(floor, |i| i + 1);
+                // Never below what this wallet issued before (a rebuilt store).
+                let issued = self.address_floor.get(&account).map_or(0, |f| f.0);
+                next.max(issued.min(crate::parity_rpc::MINER_INDEX - 1))
+            }
         };
         let start = zip32::DiversifierIndex::try_from(next).map_err(|_| anyhow!("diversifier space exhausted"))?;
         let (ua, j) = ufvk.find_address(start, request).map_err(|e| anyhow!("generating address: {e}"))?;
@@ -392,7 +421,26 @@ impl Store {
                 // A receive to one of our addresses: the UA we handed out at
                 // that diversifier index, else a UA with just this receiver.
                 OutAddress::Orchard { index: j, alone } => match j {
-                    Some(j) => self.handed_out_ua(account, &j)?.or(alone),
+                    Some(j) => match self.handed_out_ua(account, &j)? {
+                        Some(ua) => Some(ua),
+                        None => {
+                            // Paid at an address this store did not hand out
+                            // (a restore, or a store rebuilt from the
+                            // birthday): reserve its index, so the address
+                            // sequence continues after it instead of handing
+                            // it out again to someone else. Only the index:
+                            // the string handed out there (which may have
+                            // had a Sapling receiver too) is not known, and
+                            // a later request for that index records it.
+                            if tt == TransferType::Incoming
+                                && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
+                                    .contains(&crate::parity_rpc::div_u128(&j))
+                            {
+                                self.reserve_paid_index(account, &j)?;
+                            }
+                            alone
+                        }
+                    },
                     None => alone,
                 },
             };
@@ -1712,6 +1760,144 @@ mod tests {
             }
         }
         assert_eq!(keys.decrypt(&NET, Some(FIRST), None, &txs[0].0).len(), 3);
+    }
+
+    /// A store rebuilt from the birthday (restore, or a store that had to be
+    /// rescanned) does not know which addresses were handed out. One that was
+    /// paid is found by the scan and never handed out again; the sequence
+    /// continues after it.
+    #[test]
+    fn a_paid_address_the_store_did_not_hand_out_is_not_handed_out_again() {
+        use crate::parity_rpc::{MINER_INDEX, SHIELDED_FLOOR};
+        use orchard::keys::{FullViewingKey, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        s.chain_tip = Some(FIRST + 10);
+        let fvk = FullViewingKey::from(big::usk().orchard());
+        let first = s.new_shielded_ua(&NET, 0).unwrap();
+        assert_eq!(s.max_ua_index(0).unwrap(), Some(SHIELDED_FLOOR));
+        // Paid at index 2^32 + 3 (handed out before the rebuild), and change
+        // and a miner-range receive, which must not move the sequence.
+        let paid = SHIELDED_FLOOR + 3;
+        let at = |j: u128| zip32::DiversifierIndex::try_from(j).unwrap();
+        let (tx, raw) = big::ironwood_tx(&[
+            (None, fvk.address_at(at(paid), Scope::External), 5_000),
+            (None, fvk.address_at(0u32, Scope::Internal), 1_000),
+            (None, fvk.address_at(at(MINER_INDEX + 1), Scope::External), 2_000),
+        ]);
+        s.apply_tx(&NET, &tx, &raw, &Mined { height: Some(FIRST + 1), ..Default::default() }, &[]).unwrap();
+        let next: Vec<String> = (0..3).map(|_| s.new_shielded_ua(&NET, 0).unwrap()).collect();
+        // Only the index is reserved; the string handed out there is unknown.
+        assert_eq!(s.handed_out_ua(0, &at(paid)).unwrap(), None);
+        let paid_ua =
+            UnifiedAddress::from_receivers(Some(fvk.address_at(at(paid), Scope::External)), None, None, None, None)
+                .unwrap()
+                .encode(&NET);
+        assert!(!next.contains(&paid_ua) && !next.contains(&first), "{next:?}");
+        assert!(s.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap().unwrap() > paid);
+        assert!(s.max_ua_index_in(0, SHIELDED_FLOOR..MINER_INDEX).unwrap().unwrap() < paid + 50);
+        // The receive is listed at that address.
+        let rows: Vec<Option<String>> = s
+            .conn
+            .prepare("SELECT address FROM tx_outputs WHERE kind = 0 AND value_zat = 5000")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![Some(paid_ua)]);
+    }
+
+    /// The paid index is reserved, not attributed: a later request for that
+    /// exact index (`z_getaddressforaccount` with it) records the address
+    /// really handed out there, which for an older address can carry a
+    /// Sapling receiver too, and receives at it are listed under that one.
+    #[test]
+    fn a_paid_index_keeps_the_address_handed_out_there() {
+        use crate::parity_rpc::SHIELDED_FLOOR;
+        use orchard::keys::{FullViewingKey, Scope};
+        let at = |j: u128| zip32::DiversifierIndex::try_from(j).unwrap();
+        let req = zcash_keys::keys::UnifiedAddressRequest::SHIELDED;
+        // An index where the pre-NU8 shielded UA carries a Sapling receiver too.
+        let ufvk = UnifiedFullViewingKey::decode(&NET, &big::account_row().ufvk).unwrap();
+        let paid = (SHIELDED_FLOOR..SHIELDED_FLOOR + 64)
+            .find(|&j| ufvk.address(at(j), req).ok().is_some_and(|ua| ua.sapling().is_some()))
+            .expect("a Sapling-valid index");
+        // The original store handed it out before NU8.
+        let d0 = tempfile::tempdir().unwrap();
+        let mut orig = Store::open(&d0.path().join("lean.sqlite")).unwrap();
+        orig.add_account(big::account_row()).unwrap();
+        orig.chain_tip = Some(1_000_000);
+        let (given, j) = orig.shielded_ua_at(&NET, 0, req, Some(paid)).unwrap();
+        assert_eq!(j, paid);
+        // Rebuilt store: sees the payment, reserves the index only.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        s.chain_tip = Some(1_000_000);
+        let fvk = FullViewingKey::from(big::usk().orchard());
+        let (tx, raw) = big::ironwood_tx(&[(None, fvk.address_at(at(paid), Scope::External), 5_000)]);
+        s.apply_tx(&NET, &tx, &raw, &Mined { height: Some(FIRST + 1), ..Default::default() }, &[]).unwrap();
+        assert_eq!(s.handed_out_ua(0, &at(paid)).unwrap(), None);
+        assert!(s.max_ua_index_in(0, SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX).unwrap() >= Some(paid));
+        // Asking for that index gives, and records, the original string.
+        let (again, _) = s.shielded_ua_at(&NET, 0, req, Some(paid)).unwrap();
+        assert_eq!(again, given);
+        assert_eq!(s.handed_out_ua(0, &at(paid)).unwrap(), Some(given.clone()));
+        // A later receive there is listed under it.
+        let (tx, raw) = big::ironwood_tx(&[(None, fvk.address_at(at(paid), Scope::External), 6_000)]);
+        s.apply_tx(&NET, &tx, &raw, &Mined { height: Some(FIRST + 2), ..Default::default() }, &[]).unwrap();
+        let listed: Option<String> = s
+            .conn
+            .query_row("SELECT address FROM tx_outputs WHERE kind = 0 AND value_zat = 6000", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(listed, Some(given));
+    }
+
+    /// Addresses handed out but never paid: a store rebuilt from the
+    /// birthday cannot know them, so the marks kept in zipherd's service
+    /// database (outside the node store) set where new addresses start, for
+    /// shielded and transparent addresses alike.
+    #[test]
+    fn a_rebuilt_store_does_not_issue_unpaid_addresses_again() {
+        use crate::wstore::WalletOps;
+        let sdir = tempfile::tempdir().unwrap();
+        let service = crate::store::Store::open(&sdir.path().join("zipherd.sqlite")).unwrap();
+        let issue = |s: &mut Store, n: usize| -> (Vec<String>, Vec<String>) {
+            let mut ops = crate::wstore::LeanOps { store: s, network: NET, account: Some(0) };
+            ops.set_address_floor(
+                service.address_mark("shielded").unwrap(),
+                u32::try_from(service.address_mark("transparent").unwrap()).unwrap(),
+            );
+            let shielded = (0..n).map(|_| ops.new_address().unwrap()).collect();
+            let transparent = (0..n).map(|_| ops.new_transparent_address().unwrap()).collect();
+            let (sm, tm) = ops.address_marks().unwrap();
+            service.raise_address_mark("shielded", sm).unwrap();
+            service.raise_address_mark("transparent", u128::from(tm)).unwrap();
+            (shielded, transparent)
+        };
+        let d0 = tempfile::tempdir().unwrap();
+        let mut orig = Store::open(&d0.path().join("lean.sqlite")).unwrap();
+        orig.add_account(big::account_row()).unwrap();
+        orig.chain_tip = Some(FIRST + 10);
+        let (s1, t1) = issue(&mut orig, 4);
+        assert_eq!(service.address_mark("shielded").unwrap(), crate::parity_rpc::SHIELDED_FLOOR + 4);
+        assert_eq!(service.address_mark("transparent").unwrap(), 4);
+        // Rebuilt: a new node store, nothing paid, same service database.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(big::account_row()).unwrap();
+        s.chain_tip = Some(FIRST + 10);
+        let (s2, t2) = issue(&mut s, 4);
+        assert!(s2.iter().all(|a| !s1.contains(a)), "a shielded address issued twice");
+        assert!(t2.iter().all(|a| !t1.contains(a)), "a transparent address issued twice");
+        // Without the marks the rebuilt store would start over.
+        let d3 = tempfile::tempdir().unwrap();
+        let mut bare = Store::open(&d3.path().join("lean.sqlite")).unwrap();
+        bare.add_account(big::account_row()).unwrap();
+        bare.chain_tip = Some(FIRST + 10);
+        assert_eq!(bare.new_shielded_ua(&NET, 0).unwrap(), s1[0]);
     }
 
     #[test]
