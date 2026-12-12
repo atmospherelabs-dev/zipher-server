@@ -75,7 +75,7 @@ impl Pool {
             Pool::Ironwood => "ironwood",
         }
     }
-    fn from_u8(v: u8) -> Result<Self> {
+    pub(crate) fn from_u8(v: u8) -> Result<Self> {
         POOLS.get(v as usize).copied().ok_or_else(|| anyhow!("bad pool {v}"))
     }
 }
@@ -746,6 +746,7 @@ impl Store {
         conn.execute_batch(crate::lean_pq::TABLES)?;
         crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
+        conn.execute_batch(crate::rescan::TABLES)?;
         let mut store = Store {
             conn,
             accounts: vec![],
@@ -1462,6 +1463,9 @@ impl Store {
         let outs: Vec<BlockOut> =
             blocks.into_par_iter().map(|b| scan_one(network, &keys, b, true)).collect::<Result<_>>()?;
         let r = self.apply(outs)?;
+        if r.is_none() {
+            self.rehold_notes()?;
+        }
         self.persist()?;
         Ok(r)
     }
@@ -1581,7 +1585,7 @@ pub async fn scan_shared(
             let n = outs.len() as u64;
             let r = match s.apply(outs) {
                 Ok(Some(h)) => Err(anyhow::Error::msg(format!("reorg at {h}")).context(ReorgAt(h))),
-                Ok(None) => s.persist().map(|_| n),
+                Ok(None) => s.rehold_notes().and_then(|_| s.persist()).map(|_| n),
                 Err(e) => Err(e),
             };
             // A failed apply or save may have changed memory halfway through a
@@ -1606,7 +1610,7 @@ pub async fn scan_shared(
                 if target == oldest && last_rewind == Some(target) {
                     bail!(
                         "chain reorg deeper than the last {REORG_DEPTH} blocks kept (fork below {oldest}); \
-                         rescan the wallet from its birthday"
+                         stop zipherd and rebuild the wallet's store with `zipherd rescan`"
                     );
                 }
                 last_rewind = Some(target);
@@ -1624,6 +1628,7 @@ pub async fn scan_shared(
     let mut store = shared.lock().await;
     store.chain_tip = Some(store.chain_tip.map_or(to, |t| t.max(to)));
     store.persist()?;
+    store.finish_rescan()?;
     // Bring the witness trees up to the new tip now, so a send does not.
     let t = Instant::now();
     crate::lean_db::LeanDb::new(&mut store, network).warm_trees();

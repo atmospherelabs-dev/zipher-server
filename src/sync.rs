@@ -402,7 +402,8 @@ async fn fork_point(client: &crate::node_rpc::NodeClient, kept: &[(u32, Vec<u8>)
         bail!(
             "the node's chain does not contain block {} or any later block this wallet scanned: it forks deeper than \
              the last {} blocks kept for reorgs. Check that the node follows the right chain (an upgraded node on \
-             the network's current consensus rules); if it does, rescan the wallet from its birthday",
+             the network's current consensus rules); if it does, stop zipherd and rebuild the wallet's store from its \
+             birthday with `zipherd rescan` (it keeps keys, addresses, the send log and events)",
             oldest.0,
             kept.len()
         );
@@ -466,7 +467,8 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                 let s = shared.lock().await;
                 match s.scanned_height() {
                     Some(h) => h + 1,
-                    None => s.accounts.iter().map(|a| a.birthday).min().unwrap_or(tip).max(1),
+                    // A new store, or one `zipherd rescan` emptied.
+                    None => s.start_height().unwrap_or(tip).max(1),
                 }
             };
             let stats =
@@ -582,7 +584,7 @@ pub(crate) async fn lock_unless_stopping<'a>(
 /// fetched the history of (not the backend's claimed tip, which a hostile
 /// backend could inflate to fake an expiry), then rebroadcast the ones that
 /// are due.
-async fn settle_sends(
+pub(crate) async fn settle_sends(
     config: &Config,
     backend: &crate::wstore::Backend,
     store: &Arc<Mutex<Store>>,
@@ -886,10 +888,7 @@ mod scanned_tests {
         let (node, _) = node_with_chain(|h| if h < 1000 { ours(h) } else { [0xff; 32] }).await;
         for _ in 0..3 {
             let e = format!("{:#}", replaced_tip(&node, &handle.store, 1200).await.unwrap_err());
-            assert!(
-                e.contains("does not contain block 1000") && e.contains("rescan the wallet from its birthday"),
-                "{e}"
-            );
+            assert!(e.contains("does not contain block 1000") && e.contains("`zipherd rescan`"), "{e}");
             assert_eq!(handle.store.lock().await.scanned_height(), Some(1100));
         }
     }

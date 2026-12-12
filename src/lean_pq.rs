@@ -286,6 +286,9 @@ impl Store {
         type Known = (Option<(Bytes32, u32)>, bool);
         let old: std::collections::HashMap<(Bytes32, u32), Known> =
             self.pq_utxos.iter().map(|u| ((u.txid, u.index), (u.pending, u.coinbase))).collect();
+        // Holds recorded before the coin was known (a send spending it, or
+        // `zipherd rescan` carrying a hold over).
+        let held = self.held_outpoints()?;
         let mut next = vec![];
         let mut newly_used = vec![];
         for r in reported {
@@ -300,7 +303,10 @@ impl Store {
                 height: r.height,
                 account: k.account,
                 key: k.index,
-                pending: old.get(&(r.txid, r.index)).and_then(|o| o.0),
+                pending: old
+                    .get(&(r.txid, r.index))
+                    .and_then(|o| o.0)
+                    .or_else(|| held.get(&(r.txid, r.index)).copied()),
                 coinbase: coinbase
                     .get(&(r.txid, r.index))
                     .copied()
