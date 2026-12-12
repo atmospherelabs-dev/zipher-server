@@ -240,9 +240,9 @@ work with few changes, and it is built directly on the
   transactions are fetched from the backend after each sync so memos and raw
   bytes are available. Payments between the wallet's own addresses are treated
   as internal and not listed.
-  - Large histories (node store): a sync pass fetches at most 5,000 full
-    transactions, or 30 seconds' worth (`ZIPHERD_HIST_PASS_TXS`,
-    `ZIPHERD_HIST_PASS_SECS`), oldest first and in whole blocks, after
+  - Large histories (node store): a sync pass fetches about 15 seconds'
+    worth of full transactions (`ZIPHERD_HIST_PASS_SECS`; at most
+    `ZIPHERD_HIST_PASS_TXS`, default 1,000,000), oldest first and in whole blocks, after
     scanning new blocks. A larger backlog, such as the first sync of a
     watch-only wallet with ~280,000 transactions, continues in the next
     passes, which follow at once, so balances keep up with new blocks while
@@ -279,7 +279,8 @@ work with few changes, and it is built directly on the
   [Mining](#mining)), and with
   `notify_mempool = true` also `deposit.pending` / `deposit.dropped` for
   deposits still in the mempool (never credit these). Events are
-  written before delivery and numbered; delivery is in order and retried with
+  written before delivery and numbered; delivery is in order (pending events
+  go out batch after batch, up to 10 s per sync loop) and retried with
   backoff (5 s doubling to 1 h), so nothing is skipped while a receiver is down.
   After each block only recent history is diffed (from the last height scanned,
   less `max(deposit_confirmations, 100)` + 100 reorg blocks), so the cost does

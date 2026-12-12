@@ -147,8 +147,8 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_COMPACT_INFLIGHT` | 8 | 1 to 64 | `GetBlockRange` streams open at once to a compact block source. |
 | `ZIPHERD_DECRYPT_CHUNK` | 64 | 1 to 65536 | Outputs per batched trial decryption call. |
 | `ZIPHERD_ENHANCE_CHUNK` | 256 | 1 to 100000 | Full transactions per history chunk (each applied under the store lock). |
-| `ZIPHERD_HIST_PASS_TXS` | 5000 | 1 to 10000000 | Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between. |
-| `ZIPHERD_HIST_PASS_SECS` | 30 | 1 to 86400 | Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass. |
+| `ZIPHERD_HIST_PASS_TXS` | 1000000 | 1 to 10000000 | Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between. |
+| `ZIPHERD_HIST_PASS_SECS` | 15 | 1 to 86400 | Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass, which follows at once after scanning new blocks. |
 | `ZIPHERD_PREFILTER` | 1 | 0 or 1 | Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off. |
 | `ZIPHERD_DEFER_CHANGE` | 0 | 0 or 1 | 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan. |
 
@@ -302,8 +302,8 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_COMPACT_INFLIGHT=8  (1 to 64) `GetBlockRange` streams open at once to a compact block source.
 # ZIPHERD_DECRYPT_CHUNK=64  (1 to 65536) Outputs per batched trial decryption call.
 # ZIPHERD_ENHANCE_CHUNK=256  (1 to 100000) Full transactions per history chunk (each applied under the store lock).
-# ZIPHERD_HIST_PASS_TXS=5000  (1 to 10000000) Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between.
-# ZIPHERD_HIST_PASS_SECS=30  (1 to 86400) Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass.
+# ZIPHERD_HIST_PASS_TXS=1000000  (1 to 10000000) Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between.
+# ZIPHERD_HIST_PASS_SECS=15  (1 to 86400) Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the next pass, which follows at once after scanning new blocks.
 # ZIPHERD_PREFILTER=1  (0 or 1) Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off.
 # ZIPHERD_DEFER_CHANGE=0  (0 or 1) 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan.
 ```

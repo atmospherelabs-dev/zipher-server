@@ -1032,6 +1032,10 @@ impl TxSource for NodeClient {
 /// Transactions fetched at once from the node.
 const FETCH_INFLIGHT: usize = 16;
 
+/// Transactions of unknown height looked at per batch (between checks of
+/// the pass's time).
+const LOOK_BATCH: usize = 2_000;
+
 /// Raw bytes of transactions of unknown height kept from the first look at
 /// them (beyond this they are fetched again in order).
 const KEEP_UNKNOWN_BYTES: usize = 64 << 20;
@@ -1251,7 +1255,13 @@ struct Ordered {
 /// node is asked again for exactly that range, so whatever it holds there is
 /// in this pass whatever order it answered in. The rest waits for the next
 /// pass, which asks from where this one ended.
-async fn order(source: &dyn TxSource, target: &mut Target<'_>, plan: &EnhancePlan, limits: Limits) -> Result<Ordered> {
+async fn order(
+    source: &dyn TxSource,
+    target: &mut Target<'_>,
+    plan: &EnhancePlan,
+    limits: Limits,
+    started: std::time::Instant,
+) -> Result<Ordered> {
     let mined = read_saved(target, plan.path.clone(), mined_txids).await?;
     let mut known: HashMap<Bytes32, u32> = HashMap::new();
     for &(t, h) in &plan.candidates {
@@ -1295,12 +1305,19 @@ async fn order(source: &dyn TxSource, target: &mut Target<'_>, plan: &EnhancePla
             .filter(|t| !known.contains_key(t) && !mined.contains(t) && seen.insert(*t))
             .collect();
         unknown_count = unknown.len();
-        if unknown.len() <= budget {
-            look(unknown, &mut learned).await?;
-        } else {
-            let mut unknown = unknown;
-            let rest = unknown.split_off(budget);
-            look(unknown, &mut learned).await?;
+        // Looked at in batches, in the node's order, up to the budget or half
+        // the pass's time (the rest is for fetching and applying).
+        let mut looked = 0;
+        while looked < unknown.len() {
+            let to = (looked + LOOK_BATCH).min(unknown.len()).min(budget.max(looked + 1));
+            look(unknown[looked..to].to_vec(), &mut learned).await?;
+            looked = to;
+            if looked >= budget || started.elapsed() >= limits.pass_time / 2 {
+                break;
+            }
+        }
+        if looked < unknown.len() {
+            let rest = unknown[looked..].to_vec();
             match learned.values().max().copied() {
                 Some(top) => {
                     end = top.min(plan.scanned);
@@ -1365,7 +1382,8 @@ pub(crate) async fn enhance_limited(
         return Ok(EnhanceStats::default());
     };
     let plan = std::sync::Arc::new(plan);
-    let Ordered { txs: ordered, mut kept, end, backlog, unplaced } = order(source, &mut target, &plan, limits).await?;
+    let Ordered { txs: ordered, mut kept, end, backlog, unplaced } =
+        order(source, &mut target, &plan, limits, started).await?;
     let height_of: HashMap<Bytes32, u32> = ordered.iter().map(|&(h, t)| (t, h)).collect();
     // The lowest transaction of ours the node gave no (mined) copy of:
     // history is never marked complete at or above it, so when it comes it is
