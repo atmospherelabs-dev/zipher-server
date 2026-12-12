@@ -53,9 +53,21 @@ work with few changes, and it is built directly on the
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
-  is refused as soon as its inputs are selected, before any witness or proof
-  (inputs are the largest notes first, so the fewest); the error says what the
-  largest notes one transaction can spend would pay. On the node store, the
+  is refused as soon as its inputs are selected, before any witness or proof;
+  the error says what the largest notes one transaction can spend would pay.
+  Note selection (node store, `note_selection`): by default (`best_fit`) a
+  payment spends the smallest single note that covers the amount and the
+  ZIP-317 fee, in the first allowed pool that can pay it; when no single note
+  does, that pool's largest notes first, the last one the smallest that
+  completes the sum. Staying in one pool can take a few more notes (actions,
+  fee) than largest-first across pools; a selection over the per-transaction
+  note limit falls back to largest-first across pools, and when no single
+  pool can pay, it is largest-first across pools. Small
+  payments then leave large notes spendable instead of turning one into
+  unconfirmed change. `largest_first` keeps the earlier behaviour. Notes held
+  by unmined sends or open PCZTs, notes above the anchor or short of `minconf`,
+  and dust are never selected either way. The SDK store (`wallet_store =
+  "sdk"`) uses the wallet libraries' own selection. On the node store, the
   store is locked only to prepare a send (selection, witnesses) and to record
   it, not while it is proved and signed, so other RPCs answer meanwhile; a
   send whose notes were spent or held in between is built again from the new
@@ -209,12 +221,15 @@ work with few changes, and it is built directly on the
   outputs are never counted or shielded.
 
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
-  includeWatchonly ["address",...] )` lists unspent notes in zcashd's shape
+  includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape
   (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,
   `address`, `amount`, `amountZat`, `memo`, `memoStr`, `change`), plus
   `generated` (coinbase) and `blockheight`. Differences from zcashd: only mined
   notes are listed (`minconf` 0 does not add mempool notes); notes held by an
-  unmined spend are left out; `change` means paid to the wallet's change key;
+  unmined spend are left out, unless `includeHeld` (extension, sixth argument;
+  `asOfHeight` must be null) is true: then they are listed with `spendable`
+  false, `held` true, `heldBy` (`unmined_send`, `pczt` or `mempool`),
+  `heldTxid` and `heldUntil` (that transaction's expiry height); `change` means paid to the wallet's change key;
   `address` and `memo` come from the transaction's history row, so they are
   missing until the full transaction has been fetched after the scan;
   `address` is omitted for change; a filter address that is not the
@@ -226,7 +241,9 @@ work with few changes, and it is built directly on the
   smallest note, the unspent transparent outputs, and the notes by state:
   `spendable`, `pending` (mined, not yet 3 confirmations for change or 10 for
   received funds), `immature` (coinbase under 100 blocks deep) and `held`
-  (spent by an unmined transaction). `spendable` and `immature` equal
+  (spent by an unmined transaction), with `held_by` splitting `held` into
+  `unmined_sends`, `pczt` (open unsigned PCZTs) and `mempool` (a transaction
+  this wallet did not send). `spendable` and `immature` equal
   `getbalances`' `mine.trusted` and `mine.immature`; `getbalances`' pending also
   counts the change of unmined sends. Both are one SQL query over an index of
   unspent notes, so they cost the same however many notes were spent before.
@@ -314,8 +331,14 @@ work with few changes, and it is built directly on the
 
 - Balances: `getbalances` reports `mine` (shielded) and `transparent`, each
   with `trusted`, `untrusted_pending` and `immature` (coinbase less than 100
-  blocks deep); `getwalletinfo` has `balance`, `unconfirmed_balance` and
-  `immature_balance` (shielded). For scripts written for zcashd,
+  blocks deep). On the node store it also reports `held`: the value of notes
+  and coins (shielded and transparent) spent by a transaction that is not
+  mined yet and can still be, as `total`, `unmined_sends`, `pczt` (open
+  unsigned PCZTs from `walletcreatefundedpczt`) and `mempool` (a transaction
+  this wallet did not send). Held value is in none of the other buckets; an
+  unmined send's change is in `untrusted_pending`. `getwalletinfo` has
+  `balance`, `unconfirmed_balance` and `immature_balance` (shielded). For
+  scripts written for zcashd,
   `z_gettotalbalance ( minconf includeWatchonly )` returns `{"transparent",
   "private", "total"}` as decimal strings ("1.50", "0.00"), counted as zcashd
   does: every unspent output with at least `minconf` confirmations (default
@@ -363,11 +386,17 @@ zipherd run
 
 Paying from cold storage:
 
-1. Online: `walletcreatefundedpczt "ANY_TADDR" [{"address":"t1…","amount":12.5}] ( minconf "privacyPolicy" expiryblocks )`
+1. Online: `walletcreatefundedpczt "ANY_TADDR" [{"address":"t1…","amount":12.5}] ( minconf "privacyPolicy" expiryblocks {"dryrun":true} )`
    (`fromaddress` and the policy work as in `z_sendmany`; `ANY_ORCHARD` spends
-   shielded notes). It returns the PCZT, the txid and what it pays. Its coins
-   are held until it is sent, abandoned or expires (default 1,152 blocks,
-   about a day; at most 8,064).
+   shielded notes). It returns the PCZT, the txid and what it pays. **Its
+   coins are held** (no other send can spend them; `getbalances` shows them
+   under `held.pczt`, not `trusted`) until it is sent with `sendpczt`,
+   abandoned with `abandonpczt`, or expires (default 1,152 blocks, about a
+   day; at most 8,064). At its expiry height the hold ends on its own and the
+   log says so. To see what it would spend without holding anything, pass
+   `{"dryrun": true}`: it returns the inputs, fee, expiry height and
+   `size_estimate` (bytes), with no PCZT, and proves, holds and stores
+   nothing (a later real call selects again).
 2. Offline: `zipherd signpczt --in unsigned.pczt --out signed.pczt` shows the
    inputs, each recipient and amount, the change and the fee, and signs after
    you type `yes`.

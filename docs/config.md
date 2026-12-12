@@ -76,6 +76,7 @@ must be readable by its owner only (`chmod 600`).
 | `note_pool_target` | `1` | common | Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own. |
 | `note_pool_min_zat` | `500000` | expert | Smallest note the pool splits change into, in zatoshis (at least 10000); set it near a typical withdrawal. |
 | `max_tx_bytes` | `250000` | expert | Largest transaction a send may build, in bytes; 0 turns the check off. |
+| `note_selection` | `"best_fit"` | expert | How a send picks its notes (node store): "best_fit" spends the smallest note that covers the payment and fee (else the fewest notes, largest first), so large notes stay spendable; "largest_first" spends the largest notes first. |
 | `sapling_params_dir` | unset | expert | Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses). |
 
 ## Mining (opt-in automation, default wallet, node store)
@@ -229,6 +230,8 @@ node_rpc = "http://127.0.0.1:8232"
 # note_pool_min_zat = 500000
 # [expert] Largest transaction a send may build, in bytes; 0 turns the check off.
 # max_tx_bytes = 250000
+# [expert] How a send picks its notes (node store): "best_fit" spends the smallest note that covers the payment and fee (else the fewest notes, largest first), so large notes stay spendable; "largest_first" spends the largest notes first.
+# note_selection = "best_fit"
 # [expert] Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses). (Unset by default.)
 # sapling_params_dir = "/path/to/.zcash-params"
 

@@ -30,6 +30,7 @@ mod net;
 mod node;
 mod node_rpc;
 mod node_sync;
+mod note_select;
 mod notes_rpc;
 mod notify;
 #[cfg(test)]
@@ -361,6 +362,7 @@ fn main() -> Result<()> {
     lean_pq::set_default_profile(config.pq_profile);
     lean_pq::set_gap_limit(config.pq_gap_limit);
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
+    note_select::set_mode(config.note_selection);
     let rt = tokio::runtime::Runtime::new()?;
     // Test networks: take NU8 from the node before anything parses blocks or
     // derives post-quantum keys. Sync passes keep following it.
