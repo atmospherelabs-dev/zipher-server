@@ -588,7 +588,42 @@ impl EventDb {
     }
 
     pub fn last_id(&self) -> Result<i64> {
-        Ok(self.conn.query_row("SELECT COALESCE(MAX(id), 0) FROM events", [], |r| r.get(0))?)
+        // The highest id ever given (ids are never reused), also once old
+        // events were deleted (`prune`).
+        Ok(self.conn.query_row(
+            "SELECT MAX(COALESCE((SELECT MAX(id) FROM events), 0),
+                        COALESCE((SELECT seq FROM sqlite_sequence WHERE name = 'events'), 0))",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Delete events older than `days` days that every delivery target
+    /// (webhook, walletnotify) has delivered; with no target, by age alone.
+    /// Ids are never reused, so delivery cursors and `zipherd_listevents`
+    /// paging (`after_id`) go on as before; deleted events are just no longer
+    /// listed. In batches. The number deleted.
+    pub fn prune(&self, days: u32) -> Result<usize> {
+        let cutoff =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+                - i64::from(days) * 86_400;
+        let delivered: i64 = self.conn.query_row(
+            "SELECT COALESCE((SELECT MIN(last_event_id) FROM deliveries), (SELECT COALESCE(MAX(id), 0) FROM events))",
+            [],
+            |r| r.get(0),
+        )?;
+        let mut deleted = 0;
+        loop {
+            let n = self.conn.execute(
+                "DELETE FROM events WHERE id IN
+                   (SELECT id FROM events WHERE id <= ?1 AND created_at < ?2 ORDER BY id LIMIT 10000)",
+                params![delivered, cutoff],
+            )?;
+            deleted += n;
+            if n == 0 {
+                return Ok(deleted);
+            }
+        }
     }
 
     /// Delivery cursor for a target (`webhook`, `walletnotify`). New targets
@@ -668,6 +703,37 @@ fn insert_event(tx: &rusqlite::Transaction<'_>, kind: &str, txid: &str, payload:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `events_retention_days`: only events older than it and delivered to
+    /// every target go; ids are never given again, so cursors, a new
+    /// target's start and `after_id` paging carry on.
+    #[test]
+    fn old_delivered_events_are_deleted_and_ids_carry_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ev = EventDb::open(&dir.path().join("events.sqlite")).unwrap();
+        ev.cursor("webhook").unwrap();
+        for i in 0..10 {
+            let txid = format!("{i:064x}");
+            ev.withdrawal_outcome(&txid, "withdrawal.final_paid", &json!({"txid": txid})).unwrap();
+        }
+        // Six are 100 days old, four recent; the webhook delivered the first eight.
+        ev.conn.execute("UPDATE events SET created_at = created_at - 100 * 86400 WHERE id <= 6", []).unwrap();
+        ev.delivered("webhook", 8).unwrap();
+        assert_eq!(ev.prune(200).unwrap(), 0, "none that old");
+        assert_eq!(ev.prune(30).unwrap(), 6);
+        assert_eq!(ev.list(0, 100).unwrap().iter().map(|e| e.0).collect::<Vec<_>>(), (7..=10).collect::<Vec<_>>());
+        assert_eq!(ev.list(5, 2).unwrap().iter().map(|e| e.0).collect::<Vec<_>>(), vec![7, 8], "paging");
+        // Undelivered events stay however old.
+        ev.conn.execute("UPDATE events SET created_at = created_at - 100 * 86400", []).unwrap();
+        assert_eq!(ev.prune(30).unwrap(), 2, "7 and 8, delivered; 9 and 10 wait for the webhook");
+        // Ids go on after the highest ever given, also once deleted.
+        ev.delivered("webhook", 10).unwrap();
+        assert_eq!(ev.prune(30).unwrap(), 2);
+        assert_eq!(ev.last_id().unwrap(), 10);
+        let id = ev.withdrawal_outcome(&"ab".repeat(32), "withdrawal.final_paid", &json!({})).unwrap();
+        assert_eq!(id, Some(11));
+        assert_eq!(ev.cursor("walletnotify").unwrap().0, 11, "a new target starts at the end");
+    }
 
     fn entry(txid: &str, mined: Option<u32>, coinbase: bool) -> Entry {
         Entry {

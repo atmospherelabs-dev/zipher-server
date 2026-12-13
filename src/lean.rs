@@ -640,6 +640,10 @@ pub struct Store {
     /// What history passes learned from the node's address index, kept
     /// between passes (memory only; dropped on a rewind or reload).
     pub(crate) hist_cache: Option<crate::lean_h::HistCache>,
+    /// Keep the raw bytes of every mined transaction (`store_raw_txs =
+    /// "all"`); by default only unmined ones (our sends keep theirs in
+    /// `sent_txs`), the rest is asked of the node when needed.
+    pub raw_all: bool,
     /// Our transactions seen mined since the last persist: (txid, height).
     mined_ours: Vec<(Bytes32, u32)>,
     pub notes: Vec<Note>,
@@ -702,6 +706,8 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // A checkpoint that truncates the WAL waits for readers (briefly).
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;
              PRAGMA journal_size_limit=67108864;
@@ -758,6 +764,7 @@ impl Store {
             node_tip: None,
             address_floor: HashMap::new(),
             hist_cache: None,
+            raw_all: false,
             mined_ours: vec![],
             notes: vec![],
             by_nf: HashMap::new(),

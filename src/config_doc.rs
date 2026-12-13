@@ -221,6 +221,25 @@ pub const KEYS: &[Key] = &[
         "Wallet storage next to a node: \"node\" or \"sdk\". Change it only to keep the SDK store.",
     ),
     key(
+        "store_raw_txs",
+        Sync,
+        Expert,
+        Some("\"own\""),
+        "\"all\"",
+        "Raw bytes of mined transactions kept in the node store: \"own\" keeps our sends' and unmined ones (the \
+         node gives the rest back, e.g. for gettransaction's hex); \"all\" keeps every one (a busy wallet's store \
+         grows by gigabytes).",
+    ),
+    key(
+        "sync_memory",
+        Sync,
+        Expert,
+        Some("\"default\""),
+        "\"low\"",
+        "Set \"low\" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and \
+         less memory during a first sync, at some speed; ZIPHERD_* variables still override each.",
+    ),
+    key(
         "shared_node_store",
         Wallets,
         Expert,
@@ -372,6 +391,16 @@ pub const KEYS: &[Key] = &[
         Some("false"),
         "",
         "Set true to include shielded memos in webhook events.",
+    ),
+    key(
+        "events_retention_days",
+        DepositsEvents,
+        Expert,
+        None,
+        "90",
+        "Set to delete events older than this many days once every configured webhook/walletnotify has delivered \
+         them (a mining wallet records one per block). Event ids, delivery cursors and zipherd_listevents paging \
+         are unchanged; deleted events are no longer listed. Off when unset: every event is kept.",
     ),
     key(
         "notify_mempool",

@@ -4,6 +4,34 @@
 //! them without a rebuild. Values outside `1..=max` fall back to the default.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// `sync_memory = "low"`: smaller defaults for the knobs that hold blocks
+/// and transactions in memory during a sync (set at startup, before any
+/// knob is read; the environment still overrides each).
+static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+
+pub fn set_low_memory(low: bool) {
+    LOW_MEMORY.store(low, Ordering::Relaxed);
+}
+
+pub fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::Relaxed)
+}
+
+/// A knob's default under `sync_memory`.
+fn default_for(name: &str, default: usize) -> usize {
+    if !low_memory() {
+        return default;
+    }
+    match name {
+        "ZIPHERD_SCAN_BATCH" => 1_000,
+        "ZIPHERD_NODE_INFLIGHT" => 4,
+        "ZIPHERD_COMPACT_INFLIGHT" => 4,
+        "ZIPHERD_ENHANCE_CHUNK" => 128,
+        _ => default,
+    }
+}
 
 fn read(name: &str, default: usize, max: usize) -> usize {
     match std::env::var(name).ok().and_then(|v| v.trim().parse::<usize>().ok()) {
@@ -23,7 +51,7 @@ macro_rules! knobs {
             #[doc = concat!("(`", $env, "`)")]
             pub fn $fn() -> usize {
                 static V: OnceLock<usize> = OnceLock::new();
-                *V.get_or_init(|| read($env, $default, $max))
+                *V.get_or_init(|| read($env, default_for($env, $default), $max))
             }
         )*
 
@@ -54,7 +82,7 @@ knobs! {
     hist_pass_txs, "ZIPHERD_HIST_PASS_TXS", 1_000_000, 10_000_000,
         "Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, \
          which follow at once, so new blocks are scanned in between.";
-    hist_pass_secs, "ZIPHERD_HIST_PASS_SECS", 15, 86_400,
+    hist_pass_secs, "ZIPHERD_HIST_PASS_SECS", 8, 86_400,
         "Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one \
          (checked from then on at the end of each chunk); the next pass follows at once.";
     hist_pass_max_secs, "ZIPHERD_HIST_PASS_MAX_SECS", 60, 86_400,

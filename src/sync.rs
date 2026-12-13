@@ -137,6 +137,9 @@ struct PassOutcome {
     hist_advanced: bool,
 }
 
+/// How often delivered events past `events_retention_days` are deleted.
+const PRUNE_EVERY: Duration = Duration::from_secs(3600);
+
 /// How often events are recorded and delivered while a history backlog keeps
 /// the sync's passes back to back (otherwise after every pass).
 const EVENTS_DURING_BACKLOG: Duration = Duration::from_secs(60);
@@ -307,6 +310,7 @@ pub async fn run_forever(
     let mut guard = NetworkGuard::default();
     let mut history = HistoryProgress::default();
     let mut events_at: Option<Instant> = None;
+    let mut pruned_at: Option<Instant> = None;
     loop {
         let mut hurry = false;
         // A watch-only wallet waiting for `z_importviewingkey` has nothing to
@@ -409,6 +413,17 @@ pub async fn run_forever(
             }
             if let Err(e) = crate::notify::deliver(&config.notify, &events, &http).await {
                 tracing::warn!("event delivery failed: {e:#}");
+            }
+        }
+        // `events_retention_days`: delivered events past it go, once an hour.
+        if let Some(days) = config.events_retention_days
+            && pruned_at.is_none_or(|t| t.elapsed() >= PRUNE_EVERY)
+        {
+            pruned_at = Some(Instant::now());
+            match events.lock().map_err(|_| anyhow::anyhow!("event log poisoned")).and_then(|ev| ev.prune(days)) {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("deleted {n} delivered events older than {days} days"),
+                Err(e) => tracing::warn!("deleting old events failed: {e:#}"),
             }
         }
         let healthy = backoff == Duration::from_secs(config.sync_interval_secs);

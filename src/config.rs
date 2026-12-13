@@ -183,6 +183,14 @@ pub struct FileConfig {
     /// and share its scan (default true). False gives each new named wallet a
     /// store and a scan of its own, as before.
     pub shared_node_store: Option<bool>,
+    /// Raw bytes of mined transactions kept in the node store: "own" (the
+    /// default: our sends and unmined transactions; the node gives the rest
+    /// back when needed) or "all".
+    pub store_raw_txs: Option<String>,
+    /// Delete delivered events older than this many days (off when unset).
+    pub events_retention_days: Option<u32>,
+    /// "default" or "low": smaller sync batches, for less memory.
+    pub sync_memory: Option<String>,
     /// Port of the unauthenticated `/healthz`, `/readyz` and `/status`
     /// endpoints (off when unset). They report sync state only.
     pub health_port: Option<u16>,
@@ -248,6 +256,12 @@ pub struct Config {
     pub max_tx_bytes: usize,
     pub note_selection: crate::note_select::NoteSelection,
     pub shared_node_store: bool,
+    /// Keep every mined transaction's raw bytes (`store_raw_txs = "all"`).
+    pub store_raw_all: bool,
+    /// `events_retention_days`.
+    pub events_retention_days: Option<u32>,
+    /// `sync_memory = "low"`.
+    pub sync_memory_low: bool,
     /// Opt-in consolidation and coinbase sweep (default wallet only).
     pub mining: crate::mining::MiningConfig,
 }
@@ -561,6 +575,20 @@ impl Config {
                 })?,
             },
             shared_node_store: file.shared_node_store.unwrap_or(true),
+            store_raw_all: match file.store_raw_txs.as_deref() {
+                None | Some("own") => false,
+                Some("all") => true,
+                Some(other) => bail!("store_raw_txs must be \"own\" or \"all\", not {other:?}"),
+            },
+            events_retention_days: match file.events_retention_days {
+                Some(0) => bail!("events_retention_days must be at least 1 (remove it to keep every event)"),
+                d => d,
+            },
+            sync_memory_low: match file.sync_memory.as_deref() {
+                None | Some("default") => false,
+                Some("low") => true,
+                Some(other) => bail!("sync_memory must be \"default\" or \"low\", not {other:?}"),
+            },
             auth,
             health,
             proxy,
@@ -785,6 +813,19 @@ mod tests {
 
     fn file(toml_text: &str) -> FileConfig {
         toml::from_str(toml_text).unwrap()
+    }
+
+    #[test]
+    fn store_size_and_memory_settings() {
+        let load = |extra: &str| Config::load_from(Path::new("/d"), file(extra), None, None);
+        let c = load("").unwrap();
+        assert!(!c.store_raw_all && c.events_retention_days.is_none() && !c.sync_memory_low, "defaults");
+        let c = load("store_raw_txs = \"all\"\nevents_retention_days = 90\nsync_memory = \"low\"").unwrap();
+        assert!(c.store_raw_all && c.events_retention_days == Some(90) && c.sync_memory_low);
+        assert!(!load("store_raw_txs = \"own\"\nsync_memory = \"default\"").unwrap().store_raw_all);
+        for bad in ["store_raw_txs = \"some\"", "events_retention_days = 0", "sync_memory = \"tiny\""] {
+            assert!(load(bad).is_err(), "{bad}");
+        }
     }
 
     /// `node_rpc_ca_file`: read and checked when the config loads (so

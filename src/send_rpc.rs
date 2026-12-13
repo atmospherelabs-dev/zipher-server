@@ -825,6 +825,8 @@ pub(crate) async fn build_and_record(
     trusted: Option<u32>,
     replacing: Option<(String, Family)>,
 ) -> Result<Built, RpcError> {
+    // Background key discovery waits while this send is built.
+    let _building = crate::lean_pq::SendBuilding::enter();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     let network = state.config.chain.network();
     let seed = Arc::new(seed);

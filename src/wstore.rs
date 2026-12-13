@@ -320,7 +320,8 @@ pub fn open_lean(config: &Config) -> Result<Store> {
     let path = lean_db_path(config);
     let mut store = Store::open(&path)?;
     store.rebroadcast = false; // the service's send log rebroadcasts
-    reclassify_history(&mut store, &config.chain.network())?;
+    store.raw_all = config.store_raw_all;
+    prepare_store(&mut store, &config.chain.network())?;
     if store.accounts.is_empty() && config.wallet_db_path().exists() {
         let network = config.chain.network();
         let db = wallet::open(&config.wallet_db_path(), network)?;
@@ -370,7 +371,23 @@ pub fn open_lean(config: &Config) -> Result<Store> {
 /// consolidation) shows its fee as a send of 0.
 const HISTORY_RULES: u32 = 3;
 
-/// Classify stored transactions again once after the rules changed.
+/// Bring a store from an earlier build up to date: classify its history again
+/// under the current rules while the raw bytes are still there, then drop
+/// those `store_raw_txs` does not keep.
+pub(crate) fn prepare_store(store: &mut Store, network: &Network) -> Result<()> {
+    reclassify_history(store, network)?;
+    let freed = store.free_raw()?;
+    if freed > 0 {
+        tracing::info!(
+            "dropped the raw bytes of {freed} mined transactions (store_raw_txs = \"own\"; the node gives them back \
+             when needed); the file keeps its size until vacuumed (see README, \"Store size\")"
+        );
+    }
+    Ok(())
+}
+
+/// Classify stored transactions again once after the rules changed (those
+/// without raw bytes are fetched again, see `Store::reapply_history`).
 fn reclassify_history(store: &mut Store, network: &Network) -> Result<()> {
     let have: u32 =
         store.conn.query_row("SELECT value FROM meta WHERE key = 'history_rules'", [], |r| r.get(0)).unwrap_or(1);

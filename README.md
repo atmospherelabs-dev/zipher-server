@@ -259,9 +259,9 @@ work with few changes, and it is built directly on the
   as internal and not listed.
   - Large histories (node store): after scanning new blocks, a sync pass
     fetches full transactions oldest first, in whole blocks, with fetching
-    from the node, decrypting and applying overlapped. After 15 seconds
+    from the node, decrypting and applying overlapped. After 8 seconds
     (`ZIPHERD_HIST_PASS_SECS`) it gives way to the scan as soon as the node
-    has a new block (asked every few seconds), and after 60 seconds
+    has a new block (asked every second), and after 60 seconds
     (`ZIPHERD_HIST_PASS_MAX_SECS`) in any case, for the mempool, sends and
     events; at most `ZIPHERD_HIST_PASS_TXS` (default 1,000,000) are fetched
     per round. A larger backlog, such as the first sync of a watch-only
@@ -602,6 +602,39 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   only existed on the abandoned chain are.
 - The SDK store (`wallet_store = "sdk"`, lightwalletd backends) is not
   rebuilt by this command.
+
+## Store size
+
+- Raw transactions (`store_raw_txs`, default `"own"`): the node store keeps
+  the raw bytes of our own sends (in the send log, for rebroadcasts and
+  replacements) and of transactions not mined yet, not of every mined
+  transaction of the wallet's history; `gettransaction` asks the node for
+  the hex of the others, and adding an account to the store fetches again
+  the transactions it may have outputs in. A busy wallet's store is then a
+  fraction of its size (a 20,000-transaction history: about 10 MiB instead
+  of 250 MiB). `"all"` keeps every one, as before.
+- A store written by an earlier build drops the raw bytes of its mined
+  transactions when zipherd starts (in batches; it logs how many). SQLite
+  reuses the freed space but does not give it back to the file system; to
+  shrink the file, stop zipherd and run `sqlite3 <datadir>/<chain>/lean.sqlite
+  VACUUM` (it needs free disk about the size of the store, and takes a
+  minute or so per gigabyte).
+- Events (`events_retention_days`, off by default): events older than that
+  many days that every configured webhook and walletnotify has delivered are
+  deleted, once an hour. With neither configured they are deleted by age
+  alone: a `zipherd_listevents` poller that falls further behind than that
+  many days loses the events in between. Event ids
+  are never given again, so delivery cursors and `zipherd_listevents` paging
+  (`after_id`) carry on; deleted events are simply no longer listed. Shrink
+  `zipherd.sqlite` with `VACUUM` the same way.
+- The write-ahead log stays under about 64 MiB during a history backfill:
+  it is copied into the database by a checkpointer of its own while
+  history is written, and truncated whenever it passes that size.
+- Memory (`sync_memory`, default `"default"`): `"low"` uses smaller batches
+  (1,000 blocks per scan batch instead of 5,000, fewer requests in flight,
+  history chunks of 128 and 16 MiB of transactions kept from height
+  lookups instead of 64 MiB), at some speed. The `ZIPHERD_*` variables
+  still override each.
 
 ## Security notes
 

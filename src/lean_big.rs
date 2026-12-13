@@ -692,3 +692,81 @@ fn big_history_backfill_in_passes() {
     run("1 s passes, a new block always", Some(tip + 1), timed);
     run("1 s passes, no new block", Some(tip), timed);
 }
+
+/// Store size, WAL peak and heap peak of a history backfill, by raw-byte
+/// policy and memory setting. `ZIPHERD_BENCH_N` transactions (default
+/// 20,000), all behind notes, from a node without latency.
+#[test]
+#[ignore = "measurement; run in release with --ignored --nocapture"]
+fn big_store_size_and_memory() {
+    let n: usize = std::env::var("ZIPHERD_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let mut txs = HashMap::new();
+    let mut raw_bytes = 0;
+    for (i, (tx, raw)) in payouts(n).into_iter().enumerate() {
+        raw_bytes += raw.len();
+        let mined = Mined { height: Some(FIRST + i as u32), block_hash: Some([1; 32]), block_time: Some(0) };
+        txs.insert(*tx.txid().as_ref(), (raw, mined));
+    }
+    let node = FakeNode { txs, addr: vec![], served: AtomicUsize::new(0), fail_after: None };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    for (label, raw_all, low) in
+        [("all raw, default", true, false), ("own raw, default", false, false), ("own raw, low", false, true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut s = Store::open(&path).unwrap();
+        s.raw_all = raw_all;
+        s.add_account(account_row()).unwrap();
+        let shape = Shape { notes: n as u64, unspent_every: 1, txs: n as u64 + 1, raw_len: 0 };
+        let mut ids: Vec<(Bytes32, u32)> = node.txs.iter().map(|(t, (_, m))| (*t, m.height.unwrap())).collect();
+        ids.sort_by_key(|t| t.1);
+        for (i, (txid, height)) in ids.into_iter().enumerate() {
+            let mut nt = note(i as u64, &shape);
+            (nt.txid, nt.height, nt.spent, nt.path) = (txid, height, None, None);
+            s.notes.push(nt);
+        }
+        s.by_nf = s.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+        s.blocks.push_back((FIRST + n as u32 + 10, vec![9; 32], [0; 3]));
+        s.persist().unwrap();
+        s.checkpoint_if_large(0).unwrap();
+        let file = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0) as usize;
+        let before = file(&path);
+        let wal = path.with_file_name("lean.sqlite-wal");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = {
+            let (stop, wal) = (stop.clone(), wal.clone());
+            std::thread::spawn(move || {
+                let mut top = 0;
+                while !stop.load(Ordering::Relaxed) {
+                    top = top.max(std::fs::metadata(&wal).map(|m| m.len()).unwrap_or(0));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                top
+            })
+        };
+        let limits = if low {
+            crate::lean_h::Limits { chunk: 128, keep_unknown: 16 << 20, ..Default::default() }
+        } else {
+            crate::lean_h::Limits::default()
+        };
+        let base = live();
+        reset_peak();
+        let t = Instant::now();
+        let st = rt
+            .block_on(crate::lean_h::enhance_limited(&node, NET, crate::lean_h::Target::Held(&mut s), limits))
+            .unwrap();
+        let secs = t.elapsed().as_secs_f64();
+        let heap = peak() - base;
+        stop.store(true, Ordering::Relaxed);
+        let wal_peak = watcher.join().unwrap() as usize;
+        s.checkpoint_if_large(0).unwrap();
+        eprintln!(
+            "{label}: {} txs ({:.1} MiB raw) in {secs:.1} s; store grew {:.1} MiB, WAL peak {:.1} MiB, heap peak +{:.1} MiB",
+            st.stored,
+            mib(raw_bytes),
+            mib(file(&path) - before),
+            mib(wal_peak),
+            mib(heap)
+        );
+    }
+}

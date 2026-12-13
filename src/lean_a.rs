@@ -143,13 +143,49 @@ impl Store {
         Ok(added)
     }
 
-    /// Classify every stored transaction again (after adding an account), oldest
+    /// Classify every stored transaction again (after adding an account, or
+    /// after the classification rules changed: `from` = `u32::MAX`), oldest
     /// first, and fetch transparent history again from `from`.
+    ///
+    /// Stored transactions without their raw bytes (`store_raw_txs = "own"`)
+    /// cannot be decrypted again here: those that need it (all, after a
+    /// rules change; at or above `from`, after adding an account born there)
+    /// are forgotten, and history is lowered below the first of them, in one
+    /// SQLite transaction (a crash leaves either both or neither), so the
+    /// history pass fetches them again. Every transaction is then either
+    /// classified again or fetched again.
     pub(crate) fn reapply_history(&mut self, network: &Network, from: u32) -> Result<usize> {
         use rayon::prelude::*;
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
         let keys = self.tx_keys(network)?;
         let mut n = 0;
+        let cutoff = if from == u32::MAX { 0 } else { from };
+        let bare: Vec<(Vec<u8>, Option<u32>)> = self
+            .conn
+            .prepare(
+                "SELECT txid, height FROM txs WHERE length(raw) = 0
+                   AND txid NOT IN (SELECT txid FROM sent_txs) AND COALESCE(height, 4294967295) >= ?1",
+            )?
+            .query_map([cutoff], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        // History is complete below the lowest of them (and below `from`).
+        let lower = bare.iter().filter_map(|(_, h)| *h).min().map_or(from, |h| h.min(from)).saturating_sub(1);
+        if !bare.is_empty() {
+            tracing::info!("{} stored transactions without raw bytes are fetched again to be classified", bare.len());
+        }
+        self.in_transaction(|s| {
+            for (t, _) in &bare {
+                s.conn.execute(
+                    "DELETE FROM tx_outputs WHERE txid = ?1 AND kind != ?2",
+                    rusqlite::params![t, crate::lean_h::SEND],
+                )?;
+                s.conn.execute("DELETE FROM txs WHERE txid = ?1", [t])?;
+            }
+            if !bare.is_empty() || from != u32::MAX {
+                s.conn.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [lower])?;
+            }
+            Ok(())
+        })?;
         // A page at a time, oldest first, so the raw transactions are never
         // all in memory; each page is decrypted in parallel and applied in
         // one SQLite transaction.
@@ -158,7 +194,9 @@ impl Store {
             let rows: Vec<(Vec<u8>, StoredTx)> = self
                 .conn
                 .prepare_cached(
-                    "SELECT txid, raw, height, block_hash, block_time FROM txs
+                    "SELECT txid, CASE WHEN length(raw) > 0 THEN raw
+                       ELSE COALESCE((SELECT s.raw FROM sent_txs s WHERE s.txid = txs.txid), x'') END,
+                       height, block_hash, block_time FROM txs
                      WHERE (COALESCE(height, 4294967295), txid) > (?1, ?2)
                      ORDER BY COALESCE(height, 4294967295), txid LIMIT 512",
                 )?
@@ -168,6 +206,9 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             let Some((last, (_, height, _, _))) = rows.last() else { break };
             after = (i64::from(height.unwrap_or(u32::MAX)), last.clone());
+            // Left without raw bytes: below an added account's birthday,
+            // stays as classified.
+            let rows: Vec<_> = rows.into_iter().filter(|(_, (raw, ..))| !raw.is_empty()).collect();
             let prepared: Vec<(Transaction, Vec<u8>, Mined, Vec<crate::lean_h::Decrypted>)> = rows
                 .into_par_iter()
                 .map(|(_, (raw, height, hash, time))| {
@@ -186,8 +227,6 @@ impl Store {
                 })
             })?;
         }
-        self.conn
-            .execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [from.saturating_sub(1)])?;
         Ok(n)
     }
 

@@ -70,7 +70,8 @@ pub async fn gettransaction(state: &Arc<AppState>, params: &[Value]) -> Result<V
     let internal = history::internal_bytes(txid)
         .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "txid must be 64 hex characters"))?;
     let txid = txid.to_string();
-    with_history(state, move |w, tip| {
+    let (id, bytes) = (txid.clone(), internal.clone());
+    let mut out = with_history(state, move |w, tip| {
         let entries = w.history(Filter::Txid(&internal))?;
         let raw = w.raw_tx(&internal)?;
         if entries.is_empty() && raw.is_none() {
@@ -103,7 +104,20 @@ pub async fn gettransaction(state: &Arc<AppState>, params: &[Value]) -> Result<V
         }
         Ok(out)
     })
-    .await
+    .await?;
+    // The node store keeps raw bytes only for our sends and unmined
+    // transactions (`store_raw_txs = "own"`): the node gives the others.
+    if out["hex"].is_null()
+        && let Ok(b) = <[u8; 32]>::try_from(&bytes[..])
+    {
+        let parsed = zcash_protocol::TxId::from_bytes(b);
+        match crate::chain::Backend::from_config(&state.config)?.fetch_tx(parsed).await {
+            Ok(Some((raw, _))) => out["hex"] = json!(hex::encode(raw)),
+            Ok(None) => {}
+            Err(e) => tracing::debug!("gettransaction {id}: the node did not give its raw bytes: {e:#}"),
+        }
+    }
+    Ok(out)
 }
 
 pub(crate) fn zec_signed(z: i64) -> f64 {
