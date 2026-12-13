@@ -653,6 +653,8 @@ impl Store {
     /// Forget what was mined above `height`: our own sends become unmined
     /// again, everything else is fetched again after the rescan.
     pub(crate) fn rewind_history(&mut self, height: u32) -> Result<()> {
+        // Heights learned from the node may belong to the abandoned chain.
+        self.hist_cache = None;
         let t = self.conn.unchecked_transaction()?;
         t.execute(
             "DELETE FROM tx_outputs WHERE txid IN (SELECT txid FROM txs WHERE height > ?1
@@ -987,6 +989,12 @@ pub(crate) trait TxSource: Sync {
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>>;
     /// A transaction and where it was mined, if the node has it.
     fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>>;
+    /// The node's tip, to tell whether a long history pass should give way
+    /// to a scan of new blocks. `None`: unknown (the pass then gives way at
+    /// its time budget).
+    fn node_tip(&self) -> futures_util::future::BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 impl TxSource for NodeClient {
@@ -1009,6 +1017,10 @@ impl TxSource for NodeClient {
                 })
                 .collect()
         })
+    }
+
+    fn node_tip(&self) -> futures_util::future::BoxFuture<'_, Result<Option<u32>>> {
+        Box::pin(async move { Ok(Some(self.tip().await?)) })
     }
 
     fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
@@ -1054,8 +1066,12 @@ pub(crate) struct Limits {
     /// Transactions one pass fetches at most (whole blocks: a pass ends at
     /// the end of a block); the rest is left to the next pass.
     pub pass_txs: usize,
-    /// Time after which a pass stops at the end of a chunk.
+    /// Time after which a pass gives way to a scan of new blocks, at the end
+    /// of a chunk, if the node has one (checked then, every few seconds).
     pub pass_time: std::time::Duration,
+    /// Time after which a pass gives way however it is (the sync's other work:
+    /// mempool, sends, events).
+    pub pass_max: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -1070,6 +1086,11 @@ impl Default for Limits {
                 std::time::Duration::from_secs(3600)
             } else {
                 std::time::Duration::from_secs(crate::tune::hist_pass_secs() as u64)
+            },
+            pass_max: if cfg!(test) {
+                std::time::Duration::from_secs(3600)
+            } else {
+                std::time::Duration::from_secs(crate::tune::hist_pass_max_secs() as u64)
             },
         }
     }
@@ -1116,6 +1137,86 @@ pub struct EnhanceStats {
     /// The lowest of them, (height, txid), when it holds history back:
     /// history is complete only below it until the node returns it.
     pub stuck_at: Option<(u32, Bytes32)>,
+    /// Where the pass's time went.
+    pub steps: Steps,
+}
+
+/// Time spent by a history pass, per step, in milliseconds.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Steps {
+    /// Rounds of planning in the pass (one, unless the address index was
+    /// read in parts).
+    pub rounds: usize,
+    /// Planning: the plan under the lock and the stored txids.
+    pub plan_ms: u128,
+    /// `getaddresstxids` (the node's address index).
+    pub index_ms: u128,
+    /// Fetching transactions of unknown height to learn it.
+    pub lookup_ms: u128,
+    /// Waiting for fetched transactions (the node), beyond what overlapped
+    /// with decrypting and applying.
+    pub fetch_wait_ms: u128,
+    /// Parsing and decrypting.
+    pub decrypt_ms: u128,
+    /// Applying under the store's lock (and waiting for it).
+    pub apply_ms: u128,
+    pub total_ms: u128,
+}
+
+impl Steps {
+    fn add(&mut self, o: &Steps) {
+        self.rounds += o.rounds;
+        self.plan_ms += o.plan_ms;
+        self.index_ms += o.index_ms;
+        self.lookup_ms += o.lookup_ms;
+        self.fetch_wait_ms += o.fetch_wait_ms;
+        self.decrypt_ms += o.decrypt_ms;
+        self.apply_ms += o.apply_ms;
+    }
+}
+
+impl std::fmt::Display for Steps {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} ms in {} round(s): planning {} ms, address index {} ms, height lookups {} ms, waiting for the node \
+             {} ms, decrypting {} ms, applying {} ms",
+            self.total_ms,
+            self.rounds,
+            self.plan_ms,
+            self.index_ms,
+            self.lookup_ms,
+            self.fetch_wait_ms,
+            self.decrypt_ms,
+            self.apply_ms
+        )
+    }
+}
+
+/// What history passes learned from the node's address index, kept in the
+/// store's memory between passes (and rounds of one pass): the address
+/// index is asked only about blocks scanned since, and the heights of
+/// transactions looked up once are not looked up again. Dropped on a rewind
+/// (heights may be the abandoned chain's) or reload, and unused when the
+/// addresses asked about change or history was lowered below it.
+#[derive(Clone, Debug, Default)]
+pub struct HistCache {
+    /// A digest of the addresses asked about.
+    addrs: u64,
+    /// The heights asked about, `start..=to`.
+    start: u32,
+    to: u32,
+    /// What the node listed, in its order (not yet stored).
+    listed: Vec<Bytes32>,
+    /// Heights learned by fetching (not yet stored).
+    heights: HashMap<Bytes32, u32>,
+}
+
+fn digest(addrs: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    addrs.hash(&mut h);
+    h.finish()
 }
 
 /// What a history pass fetches, decided under the store's lock (cheap: the
@@ -1137,6 +1238,8 @@ pub struct EnhancePlan {
     /// `hist_height` when planned: the pass marks itself done only if it is
     /// unchanged (adding an account lowers it to have its history fetched).
     hist_before: Option<u32>,
+    /// The store's [`HistCache`] when planned.
+    cache: Option<HistCache>,
 }
 
 pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePlan>> {
@@ -1159,6 +1262,7 @@ pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePl
         path: store.conn.path().filter(|p| !p.is_empty()).map(str::to_string),
         keys: store.tx_keys(network)?,
         hist_before: store.hist_height(),
+        cache: store.hist_cache.clone(),
     }))
 }
 
@@ -1243,6 +1347,11 @@ struct Ordered {
     /// of, so its height is unknown: history cannot be complete above the
     /// first height asked about.
     unplaced: Option<(u32, Bytes32)>,
+    /// The address index's answers and learned heights, for the store.
+    cache: Option<HistCache>,
+    /// Transactions placed by a height learned from a fetched copy (now or
+    /// on an earlier pass), not by the scan.
+    looked_up: HashSet<Bytes32>,
 }
 
 /// The transactions of the pass, at most about [`Limits::pass_txs`] of them
@@ -1259,9 +1368,12 @@ async fn order(
     source: &dyn TxSource,
     target: &mut Target<'_>,
     plan: &EnhancePlan,
+    cached: Option<HistCache>,
     limits: Limits,
     started: std::time::Instant,
+    steps: &mut Steps,
 ) -> Result<Ordered> {
+    let t = std::time::Instant::now();
     let mined = read_saved(target, plan.path.clone(), mined_txids).await?;
     let mut known: HashMap<Bytes32, u32> = HashMap::new();
     for &(t, h) in &plan.candidates {
@@ -1270,14 +1382,17 @@ async fn order(
             *e = (*e).min(h);
         }
     }
+    steps.plan_ms += t.elapsed().as_millis();
     let budget = limits.pass_txs.max(1);
     let mut end = plan.scanned;
     let mut learned: HashMap<Bytes32, u32> = HashMap::new();
     let mut kept: HashMap<Bytes32, Fetched> = HashMap::new();
     let mut kept_bytes = 0;
     let mut unplaced: Option<Bytes32> = None;
+    let mut lookup_ms = 0;
     // Fetch `ids` to learn their heights, keeping the bytes while they fit.
     let mut look = async |ids: Vec<Bytes32>, learned: &mut HashMap<Bytes32, u32>| -> Result<()> {
+        let t = std::time::Instant::now();
         let mut looked = futures_util::stream::iter(ids)
             .map(|t| async move { (t, fetch_one(source, t).await) })
             .buffer_unordered(FETCH_INFLIGHT);
@@ -1293,34 +1408,54 @@ async fn order(
                 kept.insert(t, (raw, mined));
             }
         }
+        lookup_ms += t.elapsed().as_millis();
         Ok(())
     };
     let mut unknown_count = 0;
+    let mut cache = None;
     if let Some((addrs, start)) = &plan.query {
+        // What the address index said before (this pass's earlier rounds, or
+        // earlier passes), if it was asked about the same addresses from at
+        // or below `start`: then it is asked only about blocks since.
+        let d = digest(addrs);
+        let (mut listed, mut heights, from, since) = match cached {
+            Some(c) if c.addrs == d && c.start <= *start && c.to <= plan.scanned => {
+                (c.listed, c.heights, c.to + 1, c.start)
+            }
+            _ => (vec![], HashMap::new(), *start, *start),
+        };
+        if from <= plan.scanned {
+            let t = std::time::Instant::now();
+            listed.extend(source.address_txids(addrs, from, plan.scanned).await?);
+            steps.index_ms += t.elapsed().as_millis();
+        }
         let mut seen = HashSet::new();
-        let unknown: Vec<Bytes32> = source
-            .address_txids(addrs, *start, plan.scanned)
-            .await?
-            .into_iter()
-            .filter(|t| !known.contains_key(t) && !mined.contains(t) && seen.insert(*t))
-            .collect();
+        listed.retain(|t| !mined.contains(t) && seen.insert(*t));
+        heights.retain(|t, _| seen.contains(t));
+        listed.shrink_to_fit();
+        heights.shrink_to_fit();
+        let unknown: Vec<Bytes32> = listed.iter().filter(|t| !known.contains_key(*t)).copied().collect();
         unknown_count = unknown.len();
+        // Heights already learned are not looked up again.
+        learned.extend(unknown.iter().filter_map(|t| heights.get(t).map(|h| (*t, *h))));
+        let to_look: Vec<Bytes32> = unknown.iter().filter(|t| !learned.contains_key(*t)).copied().collect();
         // Looked at in batches, in the node's order, up to the budget or half
         // the pass's time (the rest is for fetching and applying).
         let mut looked = 0;
-        while looked < unknown.len() {
-            let to = (looked + LOOK_BATCH).min(unknown.len()).min(budget.max(looked + 1));
-            look(unknown[looked..to].to_vec(), &mut learned).await?;
+        while looked < to_look.len() {
+            let to = (looked + LOOK_BATCH).min(to_look.len()).min(budget.max(looked + 1));
+            look(to_look[looked..to].to_vec(), &mut learned).await?;
             looked = to;
             if looked >= budget || started.elapsed() >= limits.pass_time / 2 {
                 break;
             }
         }
-        if looked < unknown.len() {
-            let rest = unknown[looked..].to_vec();
+        if looked < to_look.len() {
+            let rest = to_look[looked..].to_vec();
             match learned.values().max().copied() {
                 Some(top) => {
                     end = top.min(plan.scanned);
+                    let t = std::time::Instant::now();
                     let window: Vec<Bytes32> = source
                         .address_txids(addrs, *start, top)
                         .await?
@@ -1329,13 +1464,17 @@ async fn order(
                         .collect::<HashSet<_>>()
                         .into_iter()
                         .collect();
+                    steps.index_ms += t.elapsed().as_millis();
                     look(window, &mut learned).await?;
                 }
                 // None of them is mined: look at all, as a pass without a budget.
                 None => look(rest, &mut learned).await?,
             }
         }
+        heights.extend(learned.iter().map(|(t, h)| (*t, *h)));
+        cache = Some(HistCache { addrs: d, start: since, to: plan.scanned, listed, heights });
     }
+    steps.lookup_ms += lookup_ms;
     drop(mined);
     let backlog = known.len() + unknown_count;
     let mut ordered: Vec<(u32, Bytes32)> =
@@ -1355,7 +1494,8 @@ async fn order(
     let end = end.min(plan.scanned);
     kept.retain(|_, (_, m)| m.height.is_some_and(|h| h <= end));
     let unplaced = unplaced.zip(plan.query.as_ref()).map(|(t, (_, start))| (*start, t));
-    Ok(Ordered { txs: ordered, kept, end, backlog, unplaced })
+    let looked_up = cache.as_ref().map(|c| c.heights.keys().copied().collect()).unwrap_or_default();
+    Ok(Ordered { txs: ordered, kept, end, backlog, unplaced, cache, looked_up })
 }
 
 /// Fetch, decrypt and store the full transactions behind our notes, spends
@@ -1378,12 +1518,179 @@ pub(crate) async fn enhance_limited(
     limits: Limits,
 ) -> Result<EnhanceStats> {
     let started = std::time::Instant::now();
+    let mut gate = Gate::default();
+    let mut total = EnhanceStats::default();
+    // Rounds of planning, while a round ends short of the scanned height
+    // (the address index read in parts) and the pass need not give way.
+    loop {
+        let r = round(source, network, &mut target, limits, started, &mut gate).await?;
+        total.fetched += r.fetched;
+        total.stored += r.stored;
+        total.chunks += r.chunks;
+        total.max_hold_ms = total.max_hold_ms.max(r.max_hold_ms);
+        total.unfetchable += r.unfetchable;
+        total.advanced |= r.advanced;
+        total.steps.add(&r.steps);
+        (total.stopped, total.remaining, total.complete_to, total.stuck_at) =
+            (r.stopped, r.remaining, r.complete_to, r.stuck_at);
+        let more = r.remaining > 0 && r.advanced && !r.stopped && r.stuck_at.is_none() && !r.gave_way;
+        if !more || !gate.quiet(source, limits, started, r.scanned).await {
+            break;
+        }
+    }
+    total.steps.total_ms = started.elapsed().as_millis();
+    Ok(total)
+}
+
+/// Whether a long history pass should give way to the sync's scan: after
+/// [`Limits::pass_time`] if the node has a block past what was scanned (or
+/// cannot tell), and after [`Limits::pass_max`] in any case. The node is
+/// asked at most every [`Gate::EVERY`].
+#[derive(Default)]
+struct Gate {
+    asked: Option<(std::time::Instant, bool)>,
+}
+
+impl Gate {
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+
+    async fn give_way(
+        &mut self,
+        source: &dyn TxSource,
+        limits: Limits,
+        started: std::time::Instant,
+        scanned: u32,
+    ) -> bool {
+        let spent = started.elapsed();
+        if spent < limits.pass_time {
+            return false;
+        }
+        if spent >= limits.pass_max {
+            return true;
+        }
+        !self.no_new_block(source, scanned).await
+    }
+
+    /// Whether another round may follow in the same pass: within
+    /// [`Limits::pass_max`] and the node says it has no block past
+    /// `scanned` (unknown: no).
+    async fn quiet(
+        &mut self,
+        source: &dyn TxSource,
+        limits: Limits,
+        started: std::time::Instant,
+        scanned: u32,
+    ) -> bool {
+        started.elapsed() < limits.pass_max && self.no_new_block(source, scanned).await
+    }
+
+    async fn no_new_block(&mut self, source: &dyn TxSource, scanned: u32) -> bool {
+        if let Some((at, answer)) = self.asked
+            && at.elapsed() < Self::EVERY
+        {
+            return answer;
+        }
+        let answer = matches!(source.node_tip().await, Ok(Some(tip)) if tip <= scanned);
+        self.asked = Some((std::time::Instant::now(), answer));
+        answer
+    }
+}
+
+/// Checkpoints a store's WAL every [`Checkpointer::EVERY`] from a connection
+/// and thread of its own (passive: it never waits for the writer), until
+/// dropped.
+struct Checkpointer {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Checkpointer {
+    const EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+    fn start(path: String) -> Self {
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = stop.clone();
+        std::thread::spawn(move || {
+            let Ok(conn) = rusqlite::Connection::open(&path) else { return };
+            while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                std::thread::sleep(Self::EVERY);
+                if let Err(e) = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE)") {
+                    tracing::debug!("history checkpoint: {e}");
+                }
+            }
+        });
+        Checkpointer { stop }
+    }
+}
+
+impl Drop for Checkpointer {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// One round's stats, and whether it stopped early to give way.
+struct Round {
+    fetched: usize,
+    stored: usize,
+    chunks: usize,
+    max_hold_ms: u128,
+    stopped: bool,
+    remaining: usize,
+    complete_to: Option<u32>,
+    advanced: bool,
+    unfetchable: usize,
+    stuck_at: Option<(u32, Bytes32)>,
+    steps: Steps,
+    gave_way: bool,
+    scanned: u32,
+}
+
+/// A round of a history pass: plan, order, then fetch (continuously, up to
+/// [`FETCH_INFLIGHT`] at once, in order), decrypt and apply chunk by chunk,
+/// and mark history complete as far as it got.
+async fn round(
+    source: &dyn TxSource,
+    network: Network,
+    target: &mut Target<'_>,
+    limits: Limits,
+    started: std::time::Instant,
+    gate: &mut Gate,
+) -> Result<Round> {
+    let mut steps = Steps { rounds: 1, ..Default::default() };
+    let t = std::time::Instant::now();
     let Some(plan) = target.with(move |s| enhance_plan(s, &network)).await?? else {
-        return Ok(EnhanceStats::default());
+        return Ok(Round {
+            fetched: 0,
+            stored: 0,
+            chunks: 0,
+            max_hold_ms: 0,
+            stopped: false,
+            remaining: 0,
+            complete_to: None,
+            advanced: false,
+            unfetchable: 0,
+            stuck_at: None,
+            steps,
+            gave_way: false,
+            scanned: 0,
+        });
     };
+    steps.plan_ms += t.elapsed().as_millis();
+    let mut plan = plan;
+    let cached = plan.cache.take();
     let plan = std::sync::Arc::new(plan);
-    let Ordered { txs: ordered, mut kept, end, backlog, unplaced } =
-        order(source, &mut target, &plan, limits, started).await?;
+    let Ordered { txs: ordered, mut kept, end, backlog, unplaced, cache, looked_up } =
+        order(source, target, &plan, cached, limits, started, &mut steps).await?;
+    if let Some(cache) = cache {
+        let p = plan.clone();
+        target
+            .with(move |s| {
+                if still_on(s, &p) {
+                    s.hist_cache = Some(cache);
+                }
+            })
+            .await?;
+    }
     let height_of: HashMap<Bytes32, u32> = ordered.iter().map(|&(h, t)| (t, h)).collect();
     // The lowest transaction of ours the node gave no (mined) copy of:
     // history is never marked complete at or above it, so when it comes it is
@@ -1391,92 +1698,199 @@ pub(crate) async fn enhance_limited(
     // Already below `hist_height` (an older build passed it): it cannot hold
     // a checkpoint back any more, and is only reported.
     let mut lowest_missing: Option<(u32, Bytes32)> = unplaced;
-    let mut stats = EnhanceStats { fetched: ordered.len(), ..Default::default() };
+    // A transaction whose fetched copy is mined at another height than the
+    // one it was placed by (learned earlier; the node's chain moved above
+    // what was scanned): history is not marked complete at or past the
+    // lower of the two this round, and the cache takes the new height.
+    let mut moved: Vec<(Bytes32, u32)> = vec![];
+    let mut lowest_moved: Option<u32> = None;
+    let mut r = Round {
+        fetched: ordered.len(),
+        stored: 0,
+        chunks: 0,
+        max_hold_ms: 0,
+        stopped: false,
+        remaining: 0,
+        complete_to: None,
+        advanced: false,
+        unfetchable: 0,
+        stuck_at: None,
+        steps: Steps::default(),
+        gave_way: false,
+        scanned: plan.scanned,
+    };
     let mut keys = plan.keys.clone();
-    let fetch = |ids: Vec<Bytes32>, kept: Vec<Option<Fetched>>| async move {
-        let mut got: Vec<Fetched> = vec![];
-        let mut want = vec![];
-        for (t, k) in ids.into_iter().zip(kept) {
-            match k {
-                Some(f) => got.push(f),
-                None => want.push(t),
+    // Every transaction of the round is fetched by one stream, in order,
+    // [`FETCH_INFLIGHT`] at a time, a few chunks ahead of the one being
+    // decrypted and applied: the node is kept busy across chunk edges.
+    // The store's WAL is copied into the database by a checkpointer of its
+    // own while the round writes, not by the chunk commits under the lock
+    // (whose cost would grow with the database); see `apply_chunk`. It
+    // stops when the round ends, however it ends.
+    let _checkpointer = plan.path.clone().map(Checkpointer::start);
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<(Bytes32, Option<Fetched>)>>(limits.chunk.max(1) * 2);
+    let ids: Vec<(Bytes32, Option<Fetched>)> = ordered.iter().map(|(_, t)| (*t, kept.remove(t))).collect();
+    drop(kept);
+    // Each stage owns its ends of the channels as locals, so they close as
+    // soon as it returns (whatever the reason), and the others stop.
+    let producer = async move {
+        let tx = tx;
+        let mut fetched = futures_util::stream::iter(ids)
+            .map(|(t, k)| async move {
+                match k {
+                    Some(f) => Ok((t, Some(f))),
+                    None => fetch_one(source, t).await.map(|f| (t, f)),
+                }
+            })
+            .buffered(FETCH_INFLIGHT);
+        while let Some(item) = fetched.next().await {
+            if tx.send(item).await.is_err() {
+                break;
             }
         }
-        let fetched: Vec<Result<Option<Fetched>>> = futures_util::stream::iter(want)
-            .map(|t| fetch_one(source, t))
-            .buffer_unordered(FETCH_INFLIGHT)
-            .collect()
-            .await;
-        let mut missing = 0;
-        for f in fetched {
-            match f? {
-                Some(f) => got.push(f),
-                None => missing += 1,
-            }
-        }
-        Ok::<_, anyhow::Error>((got, missing))
     };
-    // Each chunk with the height of its last block and how many come up to
-    // it, and its transactions.
-    let mut take = |range: std::ops::Range<usize>| {
-        let ids: Vec<Bytes32> = ordered[range.clone()].iter().map(|(_, t)| *t).collect();
-        let k: Vec<Option<Fetched>> = ids.iter().map(|t| kept.remove(t)).collect();
-        ((ordered[range.end - 1].0, range.end, ids.clone()), ids, k)
-    };
-    let mut chunks = chunk_ranges(&ordered, limits.chunk).into_iter();
-    let mut pending = match chunks.next().map(&mut take) {
-        Some((to, ids, k)) => Some((to, fetch(ids, k).await?)),
-        None => None,
-    };
-    // Where history is complete to, and how many of the pass's are applied.
-    let mut done = (end, ordered.len());
-    while let Some(((to, upto, ids), (got, missing))) = pending.take() {
-        stats.unfetchable += missing;
-        // Fetch the next chunk while this one is decrypted and applied.
-        let upcoming = chunks.next().map(&mut take);
-        let process = async {
-            let scanned = plan.scanned;
-            let (k, p) = (keys.clone(), plan.clone());
-            let prepared =
-                tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got)).await??;
-            let have: HashSet<Bytes32> = prepared.iter().map(|p| *p.tx.txid().as_ref()).collect();
-            let (k, p) = (keys.clone(), plan.clone());
-            let outcome = target.with(move |s| apply_chunk(s, &network, &p, &k, prepared)).await?;
-            Ok::<_, anyhow::Error>((outcome?, have))
-        };
-        let (outcome, fetched) = match upcoming {
-            Some((next_to, ids, k)) => {
-                let (o, f) = futures_util::future::join(process, fetch(ids, k)).await;
-                (o, Some((next_to, f)))
-            }
-            None => (process.await, None),
-        };
-        let (outcome, have) = outcome?;
-        // Not returned, or not as mined at or below the scanned height.
-        for t in ids.iter().filter(|t| !have.contains(*t)) {
-            let h = height_of[t];
-            if lowest_missing.is_none_or(|(l, _)| h < l) {
-                lowest_missing = Some((h, *t));
-            }
-        }
-        let outcome = Ok::<_, anyhow::Error>(outcome);
-        let Some(outcome) = outcome? else {
-            stats.stopped = true;
-            stats.remaining = backlog;
-            return Ok(stats);
-        };
-        stats.stored += outcome.stored;
-        stats.chunks += 1;
-        stats.max_hold_ms = stats.max_hold_ms.max(outcome.hold_ms);
-        keys = outcome.keys;
-        if fetched.is_some() && started.elapsed() >= limits.pass_time {
-            // Out of time: history is complete to the end of this chunk.
-            done = (to, upto);
-            break;
-        }
-        pending = fetched.map(|(to, f)| f.map(|f| (to, f))).transpose()?;
+    // Chunks are decrypted (off the runtime, without the store) while the
+    // one before is applied under the store's lock: fetching, decrypting and
+    // applying overlap.
+    struct Decrypted {
+        to: u32,
+        upto: usize,
+        ids: Vec<Bytes32>,
+        prepared: Vec<Prepared>,
+        missing: usize,
     }
-    let (mut to, applied) = done;
+    let (dtx, drx) = tokio::sync::mpsc::channel::<Result<Decrypted>>(1);
+    let ranges = chunk_ranges(&ordered, limits.chunk);
+    let last = ranges.len();
+    let mut wait_ms = 0;
+    let mut decrypt_ms = 0;
+    let decrypter = async {
+        let (mut rx, dtx) = (rx, dtx);
+        let (keys, plan) = (plan.keys.clone(), plan.clone());
+        for range in ranges {
+            let (to, upto) = (ordered[range.end - 1].0, range.end);
+            let wait = std::time::Instant::now();
+            let mut got: Vec<(Bytes32, Fetched)> = Vec::with_capacity(range.len());
+            let mut ids = Vec::with_capacity(range.len());
+            let mut missing = 0;
+            for _ in range {
+                let e = match rx.recv().await {
+                    Some(Ok((t, f))) => {
+                        ids.push(t);
+                        match f {
+                            Some(f) => got.push((t, f)),
+                            None => missing += 1,
+                        }
+                        continue;
+                    }
+                    Some(Err(e)) => e,
+                    None => anyhow!("history fetch ended early"),
+                };
+                let _ = dtx.send(Err(e)).await;
+                return;
+            }
+            wait_ms += wait.elapsed().as_millis();
+            let (scanned, k, p) = (plan.scanned, keys.clone(), plan.clone());
+            let t = std::time::Instant::now();
+            let (prepared, wrong) =
+                match tokio::task::spawn_blocking(move || prepare(&network, &k, p.chain_tip, scanned, got))
+                    .await
+                    .map_err(anyhow::Error::from)
+                    .and_then(|r| r)
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        let _ = dtx.send(Err(e)).await;
+                        return;
+                    }
+                };
+            decrypt_ms += t.elapsed().as_millis();
+            if wrong > 0 {
+                tracing::warn!(
+                    "the node answered {wrong} request(s) for a transaction with another one; treated as not returned"
+                );
+            }
+            if dtx.send(Ok(Decrypted { to, upto, ids, prepared, missing })).await.is_err() {
+                return;
+            }
+        }
+        // The producer stops at its next send.
+        drop(rx);
+    };
+    let applier = async {
+        let mut drx = drx;
+        // Where history is complete to, and how many of the round's are applied.
+        let mut done = (end, ordered.len());
+        let mut n = 0;
+        while let Some(chunk) = drx.recv().await {
+            let Decrypted { to, upto, ids, prepared, missing } = chunk?;
+            n += 1;
+            r.unfetchable += missing;
+            let have: HashSet<Bytes32> = prepared.iter().map(|p| *p.tx.txid().as_ref()).collect();
+            for p in &prepared {
+                let t = *p.tx.txid().as_ref();
+                let Some(&placed) = height_of.get(&t) else { continue };
+                let now = p.mined.height.unwrap_or(0);
+                if now != placed && looked_up.contains(&t) {
+                    moved.push((t, now));
+                    let low = placed.min(now);
+                    lowest_moved = Some(lowest_moved.map_or(low, |l| l.min(low)));
+                }
+            }
+            let (k, p) = (keys.clone(), plan.clone());
+            let t = std::time::Instant::now();
+            let outcome = target.with(move |s| apply_chunk(s, &network, &p, &k, prepared)).await??;
+            steps.apply_ms += t.elapsed().as_millis();
+            // Not returned, or not as mined at or below the scanned height.
+            for t in ids.iter().filter(|t| !have.contains(*t)) {
+                let Some(&h) = height_of.get(t) else { continue };
+                if lowest_missing.is_none_or(|(l, _)| h < l) {
+                    lowest_missing = Some((h, *t));
+                }
+            }
+            let Some(outcome) = outcome else {
+                r.stopped = true;
+                return Ok::<_, anyhow::Error>(None);
+            };
+            r.stored += outcome.stored;
+            r.chunks += 1;
+            r.max_hold_ms = r.max_hold_ms.max(outcome.hold_ms);
+            keys = outcome.keys;
+            if n < last && gate.give_way(source, limits, started, plan.scanned).await {
+                // History is complete to the end of this chunk; the sync scans.
+                done = (to, upto);
+                r.gave_way = true;
+                break;
+            }
+        }
+        // The decrypter (and through it the producer) stops at its next send.
+        drop(drx);
+        Ok(Some(done))
+    };
+    let ((), (), done) = futures_util::future::join3(producer, decrypter, applier).await;
+    steps.fetch_wait_ms += wait_ms;
+    steps.decrypt_ms += decrypt_ms;
+    r.steps = steps;
+    if !moved.is_empty() {
+        tracing::debug!(
+            "{} transaction(s) mined at another height than looked up before; looked at again",
+            moved.len()
+        );
+        target
+            .with(move |s| {
+                if let Some(c) = s.hist_cache.as_mut() {
+                    c.heights.extend(moved);
+                }
+            })
+            .await?;
+    }
+    let Some((mut to, applied)) = done? else {
+        r.remaining = backlog;
+        return Ok(r);
+    };
+    if let Some(h) = lowest_moved {
+        to = to.min(h.saturating_sub(1));
+    }
     if let Some((h, t)) = lowest_missing {
         let txid = crate::history::display_hex(&t);
         if plan.hist_before.is_some_and(|done| h <= done) {
@@ -1486,7 +1900,7 @@ pub(crate) async fn enhance_limited(
             );
         } else {
             to = to.min(h.saturating_sub(1));
-            stats.stuck_at = Some((h, t));
+            r.stuck_at = Some((h, t));
             tracing::warn!(
                 "the node gave no mined copy of the wallet's transaction {txid} at height {h}: history stays \
                  complete only below it (listsinceblock and events wait) until the node returns it; asked for \
@@ -1496,14 +1910,19 @@ pub(crate) async fn enhance_limited(
     }
     let p = plan.clone();
     let marked = target.with(move |s| finish_pass(s, &p, to)).await??;
-    stats.stopped = marked.is_none();
-    stats.complete_to = marked;
-    stats.advanced = marked.is_some_and(|m| plan.hist_before.is_none_or(|h| m > h));
+    r.stopped = marked.is_none();
+    r.complete_to = marked;
+    r.advanced = marked.is_some_and(|m| plan.hist_before.is_none_or(|h| m > h));
     // Short of the scanned height there is always something left (a
     // transaction the node has not returned counts, applied or not).
-    stats.remaining =
-        if marked.is_some_and(|m| m >= plan.scanned) { 0 } else { backlog.saturating_sub(applied).max(1) };
-    Ok(stats)
+    r.remaining = if marked.is_some_and(|m| m >= plan.scanned) { 0 } else { backlog.saturating_sub(applied).max(1) };
+    if r.remaining == 0 {
+        // The backlog is done: what the address index said is not needed
+        // (the next pass asks it about new blocks), so it is not kept and
+        // copied under the lock every pass.
+        target.with(|s| s.hist_cache = None).await?;
+    }
+    Ok(r)
 }
 
 /// Mark the pass done up to `to` (`hist_height`, never lowered), unless the
@@ -1605,21 +2024,29 @@ fn prepare(
     keys: &TxKeys,
     chain_tip: Option<u32>,
     scanned: u32,
-    fetched: Vec<Fetched>,
-) -> Result<Vec<Prepared>> {
+    fetched: Vec<(Bytes32, Fetched)>,
+) -> Result<(Vec<Prepared>, usize)> {
     use rayon::prelude::*;
-    let mut out: Vec<Prepared> = fetched
+    let parsed: Vec<Option<Prepared>> = fetched
         .into_par_iter()
-        .filter(|(_, m)| m.height.is_some_and(|h| h <= scanned))
-        .map(|(raw, mined)| {
+        .filter(|(_, (_, m))| m.height.is_some_and(|h| h <= scanned))
+        .map(|(asked, (raw, mined))| {
             let branch = BranchId::for_height(network, BlockHeight::from_u32(mined.height.unwrap_or(scanned)));
             let tx = Transaction::read(&raw[..], branch)?;
+            // A copy of another transaction than the one asked for (a node
+            // answering wrong) is not used: the one asked for counts as not
+            // returned, and history holds below it.
+            if *tx.txid().as_ref() != asked {
+                return Ok(None);
+            }
             let outs = keys.decrypt(network, mined.height, chain_tip, &tx);
-            Ok(Prepared { tx, raw, mined, outs })
+            Ok(Some(Prepared { tx, raw, mined, outs }))
         })
         .collect::<Result<_>>()?;
+    let wrong = parsed.iter().filter(|p| p.is_none()).count();
+    let mut out: Vec<Prepared> = parsed.into_iter().flatten().collect();
     out.sort_by_key(|p| (p.mined.height, *p.tx.txid().as_ref()));
-    Ok(parents_first(out))
+    Ok((parents_first(out), wrong))
 }
 
 /// Whether the store is still on the chain the pass was planned for.
@@ -1657,9 +2084,27 @@ fn apply_chunk(
         }
     }
     let stored = chunk.len();
-    s.in_transaction(|s| {
-        chunk.into_iter().try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
-    })?;
+    // The round's checkpointer copies the WAL meanwhile (with a file);
+    // automatic checkpoints are off only for this commit, and back on
+    // whatever happens in it, a panic included.
+    let file = s.conn.path().is_some_and(|p| !p.is_empty());
+    if file {
+        s.conn.execute_batch("PRAGMA wal_autocheckpoint = 0")?;
+    }
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        s.in_transaction(|s| {
+            chunk
+                .into_iter()
+                .try_for_each(|p| s.apply_decrypted(network, &p.tx, &p.raw, &p.mined, &[], p.outs).map(drop))
+        })
+    }));
+    if file && let Err(e) = s.conn.execute_batch("PRAGMA wal_autocheckpoint = 1000") {
+        tracing::error!("restoring the store's automatic checkpoints failed: {e}");
+    }
+    match r {
+        Ok(r) => r?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
     Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
 }
 
@@ -2243,7 +2688,10 @@ mod tests {
         let (tx, raw) =
             big::ironwood_tx(&[(None, FullViewingKey::from(usk.orchard()).address_at(0u32, Scope::External), 5_000)]);
         let mined = Mined { height: Some(FIRST), ..Default::default() };
-        let chunk = prepare(&NET, &plan.keys, plan.chain_tip, plan.scanned, vec![(raw, mined)]).unwrap();
+        let txid = *tx.txid().as_ref();
+        let (chunk, wrong) =
+            prepare(&NET, &plan.keys, plan.chain_tip, plan.scanned, vec![(txid, (raw, mined))]).unwrap();
+        assert_eq!(wrong, 0);
         assert!(chunk[0].outs.is_empty(), "not ours yet");
         s.add_account(crate::lean::AccountRow {
             id: 1,
@@ -2447,6 +2895,301 @@ mod tests {
         assert_eq!(runs.last().unwrap().complete_to, Some(tip));
         assert!(runs.iter().all(|r| r.chunks == 1));
         assert!(mined_txids(&s.conn).unwrap().contains(&txid));
+    }
+
+    /// a node that answers getrawtransaction for one txid with
+    /// another transaction's bytes (a buggy or hostile node) makes the pass
+    /// fail with an error, not panic (which would kill the sync task and
+    /// leave wal_autocheckpoint at 0).
+    /// the node answers txid X with the bytes of Y, another
+    /// transaction of the same chunk. Y's real copy and the wrong one (with
+    /// X's mined height) are both kept; Y must keep its own height.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wrong_copy_of_another_asked_tx_does_not_move_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 100);
+        let mut by_height: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let (hy, y) = by_height[0];
+        let (hx, x) = by_height[5];
+        assert_ne!(hx, hy);
+        let raw_y = node.txs[&y].0.clone();
+        node.txs.get_mut(&x).unwrap().0 = raw_y;
+        enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk: 64, ..Limits::default() }).await.unwrap();
+        let h: Option<u32> =
+            s.conn.query_row("SELECT height FROM txs WHERE txid = ?1", [&y[..]], |r| r.get(0)).unwrap();
+        assert_eq!(h, Some(hy), "y stored at x's height {hx}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wrong_transaction_from_the_node_is_an_error_not_a_panic() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 600);
+        let mut by_height: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let (_, first) = by_height[0];
+        let (_, far) = by_height[500];
+        let other = node.txs[&far].clone();
+        node.txs.insert(first, other);
+        let pass = tokio::spawn(async move {
+            enhance_limited(&node, NET, Target::Held(&mut s), Limits { chunk: 64, pass_txs: 150, ..Limits::default() })
+                .await
+                .map(|_| ())
+        });
+        let r = pass.await;
+        assert!(r.is_ok(), "the pass panicked: {r:?}");
+    }
+
+    /// A round leaves the WAL to a checkpointer of its own while it writes
+    /// and gives the store its automatic checkpoints back afterwards, also
+    /// when the round fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_round_gives_the_store_its_checkpoints_back() {
+        let auto = |s: &Store| s.conn.query_row("PRAGMA wal_autocheckpoint", [], |r| r.get::<_, i64>(0)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 300);
+        assert_eq!(auto(&s), 1000);
+        node.fail_after = Some(150);
+        assert!(enhance_with(&node, NET, Target::Held(&mut s)).await.is_err());
+        assert_eq!(auto(&s), 1000, "after a failed round");
+        node.fail_after = None;
+        let st = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!(st.remaining, 0);
+        assert_eq!(auto(&s), 1000);
+        assert_eq!(mined_txids(&s.conn).unwrap().len(), 300);
+    }
+
+    /// `node` as seen through a node whose tip is `tip`, recording what the
+    /// address index is asked (start, end).
+    struct Watched<'a> {
+        node: &'a FakeNode,
+        tip: Option<u32>,
+        asked: std::sync::Mutex<Vec<(u32, u32)>>,
+    }
+
+    impl<'a> Watched<'a> {
+        fn new(node: &'a FakeNode, tip: Option<u32>) -> Self {
+            Watched { node, tip, asked: Default::default() }
+        }
+    }
+
+    impl TxSource for Watched<'_> {
+        fn address_txids<'a>(
+            &'a self,
+            addrs: &'a [String],
+            start: u32,
+            end: u32,
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+            self.asked.lock().unwrap().push((start, end));
+            self.node.address_txids(addrs, start, end)
+        }
+        fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+            self.node.transaction(txid)
+        }
+        fn node_tip(&self) -> futures_util::future::BoxFuture<'_, Result<Option<u32>>> {
+            let tip = self.tip;
+            Box::pin(async move { Ok(tip) })
+        }
+    }
+
+    /// A transaction whose height was learned on an earlier pass, then
+    /// mined at another height by the time it is fetched to be applied (the
+    /// node's chain moved above what was scanned): that pass does not mark
+    /// history complete at or past the lower of the two heights, the cache
+    /// takes the new height, and later passes finish with every transaction.
+    /// Once the backlog is done, the cache is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cached_height_the_node_moved_does_not_mark_history_past_it() {
+        let all = history_setup(&tempfile::tempdir().unwrap(), 300).1;
+        let mut by_height: Vec<(u32, Bytes32)> = all.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let noted = FakeNode {
+            txs: by_height.iter().step_by(3).map(|(_, t)| (*t, all.txs[t].clone())).collect(),
+            addr: vec![],
+            served: AtomicUsize::new(0),
+            fail_after: None,
+        };
+        let listed: Vec<Bytes32> =
+            by_height.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (_, t))| *t).collect();
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = history_store(&dir, &noted);
+        let scanned = FIRST + 310;
+        s.blocks.back_mut().unwrap().0 = scanned;
+        s.ensure_gap(&NET).unwrap();
+        s.persist().unwrap();
+        let mut node = FakeNode { txs: all.txs.clone(), addr: listed, served: AtomicUsize::new(0), fail_after: None };
+        let first = enhance_limited(&node, NET, Target::Held(&mut s), budget(50)).await.unwrap();
+        let complete = first.complete_to.unwrap();
+        // A transaction looked up, not applied yet: the node now has it lower,
+        // just above what is complete.
+        let cache = s.hist_cache.clone().unwrap();
+        let (&t, &cached) = cache.heights.iter().filter(|(_, h)| **h > complete + 5).min_by_key(|(_, h)| **h).unwrap();
+        let now = complete + 2;
+        node.txs.get_mut(&t).unwrap().1.height = Some(now);
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let st = enhance_limited(&node, NET, Target::Held(&mut s), budget(50)).await.unwrap();
+            if passes == 1 {
+                assert!(st.complete_to.is_some_and(|c| c < now.min(cached)), "{st:?} (moved {cached} -> {now})");
+                assert_eq!(s.hist_cache.as_ref().unwrap().heights.get(&t), Some(&now), "the cache took the new height");
+            }
+            if st.remaining == 0 {
+                break;
+            }
+            assert!(passes < 50);
+        }
+        assert_eq!(mined_txids(&s.conn).unwrap().len(), 300);
+        assert_eq!(s.hist_height(), Some(scanned));
+        assert!(s.hist_cache.is_none(), "dropped once the backlog is done");
+    }
+
+    /// a pass ends (with an error) when the node fails mid-pass or
+    /// the store fails to apply, on a held and on a shared store: no stage
+    /// waits forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failing_stage_never_hangs_the_pass() {
+        // Generous: a loaded CI runner in a debug build takes tens of seconds
+        // for what takes two here; a hang never ends.
+        let secs = std::time::Duration::from_secs(300);
+        // The node fails after 300 fetches, several chunks in.
+        for shared in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, mut node) = history_setup(&dir, 600);
+            node.fail_after = Some(300);
+            let lim = Limits { chunk: 64, ..Limits::default() };
+            let r = if shared {
+                let sh: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+                tokio::time::timeout(secs, enhance_limited(&node, NET, Target::Shared(&sh), lim)).await
+            } else {
+                tokio::time::timeout(secs, enhance_limited(&node, NET, Target::Held(&mut s), lim)).await
+            };
+            let r = r.expect("hung");
+            assert!(r.is_err(), "shared {shared}: {r:?}");
+        }
+        // The store fails while applying (its tables gone mid-pass).
+        struct Breaker<'a> {
+            node: &'a FakeNode,
+            store: crate::lean::SharedStore,
+            n: AtomicUsize,
+        }
+        impl TxSource for Breaker<'_> {
+            fn address_txids<'a>(
+                &'a self,
+                a: &'a [String],
+                s: u32,
+                e: u32,
+            ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+                self.node.address_txids(a, s, e)
+            }
+            fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+                Box::pin(async move {
+                    if self.n.fetch_add(1, Ordering::SeqCst) == 200 {
+                        self.store.lock().await.conn.execute_batch("DROP TABLE tx_outputs").unwrap();
+                    }
+                    self.node.transaction(txid).await
+                })
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (s, node) = history_setup(&dir, 600);
+        let sh: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+        let b = Breaker { node: &node, store: sh.clone(), n: AtomicUsize::new(0) };
+        let lim = Limits { chunk: 64, ..Limits::default() };
+        let r = tokio::time::timeout(secs, enhance_limited(&b, NET, Target::Shared(&sh), lim)).await.expect("hung");
+        assert!(r.is_err(), "{r:?}");
+    }
+
+    /// While the node has no block past what was scanned, a pass does not
+    /// give way: a backlog larger than a round's budget is fetched in rounds
+    /// of one pass, chunk after chunk past the pass's time, with the node
+    /// kept busy throughout. With a new block waiting, the pass gives way at
+    /// its time (to the scan) or after one round.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_keeps_going_until_the_node_has_a_new_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 600);
+        let scanned = s.scanned_height().unwrap();
+        let quiet = Watched::new(&node, Some(scanned));
+        let st = enhance_limited(&quiet, NET, Target::Held(&mut s), budget(150)).await.unwrap();
+        assert_eq!((st.stored, st.remaining, st.steps.rounds), (600, 0, 4), "{st:?}");
+        assert_eq!(st.complete_to, Some(FIRST + 610));
+
+        // Out of time from the start: chunk after chunk, as long as nothing is new.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = history_store(&dir, &node);
+        let late = Limits { chunk: 100, pass_time: std::time::Duration::ZERO, ..Limits::default() };
+        let st = enhance_limited(&quiet, NET, Target::Held(&mut s), late).await.unwrap();
+        assert_eq!((st.stored, st.chunks, st.remaining), (600, 6, 0), "{st:?}");
+
+        // A new block: one chunk past the time, one round past the budget.
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = history_store(&dir, &node);
+        let busy = Watched::new(&node, Some(scanned + 1));
+        let st = enhance_limited(&busy, NET, Target::Held(&mut s), late).await.unwrap();
+        assert_eq!((st.stored, st.chunks), (100, 1), "{st:?}");
+        let st = enhance_limited(&busy, NET, Target::Held(&mut s), budget(150)).await.unwrap();
+        assert_eq!((st.steps.rounds, st.stored), (1, 150), "{st:?}");
+        // And past the longest a pass may run, whatever the node says.
+        let capped = Limits { pass_max: std::time::Duration::ZERO, ..late };
+        let st = enhance_limited(&quiet, NET, Target::Held(&mut s), capped).await.unwrap();
+        assert_eq!(st.chunks, 1, "{st:?}");
+    }
+
+    /// The address index is read once for a backlog: later rounds and passes
+    /// ask it only about the range a round ends at (the check that nothing
+    /// below its end is missed) and about blocks scanned since, and heights
+    /// looked up once are not looked up again. The end result is that of one
+    /// unbounded pass.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_address_index_is_read_once_for_a_backlog() {
+        let all = history_setup(&tempfile::tempdir().unwrap(), 300).1;
+        let mut by_height: Vec<(u32, Bytes32)> = all.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        by_height.sort();
+        let noted = FakeNode {
+            txs: by_height.iter().step_by(3).map(|(_, t)| (*t, all.txs[t].clone())).collect(),
+            addr: vec![],
+            served: AtomicUsize::new(0),
+            fail_after: None,
+        };
+        let listed: Vec<Bytes32> =
+            by_height.iter().enumerate().filter(|(i, _)| i % 3 != 0).map(|(_, (_, t))| *t).collect();
+        let scanned = FIRST + 310;
+        let store = |dir: &tempfile::TempDir| {
+            let mut s = history_store(dir, &noted);
+            s.blocks.back_mut().unwrap().0 = scanned;
+            s.ensure_gap(&NET).unwrap();
+            s.persist().unwrap();
+            s
+        };
+        let node = FakeNode { txs: all.txs.clone(), addr: listed, served: AtomicUsize::new(0), fail_after: None };
+        let dir = tempfile::tempdir().unwrap();
+        let mut whole = store(&dir);
+        enhance_limited(&node, NET, Target::Held(&mut whole), budget(100_000)).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(&dir);
+        let watched = Watched::new(&node, None);
+        node.served.store(0, Ordering::SeqCst);
+        let mut passes = 0;
+        loop {
+            passes += 1;
+            let st = enhance_limited(&watched, NET, Target::Held(&mut s), budget(50)).await.unwrap();
+            if st.remaining == 0 {
+                break;
+            }
+            assert!(passes < 50);
+        }
+        assert!(passes >= 4, "{passes}");
+        let asked = watched.asked.lock().unwrap().clone();
+        let to_tip = asked.iter().filter(|(_, end)| *end == scanned).count();
+        assert_eq!(to_tip, 1, "the whole range once, then only the ends of rounds: {asked:?}");
+        // Each transaction is fetched at most twice (its height, then to apply).
+        assert!(node.served.load(Ordering::SeqCst) <= 2 * 300, "{}", node.served.load(Ordering::SeqCst));
+        assert_eq!(history_rows(&s), history_rows(&whole));
+        // A rewind drops what was learned (heights may be the abandoned chain's).
+        s.rewind_history(FIRST).unwrap();
+        assert!(s.hist_cache.is_none());
     }
 
     /// Transactions of our transparent addresses, of unknown height until

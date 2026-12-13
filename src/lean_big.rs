@@ -559,3 +559,136 @@ fn big_history_pass_memory() {
         mib(peak() - before)
     );
 }
+
+/// A node with latency: `getrawtransaction` takes `tx_ms`, the address index
+/// `index_ms`; its tip is `tip`.
+struct SlowNode<'a> {
+    node: &'a FakeNode,
+    tx_ms: u64,
+    index_ms: u64,
+    tip: Option<u32>,
+}
+
+impl crate::lean_h::TxSource for SlowNode<'_> {
+    fn address_txids<'a>(
+        &'a self,
+        addrs: &'a [String],
+        start: u32,
+        end: u32,
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(self.index_ms)).await;
+            self.node.address_txids(addrs, start, end).await
+        })
+    }
+    fn transaction(
+        &self,
+        txid: Bytes32,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<crate::lean_h::Fetched>>> {
+        Box::pin(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(self.tx_ms)).await;
+            self.node.transaction(txid).await
+        })
+    }
+    fn node_tip(&self) -> futures_util::future::BoxFuture<'_, Result<Option<u32>>> {
+        let tip = self.tip;
+        Box::pin(async move { Ok(tip) })
+    }
+}
+
+/// A history backfill over a large backlog, as passes with a time budget run
+/// it, against one unbounded pass: total time and where it goes. Half the
+/// transactions are behind notes, half known only from the address index.
+/// `ZIPHERD_BENCH_N` transactions (default 20,000); the node answers a
+/// transaction in 2 ms and the address index in 200 ms.
+#[test]
+#[ignore = "measurement; run in release with --ignored --nocapture"]
+fn big_history_backfill_in_passes() {
+    let n: usize = std::env::var("ZIPHERD_BENCH_N").ok().and_then(|v| v.parse().ok()).unwrap_or(20_000);
+    let t = Instant::now();
+    let mut txs = HashMap::new();
+    let mut order = vec![];
+    for (i, (tx, raw)) in payouts(n).into_iter().enumerate() {
+        let mined = Mined { height: Some(FIRST + i as u32), block_hash: Some([1; 32]), block_time: Some(0) };
+        order.push(*tx.txid().as_ref());
+        txs.insert(*tx.txid().as_ref(), (raw, mined));
+    }
+    eprintln!("built {n} transactions in {:.1} s", t.elapsed().as_secs_f64());
+    let listed: Vec<Bytes32> = order.iter().enumerate().filter(|(i, _)| i % 2 == 1).map(|(_, t)| *t).collect();
+    let node = FakeNode { txs, addr: listed, served: AtomicUsize::new(0), fail_after: None };
+    let tip = FIRST + n as u32 + 10;
+    let store = |dir: &tempfile::TempDir| {
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.add_account(account_row()).unwrap();
+        let shape = Shape { notes: n as u64, unspent_every: 1, txs: n as u64 + 1, raw_len: 0 };
+        for (i, txid) in order.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
+            let mut nt = note(i as u64, &shape);
+            (nt.txid, nt.height, nt.spent, nt.path) = (*txid, FIRST + i as u32, None, None);
+            s.notes.push(nt);
+        }
+        s.by_nf = s.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+        s.blocks.push_back((tip, vec![9; 32], [0; 3]));
+        s.ensure_gap(&NET).unwrap();
+        s.persist().unwrap();
+        if let Ok(kb) = std::env::var("ZIPHERD_BENCH_CACHE_KB") {
+            s.conn.execute_batch(&format!("PRAGMA cache_size = -{kb}")).unwrap();
+        }
+        if let Ok(p) = std::env::var("ZIPHERD_BENCH_WAL_PAGES") {
+            s.conn.execute_batch(&format!("PRAGMA wal_autocheckpoint = {p}")).unwrap();
+        }
+        s
+    };
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let sec = std::time::Duration::from_secs;
+    let run = |label: &str, tip: Option<u32>, limits: crate::lean_h::Limits| {
+        let dir = tempfile::tempdir().unwrap();
+        // Shared, as the sync runs it (applying off the runtime).
+        let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(store(&dir)));
+        let slow = SlowNode { node: &node, tx_ms: 2, index_ms: 200, tip };
+        node.served.store(0, Ordering::SeqCst);
+        let t = Instant::now();
+        let mut passes = 0;
+        let mut steps = crate::lean_h::Steps::default();
+        let mut stored = 0;
+        loop {
+            passes += 1;
+            let st = rt
+                .block_on(crate::lean_h::enhance_limited(&slow, NET, crate::lean_h::Target::Shared(&shared), limits))
+                .unwrap();
+            stored += st.stored;
+            if std::env::var_os("ZIPHERD_BENCH_PER_PASS").is_some() {
+                eprintln!("  pass {passes}: {} stored, {}", st.stored, st.steps);
+            }
+            steps.rounds += st.steps.rounds;
+            for (a, b) in [
+                (&mut steps.plan_ms, st.steps.plan_ms),
+                (&mut steps.index_ms, st.steps.index_ms),
+                (&mut steps.lookup_ms, st.steps.lookup_ms),
+                (&mut steps.fetch_wait_ms, st.steps.fetch_wait_ms),
+                (&mut steps.decrypt_ms, st.steps.decrypt_ms),
+                (&mut steps.apply_ms, st.steps.apply_ms),
+            ] {
+                *a += b;
+            }
+            if st.remaining == 0 || passes > 10_000 {
+                break;
+            }
+        }
+        steps.total_ms = t.elapsed().as_millis();
+        eprintln!(
+            "{label}: {stored} txs, {passes} passes, {:.0} tx/s, {} fetches; {steps}",
+            stored as f64 / t.elapsed().as_secs_f64(),
+            node.served.load(Ordering::SeqCst)
+        );
+    };
+    let base = crate::lean_h::Limits { pass_time: sec(3600), pass_max: sec(3600), ..Default::default() };
+    if std::env::var_os("ZIPHERD_BENCH_ONLY_PASSES").is_some() {
+        run("passes of n/8 txs", None, crate::lean_h::Limits { pass_txs: n / 8, ..base });
+        return;
+    }
+    run("one unbounded pass", None, crate::lean_h::Limits { pass_txs: usize::MAX, ..base });
+    run("passes of n/8 txs", None, crate::lean_h::Limits { pass_txs: n / 8, ..base });
+    let timed = crate::lean_h::Limits { pass_txs: 1_000_000, pass_time: sec(1), pass_max: sec(4), ..base };
+    run("1 s passes, a new block always", Some(tip + 1), timed);
+    run("1 s passes, no new block", Some(tip), timed);
+}

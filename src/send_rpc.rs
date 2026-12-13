@@ -1032,10 +1032,13 @@ pub(crate) mod hooks {
 
     use crate::rpc::AppState;
 
-    static BUILDS: Mutex<Option<HashMap<usize, (usize, usize)>>> = Mutex::new(None);
+    static BUILDS: Mutex<Option<HashMap<std::path::PathBuf, (usize, usize)>>> = Mutex::new(None);
 
-    fn key(state: &AppState) -> usize {
-        std::sync::Arc::as_ptr(&state.store) as usize
+    /// The wallet's data directory: unique per test wallet (a temporary
+    /// directory), where a pointer could be reused by a wallet of a later
+    /// test and inherit its counts.
+    fn key(state: &AppState) -> std::path::PathBuf {
+        state.config.datadir.clone()
     }
 
     fn update<T>(state: &AppState, f: impl FnOnce(&mut (usize, usize)) -> T) -> T {
@@ -1051,7 +1054,7 @@ pub(crate) mod hooks {
         update(state, |c| c.1)
     }
 
-    pub struct Proving(usize);
+    pub struct Proving(std::path::PathBuf);
     impl Proving {
         pub fn start(state: &AppState) -> Self {
             update(state, |c| {

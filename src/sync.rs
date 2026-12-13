@@ -137,6 +137,17 @@ struct PassOutcome {
     hist_advanced: bool,
 }
 
+/// How often events are recorded and delivered while a history backlog keeps
+/// the sync's passes back to back (otherwise after every pass).
+const EVENTS_DURING_BACKLOG: Duration = Duration::from_secs(60);
+
+/// Whether to record and deliver events after this pass: always, except
+/// while the next pass follows at once (`hurry`) and they were handled less
+/// than [`EVENTS_DURING_BACKLOG`] ago.
+fn events_due(hurry: bool, last: Option<Instant>) -> bool {
+    !(hurry && last.is_some_and(|t| t.elapsed() < EVENTS_DURING_BACKLOG))
+}
+
 /// Passes in a row without history progress, while a backlog remains, before
 /// zipherd warns (and every this many passes after that).
 const HIST_STALL_WARN: u32 = 5;
@@ -295,6 +306,7 @@ pub async fn run_forever(
     let follower = backend.handle().is_some_and(|h| !h.scanner);
     let mut guard = NetworkGuard::default();
     let mut history = HistoryProgress::default();
+    let mut events_at: Option<Instant> = None;
     loop {
         let mut hurry = false;
         // A watch-only wallet waiting for `z_importviewingkey` has nothing to
@@ -384,13 +396,20 @@ pub async fn run_forever(
         if let Err(e) = settle_sends(&config, &backend, &store, &send_lock, &shutdown).await {
             tracing::warn!("send settlement failed: {e:#}");
         }
-        match crate::notify::scan(&config, &config.notify, &backend, &store, &events).await {
-            Ok(0) => {}
-            Ok(n) => tracing::info!("recorded {n} new events"),
-            Err(e) => tracing::warn!("event scan failed: {e:#}"),
-        }
-        if let Err(e) = crate::notify::deliver(&config.notify, &events, &http).await {
-            tracing::warn!("event delivery failed: {e:#}");
+        // While a history backlog is fetched pass after pass, events are
+        // recorded and delivered at most every `EVENTS_DURING_BACKLOG`, so a
+        // pass that gave way to a new block is followed by the scan at once.
+        if events_due(hurry, events_at) {
+            events_at = Some(Instant::now());
+            let t = Instant::now();
+            match crate::notify::scan(&config, &config.notify, &backend, &store, &events).await {
+                Ok(0) => {}
+                Ok(n) => tracing::info!("recorded {n} new events in {} ms", t.elapsed().as_millis()),
+                Err(e) => tracing::warn!("event scan failed: {e:#}"),
+            }
+            if let Err(e) = crate::notify::deliver(&config.notify, &events, &http).await {
+                tracing::warn!("event delivery failed: {e:#}");
+            }
         }
         let healthy = backoff == Duration::from_secs(config.sync_interval_secs);
         // A history backlog left by the pass: the next one follows at once.
@@ -564,12 +583,14 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
                     stats.mempool_ms
                 );
             }
-            if stats.hist_remaining > 0 {
+            if stats.hist_stored > 0 || stats.hist_remaining > 0 {
                 tracing::info!(
-                    "history: stored {} full transactions, {} left for the next passes",
+                    "history: stored {} full transactions in {} ms, {} left",
                     stats.hist_stored,
+                    stats.hist_steps.total_ms,
                     stats.hist_remaining
                 );
+                tracing::debug!("history pass: {}", stats.hist_steps);
             }
             Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_advanced: stats.hist_advanced })
         }
@@ -794,6 +815,18 @@ mod tests {
 
     use super::*;
     use zcash_client_backend::data_api::scanning::ScanPriority;
+
+    /// During a backlog, events wait for at most a minute so the next pass
+    /// (and the scan of a new block) is not held up; otherwise every pass.
+    #[test]
+    fn events_wait_during_a_backlog_for_at_most_a_minute() {
+        let now = Instant::now();
+        assert!(events_due(false, Some(now)));
+        assert!(events_due(true, None), "the first time");
+        assert!(!events_due(true, Some(now)));
+        let long_ago = now.checked_sub(EVENTS_DURING_BACKLOG + Duration::from_secs(1)).unwrap();
+        assert!(events_due(true, Some(long_ago)));
+    }
 
     /// A history backlog fetched over several passes: `fetching_transactions`
     /// (and `getwalletinfo`'s `scanning`) stays set with the count left until

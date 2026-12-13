@@ -55,8 +55,11 @@ knobs! {
         "Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, \
          which follow at once, so new blocks are scanned in between.";
     hist_pass_secs, "ZIPHERD_HIST_PASS_SECS", 15, 86_400,
-        "Seconds after which a sync pass stops fetching history (at the end of a chunk) and leaves the rest to the \
-         next pass, which follows at once after scanning new blocks.";
+        "Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one \
+         (checked from then on at the end of each chunk); the next pass follows at once.";
+    hist_pass_max_secs, "ZIPHERD_HIST_PASS_MAX_SECS", 60, 86_400,
+        "Seconds after which a sync pass fetching history gives way even without a new block (for the mempool, \
+         sends and events); the next pass follows at once.";
 }
 
 /// Batched trial decryption over a whole scan batch before the per-block
