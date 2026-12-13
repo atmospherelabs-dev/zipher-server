@@ -433,21 +433,77 @@ async fn a_committed_send_whose_holds_were_lost_holds_its_inputs_again_at_restar
     assert!(disk.spendable(tip + 1).all(|n| !spent.contains(&n.position)));
 }
 
-/// A send built, recorded and committed under key `w-1`, then answered
-/// `reason` by our node on its first broadcast. Returns the RPC's answer,
-/// the txid, the notes it holds, whether it is still to be rebroadcast after
-/// a settle pass, the final events recorded long after its expiry, and
-/// whether the key is free for a retry.
-async fn send_refused_with(reason: &str) -> (Result<String, crate::rpc::RpcError>, String, usize, bool, usize, bool) {
-    let dir = tempfile::tempdir().unwrap();
-    let (store, keys, tip) = store(dir.path());
-    let s = wallet(dir.path(), store).await;
-    s.store.lock().unwrap().claim("w-1", "sendtoaddress", "h").unwrap();
-    let request = crate::send::build_request(NET, &recipients(&[ua(&keys, 0)], 50_000)).unwrap();
-    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+/// The size refusal of the live finding (a 760,296-byte transaction, with
+/// `max_tx_bytes = 0`).
+const SIZE: &str = "sendrawtransaction: node error -25: failed to validate tx: transaction did not pass mempool \
+                    policy: transaction is 760296 bytes, exceeding the configured mempool maximum";
+
+/// A refused or kept send, as the tests below look at it.
+struct AfterRefusal {
+    _dir: tempfile::TempDir,
+    s: Arc<AppState>,
+    result: Result<String, crate::rpc::RpcError>,
+    txid: String,
+    expiry: u32,
+    key: &'static str,
+}
+
+impl AfterRefusal {
+    /// Notes the send holds.
+    async fn held(&self) -> usize {
+        let id = zcash_protocol::TxId::from_hex(&self.txid).unwrap();
+        lean(&self.s).lock().await.notes.iter().filter(|n| n.pending.is_some_and(|(t, _)| t == *id.as_ref())).count()
+    }
+    /// The send's state in the log after a settle pass, and whether it would
+    /// be rebroadcast once its backoff has passed.
+    async fn state(&self) -> (String, bool) {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let lock = tokio::sync::Mutex::new(());
+        let _ = crate::sync::settle_sends(&self.s.config, &self.s.backend, &self.s.store, &lock, &rx).await;
+        let st = self.s.store.lock().unwrap();
+        let state = st.status(&self.txid).unwrap().unwrap().state;
+        let queued = st
+            .unsettled(0)
+            .unwrap()
+            .into_iter()
+            .find(|u| u.txid == self.txid)
+            .is_some_and(|u| crate::store::due_for_broadcast(&crate::store::Unsettled { idle_secs: 1 << 20, ..u }));
+        (state, queued)
+    }
+    fn claim(&self) -> crate::store::KeyState {
+        self.s.store.lock().unwrap().claim(self.key, "sendtoaddress", "h").unwrap()
+    }
+    /// The withdrawal events recorded so far, after a pass at `tip`.
+    fn finals(&self, tip: u32) -> Vec<(String, String)> {
+        crate::notify::record_withdrawals(&self.s.store, &self.s.events, tip).unwrap();
+        self.s
+            .events
+            .lock()
+            .unwrap()
+            .list(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, p)| (p["type"].as_str().unwrap().to_string(), p["txid"].as_str().unwrap_or("").to_string()))
+            .filter(|(t, _)| t.starts_with("withdrawal."))
+            .collect()
+    }
+}
+
+/// `job` built, recorded and committed under key `key`, then answered
+/// `reason` by our node on its first broadcast (a node backend, so whether
+/// the refusal can be final depends on the job alone).
+async fn first_broadcast_refused(
+    dir: tempfile::TempDir,
+    s: Arc<AppState>,
+    key: &'static str,
+    job: Job,
+    reason: &str,
+) -> AfterRefusal {
+    s.store.lock().unwrap().claim(key, "sendtoaddress", "h").unwrap();
+    let refusable = crate::send_rpc::refusable(&job, true, false);
     let built = crate::send_rpc::build_and_record(
         &s,
-        Some("w-1".into()),
+        Some(key.into()),
         job,
         seed(),
         Path::new("/nonexistent").into(),
@@ -456,42 +512,52 @@ async fn send_refused_with(reason: &str) -> (Result<String, crate::rpc::RpcError
     )
     .await
     .unwrap();
-    let txid = built.txid.clone();
-    let outcome = crate::send::BroadcastOutcome::Rejected(format!("sendrawtransaction: node error -25: {reason}"));
-    let result = crate::send_rpc::first_broadcast_done(&s, txid.clone(), outcome, true, None).await;
-    let id = zcash_protocol::TxId::from_hex(&txid).unwrap();
-    let held = lean(&s).lock().await.notes.iter().filter(|n| n.pending.is_some_and(|(t, _)| t == *id.as_ref())).count();
-    let (_tx, rx) = tokio::sync::watch::channel(false);
-    let lock = tokio::sync::Mutex::new(());
-    let _ = crate::sync::settle_sends(&s.config, &s.backend, &s.store, &lock, &rx).await;
-    let queued = s.store.lock().unwrap().unsettled(tip).unwrap().iter().any(|u| u.txid == txid);
-    let finals = crate::notify::record_withdrawals(&s.store, &s.events, built.expiry + 1_000).unwrap();
-    let free = s.store.lock().unwrap().key_state("w-1").unwrap().is_none();
-    (result, txid, held, queued, finals, free)
+    let outcome = crate::send::BroadcastOutcome::Rejected(reason.to_string());
+    let result = crate::send_rpc::first_broadcast_done(&s, built.txid.clone(), outcome, refusable).await;
+    AfterRefusal { _dir: dir, s, result, txid: built.txid, expiry: built.expiry, key }
+}
+
+/// A wallet-built payment of 50,000 zatoshis answered `reason`.
+async fn payment_refused(reason: &str) -> AfterRefusal {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let request = crate::send::build_request(NET, &recipients(&[ua(&keys, 0)], 50_000)).unwrap();
+    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+    first_broadcast_refused(dir, s, "w-1", job, reason).await
 }
 
 /// Live finding: a 760,296-byte transaction (max_tx_bytes = 0) refused by the
 /// node's mempool size policy was reported sent, rebroadcast until expiry
-/// and kept its 240 notes held. A refusal that is final on the first
-/// broadcast now fails the call with the node's reason, abandons the send
-/// (its notes free at once, never rebroadcast, no final event) and leaves
-/// the Idempotency-Key free for a retry.
+/// and kept its 240 notes held. A wallet-built send refused so on its first
+/// broadcast now fails the call with the node's reason and frees its notes;
+/// it is not rebroadcast, but it is watched until it expires and its key
+/// stays in flight: a retry with the key must spend one of its inputs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_the_node_refuses_for_good_fails_and_releases_its_notes() {
-    const SIZE: &str = "failed to validate tx: transaction did not pass mempool policy: transaction is 760296 bytes, \
-                        exceeding the configured mempool maximum";
-    let (result, txid, held, queued, finals, free) = send_refused_with(SIZE).await;
-    let e = result.unwrap_err();
+    let r = payment_refused(SIZE).await;
+    let e = r.result.as_ref().unwrap_err();
     assert_eq!(e.code, code::VERIFY_REJECTED, "{}", e.message);
-    assert!(
-        e.message.contains("exceeding the configured mempool maximum") && e.message.contains(&txid),
-        "{}",
-        e.message
-    );
-    assert_eq!(held, 0, "its notes are free");
-    assert!(!queued, "never rebroadcast");
-    assert_eq!(finals, 0, "no final event");
-    assert!(free, "the Idempotency-Key may be retried");
+    assert!(e.message.contains("exceeding the configured mempool maximum") && e.message.contains(&r.txid));
+    assert_eq!(r.held().await, 0, "its notes are free");
+    assert_eq!(r.state().await, ("invalid".to_string(), false), "watched, never rebroadcast");
+    assert_eq!(r.claim(), crate::store::KeyState::Replace { txid: r.txid.clone() }, "a retry must conflict with it");
+    assert_eq!(r.finals(r.expiry), vec![], "nothing final while it could be mined");
+}
+
+/// The refused send is mined anyway (it should not be): the key follows it
+/// and reports paid exactly once, and a retry returns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_mined_anyway_is_reported_paid_once() {
+    let r = payment_refused(SIZE).await;
+    assert!(r.result.is_err());
+    let mined = r.expiry - 10;
+    let fin = mined + crate::store::FINALITY_MARGIN - 1;
+    r.s.store.lock().unwrap().observe(&r.txid, Some(mined), fin).unwrap();
+    let paid = vec![("withdrawal.final_paid".to_string(), r.txid.clone())];
+    assert_eq!(r.finals(fin), paid);
+    assert_eq!(r.finals(r.expiry + 100), paid, "once");
+    assert_eq!(r.claim(), crate::store::KeyState::Done { txid: r.txid.clone() });
 }
 
 /// A refusal that can pass later (or means the node may hold it) is handled
@@ -499,13 +565,46 @@ async fn a_send_the_node_refuses_for_good_fails_and_releases_its_notes() {
 /// rebroadcast.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_send_the_node_refuses_for_now_is_kept_and_rebroadcast() {
-    let (result, txid, held, queued, finals, free) =
-        send_refused_with("transaction will be rejected from the mempool until the next chain tip block").await;
-    assert_eq!(result.unwrap(), txid);
-    assert!(held > 0, "its notes stay held");
-    assert!(queued, "rebroadcast until mined or expired");
-    assert_eq!(finals, 0, "not final");
-    assert!(!free, "the key follows the send");
+    let r = payment_refused(
+        "sendrawtransaction: node error -25: transaction will be rejected from the mempool until the next chain tip",
+    )
+    .await;
+    assert_eq!(r.result.as_ref().unwrap(), &r.txid);
+    assert!(r.held().await > 0, "its notes stay held");
+    assert_eq!(r.state().await, ("pending".to_string(), true), "rebroadcast until mined or expired");
+    assert!(matches!(r.claim(), crate::store::KeyState::InFlight { .. }));
+    assert_eq!(r.finals(r.expiry), vec![]);
+}
+
+/// A PCZT signed elsewhere and refused by our node's size policy is not
+/// final: the signer holds its bytes and may push them through another node.
+/// It is kept like any rejected send: the call returns its txid, its inputs
+/// stay held, its key stays with it, and it is rebroadcast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pczt_the_node_refuses_for_size_keeps_its_inputs_and_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, _) = store(dir.path());
+    let fp =
+        zip32::fingerprint::SeedFingerprint::from_seed(&Mnemonic::<English>::from_phrase(PHRASE).unwrap().to_seed(""))
+            .unwrap();
+    store.accounts[0].seed_fingerprint = Some(fp.to_bytes());
+    let s = wallet(dir.path(), store).await;
+    let amounts = json!([{"address": ua(&keys, 0), "amount": 0.0005}]);
+    let (v, _) = call(&s, "walletcreatefundedpczt", json!(["ANY_ORCHARD", amounts])).await;
+    let text = v["result"]["pczt"].as_str().unwrap_or_else(|| panic!("{v}"));
+    let (signed, _) =
+        crate::offline::sign(crate::pczt_wallet::decode(text).unwrap(), &NET, &seed(), zip32::AccountId::ZERO).unwrap();
+    // As sendpczt does: the wallet's own copy, with the signer's signatures.
+    let txid = crate::offline::txid(&signed).unwrap().to_string();
+    let (ours, ..) = s.store.lock().unwrap().pczt(&txid).unwrap().unwrap();
+    let combined = crate::pczt_wallet::combine(pczt::Pczt::parse(&ours).unwrap(), signed).unwrap();
+    let job = Job::Presigned(Box::new(combined));
+    assert!(!crate::send_rpc::refusable(&job, true, false), "signed elsewhere: never final");
+    let r = first_broadcast_refused(dir, s, "p-1", job, SIZE).await;
+    assert_eq!(r.result.as_ref().unwrap(), &r.txid);
+    assert!(r.held().await > 0, "its inputs stay held");
+    assert_eq!(r.state().await, ("pending".to_string(), true), "rebroadcast until mined or expired");
+    assert!(matches!(r.claim(), crate::store::KeyState::InFlight { .. }), "its key stays with it");
 }
 
 /// What a prepared (unproved) build of `job` would record, without proving it.
@@ -659,7 +758,7 @@ fn a_payout_from_small_notes_is_split_until_each_transaction_fits() {
     let first = crate::payout::split(&kinds, 250_000, 10_000).unwrap();
     assert_eq!(first, vec![0..20], "by recipients alone, one transaction");
     let t = Instant::now();
-    let (txs, plans) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &first);
+    let (txs, plans) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &first, None);
     println!(
         "planned {} transactions in {:?}: {txs:?}, fees {:?}",
         txs.len(),
@@ -674,10 +773,31 @@ fn a_payout_from_small_notes_is_split_until_each_transaction_fits() {
     // 80 ZEC to one recipient needs more 1 ZEC notes than one transaction holds.
     let one = parse_payees(NET, &[json!({"address": ua(&keys, 0), "amount_zat": 80 * ZEC})]).unwrap();
     let (txs, plans) =
-        plan_split(&mut LeanDb::new(&mut store, NET), 0, &one, &std::iter::once(0..1).collect::<Vec<_>>());
+        plan_split(&mut LeanDb::new(&mut store, NET), 0, &one, &std::iter::once(0..1).collect::<Vec<_>>(), None);
     assert_eq!(txs, vec![0..1]);
     assert!(plans[0].too_large && !plans[0].fundable, "{plans:?}");
     assert!(plans[0].error.as_deref().unwrap().contains("byte limit"));
+}
+
+/// A payout transaction our node refused as larger than its mempool maximum
+/// is planned again under a smaller limit: what fits in one transaction under
+/// the configured limit is split when planned under the node's.
+#[test]
+fn a_payout_refused_for_size_by_the_node_is_split_under_a_smaller_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, tip) = store(dir.path());
+    add_notes(&mut store, &small_notes(), tip);
+    hold_big(&mut store, tip);
+    let entries: Vec<Value> =
+        addresses(&keys, 4).iter().map(|a| json!({"address": a, "amount_zat": ZEC / 2})).collect();
+    let payees = parse_payees(NET, &entries).unwrap();
+    let all: Vec<Range<usize>> = std::iter::once(0..4).collect();
+    let (txs, _) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &all, None);
+    assert_eq!(txs, all, "one transaction under the configured limit");
+    let (txs, plans) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &all, Some(15_000));
+    assert!(txs.len() > 1, "{txs:?}");
+    assert_eq!(txs.iter().flat_map(Range::clone).collect::<Vec<_>>(), (0..4).collect::<Vec<_>>());
+    assert!(plans.iter().all(|p| p.fundable && !p.too_large), "{plans:?}");
 }
 
 /// Consolidation on the payout wallet: each transaction merges the smallest
@@ -1261,7 +1381,7 @@ fn payout_batches_spend_small_notes_of_their_own() {
     let payees = parse_payees(NET, &entries).unwrap();
     let ranges = vec![0..10, 10..20, 20..30];
     let mut db = LeanDb::new(&mut store, NET);
-    let (txs, plans) = plan_split(&mut db, 0, &payees, &ranges);
+    let (txs, plans) = plan_split(&mut db, 0, &payees, &ranges, None);
     assert_eq!(txs, ranges);
     assert!(plans.iter().all(|p| p.fundable && !p.too_large && p.error.is_none()), "{plans:?}");
     let mut seen = std::collections::HashSet::new();

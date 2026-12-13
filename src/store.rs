@@ -277,6 +277,13 @@ impl Store {
         if !has_reorged {
             conn.execute_batch("ALTER TABLE sends ADD COLUMN reorged INTEGER NOT NULL DEFAULT 0")?;
         }
+        // An invalid send that our node refused for good on its first
+        // broadcast (`Store::refuse`), not one whose anchor was reorged away.
+        let has_refused: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'refused'")?.exists([])?;
+        if !has_refused {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
              CREATE INDEX IF NOT EXISTS sends_by_replaces ON sends(replaces);
@@ -522,40 +529,15 @@ impl Store {
     /// `withdrawal.final_*` event (see [`Self::settled`]), so a released key
     /// retried later reports only what its retry does.
     pub fn abandon(&mut self, txid: &str) -> Result<()> {
-        self.abandon_from(txid, "'prepared'", None).map(|_| ())
-    }
-
-    /// The node refused a just-committed send on its first broadcast for a
-    /// reason that is final (see `send::is_final_refusal`): it never left the
-    /// node, so it is abandoned like one never committed (no final event, its
-    /// key released or following the earlier transaction it was to replace),
-    /// with the node's reason. Only a `pending` send never broadcast before
-    /// changes; returns whether it did.
-    pub fn abandon_refused(&mut self, txid: &str, reason: &str) -> Result<bool> {
-        self.abandon_from(txid, "'pending' AND attempts = 0", Some(reason))
-    }
-
-    /// Abandon `txid` if it matches `state = {condition}` (a fixed SQL
-    /// fragment); see [`Self::abandon`].
-    fn abandon_from(&mut self, txid: &str, condition: &str, reason: Option<&str>) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let key: Option<Option<String>> = tx
-            .query_row(
-                &format!("SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = {condition}"),
-                params![txid],
-                |r| r.get(0),
-            )
+            .query_row("SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = 'prepared'", params![txid], |r| {
+                r.get(0)
+            })
             .optional()?;
-        if key.is_none() {
-            return Ok(false);
-        }
         tx.execute(
-            &format!(
-                "UPDATE sends SET state = 'abandoned', rejected_reason = COALESCE(?2, rejected_reason),
-                    last_error = COALESCE(?2, last_error), updated_at = unixepoch()
-                 WHERE txid = ?1 AND state = {condition}"
-            ),
-            params![txid, reason],
+            "UPDATE sends SET state = 'abandoned', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
+            params![txid],
         )?;
         if let Some(Some(k)) = key {
             let earlier: Option<String> = tx
@@ -599,7 +581,34 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(true)
+        Ok(())
+    }
+
+    /// Our node refused `txid`, just committed, on its first broadcast for a
+    /// reason that fails the same way everywhere (`send::is_final_refusal`):
+    /// it never left the node. It becomes `invalid` (refused): its inputs may
+    /// be released and it is not rebroadcast, but it is still watched until it
+    /// expires, and its key stays in flight. A retry with the key builds a
+    /// replacement that must spend one of its inputs, so at most one of them
+    /// can ever be mined and the key's outcome follows the one that is (paid,
+    /// once); not paid only once all of them expired. Only a `pending` send
+    /// never broadcast before changes; returns whether it did.
+    pub fn refuse(&self, txid: &str, reason: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sends SET state = 'invalid', refused = 1, rejected_reason = ?2, last_error = ?2,
+                updated_at = unixepoch()
+             WHERE txid = ?1 AND state = 'pending' AND attempts = 0",
+            params![txid, reason],
+        )? == 1)
+    }
+
+    /// Whether `txid` was refused for good by our node (see [`Self::refuse`]).
+    pub fn is_refused(&self, txid: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT refused FROM sends WHERE txid = ?1", params![txid], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// The node rejected `txid` for an anchor it does not know and does not
@@ -673,7 +682,7 @@ impl Store {
         }
         let changed = tx.execute(
             "UPDATE sends SET state = 'pending', anchor_rejections = 0, rejected_reason = NULL, last_error = NULL,
-                updated_at = unixepoch()
+                refused = 0, updated_at = unixepoch()
              WHERE txid = ?1 AND state = 'invalid'",
             params![txid],
         )? == 1;
@@ -1205,6 +1214,43 @@ mod tests {
         s.abandon("R").unwrap();
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::Failed { code: -26, .. }));
         assert_eq!(settled_keys(&s, late), vec![("O".to_string(), false)]);
+    }
+
+    /// A send our node refused for good, then its retry under the key (which
+    /// spends one of its inputs): whichever is mined pays the key, once; the
+    /// other's expiry says nothing. Only a pending send never broadcast can
+    /// be refused, and a refused one is no longer rebroadcast.
+    #[test]
+    fn a_refused_send_and_its_retry_pay_the_key_once_whichever_is_mined() {
+        for mined in ["O", "R"] {
+            let (_d, mut s) = store();
+            s.claim("k", "m", "h").unwrap();
+            s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+            s.mark_committed("O").unwrap();
+            assert!(s.refuse("O", "transaction did not pass standard validation").unwrap());
+            assert!(!s.refuse("O", "again").unwrap(), "already refused");
+            assert!(s.is_refused("O").unwrap());
+            assert!(
+                !s.unsettled(0)
+                    .unwrap()
+                    .iter()
+                    .any(|u| due_for_broadcast(&Unsettled { idle_secs: 1 << 20, ..u.clone() }))
+            );
+            assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Replace { txid: "O".into() });
+            s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+            s.mark_committed("R").unwrap();
+            let (paid, other, other_expiry) = if mined == "O" { ("O", "R", 120) } else { ("R", "O", 100) };
+            s.observe(paid, Some(95), 95 + FINALITY_MARGIN).unwrap();
+            let late = other_expiry + FINALITY_MARGIN + 1;
+            s.observe(other, None, late).unwrap();
+            assert_eq!(settled_keys(&s, late), vec![(paid.to_string(), true)], "{mined}");
+            assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: paid.into() });
+        }
+        let (_d, mut s) = store();
+        s.record_prepared(None, "B", b"r", 100).unwrap();
+        s.mark_committed("B").unwrap();
+        s.record_broadcast("B", false, Some("x"), None).unwrap();
+        assert!(!s.refuse("B", "bad-txns").unwrap(), "broadcast before: never refused");
     }
 
     #[test]

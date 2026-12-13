@@ -1832,5 +1832,16 @@ mod tests {
         let target = BlockHeight::from_u32(TIP + 1);
         assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= fee_zat);
         assert!(s.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held");
+
+        // A store that recorded the payment without its hold (an older build
+        // interrupted in between): the restart's re-hold holds the coin again.
+        s.pq_utxos[0].pending = None;
+        s.conn.execute("UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL", []).unwrap();
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
+        let held = Some((*tx.txid().as_ref(), u32::from(tx.expiry_height())));
+        assert_eq!(s.pq_utxos[0].pending, held);
+        drop(s);
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
     }
 }

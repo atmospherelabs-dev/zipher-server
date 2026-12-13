@@ -230,15 +230,8 @@ pub async fn sendpczt(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
             Ok(json!(sent))
         }
         Err(e) => {
-            // Not committed (execute fails only before the wallet stores it),
-            // or committed and refused for good by the node on its first
-            // broadcast: abandoned in the send log, which keeps its txid, so
-            // the same PCZT cannot be sent again.
-            let st = match store.send_raw(&txid) {
-                Ok(Some((_, s))) if s == "abandoned" => "abandoned",
-                Ok(None) => "open",
-                _ => "sent",
-            };
+            // Not committed (execute fails only before the wallet stores it).
+            let st = if store.is_send(&txid).unwrap_or(true) { "sent" } else { "open" };
             let _ = store.set_pczt_state(&txid, st);
             Err(e)
         }

@@ -176,13 +176,19 @@ work with few changes, and it is built directly on the
   first broadcast for a reason that fails the same way everywhere (larger
   than its mempool maximum, non-standard, invalid or `bad-txns`), the
   transaction never left it. The call then fails with -26 and the node's
-  reason, the send is abandoned (its inputs released at once, never
-  rebroadcast, no `withdrawal.final_*` event) and its Idempotency-Key is free
-  for a retry. Any other refusal (already known, a conflict, missing inputs,
-  an anchor, fees, a full mempool, "until the next chain tip") is handled as
-  above. This applies to every send method, payout batches and `sendpczt`
-  (the PCZT then reads `abandoned`). TEX payments, whose hop was sent first,
-  are not abandoned.
+  reason; the send becomes `invalid` (refused): its inputs are released at
+  once and it is not rebroadcast, but it is watched until it expires and its
+  Idempotency-Key stays in flight. A retry with the key builds a replacement
+  that spends one of its inputs, so at most one of them can be mined, and the
+  key reports whichever is (`final_paid` once), or `final_not_paid` once all
+  of them expired. Any other refusal (already known, a conflict, missing
+  inputs, an anchor, fees, a full mempool, "until the next chain tip") is
+  handled as above. This applies to every send method and payout batches (a
+  batch transaction refused for size is split again, once, under the smaller
+  of the refused size and the relay limit). It never applies to `sendpczt` or
+  other transactions signed elsewhere (the signer holds their bytes and may
+  send them through another node) or to TEX payments, whose hop was sent
+  first: those are kept and rebroadcast.
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.

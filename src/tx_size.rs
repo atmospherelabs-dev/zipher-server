@@ -168,8 +168,12 @@ pub fn check(p: &pczt::Pczt) -> Result<usize, crate::send::SendError> {
 /// Refuse `shape` when its size bound passes the configured limit; `hint`
 /// (what the wallet could pay instead) is added to the message.
 pub fn check_shape(shape: &Shape, hint: Option<&str>) -> Result<usize, crate::send::SendError> {
+    check_shape_under(shape, hint, max_tx_bytes())
+}
+
+/// [`check_shape`] against `max` bytes (0: no limit) instead of the configured limit.
+pub fn check_shape_under(shape: &Shape, hint: Option<&str>, max: usize) -> Result<usize, crate::send::SendError> {
     let est = shape.bytes();
-    let max = max_tx_bytes();
     if max > 0 && est > max {
         let hint = hint.map(|h| format!(" ({h})")).unwrap_or_default();
         return Err(crate::send::SendError::new(
