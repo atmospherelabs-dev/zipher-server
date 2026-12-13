@@ -660,34 +660,39 @@ async fn reconcile_prepared(
     if ids.is_empty() {
         return Ok(());
     }
-    let present: Vec<bool> = {
-        let ids = ids.clone();
-        crate::wstore::with(config, backend, move |w| {
-            ids.iter()
-                .map(|id| {
-                    let txid = zcash_protocol::TxId::from_hex(id).ok_or_else(|| anyhow::anyhow!("bad txid {id}"))?;
-                    w.has_tx(&txid)
-                })
-                .collect()
-        })
-        .await?
-    };
-    let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
-    settle_interrupted(&mut s, &ids, &present)
+    let store = Arc::clone(store);
+    crate::wstore::with(config, backend, move |w| settle_interrupted(w, &store, &ids)).await
 }
 
-/// [`reconcile_prepared`] once the wallet was asked: `present[i]` is whether
-/// it holds `ids[i]`. A committed send is queued for broadcast; one the wallet
-/// never committed was never sent, so it is abandoned (its key released for a
-/// retry, with no final outcome reported).
-pub(crate) fn settle_interrupted(s: &mut crate::store::Store, ids: &[String], present: &[bool]) -> Result<()> {
-    for (id, in_wallet) in ids.iter().zip(present) {
-        if *in_wallet {
-            tracing::warn!("send {id} was committed before an interruption; queueing its broadcast");
-            s.mark_committed(id)?;
+/// [`reconcile_prepared`] under the wallet's lock, for the sends `ids` an
+/// earlier process left `prepared`. One the wallet committed is queued for
+/// broadcast, and what it spends is held again first (a store written by an
+/// older build could have recorded it without its holds, and a send picking
+/// those inputs would conflict with it). One the wallet never committed was
+/// never sent: it is abandoned (its key released for a retry, with no final
+/// outcome reported).
+pub(crate) fn settle_interrupted(
+    w: &mut dyn crate::wstore::WalletOps,
+    store: &Mutex<crate::store::Store>,
+    ids: &[String],
+) -> Result<()> {
+    let poisoned = || anyhow::anyhow!("store poisoned");
+    for id in ids {
+        let txid = zcash_protocol::TxId::from_hex(id).ok_or_else(|| anyhow::anyhow!("bad txid {id}"))?;
+        if w.has_tx(&txid)? {
+            match w.hold_inputs(&txid) {
+                Ok(n) => tracing::warn!(
+                    "send {id} was committed before an interruption; {n} input(s) held, queueing its broadcast"
+                ),
+                Err(e) => tracing::error!(
+                    "send {id} was committed before an interruption; holding its inputs failed ({e:#}), \
+                     queueing its broadcast"
+                ),
+            }
+            store.lock().map_err(|_| poisoned())?.mark_committed(id)?;
         } else {
             tracing::warn!("send {id} was signed but never committed or sent; abandoning it, its key may be retried");
-            s.abandon(id)?;
+            store.lock().map_err(|_| poisoned())?.abandon(id)?;
         }
     }
     Ok(())

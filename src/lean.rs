@@ -1099,7 +1099,14 @@ impl Store {
 
     /// Write everything that changed since the last persist, in one transaction.
     pub(crate) fn persist(&mut self) -> Result<()> {
+        self.persist_with(|_| Ok(()))
+    }
+
+    /// [`Self::persist`], with `extra` written in the same SQLite
+    /// transaction (first): all of it reaches the disk, or none of it.
+    pub(crate) fn persist_with(&mut self, extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>) -> Result<()> {
         let tx = self.conn.transaction()?;
+        extra(&tx)?;
         {
             let (start, rewrite) = if self.rewrite_notes {
                 tx.execute("DELETE FROM notes", [])?;
@@ -1250,8 +1257,16 @@ impl Store {
         Ok(ScanningKeys::from_account_ufvks(ufvks))
     }
 
-    /// Record a transaction of ours about to be broadcast and mark the notes
-    /// it spends as pending. `nullifiers` are its spends' (pool, nullifier).
+    /// Record a transaction of ours about to be broadcast and hold what it
+    /// spends: `nullifiers` are its spends' (pool, nullifier), `prevouts` the
+    /// transparent and Bonsai outputs it spends (one not reported yet is held
+    /// by outpoint until it is).
+    ///
+    /// One SQLite transaction: the send and the holds on its inputs reach the
+    /// disk together or not at all. A crash can never leave a recorded send
+    /// (which a restart treats as committed and broadcasts) whose inputs
+    /// another send could pick, nor holds for a send that was never recorded.
+    /// If the write fails, the holds are taken back in memory too.
     #[allow(clippy::too_many_arguments)]
     pub fn record_sent(
         &mut self,
@@ -1262,28 +1277,89 @@ impl Store {
         fee_zat: u64,
         account: u32,
         nullifiers: &[(Pool, Bytes32)],
+        prevouts: &[(Bytes32, u32)],
     ) -> Result<()> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-        self.conn.execute(
-            "INSERT OR IGNORE INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            rusqlite::params![
-                &txid[..],
-                raw,
-                target_height,
-                expiry_height,
-                i64::try_from(fee_zat)?,
-                account,
-                now as i64
-            ],
-        )?;
-        for key in nullifiers {
-            if let Some(&i) = self.by_nf.get(key) {
-                self.notes[i].pending = Some((txid, expiry_height));
-                self.spent_dirty.push(i);
+        let hold = Some((txid, expiry_height));
+        let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
+            nullifiers.iter().filter_map(|k| self.by_nf.get(k)).map(|&i| (i, self.notes[i].pending)).collect();
+        let spends = |t: &Bytes32, i: u32| prevouts.contains(&(*t, i));
+        let utxos: Vec<(usize, Option<(Bytes32, u32)>)> = self
+            .utxos
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| spends(&u.txid, u.index))
+            .map(|(i, u)| (i, u.pending))
+            .collect();
+        let pq: Vec<(usize, Option<(Bytes32, u32)>)> = self
+            .pq_utxos
+            .iter()
+            .enumerate()
+            .filter(|(_, u)| spends(&u.txid, u.index))
+            .map(|(i, u)| (i, u.pending))
+            .collect();
+        // Outputs not reported yet (unmined parents): held once they are.
+        let unreported: Vec<(Bytes32, u32)> =
+            prevouts.iter().filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p)).copied().collect();
+        for &(i, _) in &notes {
+            self.notes[i].pending = hold;
+            self.spent_dirty.push(i);
+        }
+        for &(i, _) in &utxos {
+            self.utxos[i].pending = hold;
+        }
+        for &(i, _) in &pq {
+            self.pq_utxos[i].pending = hold;
+        }
+        let written = self.persist_with(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    &txid[..],
+                    raw,
+                    target_height,
+                    expiry_height,
+                    i64::try_from(fee_zat)?,
+                    account,
+                    now as i64
+                ],
+            )?;
+            #[cfg(test)]
+            if tests::CRASH_AFTER_SENT_INSERT.with(|c| c.get()) {
+                bail!("simulated crash after recording the send");
+            }
+            for (t, i) in prevouts {
+                for table in ["utxos", "pq_utxos"] {
+                    tx.execute(
+                        &format!(
+                            "UPDATE {table} SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4"
+                        ),
+                        rusqlite::params![&txid[..], expiry_height, &t[..], i],
+                    )?;
+                }
+            }
+            for (t, i) in &unreported {
+                tx.execute(
+                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![&t[..], i, &txid[..], expiry_height],
+                )?;
+            }
+            Ok(())
+        });
+        if written.is_err() {
+            // Nothing was recorded: nothing stays held.
+            for (i, before) in notes {
+                self.notes[i].pending = before;
+            }
+            for (i, before) in utxos {
+                self.utxos[i].pending = before;
+            }
+            for (i, before) in pq {
+                self.pq_utxos[i].pending = before;
             }
         }
-        self.persist()
+        written
     }
 
     /// Drop a send of ours the node refused as invalid (its anchor was reorged
@@ -1839,9 +1915,72 @@ pub fn peak_rss_kb() -> Option<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use incrementalmerkletree::frontier::Frontier;
+
+    thread_local! {
+        /// Make [`Store::record_sent`] fail right after writing the send, as a
+        /// process killed there would stop (tests).
+        pub(crate) static CRASH_AFTER_SENT_INSERT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// The send and the holds on its inputs are one write. A crash right
+    /// after the send is written leaves neither on disk (and nothing held in
+    /// memory), so the restart abandons it with nothing held; a write that
+    /// completes leaves both, so the restart broadcasts it with its input
+    /// held and no other send can pick that input.
+    #[test]
+    fn a_send_and_the_holds_on_its_inputs_are_written_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut s = Store::open(&path).unwrap();
+        let note = |i: u8| Note {
+            pool: Pool::Orchard,
+            txid: [i; 32],
+            index: 0,
+            height: 900,
+            position: u64::from(i),
+            value_zat: 100_000,
+            nf: [i; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending: None,
+        };
+        s.notes = vec![note(1), note(2)];
+        s.by_nf = s.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+        s.chain_tip = Some(1_000);
+        s.persist().unwrap();
+        let (txid, expiry) = ([0xaa; 32], 1_040);
+        let spends = [(Pool::Orchard, [1; 32])];
+        let free = |s: &Store| s.spendable(1_001).map(|n| n.position).collect::<Vec<_>>();
+
+        CRASH_AFTER_SENT_INSERT.with(|c| c.set(true));
+        let crashed = s.record_sent(txid, b"raw", 1_001, expiry, 10_000, 0, &spends, &[]);
+        CRASH_AFTER_SENT_INSERT.with(|c| c.set(false));
+        assert!(crashed.is_err());
+        assert_eq!(s.notes[0].pending, None, "a failed write holds nothing in memory");
+        let mut s = Store::open(&path).unwrap();
+        assert!(s.sent_raw(&txid).unwrap().is_none(), "the send was rolled back with the holds");
+        assert_eq!(s.notes[0].pending, None);
+        assert_eq!(free(&s), vec![1, 2]);
+
+        s.record_sent(txid, b"raw", 1_001, expiry, 10_000, 0, &spends, &[]).unwrap();
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert!(s.sent_raw(&txid).unwrap().is_some());
+        assert_eq!(s.notes[0].pending, Some((txid, expiry)), "held on disk with the send");
+        assert_eq!(free(&s), vec![2], "another send cannot pick the held note");
+    }
 
     fn leaf(i: u64) -> Bytes32 {
         let mut b = [0u8; 32];

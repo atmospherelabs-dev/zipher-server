@@ -370,6 +370,69 @@ async fn a_send_whose_note_is_taken_while_proving_is_built_again() {
     assert_eq!(n.pending, Some(([9; 32], 0)), "the other transaction's hold stays");
 }
 
+/// A store written by an older build, interrupted between recording a send
+/// and holding its inputs: after the restart the send is committed (the
+/// store has it) but its note is free, and its send-log entry is still
+/// `prepared`. Reconciling it holds the note again before it is queued for
+/// broadcast, so a send built next cannot pick that note.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_committed_send_whose_holds_were_lost_holds_its_inputs_again_at_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    let to = ua(&keys, 0);
+    let txid = send(&s, &to, 50_000).await.unwrap();
+    let spent = spent_by(&s, &txid).await;
+    assert!(!spent.is_empty());
+    let id = zcash_protocol::TxId::from_hex(&txid).unwrap();
+    let (raw, expiry) = {
+        let st = s.store.lock().unwrap();
+        let raw = st.send_raw(&txid).unwrap().unwrap().0;
+        (raw, st.status(&txid).unwrap().unwrap().expiry_height)
+    };
+    // The crash an older build allowed: the send recorded, its holds not.
+    {
+        let mut lean = lean(&s).lock().await;
+        for i in 0..lean.notes.len() {
+            if lean.notes[i].pending.is_some_and(|(t, _)| t == *id.as_ref()) {
+                lean.set_note_pending(i, None);
+            }
+        }
+        lean.persist().unwrap();
+    }
+    // Restart: the send log's entry was left `prepared` by the interruption,
+    // and the note is free on disk.
+    let held = |lean: &Store| {
+        spent.iter().map(|p| lean.notes.iter().find(|n| n.position == *p).unwrap().pending).collect::<Vec<_>>()
+    };
+    let on_disk = || Store::open(&dir.path().join("lean.sqlite")).unwrap();
+    assert!(held(&on_disk()).iter().all(Option::is_none), "the note is free on disk");
+    let log = dir.path().join("restart.sqlite");
+    {
+        let mut st = crate::store::Store::open(&log).unwrap();
+        st.claim("k", "z_sendmany", "h").unwrap();
+        st.record_prepared(Some("k"), &txid, &raw, expiry).unwrap();
+    }
+    let st = std::sync::Mutex::new(crate::store::Store::open(&log).unwrap());
+    let ids = st.lock().unwrap().prepared().unwrap();
+    assert_eq!(ids, vec![txid.clone()]);
+    let ours = |h: &Option<([u8; 32], u32)>| h.is_some_and(|(t, _)| t == *id.as_ref());
+    let mut lean = lean(&s).lock().await;
+    {
+        let mut ops = crate::wstore::LeanOps { store: &mut lean, network: NET, account: Some(0) };
+        crate::sync::settle_interrupted(&mut ops, &st, &ids).unwrap();
+    }
+    assert_eq!(st.lock().unwrap().status(&txid).unwrap().unwrap().state, "pending", "queued for broadcast");
+    assert!(held(&lean).iter().all(ours), "{:?}", held(&lean));
+    // A new send picks another note; the hold is on disk too.
+    let next = first_pick(&mut lean, &to, 50_000);
+    assert!(!spent.contains(&next), "picked {next}, the committed send spends {spent:?}");
+    let disk = on_disk();
+    assert!(held(&disk).iter().all(ours), "{:?}", held(&disk));
+    let tip = disk.census_tip();
+    assert!(disk.spendable(tip + 1).all(|n| !spent.contains(&n.position)));
+}
+
 /// What a prepared (unproved) build of `job` would record, without proving it.
 fn unproved(db: &mut LeanDb<'_>, job: Job) -> crate::send::Signed {
     let crate::send::Prepared::Unproved(u) = crate::lean_db::prepare(db, 0, &seed(), job).unwrap() else {

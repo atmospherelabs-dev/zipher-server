@@ -1439,7 +1439,6 @@ impl WalletWrite for LeanDb<'_> {
                 .transparent_bundle()
                 .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect())
                 .unwrap_or_default();
-            self.store.mark_utxos_pending(*tx.txid().as_ref(), u32::from(tx.expiry_height()), &prevouts)?;
             // Our own consolidation address (internal): a merge into change,
             // recorded like change (see `apply_tx`), not as a send.
             let consolidation = self
@@ -1513,6 +1512,7 @@ impl WalletWrite for LeanDb<'_> {
                 u64::from(sent.fee_amount()),
                 sent.funding_account().0,
                 &nfs,
+                &prevouts,
             )?;
             self.store.apply_tx(&self.network, tx, &raw, &lean_h::Mined::default(), &sent_rows)?;
         }

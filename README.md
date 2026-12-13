@@ -164,7 +164,10 @@ work with few changes, and it is built directly on the
   with the key builds the payment, and its outcome is the key's only one.
 - Send lifecycle, safe under crashes and lying backends: the signed transaction
   is recorded before the wallet commits it (interrupted sends are reconciled at
-  startup); a backend rejection is never final, so the send is rebroadcast until
+  startup: a committed one has its inputs held again and is broadcast); the
+  node store writes a send and the holds on what it spends in one
+  transaction, so no crash leaves a committed send whose inputs another send
+  could pick; a backend rejection is never final, so the send is rebroadcast until
   it is mined or the scanned chain is 10 blocks past its expiry. Only then does
   the key resolve. As in Bitcoin Core, a send call returns the txid once the
   transaction is committed, even if the node refused or could not be reached

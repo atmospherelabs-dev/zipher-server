@@ -653,11 +653,13 @@ mod tests {
         let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
         let events = Arc::new(Mutex::new(EventDb::open(&path).unwrap()));
         {
-            let mut s = store.lock().unwrap();
-            let ids = s.prepared().unwrap();
+            let ids = store.lock().unwrap().prepared().unwrap();
             assert_eq!(ids, vec![lost.clone()]);
-            // The wallet does not have it: as `sync::reconcile_prepared` does.
-            crate::sync::settle_interrupted(&mut s, &ids, &[false]).unwrap();
+            // The wallet does not have it, as `sync::reconcile_prepared` finds.
+            let mut lean = crate::lean::Store::open(&dir.path().join("lean.sqlite")).unwrap();
+            let mut w =
+                crate::wstore::LeanOps { store: &mut lean, network: crate::net::Network::TestNetwork, account: None };
+            crate::sync::settle_interrupted(&mut w, &store, &ids).unwrap();
         }
         let pass = |tip: u32| record_withdrawals(&store, &events, tip).unwrap();
         let report = |tip: u32| crate::send_rpc::send_report(&store.lock().unwrap(), "w-1", Some(tip)).unwrap();
