@@ -171,7 +171,18 @@ work with few changes, and it is built directly on the
   it is mined or the scanned chain is 10 blocks past its expiry. Only then does
   the key resolve. As in Bitcoin Core, a send call returns the txid once the
   transaction is committed, even if the node refused or could not be reached
-  on the first broadcast; never retry such a send with a new key.
+  on the first broadcast; never retry such a send with a new key. One
+  exception, with a node backend and the node store: if the node refuses the
+  first broadcast for a reason that fails the same way everywhere (larger
+  than its mempool maximum, non-standard, invalid or `bad-txns`), the
+  transaction never left it. The call then fails with -26 and the node's
+  reason, the send is abandoned (its inputs released at once, never
+  rebroadcast, no `withdrawal.final_*` event) and its Idempotency-Key is free
+  for a retry. Any other refusal (already known, a conflict, missing inputs,
+  an anchor, fees, a full mempool, "until the next chain tip") is handled as
+  above. This applies to every send method, payout batches and `sendpczt`
+  (the PCZT then reads `abandoned`). TEX payments, whose hop was sent first,
+  are not abandoned.
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.

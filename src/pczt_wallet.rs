@@ -222,9 +222,17 @@ pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
         u.pending = None;
         n += 1;
     }
+    for u in store.pq_utxos.iter_mut().filter(|u| u.pending.is_some_and(|(t, _)| t == txid)) {
+        u.pending = None;
+        n += 1;
+    }
     store
         .conn
         .execute("UPDATE utxos SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1", [&txid[..]])?;
+    store.conn.execute(
+        "UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1",
+        [&txid[..]],
+    )?;
     n += store.conn.execute("DELETE FROM held_outpoints WHERE spender = ?1", [&txid[..]])?;
     store.conn.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
     store.persist()?;

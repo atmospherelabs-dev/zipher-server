@@ -433,6 +433,81 @@ async fn a_committed_send_whose_holds_were_lost_holds_its_inputs_again_at_restar
     assert!(disk.spendable(tip + 1).all(|n| !spent.contains(&n.position)));
 }
 
+/// A send built, recorded and committed under key `w-1`, then answered
+/// `reason` by our node on its first broadcast. Returns the RPC's answer,
+/// the txid, the notes it holds, whether it is still to be rebroadcast after
+/// a settle pass, the final events recorded long after its expiry, and
+/// whether the key is free for a retry.
+async fn send_refused_with(reason: &str) -> (Result<String, crate::rpc::RpcError>, String, usize, bool, usize, bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, tip) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    s.store.lock().unwrap().claim("w-1", "sendtoaddress", "h").unwrap();
+    let request = crate::send::build_request(NET, &recipients(&[ua(&keys, 0)], 50_000)).unwrap();
+    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+    let built = crate::send_rpc::build_and_record(
+        &s,
+        Some("w-1".into()),
+        job,
+        seed(),
+        Path::new("/nonexistent").into(),
+        Some(crate::wallet::default_policy().trusted().get()),
+        None,
+    )
+    .await
+    .unwrap();
+    let txid = built.txid.clone();
+    let outcome = crate::send::BroadcastOutcome::Rejected(format!("sendrawtransaction: node error -25: {reason}"));
+    let result = crate::send_rpc::first_broadcast_done(&s, txid.clone(), outcome, true, None).await;
+    let id = zcash_protocol::TxId::from_hex(&txid).unwrap();
+    let held = lean(&s).lock().await.notes.iter().filter(|n| n.pending.is_some_and(|(t, _)| t == *id.as_ref())).count();
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let lock = tokio::sync::Mutex::new(());
+    let _ = crate::sync::settle_sends(&s.config, &s.backend, &s.store, &lock, &rx).await;
+    let queued = s.store.lock().unwrap().unsettled(tip).unwrap().iter().any(|u| u.txid == txid);
+    let finals = crate::notify::record_withdrawals(&s.store, &s.events, built.expiry + 1_000).unwrap();
+    let free = s.store.lock().unwrap().key_state("w-1").unwrap().is_none();
+    (result, txid, held, queued, finals, free)
+}
+
+/// Live finding: a 760,296-byte transaction (max_tx_bytes = 0) refused by the
+/// node's mempool size policy was reported sent, rebroadcast until expiry
+/// and kept its 240 notes held. A refusal that is final on the first
+/// broadcast now fails the call with the node's reason, abandons the send
+/// (its notes free at once, never rebroadcast, no final event) and leaves
+/// the Idempotency-Key free for a retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_the_node_refuses_for_good_fails_and_releases_its_notes() {
+    const SIZE: &str = "failed to validate tx: transaction did not pass mempool policy: transaction is 760296 bytes, \
+                        exceeding the configured mempool maximum";
+    let (result, txid, held, queued, finals, free) = send_refused_with(SIZE).await;
+    let e = result.unwrap_err();
+    assert_eq!(e.code, code::VERIFY_REJECTED, "{}", e.message);
+    assert!(
+        e.message.contains("exceeding the configured mempool maximum") && e.message.contains(&txid),
+        "{}",
+        e.message
+    );
+    assert_eq!(held, 0, "its notes are free");
+    assert!(!queued, "never rebroadcast");
+    assert_eq!(finals, 0, "no final event");
+    assert!(free, "the Idempotency-Key may be retried");
+}
+
+/// A refusal that can pass later (or means the node may hold it) is handled
+/// as before: the caller gets the txid, the notes stay held, and the send is
+/// rebroadcast.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_the_node_refuses_for_now_is_kept_and_rebroadcast() {
+    let (result, txid, held, queued, finals, free) =
+        send_refused_with("transaction will be rejected from the mempool until the next chain tip block").await;
+    assert_eq!(result.unwrap(), txid);
+    assert!(held > 0, "its notes stay held");
+    assert!(queued, "rebroadcast until mined or expired");
+    assert_eq!(finals, 0, "not final");
+    assert!(!free, "the key follows the send");
+}
+
 /// What a prepared (unproved) build of `job` would record, without proving it.
 fn unproved(db: &mut LeanDb<'_>, job: Job) -> crate::send::Signed {
     let crate::send::Prepared::Unproved(u) = crate::lean_db::prepare(db, 0, &seed(), job).unwrap() else {

@@ -522,15 +522,40 @@ impl Store {
     /// `withdrawal.final_*` event (see [`Self::settled`]), so a released key
     /// retried later reports only what its retry does.
     pub fn abandon(&mut self, txid: &str) -> Result<()> {
+        self.abandon_from(txid, "'prepared'", None).map(|_| ())
+    }
+
+    /// The node refused a just-committed send on its first broadcast for a
+    /// reason that is final (see `send::is_final_refusal`): it never left the
+    /// node, so it is abandoned like one never committed (no final event, its
+    /// key released or following the earlier transaction it was to replace),
+    /// with the node's reason. Only a `pending` send never broadcast before
+    /// changes; returns whether it did.
+    pub fn abandon_refused(&mut self, txid: &str, reason: &str) -> Result<bool> {
+        self.abandon_from(txid, "'pending' AND attempts = 0", Some(reason))
+    }
+
+    /// Abandon `txid` if it matches `state = {condition}` (a fixed SQL
+    /// fragment); see [`Self::abandon`].
+    fn abandon_from(&mut self, txid: &str, condition: &str, reason: Option<&str>) -> Result<bool> {
         let tx = self.conn.transaction()?;
         let key: Option<Option<String>> = tx
-            .query_row("SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = 'prepared'", params![txid], |r| {
-                r.get(0)
-            })
+            .query_row(
+                &format!("SELECT idempotency_key FROM sends WHERE txid = ?1 AND state = {condition}"),
+                params![txid],
+                |r| r.get(0),
+            )
             .optional()?;
+        if key.is_none() {
+            return Ok(false);
+        }
         tx.execute(
-            "UPDATE sends SET state = 'abandoned', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
-            params![txid],
+            &format!(
+                "UPDATE sends SET state = 'abandoned', rejected_reason = COALESCE(?2, rejected_reason),
+                    last_error = COALESCE(?2, last_error), updated_at = unixepoch()
+                 WHERE txid = ?1 AND state = {condition}"
+            ),
+            params![txid, reason],
         )?;
         if let Some(Some(k)) = key {
             let earlier: Option<String> = tx
@@ -574,7 +599,7 @@ impl Store {
             }
         }
         tx.commit()?;
-        Ok(())
+        Ok(true)
     }
 
     /// The node rejected `txid` for an anchor it does not know and does not
