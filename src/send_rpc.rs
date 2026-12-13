@@ -1258,24 +1258,38 @@ async fn execute_inner(
         },
         job => job,
     };
-    let (txid, outcome) = match (build_and_broadcast(state, key.clone(), method, job, family).await, &replacing) {
-        (Ok(sent), _) => sent,
-        (Err(e), None) => {
-            if let Some(k) = &key
-                && let Ok(s) = state.store.lock()
-            {
-                let _ = s.release_key(k);
+    let (txid, outcome, refusable) =
+        match (build_and_broadcast(state, key.clone(), method, job, family).await, &replacing) {
+            (Ok(sent), _) => sent,
+            (Err(e), None) => {
+                if let Some(k) = &key
+                    && let Ok(s) = state.store.lock()
+                {
+                    let _ = s.release_key(k);
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
-        (Err(e), Some(old)) => {
-            tracing::warn!("{method}: could not replace invalid send {old}: {}", e.message);
-            return Ok(old.clone());
-        }
-    };
-    // The transaction is committed and will be rebroadcast until mined or expired,
-    // so the caller always gets its txid (Bitcoin Core does the same). Returning an
-    // error here would invite a retry that pays twice.
+            (Err(e), Some(old)) => {
+                tracing::warn!("{method}: could not replace invalid send {old}: {}", e.message);
+                return Ok(old.clone());
+            }
+        };
+    first_broadcast_done(state, txid, outcome, refusable).await
+}
+
+/// After the first broadcast of `txid`, just committed (under the send lock):
+/// record the outcome and answer the caller. `refusable` (see [`refusable`]):
+/// built here and sent only to our node, so a final refusal
+/// (`send::is_final_refusal`) means its bytes never left the node.
+pub(crate) async fn first_broadcast_done(
+    state: &Arc<AppState>,
+    txid: String,
+    outcome: BroadcastOutcome,
+    refusable: bool,
+) -> Result<String, RpcError> {
+    // Otherwise the transaction is committed and will be rebroadcast until
+    // mined or expired, so the caller always gets its txid (Bitcoin Core does
+    // the same). Returning an error then would invite a retry that pays twice.
     match outcome {
         BroadcastOutcome::Accepted => {
             let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, true, None, None);
@@ -1283,6 +1297,30 @@ async fn execute_inner(
         BroadcastOutcome::Unreachable(e) => {
             tracing::warn!("broadcast of {txid} failed ({e}); it will be retried");
             let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, None, Some(&e));
+        }
+        // Refused for good by our node on this first broadcast: its bytes
+        // never left the node. It is marked invalid (refused) and its inputs
+        // released, and the caller gets the node's reason. It is still
+        // watched until it expires and its key stays in flight: a retry with
+        // the key builds a replacement that spends one of its inputs, so at
+        // most one of them can be mined, and the key reports whichever is.
+        BroadcastOutcome::Rejected(reason) if refusable && send::is_final_refusal(&reason) => {
+            match discard_refused(state, &txid, &reason).await {
+                Ok(true) => {
+                    return Err(RpcError::new(
+                        code::VERIFY_REJECTED,
+                        format!(
+                            "Transaction {txid} was refused by the node: {reason}. It was not relayed and its \
+                             inputs are released. Retry with the same Idempotency-Key: the retry spends one of \
+                             its inputs, so at most one of them can ever be mined."
+                        ),
+                    ));
+                }
+                Ok(false) => {}
+                Err(e) => tracing::warn!("could not mark {txid} refused after the node refused it: {e:#}"),
+            }
+            tracing::warn!("broadcast of {txid} rejected ({reason}); rebroadcasting until mined or expired");
+            let _ = state.store.lock().map_err(poisoned)?.record_broadcast(&txid, false, Some(&reason), None);
         }
         BroadcastOutcome::Rejected(reason) => {
             tracing::warn!("broadcast of {txid} rejected ({reason}); rebroadcasting until mined or expired");
@@ -1294,6 +1332,43 @@ async fn execute_inner(
         }
     }
     Ok(txid)
+}
+
+/// Whether a final refusal of a payment's first broadcast means its bytes
+/// never left our node: it went to our node (not a lightwalletd, whose error
+/// may come from a server that relayed it anyway), it is not a TEX payment
+/// (whose hop was sent before it), and it was built here. A PCZT or other
+/// transaction signed elsewhere is not: the signer holds its bytes and may
+/// push them through another node whose limits differ, so it is kept and
+/// rebroadcast like any rejected send.
+pub(crate) fn refusable(job: &send::Job, to_node: bool, hop: bool) -> bool {
+    to_node && !hop && !matches!(job, send::Job::Presigned(_))
+}
+
+/// Mark `txid`, just committed and refused for good by our node on its first
+/// broadcast, refused (`Store::refuse`), then release its inputs. Only with
+/// the node store (the SDK store cannot release inputs before expiry);
+/// otherwise `false` and the send is handled as any rejection: kept and
+/// rebroadcast. The send log changes first, so an interruption before the
+/// release leaves inputs held (until expiry), never a send that is
+/// rebroadcast with its inputs free.
+async fn discard_refused(state: &Arc<AppState>, txid: &str, reason: &str) -> anyhow::Result<bool> {
+    if state.backend.lean().is_none() {
+        return Ok(false);
+    }
+    if !state.store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.refuse(txid, reason)? {
+        return Ok(false);
+    }
+    let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
+    let released = crate::wstore::with_once(&state.config, &state.backend, move |w| w.discard_refused(&id)).await;
+    match released {
+        Ok(n) => tracing::warn!("node refused {txid} ({reason}); not relayed, {n} input(s) released"),
+        Err(e) => tracing::error!(
+            "node refused {txid} ({reason}); releasing its inputs failed ({e:#}): they stay held until it \
+             expires"
+        ),
+    }
+    Ok(true)
 }
 
 /// A post-quantum payment's coins and their raw funding transactions, chosen
@@ -1360,8 +1435,35 @@ pub(crate) async fn liveness(
         return Ok(Liveness::Unknown);
     };
     let scanned = crate::wstore::with(config, backend, |w| w.scanned_height()).await?.unwrap_or(0);
-    let anchor = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.send_anchor(txid)?;
+    let (anchor, refused) = {
+        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        (s.send_anchor(txid)?, s.is_refused(txid)?)
+    };
+    if refused {
+        // Refused by our node for good: its anchor block being there says
+        // nothing; only the node holding it (mempool or best chain) does.
+        if client.tip().await? < scanned {
+            return Ok(Liveness::Unknown);
+        }
+        return Ok(if holds(&client, txid, mempool).await? { Liveness::Alive } else { Liveness::Dead });
+    }
     node_liveness(&client, scanned, anchor, txid, mempool).await
+}
+
+/// Whether the node holds `txid` in its mempool or best chain.
+async fn holds(
+    client: &crate::node_rpc::NodeClient,
+    txid: &str,
+    mempool: Option<&std::collections::HashSet<crate::lean::Bytes32>>,
+) -> anyhow::Result<bool> {
+    use crate::node_rpc::TxPresence;
+    let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
+    let in_mempool = match mempool {
+        Some(m) => m.contains(id.as_ref()),
+        None => crate::lean_m::mempool_ids(client).await?.contains(id.as_ref()),
+    };
+    // Mined on a side chain only: not on the best chain, so no reason to keep it.
+    Ok(in_mempool || matches!(client.tx_presence(txid).await?, TxPresence::Mempool | TxPresence::BestChain))
 }
 
 /// [`liveness`] against `client`, for a wallet scanned to `scanned` and a send
@@ -1373,19 +1475,12 @@ pub(crate) async fn node_liveness(
     txid: &str,
     mempool: Option<&std::collections::HashSet<crate::lean::Bytes32>>,
 ) -> anyhow::Result<Liveness> {
-    use crate::node_rpc::TxPresence;
-    let id = zcash_protocol::TxId::from_hex(txid).ok_or_else(|| anyhow::anyhow!("bad txid {txid}"))?;
     // A node behind us (restarted, or another one behind a load balancer) does
     // not know recent blocks: its "unknown anchor" means nothing.
     if client.tip().await? < scanned {
         return Ok(Liveness::Unknown);
     }
-    let in_mempool = match mempool {
-        Some(m) => m.contains(id.as_ref()),
-        None => crate::lean_m::mempool_ids(client).await?.contains(id.as_ref()),
-    };
-    // Mined on a side chain only: not on the best chain, so no reason to keep it.
-    if in_mempool || matches!(client.tx_presence(txid).await?, TxPresence::Mempool | TxPresence::BestChain) {
+    if holds(client, txid, mempool).await? {
         return Ok(Liveness::Alive);
     }
     let Some((height, ours)) = anchor else { return Ok(Liveness::Unknown) };
@@ -1536,7 +1631,9 @@ async fn build_and_broadcast(
     method: &str,
     job: send::Job,
     replacing: Option<(String, Family)>,
-) -> Result<(String, BroadcastOutcome), RpcError> {
+) -> Result<(String, BroadcastOutcome, bool), RpcError> {
+    // The third value: whether a final refusal of the payment means it never
+    // left our node (see `first_broadcast_done`).
     let t0 = std::time::Instant::now();
     let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1e3;
     // A transaction signed elsewhere needs no seed here (a watch-only wallet has none).
@@ -1558,6 +1655,7 @@ async fn build_and_broadcast(
     // Unresolvable (no home directory): the prover reports the files missing.
     let sapling_params = crate::sapling_params::dir(state.config.sapling_params_dir.as_deref()).unwrap_or_default();
     let replaced = replacing.as_ref().map(|(old, _)| old.clone());
+    let built_here = refusable(&job, true, false);
     let built = build_and_record(state, key.clone(), job, seed, sapling_params, trusted, replacing).await?;
     let Built { txid, raw, expiry, parent, timing } = built;
     match &replaced {
@@ -1580,12 +1678,18 @@ async fn build_and_broadcast(
         };
         tracing::info!("{method}: TEX hop {ptxid} broadcast ({outcome:?}); payment {txid} follows");
     }
+    // Only our node's own refusal counts as final: a lightwalletd's error may
+    // come from a server that relayed the transaction anyway.
+    let mut to_node = false;
     let outcome = match crate::chain::Backend::from_config(&state.config) {
-        Ok(b) => b.broadcast(&raw).await,
+        Ok(b) => {
+            to_node = matches!(b, crate::chain::Backend::Node(_));
+            b.broadcast(&raw).await
+        }
         Err(e) => BroadcastOutcome::Unreachable(format!("{e:#}")),
     };
     tracing::info!(target: "zipherd::timing", "{method} {txid}: total {:.0} ms = {timing} + broadcast {:.0} ms", ms(t0), ms(t_bc));
-    Ok((txid, outcome))
+    Ok((txid, outcome, built_here && to_node && parent.is_none()))
 }
 
 pub(crate) fn poisoned<T>(_: T) -> RpcError {
@@ -1600,7 +1704,15 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid or key required"))?;
     let tip = state.status.read().await.node_tip.map(u32::from);
     let report = send_report(&*state.store.lock().map_err(poisoned)?, id, tip).map_err(RpcError::from)?;
-    report.ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No send with that txid or idempotency key"))
+    // A key with nothing recorded (never used, or released because its only
+    // transaction was signed but never committed or broadcast) is free: a
+    // request with it builds the payment.
+    report.ok_or_else(|| {
+        RpcError::new(
+            code::INVALID_ADDRESS,
+            "No send with that txid or idempotency key (a key with no send has paid nothing and may be used)",
+        )
+    })
 }
 
 /// `zipherd_sendstatus` from the send log at node tip `tip`. A payment is one

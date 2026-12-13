@@ -636,6 +636,45 @@ pub async fn broadcast(lightwalletd: &str, proxy: Option<&str>, raw: &[u8]) -> B
 /// as `bad-txns-shielded-requirements-not-met`, which says nothing about the
 /// anchor, so it is not matched. Such a transaction becomes valid again if a
 /// reorg brings that block back.
+/// Whether a node's refusal of a transaction it was just handed is final for
+/// that transaction: a policy or consensus check that fails the same way on
+/// every node (too large for the mempool, non-standard, invalid), so the node
+/// did not accept or relay it. Anything that can pass later or means the node
+/// may hold it (already known, a conflict, missing inputs or an anchor during a
+/// reorg, a full mempool, fees, expiry near the tip, "rejected until the next
+/// chain tip", transport errors) is not: when unsure, it is not.
+pub fn is_final_refusal(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    const MAYBE_LATER: &[&str] = &[
+        "already",
+        "known",
+        "duplicate",
+        "conflict",
+        "missing",
+        "orphan",
+        "anchor",
+        "until the next",
+        "chain tip",
+        "full",
+        "fee",
+        "expir",
+        "timeout",
+        "timed out",
+        "connect",
+        "unavailable",
+        "busy",
+        "try again",
+    ];
+    const FINAL: &[&str] = &[
+        "exceeding the configured mempool maximum",
+        "did not pass standard validation",
+        "mempool policy",
+        "bad-txns",
+        "invalid",
+    ];
+    !MAYBE_LATER.iter().any(|m| r.contains(m)) && FINAL.iter().any(|m| r.contains(m))
+}
+
 pub fn is_anchor_rejection(reason: &str) -> bool {
     let r = reason.to_lowercase();
     ["unknown sapling anchor", "unknown orchard anchor", "unknown ironwood anchor", "unknown sprout anchor"]
@@ -705,6 +744,35 @@ pub fn change_strategy_with<I>(pool: bool) -> MultiOutputChangeStrategy<Standard
 
 #[cfg(test)]
 mod tests {
+    use super::is_final_refusal;
+
+    #[test]
+    fn only_refusals_that_fail_the_same_way_everywhere_are_final() {
+        for r in [
+            "sendrawtransaction: node error -25: failed to validate tx: transaction did not pass mempool policy: \
+             transaction is 760296 bytes, exceeding the configured mempool maximum",
+            "sendrawtransaction: node error -26: transaction did not pass standard validation",
+            "sendrawtransaction: node error -26: bad-txns-vout-negative",
+            "sendrawtransaction: node error -25: transaction is invalid: bad signature",
+        ] {
+            assert!(is_final_refusal(r), "{r}");
+        }
+        for r in [
+            "sendrawtransaction: node error -25: transaction will be rejected from the mempool until the next chain tip",
+            "sendrawtransaction: node error -27: transaction already in mempool",
+            "sendrawtransaction: node error -26: txn-mempool-conflict",
+            "sendrawtransaction: node error -25: missing inputs",
+            "sendrawtransaction: node error -25: invalid: unknown Ironwood anchor",
+            "sendrawtransaction: node error -26: mempool full",
+            "sendrawtransaction: node error -26: transaction did not pass mempool policy: fee too low",
+            "sendrawtransaction: node error -25: tx-expiring-soon",
+            "connection refused",
+            "",
+        ] {
+            assert!(!is_final_refusal(r), "{r}");
+        }
+    }
+
     use super::*;
 
     const UA_TEST: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";

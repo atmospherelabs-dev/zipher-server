@@ -156,14 +156,39 @@ work with few changes, and it is built directly on the
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key
   for a different payment is refused. A request that fails before anything is
-  signed releases its key.
+  signed releases its key, and so does one whose transaction was signed but
+  never committed or broadcast (the wallet's commit failed, or the process
+  stopped in between; reconciled at startup): that transaction is
+  `abandoned`, settles nothing and produces no `withdrawal.final_*` event, and
+  `zipherd_sendstatus` by the key answers that no send is recorded. A retry
+  with the key builds the payment, and its outcome is the key's only one.
 - Send lifecycle, safe under crashes and lying backends: the signed transaction
   is recorded before the wallet commits it (interrupted sends are reconciled at
-  startup); a backend rejection is never final, so the send is rebroadcast until
+  startup: a committed one has its inputs held again and is broadcast); the
+  node store writes a send and the holds on what it spends in one
+  transaction, so no crash leaves a committed send whose inputs another send
+  could pick; a backend rejection is never final, so the send is rebroadcast until
   it is mined or the scanned chain is 10 blocks past its expiry. Only then does
   the key resolve. As in Bitcoin Core, a send call returns the txid once the
   transaction is committed, even if the node refused or could not be reached
-  on the first broadcast; never retry such a send with a new key.
+  on the first broadcast; never retry such a send with a new key. One
+  exception, with a node backend and the node store: if the node refuses the
+  first broadcast for a reason that fails the same way everywhere (larger
+  than its mempool maximum, non-standard, invalid or `bad-txns`), the
+  transaction never left it. The call then fails with -26 and the node's
+  reason; the send becomes `invalid` (refused): its inputs are released at
+  once and it is not rebroadcast, but it is watched until it expires and its
+  Idempotency-Key stays in flight. A retry with the key builds a replacement
+  that spends one of its inputs, so at most one of them can be mined, and the
+  key reports whichever is (`final_paid` once), or `final_not_paid` once all
+  of them expired. Any other refusal (already known, a conflict, missing
+  inputs, an anchor, fees, a full mempool, "until the next chain tip") is
+  handled as above. This applies to every send method and payout batches (a
+  batch transaction refused for size is split again, once, under the smaller
+  of the refused size and the relay limit). It never applies to `sendpczt` or
+  other transactions signed elsewhere (the signer holds their bytes and may
+  send them through another node) or to TEX payments, whose hop was sent
+  first: those are kept and rebroadcast.
   `zipherd_sendstatus "txid"|"key"` reports `outcome`: `unresolved`,
   `final_paid` (10 confirmations) or `final_not_paid` (safe to retry with a
   new key), and the backend's last rejection reason, if any.
@@ -188,7 +213,8 @@ work with few changes, and it is built directly on the
   again. Outcomes are per payment: by key,
   `zipherd_sendstatus` and the `withdrawal.final_*` events report `final_paid`
   once any transaction of the key is 10 deep and `final_not_paid` only once all
-  of them expired, each payment once; by txid it also shows `key_outcome`, `paid_txid` and
+  of them expired (one abandoned before commit does not count, and a key
+  whose only transactions were abandoned is not final), each payment once; by txid it also shows `key_outcome`, `paid_txid` and
   `replaced_by`, and an expired replaced transaction reads `replaced`. TEX
   payments and PCZTs signed elsewhere are not rebuilt, and the SDK store keeps
   inputs held until expiry. Downgrading: an older zipherd ignores the

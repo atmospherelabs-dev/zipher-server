@@ -184,12 +184,17 @@ pub struct TxPlan {
 /// payment alone needs too many notes is planned as it is, with the size
 /// error. Proposals that cannot be made now (funds not spendable yet) keep
 /// the recipient split. Returns the transactions and their plans.
+///
+/// `limit`: the size to plan under, in bytes, instead of `max_tx_bytes` (a
+/// node that refused a transaction as larger than its mempool maximum).
 pub fn plan_split(
     db: &mut crate::lean_db::LeanDb<'_>,
     account: u32,
     payees: &[Payee],
     txs: &[Range<usize>],
+    limit: Option<usize>,
 ) -> (Vec<Range<usize>>, Vec<TxPlan>) {
+    let limit = limit.unwrap_or_else(crate::tx_size::max_tx_bytes);
     let network = db.network;
     let saved = std::mem::take(&mut db.exclude);
     let mut todo: std::collections::VecDeque<Range<usize>> = txs.iter().cloned().collect();
@@ -204,7 +209,7 @@ pub fn plan_split(
             .and_then(|req| crate::lean_db::propose_payout(db, account, req, crate::wallet::default_policy()))
             .and_then(|p| {
                 let shape = crate::tx_size::Shape::of_proposal(&p, &network).map_err(crate::send::wallet_err)?;
-                crate::tx_size::check_shape(&shape, None)?;
+                crate::tx_size::check_shape_under(&shape, None, limit)?;
                 Ok(p)
             });
         let plan = match proposal {
@@ -236,6 +241,7 @@ async fn plan(
     state: &Arc<AppState>,
     payees: Vec<Payee>,
     txs: Vec<Range<usize>>,
+    limit: Option<usize>,
 ) -> Result<(Vec<Range<usize>>, Vec<TxPlan>), RpcError> {
     let h = state.backend.handle().ok_or_else(needs_node_store)?;
     let mut guard = h.store.clone().lock_owned().await;
@@ -246,10 +252,35 @@ async fn plan(
             .account_of(&owner)
             .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "this wallet has no account yet"))?;
         let mut db = crate::lean_db::LeanDb::new(&mut guard, network);
-        Ok(plan_split(&mut db, account, &payees, &txs))
+        Ok(plan_split(&mut db, account, &payees, &txs, limit))
     })
     .await
     .map_err(|e| RpcError::new(code::MISC_ERROR, format!("payout planning failed: {e}")))?
+}
+
+/// Whether a payout transaction that failed with `e` (its key now `after`)
+/// is to be split again, and the size in bytes to plan its parts under:
+/// - refused before signing as over `max_tx_bytes` (nothing recorded under
+///   its key): the configured limit;
+/// - refused by our node on its first broadcast as larger than its mempool
+///   maximum (`send_rpc::first_broadcast_done`: the send is invalid, its
+///   inputs released, its bytes never left the node): under the size the
+///   node refused, and under the relay limit payouts plan against.
+fn resplit_limit(e: &RpcError, after: Option<&crate::store::KeyState>, max_tx_bytes: usize) -> Option<usize> {
+    if e.message.contains("-byte limit nodes relay") && after.is_none() {
+        return Some(crate::tx_size::max_tx_bytes());
+    }
+    if e.code != code::VERIFY_REJECTED || !e.message.contains("exceeding the configured mempool maximum") {
+        return None;
+    }
+    let refused = e
+        .message
+        .split("transaction is ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .and_then(|n| n.parse::<usize>().ok());
+    let plan = payout::plan_limit(max_tx_bytes);
+    Some(refused.map_or(plan, |n| plan.min(n.saturating_sub(1))))
 }
 
 fn needs_node_store() -> RpcError {
@@ -280,7 +311,7 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
     let txs = payout::split(&kinds, payout::plan_limit(state.config.max_tx_bytes), max_per_tx).map_err(param_err)?;
 
     if opts.dry_run {
-        let (txs, plans) = plan(state, payees.clone(), txs).await?;
+        let (txs, plans) = plan(state, payees.clone(), txs, None).await?;
         return Ok(dry_run_json(&payees, &txs, &plans, opts.max_fee_zat));
     }
 
@@ -313,7 +344,7 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
             "Error: Please enter the wallet passphrase with walletpassphrase first.",
         ));
     }
-    let (txs, plans) = plan(state, payees.clone(), txs).await?;
+    let (txs, plans) = plan(state, payees.clone(), txs, None).await?;
     // Nothing is stored for a payment no transaction can make from these notes.
     if let Some((r, p)) = txs.iter().zip(&plans).find(|(_, p)| p.too_large) {
         return Err(param_err(format!(
@@ -487,15 +518,17 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
                 // Committed despite the error, its key holds the txid: the
                 // next turn of the loop records it. Otherwise nothing was signed.
                 let after = state.store.lock().map_err(poisoned)?.key_state(&next.send_key).map_err(RpcError::from)?;
-                if matches!(after, Some(KeyState::Done { .. } | KeyState::InFlight { .. })) {
+                let limit = resplit_limit(&e, after.as_ref(), state.config.max_tx_bytes);
+                if limit.is_none() && matches!(after, Some(KeyState::Done { .. } | KeyState::InFlight { .. })) {
                     continue;
                 }
-                // Too large now (the notes fragmented since it was planned):
+                // Too large now (the notes fragmented since it was planned, or
+                // our node refused it as larger than its mempool maximum):
                 // split it again, once, durably, then build the parts.
-                if after.is_none() && next.recipients.len() > 1 && e.message.contains("-byte limit nodes relay") {
+                if let Some(limit) = limit.filter(|_| next.recipients.len() > 1) {
                     let payees = payees_of(&next);
                     let n = payees.len();
-                    let (parts, plans) = plan(state, payees, std::iter::once(0..n).collect()).await?;
+                    let (parts, plans) = plan(state, payees, std::iter::once(0..n).collect(), Some(limit)).await?;
                     if parts.len() > 1 {
                         let with_fees: Vec<(Range<usize>, u64)> =
                             parts.into_iter().zip(plans.iter().map(|p| p.fee_zat)).collect();
@@ -1042,6 +1075,31 @@ pub fn report_csv(report: &Value) -> String {
 mod tests {
     use super::*;
 
+    /// A payout transaction is split again when it was refused as too large
+    /// before signing (nothing recorded under its key) or by our node's
+    /// mempool size limit, under the smaller of the size refused and the
+    /// relay limit payouts plan against; never for anything else.
+    #[test]
+    fn a_payout_transaction_is_split_again_only_when_too_large() {
+        use crate::store::KeyState;
+        let err = |code, m: &str| RpcError::new(code, m);
+        let node = err(
+            code::VERIFY_REJECTED,
+            "Transaction ab was refused by the node: sendrawtransaction: node error -25: failed to validate tx: \
+             transaction did not pass mempool policy: transaction is 760296 bytes, exceeding the configured mempool \
+             maximum. It was not relayed",
+        );
+        let inflight = KeyState::InFlight { txid: "ab".into(), rejected: None, expiry_height: 0 };
+        assert_eq!(resplit_limit(&node, Some(&inflight), 0), Some(crate::tx_size::DEFAULT_MAX_TX_BYTES));
+        assert_eq!(resplit_limit(&node, Some(&inflight), 1_000_000), Some(760_295));
+        let pre = err(code::INVALID_PARAMETER, "about 300000 bytes, over the 250000-byte limit nodes relay");
+        assert_eq!(resplit_limit(&pre, None, 0), Some(crate::tx_size::max_tx_bytes()));
+        assert_eq!(resplit_limit(&pre, Some(&inflight), 0), None, "something was recorded under the key");
+        let other = err(code::VERIFY_REJECTED, "Transaction ab was refused by the node: bad-txns-in-belowout");
+        assert_eq!(resplit_limit(&other, Some(&inflight), 0), None);
+        assert_eq!(resplit_limit(&err(code::WALLET_ERROR, "Insufficient funds"), None, 0), None);
+    }
+
     const UA_TEST: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
     const T_TEST: &str = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
     const NET: crate::net::Network = crate::net::Network::TestNetwork;
@@ -1112,7 +1170,7 @@ mod tests {
         )
         .unwrap();
         let txs = vec![0..1, 1..2, 2..4];
-        let (split, dry) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &txs);
+        let (split, dry) = plan_split(&mut LeanDb::new(&mut store, NET), 0, &payees, &txs, None);
         assert_eq!(split, txs, "every transaction fits as split");
         assert!(dry.iter().all(|p| p.fundable), "{dry:?}");
         assert!(store.notes.iter().all(|n| n.pending.is_none()), "a dry run holds nothing");

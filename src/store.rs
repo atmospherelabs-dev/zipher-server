@@ -81,7 +81,8 @@ pub enum KeyState {
 pub enum KeyOutcome {
     /// This transaction of the key is mined deep enough.
     Paid(String),
-    /// Every transaction of the key expired or was abandoned (the last that expired).
+    /// Every transaction of the key expired or was abandoned, at least one
+    /// expired (names the last that expired).
     NotPaid(String),
     Unresolved,
 }
@@ -275,6 +276,13 @@ impl Store {
             conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'reorged'")?.exists([])?;
         if !has_reorged {
             conn.execute_batch("ALTER TABLE sends ADD COLUMN reorged INTEGER NOT NULL DEFAULT 0")?;
+        }
+        // An invalid send that our node refused for good on its first
+        // broadcast (`Store::refuse`), not one whose anchor was reorged away.
+        let has_refused: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'refused'")?.exists([])?;
+        if !has_refused {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")?;
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
@@ -513,7 +521,13 @@ impl Store {
     /// The wallet never committed the transaction and it was never broadcast:
     /// nothing was paid. The key is released so the same request can be retried,
     /// unless an earlier transaction of the key (one this one was to replace)
-    /// is still unresolved: the key then follows that one again.
+    /// is still unresolved: the key then follows that one again. If every
+    /// earlier one has expired, the key fails, as it would have when the last
+    /// of them expired had this one not been in the way.
+    ///
+    /// An abandoned transaction is no outcome of its payment: it produces no
+    /// `withdrawal.final_*` event (see [`Self::settled`]), so a released key
+    /// retried later reports only what its retry does.
     pub fn abandon(&mut self, txid: &str) -> Result<()> {
         let tx = self.conn.transaction()?;
         let key: Option<Option<String>> = tx
@@ -543,12 +557,58 @@ impl Store {
                     )?;
                 }
                 None => {
-                    tx.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![k])?;
+                    let expired: Option<(String, u32)> = tx
+                        .query_row(
+                            "SELECT txid, expiry_height FROM sends WHERE idempotency_key = ?1 AND state = 'expired'
+                             ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                            params![k],
+                            |r| Ok((r.get(0)?, r.get(1)?)),
+                        )
+                        .optional()?;
+                    match expired {
+                        Some((t, expiry)) => {
+                            tx.execute(
+                                "UPDATE idempotency_keys SET state = 'failed', txid = ?2, error_code = -26,
+                                    error_message = ?3, updated_at = unixepoch() WHERE key = ?1",
+                                params![k, t, expired_message(&t, expiry)],
+                            )?;
+                        }
+                        None => {
+                            tx.execute("DELETE FROM idempotency_keys WHERE key = ?1", params![k])?;
+                        }
+                    }
                 }
             }
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// Our node refused `txid`, just committed, on its first broadcast for a
+    /// reason that fails the same way everywhere (`send::is_final_refusal`):
+    /// it never left the node. It becomes `invalid` (refused): its inputs may
+    /// be released and it is not rebroadcast, but it is still watched until it
+    /// expires, and its key stays in flight. A retry with the key builds a
+    /// replacement that must spend one of its inputs, so at most one of them
+    /// can ever be mined and the key's outcome follows the one that is (paid,
+    /// once); not paid only once all of them expired. Only a `pending` send
+    /// never broadcast before changes; returns whether it did.
+    pub fn refuse(&self, txid: &str, reason: &str) -> Result<bool> {
+        Ok(self.conn.execute(
+            "UPDATE sends SET state = 'invalid', refused = 1, rejected_reason = ?2, last_error = ?2,
+                updated_at = unixepoch()
+             WHERE txid = ?1 AND state = 'pending' AND attempts = 0",
+            params![txid, reason],
+        )? == 1)
+    }
+
+    /// Whether `txid` was refused for good by our node (see [`Self::refuse`]).
+    pub fn is_refused(&self, txid: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT refused FROM sends WHERE txid = ?1", params![txid], |r| r.get::<_, bool>(0))
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// The node rejected `txid` for an anchor it does not know and does not
@@ -622,7 +682,7 @@ impl Store {
         }
         let changed = tx.execute(
             "UPDATE sends SET state = 'pending', anchor_rejections = 0, rejected_reason = NULL, last_error = NULL,
-                updated_at = unixepoch()
+                refused = 0, updated_at = unixepoch()
              WHERE txid = ?1 AND state = 'invalid'",
             params![txid],
         )? == 1;
@@ -639,7 +699,9 @@ impl Store {
 
     /// The final outcome of a payment by idempotency key: paid once any of its
     /// transactions is mined `margin` deep, not paid only once every one of them
-    /// has expired or was abandoned.
+    /// has expired or was abandoned and at least one expired. A key whose
+    /// transactions were all abandoned (signed, never committed or broadcast)
+    /// was released for a retry: nothing is final, whatever a retry does next.
     pub fn key_outcome(&self, key: &str, tip: u32, margin: u32) -> Result<KeyOutcome> {
         self.outcome_queries.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut stmt = self.conn.prepare(
@@ -653,8 +715,8 @@ impl Store {
             return Ok(KeyOutcome::Paid(t.clone()));
         }
         // Not paid: name the last transaction that expired (one abandoned
-        // before commit never reached the network).
-        let last = rows.iter().rev().find(|(_, st, _)| st == "expired").or(rows.last());
+        // before commit never reached the network, so it alone settles nothing).
+        let last = rows.iter().rev().find(|(_, st, _)| st == "expired");
         match last {
             Some((t, ..)) if rows.iter().all(|(_, st, _)| st == "expired" || st == "abandoned") => {
                 Ok(KeyOutcome::NotPaid(t.clone()))
@@ -778,12 +840,7 @@ impl Store {
                     tx.execute(
                         "UPDATE idempotency_keys SET state = 'failed', error_code = -26,
                             error_message = ?2, updated_at = unixepoch() WHERE key = ?1",
-                        params![
-                            k,
-                            format!(
-                                "Transaction {txid} expired unmined at height {expiry}; nothing was paid. Safe to retry with a new key."
-                            )
-                        ],
+                        params![k, expired_message(txid, expiry)],
                     )?;
                 }
             }
@@ -821,7 +878,9 @@ impl Store {
     }
 
     /// Payments whose outcome is final and not reported yet: mined at least
-    /// `margin` deep (paid), or expired/abandoned (not paid). A send without a
+    /// `margin` deep (paid), or expired (not paid). An abandoned send (never
+    /// committed or broadcast) is no outcome: alone it reports nothing, and a
+    /// key it released is reported by what its retry does. A send without a
     /// key is its own payment; the sends of one idempotency key (an invalid
     /// send and its replacements) are one payment, reported once by
     /// [`Self::key_outcome`], with the transaction that paid or the last one
@@ -841,7 +900,7 @@ impl Store {
             })
         };
         let finished = "reported_at IS NULL
-            AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state IN ('expired','abandoned'))";
+            AND ((state = 'mined' AND mined_height + ?1 <= ?2 + 1) OR state = 'expired')";
         let mut out: Vec<Settled> = self
             .conn
             .prepare(&format!(
@@ -993,6 +1052,11 @@ impl Store {
     }
 }
 
+/// Why a key failed: its last transaction expired unmined.
+fn expired_message(txid: &str, expiry: u32) -> String {
+    format!("Transaction {txid} expired unmined at height {expiry}; nothing was paid. Safe to retry with a new key.")
+}
+
 /// Whether an unsettled send is due for another broadcast: pending sends back
 /// off exponentially (10 s → 10 min); accepted ones are re-sent every 10 min in
 /// case a mempool dropped them.
@@ -1111,6 +1175,82 @@ mod tests {
         s.abandon("tx").unwrap();
         assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::New);
         assert!(s.unsettled(0).unwrap().is_empty());
+    }
+
+    /// A key whose only transaction was abandoned (signed, never committed or
+    /// broadcast) was released for a retry: no final outcome, at any height.
+    #[test]
+    fn an_abandoned_send_alone_is_no_outcome() {
+        let (d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 100).unwrap();
+        s.record_prepared(None, "bare", b"r", 100).unwrap();
+        let mut s = Store::open(&d.path().join("z.sqlite")).unwrap();
+        s.abandon("tx").unwrap();
+        s.abandon("bare").unwrap();
+        for tip in [50, 100 + FINALITY_MARGIN + 1, 1_000] {
+            assert_eq!(s.key_outcome("k", tip, FINALITY_MARGIN).unwrap(), KeyOutcome::Unresolved);
+            assert_eq!(s.settled(tip, FINALITY_MARGIN).unwrap(), vec![], "at {tip}");
+        }
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::New);
+    }
+
+    /// A replacement abandoned after the send it replaced expired: no
+    /// transaction of the key can be mined any more, so the key fails (not
+    /// released for a second payment) and reports not paid once.
+    #[test]
+    fn an_abandoned_replacement_of_an_expired_send_fails_the_key() {
+        let (d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+        s.mark_committed("O").unwrap();
+        s.mark_invalid("O", "unknown Ironwood anchor").unwrap();
+        s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+        // O expires while R is still prepared (it was interrupted).
+        let late = 100 + FINALITY_MARGIN + 1;
+        s.observe("O", None, late).unwrap();
+        assert_eq!(settled_keys(&s, late), vec![], "R may still be committed");
+        let mut s = Store::open(&d.path().join("z.sqlite")).unwrap();
+        s.abandon("R").unwrap();
+        assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::Failed { code: -26, .. }));
+        assert_eq!(settled_keys(&s, late), vec![("O".to_string(), false)]);
+    }
+
+    /// A send our node refused for good, then its retry under the key (which
+    /// spends one of its inputs): whichever is mined pays the key, once; the
+    /// other's expiry says nothing. Only a pending send never broadcast can
+    /// be refused, and a refused one is no longer rebroadcast.
+    #[test]
+    fn a_refused_send_and_its_retry_pay_the_key_once_whichever_is_mined() {
+        for mined in ["O", "R"] {
+            let (_d, mut s) = store();
+            s.claim("k", "m", "h").unwrap();
+            s.record_prepared(Some("k"), "O", b"r1", 100).unwrap();
+            s.mark_committed("O").unwrap();
+            assert!(s.refuse("O", "transaction did not pass standard validation").unwrap());
+            assert!(!s.refuse("O", "again").unwrap(), "already refused");
+            assert!(s.is_refused("O").unwrap());
+            assert!(
+                !s.unsettled(0)
+                    .unwrap()
+                    .iter()
+                    .any(|u| due_for_broadcast(&Unsettled { idle_secs: 1 << 20, ..u.clone() }))
+            );
+            assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Replace { txid: "O".into() });
+            s.record_send(Some("k"), "R", b"r2", 120, Some("O"), None).unwrap();
+            s.mark_committed("R").unwrap();
+            let (paid, other, other_expiry) = if mined == "O" { ("O", "R", 120) } else { ("R", "O", 100) };
+            s.observe(paid, Some(95), 95 + FINALITY_MARGIN).unwrap();
+            let late = other_expiry + FINALITY_MARGIN + 1;
+            s.observe(other, None, late).unwrap();
+            assert_eq!(settled_keys(&s, late), vec![(paid.to_string(), true)], "{mined}");
+            assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: paid.into() });
+        }
+        let (_d, mut s) = store();
+        s.record_prepared(None, "B", b"r", 100).unwrap();
+        s.mark_committed("B").unwrap();
+        s.record_broadcast("B", false, Some("x"), None).unwrap();
+        assert!(!s.refuse("B", "bad-txns").unwrap(), "broadcast before: never refused");
     }
 
     #[test]
@@ -1384,7 +1524,7 @@ mod tests {
             .conn
             .prepare(
                 "EXPLAIN QUERY PLAN SELECT DISTINCT idempotency_key FROM sends WHERE idempotency_key IS NOT NULL
-                   AND reported_at IS NULL AND state IN ('expired','abandoned')",
+                   AND reported_at IS NULL AND state = 'expired'",
             )
             .unwrap()
             .query_map([], |r| r.get::<_, String>(3))

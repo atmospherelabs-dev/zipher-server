@@ -397,6 +397,23 @@ impl Store {
             .collect();
         held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
         self.mark_utxos_pending(txid, expiry, &prevouts)?;
+        // Bonsai coins (v7 post-quantum inputs).
+        let pq: Vec<(Bytes32, u32)> = tx
+            .pq_parts()
+            .map(|p| p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for i in 0..self.pq_utxos.len() {
+            let u = &self.pq_utxos[i];
+            if pq.contains(&(u.txid, u.index)) && !held_by_other_send(u.pending) {
+                let (t, idx) = (u.txid, u.index);
+                self.pq_utxos[i].pending = Some((txid, expiry));
+                self.conn.execute(
+                    "UPDATE pq_utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
+                    rusqlite::params![&txid[..], expiry, &t[..], idx],
+                )?;
+                held += 1;
+            }
+        }
         Ok(held)
     }
 

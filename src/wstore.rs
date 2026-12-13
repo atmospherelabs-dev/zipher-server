@@ -180,6 +180,20 @@ pub trait WalletOps {
     fn revive_send(&mut self, _raw: &[u8]) -> Result<()> {
         Ok(())
     }
+    /// Hold what a committed send of ours spends, from its recorded bytes
+    /// (node store), at startup for a send an interruption left unconfirmed:
+    /// a store written by an older build could have recorded the send without
+    /// its holds. Returns the inputs held. The SDK store records both in one
+    /// transaction.
+    fn hold_inputs(&mut self, _txid: &TxId) -> Result<usize> {
+        Ok(0)
+    }
+    /// Release what a send of ours spends that the node refused for good on
+    /// its first broadcast (node store), and stop counting it as ours unmined.
+    /// Returns the inputs released.
+    fn discard_refused(&mut self, _txid: &TxId) -> Result<usize> {
+        Ok(0)
+    }
     /// Prepare a replacement for the invalid sends `family` (txid, raw bytes;
     /// every unexpired transaction of the payment, each checked `invalid` in
     /// the send log by the caller under this store's lock): their inputs are
@@ -1135,6 +1149,17 @@ impl WalletOps for LeanOps<'_> {
         let n = self.store.revive_sent(raw, self.branch())?;
         tracing::info!("held {n} input(s) of a revived send again");
         Ok(())
+    }
+    fn discard_refused(&mut self, txid: &TxId) -> Result<usize> {
+        self.store.drop_dead_send(*txid.as_ref())
+    }
+    fn hold_inputs(&mut self, txid: &TxId) -> Result<usize> {
+        let Some((raw, target)) = self.store.sent_raw(txid.as_ref())? else { return Ok(0) };
+        let branch = zcash_protocol::consensus::BranchId::for_height(&self.network, BlockHeight::from_u32(target));
+        let tx = zcash_primitives::transaction::Transaction::read(&raw[..], branch)?;
+        let n = self.store.hold_spent_by(&tx)?;
+        self.store.persist()?;
+        Ok(n)
     }
     fn prepare_replacement(
         &mut self,

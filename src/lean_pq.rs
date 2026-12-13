@@ -1355,16 +1355,9 @@ pub fn commit(store: &mut Store, network: Network, r: &PqRecord) -> Result<()> {
     let tx = Transaction::read(&r.raw[..], BranchId::for_height(&network, BlockHeight::from_u32(r.target)))?;
     let txid = *tx.txid().as_ref();
     let expiry = u32::from(tx.expiry_height());
-    store.record_sent(txid, &r.raw, r.target, expiry, r.fee_zat, r.account, &r.nullifiers)?;
+    // The send and the holds on everything it spends, in one write.
+    store.record_sent(txid, &r.raw, r.target, expiry, r.fee_zat, r.account, &r.nullifiers, &r.prevouts)?;
     store.apply_tx(&network, &tx, &r.raw, &crate::lean_h::Mined::default(), &[])?;
-    store.mark_utxos_pending(txid, expiry, &r.prevouts)?;
-    for u in store.pq_utxos.iter_mut().filter(|u| r.prevouts.contains(&(u.txid, u.index))) {
-        u.pending = Some((txid, expiry));
-        store.conn.execute(
-            "UPDATE pq_utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
-            rusqlite::params![&txid[..], expiry, &u.txid[..], u.index],
-        )?;
-    }
     Ok(())
 }
 
@@ -1839,5 +1832,16 @@ mod tests {
         let target = BlockHeight::from_u32(TIP + 1);
         assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= fee_zat);
         assert!(s.pq_utxos.iter().all(|u| u.pending.is_some()), "the coin is held");
+
+        // A store that recorded the payment without its hold (an older build
+        // interrupted in between): the restart's re-hold holds the coin again.
+        s.pq_utxos[0].pending = None;
+        s.conn.execute("UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL", []).unwrap();
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
+        let held = Some((*tx.txid().as_ref(), u32::from(tx.expiry_height())));
+        assert_eq!(s.pq_utxos[0].pending, held);
+        drop(s);
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
     }
 }

@@ -325,7 +325,10 @@ impl PayoutDb {
     /// transactions (sequence numbers after the batch's last, send keys
     /// `<its key>/<m>`) and the recipients' move are stored together, and `seq`
     /// becomes `split`, never built. The caller checked that nothing was ever
-    /// recorded under its send key. Returns the new sequence numbers.
+    /// recorded under its send key, or that our node refused what was as
+    /// larger than its mempool maximum on its first broadcast (wallet-built,
+    /// so its bytes never left the node; still watched until it expires).
+    /// Returns the new sequence numbers.
     ///
     /// When the parts' planned fees, with the fees of the batch's other
     /// transactions (sent, or planned), would pass its `max_fee_zat`, nothing
