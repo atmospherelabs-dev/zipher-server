@@ -615,7 +615,7 @@ impl Store {
             coinbase,
             fee.map(i64::try_from).transpose()?,
             u32::from(tx.expiry_height()),
-            raw
+            if self.raw_all || mined.height.is_none() { raw } else { &[][..] }
         ])?;
         // One of our sends seen mined. The scan marks sends that spent notes;
         // this also covers sends funded only by transparent UTXOs.
@@ -768,10 +768,60 @@ impl Store {
         Ok(h.map(|h| crate::history::display_hex(&h)))
     }
 
+    /// Drop the raw bytes of mined transactions (`store_raw_txs = "own"`):
+    /// our sends keep theirs in `sent_txs` and unmined ones keep theirs; the
+    /// rest the node gives back when needed (`gettransaction`'s hex, adding
+    /// an account). In batches, each its own SQLite transaction, the WAL
+    /// truncated after each, so a large store is freed without a WAL as large.
+    /// The file keeps its size (SQLite reuses the freed pages) until it is
+    /// vacuumed. The number of transactions freed.
+    pub fn free_raw(&mut self) -> Result<usize> {
+        if self.raw_all {
+            return Ok(0);
+        }
+        let mut freed = 0;
+        loop {
+            let n = self.conn.execute(
+                "UPDATE txs SET raw = x'' WHERE txid IN
+                   (SELECT txid FROM txs WHERE height IS NOT NULL AND length(raw) > 0 LIMIT 2000)",
+                [],
+            )?;
+            if n == 0 {
+                break;
+            }
+            freed += n;
+            self.checkpoint_if_large(0)?;
+        }
+        Ok(freed)
+    }
+
+    /// Copy the WAL into the database and truncate it when it is larger than
+    /// `limit` bytes (with a file). Waits for readers; called under the lock.
+    pub(crate) fn checkpoint_if_large(&self, limit: u64) -> Result<()> {
+        let Some(path) = self.conn.path().filter(|p| !p.is_empty()) else { return Ok(()) };
+        let size = std::fs::metadata(format!("{path}-wal")).map(|m| m.len()).unwrap_or(0);
+        if size > limit {
+            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(())
+    }
+
     /// The raw bytes of a transaction of ours.
     #[allow(dead_code)] // for the RPC switch (gettransaction hex)
     pub fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
-        Ok(self.conn.query_row("SELECT raw FROM txs WHERE txid = ?1", [txid], |r| r.get(0)).ok())
+        // Kept in `txs` (unmined, or `store_raw_txs = "all"`), else our send's
+        // copy; otherwise not kept (the node has it).
+        let raw: Option<Option<Vec<u8>>> = self
+            .conn
+            .query_row(
+                "SELECT CASE WHEN length(raw) > 0 THEN raw
+                   ELSE (SELECT s.raw FROM sent_txs s WHERE s.txid = txs.txid) END FROM txs WHERE txid = ?1",
+                [txid],
+                |r| r.get(0),
+            )
+            .map(Some)
+            .or_else(|e| if e == rusqlite::Error::QueryReturnedNoRows { Ok(None) } else { Err(e) })?;
+        Ok(raw.flatten().filter(|r| !r.is_empty()))
     }
 }
 
@@ -1078,7 +1128,7 @@ impl Default for Limits {
     fn default() -> Self {
         Limits {
             chunk: crate::tune::enhance_chunk(),
-            keep_unknown: KEEP_UNKNOWN_BYTES,
+            keep_unknown: if crate::tune::low_memory() { KEEP_UNKNOWN_BYTES / 4 } else { KEEP_UNKNOWN_BYTES },
             pass_txs: crate::tune::hist_pass_txs(),
             // Tests that want a time limit set one: on a slow, busy test machine
             // the default would cut passes the tests expect whole.
@@ -1552,7 +1602,7 @@ struct Gate {
 }
 
 impl Gate {
-    const EVERY: std::time::Duration = std::time::Duration::from_secs(2);
+    const EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 
     async fn give_way(
         &mut self,
@@ -1595,6 +1645,9 @@ impl Gate {
         answer
     }
 }
+
+/// The WAL size above which a history chunk checkpoints and truncates it.
+const WAL_LIMIT: u64 = 64 << 20;
 
 /// Checkpoints a store's WAL every [`Checkpointer::EVERY`] from a connection
 /// and thread of its own (passive: it never waits for the writer), until
@@ -2104,6 +2157,12 @@ fn apply_chunk(
     match r {
         Ok(r) => r?,
         Err(panic) => std::panic::resume_unwind(panic),
+    }
+    // Should the checkpointer fall behind (readers in the way), the WAL is
+    // copied and truncated here once it passes `WAL_LIMIT`: it stays small,
+    // and so does the checkpoint the next scan's commit runs.
+    if file {
+        s.checkpoint_if_large(WAL_LIMIT)?;
     }
     Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
 }
@@ -2938,6 +2997,139 @@ mod tests {
         });
         let r = pass.await;
         assert!(r.is_ok(), "the pass panicked: {r:?}");
+    }
+
+    /// `store_raw_txs = "own"` (the default): a mined transaction's raw
+    /// bytes are not kept unless it is one of our sends (whose copy is in the
+    /// send log) or unmined; `raw_tx` answers from what is kept, and `None`
+    /// for the rest (the node has them). "all" keeps every one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_our_sends_and_unmined_transactions_keep_raw_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 6);
+        let mut ids: Vec<(u32, Bytes32)> = node.txs.iter().map(|(t, (_, m))| (m.height.unwrap(), *t)).collect();
+        ids.sort();
+        let (ours, other) = (ids[0].1, ids[1].1);
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, ?2, 1, 1040, 10000, 0, 0)",
+                rusqlite::params![&ours[..], &node.txs[&ours].0],
+            )
+            .unwrap();
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let kept: i64 = s.conn.query_row("SELECT count(*) FROM txs WHERE length(raw) > 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(kept, 0, "mined: not kept in txs");
+        assert_eq!(s.raw_tx(&ours).unwrap().as_ref(), Some(&node.txs[&ours].0), "our send: from the send log");
+        assert_eq!(s.raw_tx(&other).unwrap(), None, "the node has it");
+        // Unmined: kept.
+        let (tx, raw) = big::payouts(1).pop().unwrap();
+        s.apply_tx(&NET, &tx, &raw, &Mined::default(), &[]).unwrap();
+        assert_eq!(s.raw_tx(tx.txid().as_ref()).unwrap(), Some(raw));
+        // "all": kept.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (mut all, node2) = history_setup(&dir2, 3);
+        all.raw_all = true;
+        enhance_with(&node2, NET, Target::Held(&mut all)).await.unwrap();
+        for (t, (raw, _)) in &node2.txs {
+            assert_eq!(all.raw_tx(t).unwrap().as_ref(), Some(raw));
+        }
+    }
+
+    /// A store that kept every raw transaction moves to "own": the raw bytes
+    /// of mined transactions are dropped in batches; our sends' copies (in
+    /// the send log) and unmined ones stay; nothing classified changes; a
+    /// second run finds nothing; with "all" nothing is dropped.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn moving_to_own_raw_bytes_frees_mined_ones_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 2_100);
+        s.raw_all = true;
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let rows = history_rows(&s);
+        assert_eq!(s.free_raw().unwrap(), 0, "\"all\" keeps them");
+        s.raw_all = false;
+        assert_eq!(s.free_raw().unwrap(), 2_100, "in two batches and a bit");
+        assert_eq!(history_rows(&s), rows, "history unchanged");
+        // Unmined: kept (also by a store that drops mined ones).
+        let (tx, raw) = big::payouts(1).pop().unwrap();
+        s.apply_tx(&NET, &tx, &raw, &Mined::default(), &[]).unwrap();
+        assert_eq!(s.free_raw().unwrap(), 0);
+        assert_eq!(s.raw_tx(tx.txid().as_ref()).unwrap(), Some(raw), "unmined: kept");
+        let left: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM txs WHERE height IS NOT NULL AND length(raw) > 0", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(left, 0);
+        let wal = std::fs::metadata(dir.path().join("lean.sqlite-wal")).map(|m| m.len()).unwrap_or(0);
+        assert!(wal < 1 << 20, "the WAL is truncated as it goes: {wal}");
+    }
+
+    /// An account added to a store whose mined transactions keep no raw
+    /// bytes: those at or above its birthday are forgotten and fetched again
+    /// by the next history pass, which decrypts them for the new account too;
+    /// the existing account's history ends the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_account_added_without_raw_bytes_gets_its_history_fetched_again() {
+        use orchard::keys::{FullViewingKey, Scope};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 20);
+        // One more transaction paying a second seed, at the last height.
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        let (tx, raw) =
+            big::ironwood_tx(&[(None, FullViewingKey::from(usk.orchard()).address_at(0u32, Scope::External), 5_000)]);
+        let h = FIRST + 19;
+        node.txs.insert(
+            *tx.txid().as_ref(),
+            (raw, Mined { height: Some(h), block_hash: Some([1; 32]), block_time: Some(0) }),
+        );
+        // Our note is in it too (as if it paid both).
+        let mut note = s.notes[0].clone();
+        (note.txid, note.height, note.nf, note.position) = (*tx.txid().as_ref(), h, [0xB7; 32], 1 << 40);
+        s.notes.push(note);
+        s.by_nf.insert((s.notes[0].pool, [0xB7; 32]), s.notes.len() - 1);
+        s.persist().unwrap();
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let account0 = |s: &Store| -> Vec<String> {
+            history_rows(s).0.into_iter().filter(|r| r.split(':').nth(4) == Some("0")).collect()
+        };
+        let before = account0(&s);
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
+            birthday: FIRST + 10,
+            ..big::account_row()
+        })
+        .unwrap();
+        s.reapply_history(&NET, FIRST + 10).unwrap();
+        let forgotten: i64 =
+            s.conn.query_row("SELECT count(*) FROM txs WHERE height >= ?1", [FIRST + 10], |r| r.get(0)).unwrap();
+        assert_eq!(forgotten, 0, "forgotten from the new account's birthday");
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let paid: i64 = s
+            .conn
+            .query_row("SELECT count(*) FROM tx_outputs WHERE account = 1 AND value_zat = 5000", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(paid, 1, "the new account's payment is found");
+        assert_eq!(account0(&s), before, "the existing account's history is the same");
+    }
+
+    /// A WAL past the limit is copied and truncated; a small one is left.
+    #[test]
+    fn a_large_wal_is_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.conn.execute_batch("PRAGMA wal_autocheckpoint = 0; CREATE TABLE junk(b BLOB)").unwrap();
+        for _ in 0..50 {
+            s.conn.execute("INSERT INTO junk VALUES (?1)", [vec![7u8; 100_000]]).unwrap();
+        }
+        let wal = || std::fs::metadata(dir.path().join("lean.sqlite-wal")).unwrap().len();
+        let big = wal();
+        assert!(big > 4 << 20, "{big}");
+        s.checkpoint_if_large(big + 1).unwrap();
+        assert_eq!(wal(), big, "under the limit: left");
+        s.checkpoint_if_large(1 << 20).unwrap();
+        assert_eq!(wal(), 0, "over: truncated");
     }
 
     /// A round leaves the WAL to a checkpointer of its own while it writes

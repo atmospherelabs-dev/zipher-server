@@ -53,6 +53,8 @@ must be readable by its owner only (`chmod 600`).
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
 | `sync_interval_secs` | `10` | expert | Seconds between sync passes; raise it to poll the node less often. |
+| `store_raw_txs` | `"own"` | expert | Raw bytes of mined transactions kept in the node store: "own" keeps our sends' and unmined ones (the node gives the rest back, e.g. for gettransaction's hex); "all" keeps every one (a busy wallet's store grows by gigabytes). |
+| `sync_memory` | `"default"` | expert | Set "low" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and less memory during a first sync, at some speed; ZIPHERD_* variables still override each. |
 
 ## Wallets
 
@@ -97,6 +99,7 @@ must be readable by its owner only (`chmod 600`).
 | `webhook_url` | unset | common | Set to receive signed deposit events by HTTPS POST (needs webhook_secret). |
 | `webhook_secret` | unset | common | HMAC-SHA256 key for webhook signatures, 32 characters or more. |
 | `webhook_include_memos` | `false` | expert | Set true to include shielded memos in webhook events. |
+| `events_retention_days` | unset | expert | Set to delete events older than this many days once every configured webhook/walletnotify has delivered them (a mining wallet records one per block). Event ids, delivery cursors and zipherd_listevents paging are unchanged; deleted events are no longer listed. Off when unset: every event is kept. |
 | `notify_mempool` | `false` | expert | Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool. |
 | `notify_networks` | `[]` | common | Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers. |
 | `walletnotify` | unset | common | Set to run a command per event, as in Bitcoin Core; %s is replaced by the txid. |
@@ -149,7 +152,7 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_DECRYPT_CHUNK` | 64 | 1 to 65536 | Outputs per batched trial decryption call. |
 | `ZIPHERD_ENHANCE_CHUNK` | 256 | 1 to 100000 | Full transactions per history chunk (each applied under the store lock). |
 | `ZIPHERD_HIST_PASS_TXS` | 1000000 | 1 to 10000000 | Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between. |
-| `ZIPHERD_HIST_PASS_SECS` | 15 | 1 to 86400 | Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once. |
+| `ZIPHERD_HIST_PASS_SECS` | 8 | 1 to 86400 | Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once. |
 | `ZIPHERD_HIST_PASS_MAX_SECS` | 60 | 1 to 86400 | Seconds after which a sync pass fetching history gives way even without a new block (for the mempool, sends and events); the next pass follows at once. |
 | `ZIPHERD_PREFILTER` | 1 | 0 or 1 | Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off. |
 | `ZIPHERD_DEFER_CHANGE` | 0 | 0 or 1 | 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan. |
@@ -209,6 +212,10 @@ node_rpc = "http://127.0.0.1:8232"
 # ---- Sync ----
 # [expert] Seconds between sync passes; raise it to poll the node less often.
 # sync_interval_secs = 10
+# [expert] Raw bytes of mined transactions kept in the node store: "own" keeps our sends' and unmined ones (the node gives the rest back, e.g. for gettransaction's hex); "all" keeps every one (a busy wallet's store grows by gigabytes).
+# store_raw_txs = "own"
+# [expert] Set "low" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and less memory during a first sync, at some speed; ZIPHERD_* variables still override each.
+# sync_memory = "default"
 
 # ---- Wallets ----
 # [expert] Wallet storage next to a node: "node" or "sdk". Change it only to keep the SDK store.
@@ -257,6 +264,8 @@ node_rpc = "http://127.0.0.1:8232"
 # webhook_secret = "at-least-32-characters-of-random-text"
 # [expert] Set true to include shielded memos in webhook events.
 # webhook_include_memos = false
+# [expert] Set to delete events older than this many days once every configured webhook/walletnotify has delivered them (a mining wallet records one per block). Event ids, delivery cursors and zipherd_listevents paging are unchanged; deleted events are no longer listed. Off when unset: every event is kept. (Unset by default.)
+# events_retention_days = 90
 # [expert] Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.
 # notify_mempool = false
 # [common] Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers.
@@ -307,7 +316,7 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_DECRYPT_CHUNK=64  (1 to 65536) Outputs per batched trial decryption call.
 # ZIPHERD_ENHANCE_CHUNK=256  (1 to 100000) Full transactions per history chunk (each applied under the store lock).
 # ZIPHERD_HIST_PASS_TXS=1000000  (1 to 10000000) Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between.
-# ZIPHERD_HIST_PASS_SECS=15  (1 to 86400) Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once.
+# ZIPHERD_HIST_PASS_SECS=8  (1 to 86400) Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once.
 # ZIPHERD_HIST_PASS_MAX_SECS=60  (1 to 86400) Seconds after which a sync pass fetching history gives way even without a new block (for the mempool, sends and events); the next pass follows at once.
 # ZIPHERD_PREFILTER=1  (0 or 1) Batched trial decryption over a whole scan batch before the per-block scan; 0 turns it off.
 # ZIPHERD_DEFER_CHANGE=0  (0 or 1) 1 tries change keys only on transactions that can hold this seed's change: about 1.7x less decryption on a restore, but a payment sent straight to a change address is missed until a rescan.

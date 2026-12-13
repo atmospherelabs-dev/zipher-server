@@ -670,6 +670,39 @@ impl Store {
     }
 }
 
+/// Sends being built (selected, proved, signed) now, in this process.
+static SENDS_BUILDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Held while a send is built: background key discovery waits meanwhile, so
+/// deriving custody keys (every core) does not slow a send's proofs.
+pub(crate) struct SendBuilding;
+
+impl SendBuilding {
+    pub(crate) fn enter() -> Self {
+        SENDS_BUILDING.fetch_add(1, Ordering::SeqCst);
+        SendBuilding
+    }
+}
+
+impl Drop for SendBuilding {
+    fn drop(&mut self) {
+        SENDS_BUILDING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait (a blocking thread) while a send is being built, for at most
+/// `limit`; whether it ended waiting because none was.
+fn wait_for_sends(limit: std::time::Duration) -> bool {
+    let t = std::time::Instant::now();
+    while SENDS_BUILDING.load(Ordering::SeqCst) > 0 {
+        if t.elapsed() >= limit {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    true
+}
+
 /// Find the account's Bonsai keys after a restore from the seed: derive keys
 /// in order and ask the node whether each address ever received funds, until
 /// `pq_gap_limit` keys in a row have not (the window a deposit wallet needs, as for
@@ -694,7 +727,13 @@ pub async fn discover(
     let derive = |ctx: &KeyCtx, profile: PqProfile, range: std::ops::Range<u32>| -> Result<Vec<PqKey>> {
         let t = std::time::Instant::now();
         let keys = tokio::task::block_in_place(|| {
-            range.map(|i| derive_key(ctx, network, seed, account, i, profile)).collect()
+            // A key at a time, each after any send being built is done.
+            range
+                .map(|i| {
+                    wait_for_sends(std::time::Duration::from_secs(600));
+                    derive_key(ctx, network, seed, account, i, profile)
+                })
+                .collect()
         });
         derive_ms.fetch_add(t.elapsed().as_micros() as u64, Ordering::Relaxed);
         keys
@@ -1332,6 +1371,19 @@ pub fn commit(store: &mut Store, network: Network, r: &PqRecord) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Key discovery waits while a send is built, and goes on after.
+    #[test]
+    fn key_discovery_waits_for_a_send_being_built() {
+        let building = SendBuilding::enter();
+        let t = std::time::Instant::now();
+        assert!(!wait_for_sends(std::time::Duration::from_millis(300)), "still building");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(300));
+        let done = std::thread::spawn(|| wait_for_sends(std::time::Duration::from_secs(30)));
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(building);
+        assert!(done.join().unwrap(), "went on once the send was built");
+    }
 
     fn key(index: u32, used: bool, exposed: bool) -> PqKey {
         PqKey {

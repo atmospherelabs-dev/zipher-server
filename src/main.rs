@@ -355,6 +355,7 @@ fn main() -> Result<()> {
     }
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
+    crate::tune::set_low_memory(config.sync_memory_low);
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     if let Some(h) = config.nu8_height {
         net::set_nu8_height(h);

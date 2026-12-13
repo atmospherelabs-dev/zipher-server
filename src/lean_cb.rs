@@ -53,14 +53,20 @@ pub async fn recheck(client: &NodeClient, network: Network, shared: &SharedStore
         s.coinbase_candidates(nu8)?
     };
     let mut verdict: HashMap<Bytes32, bool> = HashMap::new();
+    let mut unread: Vec<Bytes32> = vec![];
     for (txid, height, raw) in history {
         let branch = BranchId::for_height(&network, BlockHeight::from_u32(height));
-        if let Ok(tx) = Transaction::read(&raw[..], branch) {
-            verdict.insert(txid, tx.is_coinbase());
+        match Transaction::read(&raw[..], branch) {
+            Ok(tx) => {
+                verdict.insert(txid, tx.is_coinbase());
+            }
+            // Not kept (`store_raw_txs = "own"`), or did not parse.
+            Err(_) => unread.push(txid),
         }
     }
-    // History rows whose raw transaction did not parse are asked too.
-    let ask: HashSet<Bytes32> = coins.into_iter().filter(|t| !verdict.contains_key(t)).collect();
+    // History rows whose raw transaction is not kept or did not parse are
+    // asked too.
+    let ask: HashSet<Bytes32> = coins.into_iter().chain(unread).filter(|t| !verdict.contains_key(t)).collect();
     let answers: Vec<(Bytes32, Result<bool>)> = futures_util::stream::iter(ask)
         .map(|txid| async move { (txid, crate::lean_t::is_coinbase(client, txid).await) })
         .buffer_unordered(16)
@@ -247,6 +253,23 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         NodeClient::new(&format!("http://{addr}/"), None, net()).unwrap()
+    }
+
+    /// A store that no longer keeps mined transactions' raw bytes
+    /// (`store_raw_txs = "own"`): its history rows are asked of the node.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v7_coinbase_flags_are_fixed_without_raw_bytes_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, cb, verbose) = old_store(&dir);
+        s.conn.execute("UPDATE txs SET raw = x''", []).unwrap();
+        let asked = Arc::default();
+        let client = node(cb, verbose, Arc::clone(&asked)).await;
+        let shared: SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+        let r = recheck(&client, net(), &shared).await.unwrap().expect("ran");
+        assert_eq!((r.utxos, r.pq_utxos, r.history), (1, 1, 1), "{r:?}");
+        let mut id = cb;
+        id.reverse();
+        assert!(asked.lock().unwrap().contains(&hex::encode(id)), "the coinbase was asked of the node");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

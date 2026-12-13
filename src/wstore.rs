@@ -320,6 +320,14 @@ pub fn open_lean(config: &Config) -> Result<Store> {
     let path = lean_db_path(config);
     let mut store = Store::open(&path)?;
     store.rebroadcast = false; // the service's send log rebroadcasts
+    store.raw_all = config.store_raw_all;
+    let freed = store.free_raw()?;
+    if freed > 0 {
+        tracing::info!(
+            "dropped the raw bytes of {freed} mined transactions (store_raw_txs = \"own\"; the node gives them back \
+             when needed); the file keeps its size until vacuumed (see README, \"Store size\")"
+        );
+    }
     reclassify_history(&mut store, &config.chain.network())?;
     if store.accounts.is_empty() && config.wallet_db_path().exists() {
         let network = config.chain.network();

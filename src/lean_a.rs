@@ -154,11 +154,14 @@ impl Store {
         // all in memory; each page is decrypted in parallel and applied in
         // one SQLite transaction.
         let mut after: (i64, Vec<u8>) = (-1, vec![]);
+        let mut gone: Vec<Vec<u8>> = vec![];
         loop {
             let rows: Vec<(Vec<u8>, StoredTx)> = self
                 .conn
                 .prepare_cached(
-                    "SELECT txid, raw, height, block_hash, block_time FROM txs
+                    "SELECT txid, CASE WHEN length(raw) > 0 THEN raw
+                       ELSE COALESCE((SELECT s.raw FROM sent_txs s WHERE s.txid = txs.txid), x'') END,
+                       height, block_hash, block_time FROM txs
                      WHERE (COALESCE(height, 4294967295), txid) > (?1, ?2)
                      ORDER BY COALESCE(height, 4294967295), txid LIMIT 512",
                 )?
@@ -168,6 +171,15 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             let Some((last, (_, height, _, _))) = rows.last() else { break };
             after = (i64::from(height.unwrap_or(u32::MAX)), last.clone());
+            // Without its raw bytes (not kept, `store_raw_txs = "own"`): it
+            // cannot be decrypted again here. At or above `from` (an account
+            // added there may have outputs in it) it is forgotten, and the
+            // history pass (from `from`, see below) fetches it again; below,
+            // it stays as classified.
+            let (rows, bare): (Vec<_>, Vec<_>) = rows.into_iter().partition(|(_, (raw, ..))| !raw.is_empty());
+            if from != u32::MAX {
+                gone.extend(bare.into_iter().filter(|(_, (_, h, ..))| h.is_none_or(|h| h >= from)).map(|(t, _)| t));
+            }
             let prepared: Vec<(Transaction, Vec<u8>, Mined, Vec<crate::lean_h::Decrypted>)> = rows
                 .into_par_iter()
                 .map(|(_, (raw, height, hash, time))| {
@@ -184,6 +196,23 @@ impl Store {
                 prepared.into_iter().try_for_each(|(tx, raw, mined, outs)| {
                     s.apply_decrypted(network, &tx, &raw, &mined, &[], outs).map(drop)
                 })
+            })?;
+        }
+        if !gone.is_empty() {
+            tracing::info!(
+                "{} stored transactions without raw bytes are fetched again for the new account",
+                gone.len()
+            );
+            self.in_transaction(|s| {
+                for t in &gone {
+                    s.conn.execute(
+                        "DELETE FROM tx_outputs WHERE txid = ?1 AND kind != ?2",
+                        rusqlite::params![t, crate::lean_h::SEND],
+                    )?;
+                    s.conn
+                        .execute("DELETE FROM txs WHERE txid = ?1 AND txid NOT IN (SELECT txid FROM sent_txs)", [t])?;
+                }
+                Ok(())
             })?;
         }
         self.conn

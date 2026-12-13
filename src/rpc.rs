@@ -1059,7 +1059,11 @@ mod tests {
     }
 
     fn lean_state_with(dir: &std::path::Path, auth: Arc<crate::auth::Auth>) -> Arc<AppState> {
-        let file = FileConfig { node_rpc: Some("http://127.0.0.1:1".into()), ..Default::default() };
+        lean_state_at(dir, auth, "http://127.0.0.1:1")
+    }
+
+    fn lean_state_at(dir: &std::path::Path, auth: Arc<crate::auth::Auth>, node: &str) -> Arc<AppState> {
+        let file = FileConfig { node_rpc: Some(node.into()), ..Default::default() };
         let config = Config::load_from(dir, file, Some(Chain::Test), None).unwrap();
         assert!(crate::wstore::uses_lean(&config));
         std::fs::create_dir_all(&config.datadir).unwrap();
@@ -1428,6 +1432,49 @@ mod tests {
         }
         let next = call(format!(r#"{{"method":"listsinceblock","params":["{last}"],"id":1}}"#)).await;
         assert_eq!(next["result"]["transactions"].as_array().map(|a| a.len()), Some(1), "deposit missed: {next}");
+    }
+
+    /// `gettransaction`'s hex for a mined transaction whose raw bytes the
+    /// store does not keep (`store_raw_txs = "own"`): asked of the node.
+    #[tokio::test]
+    async fn gettransaction_hex_comes_from_the_node_when_not_kept() {
+        use axum::{Json, Router, routing::post as route_post};
+        let app = Router::new().route(
+            "/",
+            route_post(|Json(body): Json<Value>| async move {
+                let reply = match body["method"].as_str() {
+                    Some("getrawtransaction") => json!({"hex": "c0ffee", "height": 950}),
+                    _ => Value::Null,
+                };
+                Json(json!({"jsonrpc": "2.0", "id": body["id"], "result": reply}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state_at(dir.path(), crate::auth::Auth::single("__cookie__:secret"), &format!("http://{addr}/"));
+        let txid = "05".repeat(32);
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn.execute("UPDATE txs SET raw = x''", []).unwrap();
+        }
+        let (_, g) = post(
+            s.clone(),
+            Some("__cookie__:secret"),
+            &format!(r#"{{"method":"gettransaction","params":["{txid}"],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(g["result"]["hex"], json!("c0ffee"), "{g}");
+        assert_eq!(g["result"]["amount"], json!(0.0005));
+        // A transaction not of this wallet is still refused, without asking.
+        let (_, g) = post(
+            s,
+            Some("__cookie__:secret"),
+            &format!(r#"{{"method":"gettransaction","params":["{}"],"id":1}}"#, "07".repeat(32)),
+        )
+        .await;
+        assert_eq!(g["error"]["code"], json!(code::INVALID_ADDRESS), "{g}");
     }
 
     #[tokio::test]
