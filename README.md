@@ -621,7 +621,9 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   minute or so per gigabyte).
 - Events (`events_retention_days`, off by default): events older than that
   many days that every configured webhook and walletnotify has delivered are
-  deleted, once an hour (with neither configured, by age alone). Event ids
+  deleted, once an hour. With neither configured they are deleted by age
+  alone: a `zipherd_listevents` poller that falls further behind than that
+  many days loses the events in between. Event ids
   are never given again, so delivery cursors and `zipherd_listevents` paging
   (`after_id`) carry on; deleted events are simply no longer listed. Shrink
   `zipherd.sqlite` with `VACUUM` the same way.

@@ -780,17 +780,28 @@ impl Store {
             return Ok(0);
         }
         let mut freed = 0;
+        // Batches walk the primary key (txid), so each starts where the last
+        // ended instead of scanning the table from its start again.
+        let mut after: Vec<u8> = vec![];
         loop {
-            let n = self.conn.execute(
-                "UPDATE txs SET raw = x'' WHERE txid IN
-                   (SELECT txid FROM txs WHERE height IS NOT NULL AND length(raw) > 0 LIMIT 2000)",
-                [],
-            )?;
-            if n == 0 {
-                break;
+            let batch: Vec<Vec<u8>> = self
+                .conn
+                .prepare_cached("SELECT txid FROM txs WHERE txid > ?1 ORDER BY txid LIMIT 2000")?
+                .query_map([&after], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let Some(last) = batch.last().cloned() else { break };
+            let t = self.conn.unchecked_transaction()?;
+            {
+                let mut q = t.prepare_cached(
+                    "UPDATE txs SET raw = x'' WHERE txid = ?1 AND height IS NOT NULL AND length(raw) > 0",
+                )?;
+                for id in &batch {
+                    freed += q.execute([id])?;
+                }
             }
-            freed += n;
+            t.commit()?;
             self.checkpoint_if_large(0)?;
+            after = last;
         }
         Ok(freed)
     }
@@ -3112,6 +3123,74 @@ mod tests {
             .unwrap();
         assert_eq!(paid, 1, "the new account's payment is found");
         assert_eq!(account0(&s), before, "the existing account's history is the same");
+    }
+
+    /// A store from an older build (history rules behind) is classified
+    /// again before its raw bytes are dropped, so every row is redone; and a
+    /// store already without raw bytes whose rules change has those rows
+    /// forgotten and history lowered below them, so the next history pass
+    /// fetches and classifies them again. The rules are marked applied only
+    /// then.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reclassification_runs_before_raw_bytes_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 10);
+        s.raw_all = true;
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let rows = history_rows(&s);
+        let rules = |s: &Store| {
+            s.conn.query_row("SELECT value FROM meta WHERE key = 'history_rules'", [], |r| r.get::<_, u32>(0)).ok()
+        };
+        // Rows an older build classified differently (here: not at all).
+        s.conn.execute("DELETE FROM tx_outputs", []).unwrap();
+        // What `open_lean` does.
+        s.raw_all = false;
+        crate::wstore::prepare_store(&mut s, &NET).unwrap();
+        assert_eq!(history_rows(&s), rows, "classified again, then the raw bytes dropped");
+        let bare: i64 = s.conn.query_row("SELECT count(*) FROM txs WHERE length(raw) = 0", [], |r| r.get(0)).unwrap();
+        assert_eq!(bare, 10);
+        assert!(rules(&s).is_some());
+
+        // Already without raw bytes, and the rules change again.
+        s.conn.execute("UPDATE meta SET value = 1 WHERE key = 'history_rules'", []).unwrap();
+        s.conn.execute("DELETE FROM tx_outputs", []).unwrap();
+        crate::wstore::prepare_store(&mut s, &NET).unwrap();
+        let left: i64 = s.conn.query_row("SELECT count(*) FROM txs", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0, "forgotten, to be fetched again");
+        assert_eq!(s.hist_height(), Some(FIRST - 1), "history lowered below them");
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        assert_eq!(history_rows(&s), rows, "fetched and classified again");
+    }
+
+    /// Forgetting transactions and lowering history happen in one SQLite
+    /// transaction: a failure between them changes nothing, so nothing is
+    /// left forgotten with history still marked complete above it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn forgetting_and_lowering_history_happen_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, node) = history_setup(&dir, 10);
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let rows = history_rows(&s);
+        let hist = s.hist_height();
+        // The update of the history height fails.
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER fail BEFORE UPDATE ON meta WHEN NEW.key = 'hist_height'
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        s.add_account(crate::lean::AccountRow {
+            id: 1,
+            ufvk: usk.to_unified_full_viewing_key().encode(&NET).unwrap(),
+            birthday: FIRST,
+            ..big::account_row()
+        })
+        .unwrap();
+        let e = s.reapply_history(&NET, FIRST).unwrap_err();
+        assert!(format!("{e:#}").contains("injected"), "{e:#}");
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!((history_rows(&s), s.hist_height()), (rows, hist), "neither happened");
     }
 
     /// A WAL past the limit is copied and truncated; a small one is left.

@@ -706,6 +706,8 @@ pub struct Store {
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
+        // A checkpoint that truncates the WAL waits for readers (briefly).
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;
              PRAGMA journal_size_limit=67108864;
