@@ -1600,7 +1600,15 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid or key required"))?;
     let tip = state.status.read().await.node_tip.map(u32::from);
     let report = send_report(&*state.store.lock().map_err(poisoned)?, id, tip).map_err(RpcError::from)?;
-    report.ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No send with that txid or idempotency key"))
+    // A key with nothing recorded (never used, or released because its only
+    // transaction was signed but never committed or broadcast) is free: a
+    // request with it builds the payment.
+    report.ok_or_else(|| {
+        RpcError::new(
+            code::INVALID_ADDRESS,
+            "No send with that txid or idempotency key (a key with no send has paid nothing and may be used)",
+        )
+    })
 }
 
 /// `zipherd_sendstatus` from the send log at node tip `tip`. A payment is one

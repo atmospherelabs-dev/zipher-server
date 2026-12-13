@@ -156,7 +156,12 @@ work with few changes, and it is built directly on the
   the same key and the same payment (however the JSON is written) returns the
   original txid or error and never builds a second transaction; reusing a key
   for a different payment is refused. A request that fails before anything is
-  signed releases its key.
+  signed releases its key, and so does one whose transaction was signed but
+  never committed or broadcast (the wallet's commit failed, or the process
+  stopped in between; reconciled at startup): that transaction is
+  `abandoned`, settles nothing and produces no `withdrawal.final_*` event, and
+  `zipherd_sendstatus` by the key answers that no send is recorded. A retry
+  with the key builds the payment, and its outcome is the key's only one.
 - Send lifecycle, safe under crashes and lying backends: the signed transaction
   is recorded before the wallet commits it (interrupted sends are reconciled at
   startup); a backend rejection is never final, so the send is rebroadcast until
@@ -188,7 +193,8 @@ work with few changes, and it is built directly on the
   again. Outcomes are per payment: by key,
   `zipherd_sendstatus` and the `withdrawal.final_*` events report `final_paid`
   once any transaction of the key is 10 deep and `final_not_paid` only once all
-  of them expired, each payment once; by txid it also shows `key_outcome`, `paid_txid` and
+  of them expired (one abandoned before commit does not count, and a key
+  whose only transactions were abandoned is not final), each payment once; by txid it also shows `key_outcome`, `paid_txid` and
   `replaced_by`, and an expired replaced transaction reads `replaced`. TEX
   payments and PCZTs signed elsewhere are not rebuilt, and the SDK store keeps
   inputs held until expiry. Downgrading: an older zipherd ignores the

@@ -648,7 +648,6 @@ async fn lwd_pass(config: &Config, status: &SharedStatus, url: &str) -> Result<(
     Ok(())
 }
 
-/// Settle zipherd's own transactions: mark mined or expired ones, and
 /// A send recorded as `prepared` was interrupted between signing and the
 /// wallet commit. If the wallet has it, it must still be broadcast; if not,
 /// nothing was committed or sent and its key is released.
@@ -674,12 +673,20 @@ async fn reconcile_prepared(
         .await?
     };
     let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+    settle_interrupted(&mut s, &ids, &present)
+}
+
+/// [`reconcile_prepared`] once the wallet was asked: `present[i]` is whether
+/// it holds `ids[i]`. A committed send is queued for broadcast; one the wallet
+/// never committed was never sent, so it is abandoned (its key released for a
+/// retry, with no final outcome reported).
+pub(crate) fn settle_interrupted(s: &mut crate::store::Store, ids: &[String], present: &[bool]) -> Result<()> {
     for (id, in_wallet) in ids.iter().zip(present) {
-        if in_wallet {
+        if *in_wallet {
             tracing::warn!("send {id} was committed before an interruption; queueing its broadcast");
             s.mark_committed(id)?;
         } else {
-            tracing::warn!("send {id} was signed but never committed or sent; abandoning it");
+            tracing::warn!("send {id} was signed but never committed or sent; abandoning it, its key may be retried");
             s.abandon(id)?;
         }
     }

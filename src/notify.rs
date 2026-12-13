@@ -447,10 +447,15 @@ pub async fn scan(
         let mut ev = events.lock().map_err(|_| anyhow!("event log poisoned"))?;
         record_history(&mut ev, &read, notify)?
     };
-    let tip = read.tip;
+    created += record_withdrawals(store, events, read.tip)?;
+    Ok(created)
+}
 
-    // Withdrawals that reached a final outcome, and any reported paid that a
-    // reorg deeper than the finality margin undid.
+/// Record the withdrawals that reached a final outcome at `tip` (one
+/// `withdrawal.final_*` per payment), and any reported paid that a reorg
+/// deeper than the finality margin undid. Returns events recorded.
+pub(crate) fn record_withdrawals(store: &Arc<Mutex<Store>>, events: &Arc<Mutex<EventDb>>, tip: u32) -> Result<usize> {
+    let mut created = 0;
     let (settled, reorged) = {
         let st = store.lock().map_err(|_| anyhow!("store poisoned"))?;
         (st.settled(tip, FINALITY_MARGIN)?, st.reorged()?)
@@ -625,6 +630,77 @@ pub fn http_client(proxy: Option<&str>) -> Result<reqwest::Client> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Testnet run: a send signed under an idempotency key, the process killed
+    /// before the wallet committed it. At restart the send is abandoned (never
+    /// committed or broadcast) and the client retries with the same key; the
+    /// retry is mined. The key reports exactly one final outcome, the retry's
+    /// `final_paid`: the abandoned attempt never reads `final_not_paid`, even
+    /// once the chain is past its expiry.
+    #[test]
+    fn a_send_abandoned_at_restart_and_retried_under_its_key_reports_paid_once() {
+        use crate::store::KeyState;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let (lost, paid) = ("aa".repeat(32), "bb".repeat(32));
+        let lost_expiry = 1_040;
+        {
+            let mut s = Store::open(&path).unwrap();
+            assert_eq!(s.claim("w-1", "sendtoaddress", "h").unwrap(), KeyState::New);
+            s.record_prepared(Some("w-1"), &lost, b"raw1", lost_expiry).unwrap();
+            // Killed here: signed and recorded, not committed, not broadcast.
+        }
+        let store = Arc::new(Mutex::new(Store::open(&path).unwrap()));
+        let events = Arc::new(Mutex::new(EventDb::open(&path).unwrap()));
+        {
+            let mut s = store.lock().unwrap();
+            let ids = s.prepared().unwrap();
+            assert_eq!(ids, vec![lost.clone()]);
+            // The wallet does not have it: as `sync::reconcile_prepared` does.
+            crate::sync::settle_interrupted(&mut s, &ids, &[false]).unwrap();
+        }
+        let pass = |tip: u32| record_withdrawals(&store, &events, tip).unwrap();
+        let report = |tip: u32| crate::send_rpc::send_report(&store.lock().unwrap(), "w-1", Some(tip)).unwrap();
+        // Right after the restart, and with the chain past the lost
+        // transaction's expiry: nothing final, and the key holds no send.
+        for tip in [1_000, lost_expiry + FINALITY_MARGIN + 5] {
+            assert_eq!(pass(tip), 0, "at {tip}");
+            assert_eq!(report(tip), None, "at {tip}: the key is free");
+        }
+        let r = crate::send_rpc::send_report(&store.lock().unwrap(), &lost, Some(1_060)).unwrap().unwrap();
+        assert_eq!((r["state"].as_str(), r["outcome"].as_str()), (Some("abandoned"), Some("unresolved")), "{r}");
+
+        // The retry with the same key builds, commits and is mined.
+        let mined = 1_070;
+        {
+            let mut s = store.lock().unwrap();
+            assert_eq!(s.claim("w-1", "sendtoaddress", "h").unwrap(), KeyState::New);
+            s.record_prepared(Some("w-1"), &paid, b"raw2", 1_140).unwrap();
+            s.mark_committed(&paid).unwrap();
+            s.observe(&paid, Some(mined), mined).unwrap();
+        }
+        assert_eq!(pass(mined), 0, "mined, not final yet");
+        assert_eq!(report(mined).unwrap()["outcome"], "unresolved");
+        let fin = mined + FINALITY_MARGIN - 1;
+        store.lock().unwrap().observe(&paid, Some(mined), fin).unwrap();
+        assert_eq!(pass(fin), 1);
+        for tip in [fin + 1, 1_140 + FINALITY_MARGIN + 1, 1_500] {
+            assert_eq!(pass(tip), 0, "at {tip}");
+        }
+        assert_eq!(report(1_500).unwrap()["outcome"], "final_paid");
+        let withdrawals: Vec<(String, String)> = events
+            .lock()
+            .unwrap()
+            .list(0, 100)
+            .unwrap()
+            .into_iter()
+            .map(|(_, p)| {
+                (p["type"].as_str().unwrap_or("?").to_string(), p["txid"].as_str().unwrap_or("?").to_string())
+            })
+            .filter(|(t, _)| t.starts_with("withdrawal."))
+            .collect();
+        assert_eq!(withdrawals, vec![("withdrawal.final_paid".to_string(), paid)]);
+    }
 
     #[test]
     fn signature_is_hmac_of_timestamp_and_body() {
