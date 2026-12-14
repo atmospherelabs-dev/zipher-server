@@ -52,7 +52,9 @@ make_release 0.9.0
 make_release 0.9.1 0.9.0-wrong # binary reports the wrong version
 make_release 0.9.2
 # 0.9.2's SHA256SUMS does not match its tarball.
-(cd "$tmp/site/download/v0.9.2" && sed -i.bak 's/^[0-9a-f]/0/' SHA256SUMS && rm SHA256SUMS.bak)
+# Change each hash's first digit (to 1 if it is 0, else to 0).
+(cd "$tmp/site/download/v0.9.2" && awk '{ $1 = (substr($1, 1, 1) == "0" ? "1" : "0") substr($1, 2); print $1 "  " $2 }' \
+    SHA256SUMS > SHA256SUMS.new && mv SHA256SUMS.new SHA256SUMS)
 mkdir -p "$tmp/site/download/v0.9.3" && cp "$tmp/site/download/v0.9.0/SHA256SUMS" "$tmp/site/download/v0.9.3/"
 
 cat > "$tmp/server.py" << 'EOF'
