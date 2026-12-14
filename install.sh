@@ -110,8 +110,11 @@ RELEASES_URL=${RELEASES_URL%/}
 if [ "$RELEASES_URL" != "$DEFAULT_RELEASES_URL" ]; then
     case "$RELEASES_URL" in
         https://*) ;;
-        *) [ "$ATTESTATION_GIVEN" = 1 ] && [ "$ATTESTATION" = require ] ||
-            die "$RELEASES_URL is not https: pass --attestation require to accept it on the attestation alone" ;;
+        *)
+            if [ "$ATTESTATION_GIVEN" != 1 ] || [ "$ATTESTATION" != require ]; then
+                die "$RELEASES_URL is not https: pass --attestation require to accept it on the attestation alone"
+            fi
+            ;;
     esac
     case "$ATTESTATION" in
         skip) die "--releases-url $RELEASES_URL is not GitHub's releases page: the attestation check is required there, so --attestation skip is refused" ;;
