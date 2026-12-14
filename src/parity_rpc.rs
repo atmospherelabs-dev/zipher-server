@@ -54,9 +54,18 @@ pub fn getrpcinfo() -> RpcResult {
 
 // ------------------------------------------------------------ waitforsync
 
+/// Whether the wallet is synced: scanned (`height`) to the node's tip `tip`,
+/// every transaction the scan found fetched, and the last sync pass did not
+/// fail (`error`). A failed pass leaves the wallet's view of the chain
+/// unconfirmed even at the tip it saw before.
+fn is_synced(tip: Option<u32>, height: Option<u32>, fetching: bool, error: Option<&str>) -> bool {
+    matches!((tip, height), (Some(t), Some(h)) if h >= t) && !fetching && error.is_none()
+}
+
 /// `waitforsync ( timeout )`: wait (milliseconds; 0 or omitted is up to an
-/// hour) until the wallet has scanned to the node's tip and fetched every
-/// transaction the scan found, then report where it is.
+/// hour) until the wallet has scanned to the node's tip, fetched every
+/// transaction the scan found and its last sync pass succeeded, then report
+/// where it is (with the last pass's error, if it failed).
 pub async fn waitforsync(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let limit = crate::extra_rpc::timeout(params.first())?;
     let deadline = Instant::now() + limit.unwrap_or(Duration::from_secs(3600));
@@ -68,7 +77,7 @@ pub async fn waitforsync(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
         };
         let scanned = crate::extra_rpc::scanned(state).await?;
         let height = scanned.as_ref().map(|s| s.0);
-        let synced = matches!((tip, height), (Some(t), Some(h)) if h >= t) && !fetching;
+        let synced = is_synced(tip, height, fetching, error.as_deref());
         if synced || Instant::now() >= deadline || *shutdown.borrow() {
             let (height, hash) = scanned.map(|(h, hash)| (h, hash.unwrap_or_default())).unwrap_or_default();
             let mut out = json!({

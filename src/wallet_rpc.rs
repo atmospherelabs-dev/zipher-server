@@ -73,6 +73,8 @@ pub async fn createwallet(state: &Arc<AppState>, params: &[Value]) -> Result<Val
             ));
         }
     };
+    crate::secrets::check_new_passphrase(&passphrase)
+        .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
     if registry.on_disk().map_err(RpcError::from)?.contains(&name) {
         return Err(RpcError::new(code::WALLET_ERROR, format!("Wallet \"{name}\" already exists")));
     }

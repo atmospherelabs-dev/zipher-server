@@ -6,7 +6,8 @@ work with few changes, and it is built directly on the
 [Zakura](https://github.com/zakura-core/wallet-libraries) wallet libraries
 (Common 5.4), the same foundation as Zakura nodes.
 
-**Status: early (0.1.0). Testnet only, not audited. Sends work from Orchard/Ironwood funds.**
+**Status: early (0.1.0). Built and tested on testnet, not audited. Sends work from Orchard/Ironwood funds.**
+**The default chain is mainnet: pass `--testnet` (or set `chain = "test"` in `zipherd.toml`) to use testnet.**
 
 ## What works
 

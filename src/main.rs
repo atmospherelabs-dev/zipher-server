@@ -91,7 +91,8 @@ struct Cli {
     /// Data directory (default: ~/.zipherd)
     #[arg(long, global = true, env = "ZIPHERD_DATADIR")]
     datadir: Option<PathBuf>,
-    /// Use Zcash testnet
+    /// Use Zcash testnet. Without --testnet or --regtest the chain is `chain`
+    /// in zipherd.toml, else mainnet
     #[arg(long, global = true)]
     testnet: bool,
     /// Use a local regtest node (activation heights from `[regtest]`)
@@ -1080,6 +1081,47 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create `dir` owner-only, failing with `AlreadyExists` if it is there:
+/// unlike [`create_private_dir`], two callers can never both get it, so the
+/// one that did owns everything in it.
+pub(crate) fn create_new_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// Create the empty wallet database file at `path` (owner-only), refusing if
+/// it exists, so a wallet being created there belongs to this call alone.
+/// SQLite treats an empty file as a new database.
+fn claim_wallet_db(path: &Path, datadir: &Path) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("a wallet already exists in {}", datadir.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
+/// Remove the wallet database this call created, with its WAL files.
+fn remove_wallet_db(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
 pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     let p = match std::env::var("ZIPHERD_PASSPHRASE") {
         Ok(p) => Zeroizing::new(p),
@@ -1097,9 +1139,7 @@ pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
             p
         }
     };
-    if p.chars().count() < 12 {
-        bail!("passphrase must be at least 12 characters");
-    }
+    secrets::check_new_passphrase(&p)?;
     Ok(p)
 }
 
@@ -1130,20 +1170,20 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
 
     let seed = SecretVec::new(mnemonic.to_seed("").to_vec());
     let network = config.chain.network();
+    // Claimed first: a second `init` racing this one stops here, so the
+    // clean-up below only ever removes files this call created.
+    claim_wallet_db(&db_path, &config.datadir)?;
     let result = (|| -> Result<()> {
         let mut db = wallet::open(&db_path, network)?;
         wallet::init_or_migrate(&mut db, Some(&seed))?;
         wallet::create_account(&mut db, &seed, &account_birthday)?;
+        // Writes the seed file only if there is none (and removes what it
+        // wrote if it fails): a seed there already is never touched.
         secrets::write_sealed(&seed_path, phrase.as_str(), passphrase.as_str(), config.chain.bitcoind_name())
     })();
     if let Err(e) = result {
         // Leave nothing half-made behind.
-        for p in [&db_path, &seed_path] {
-            let _ = std::fs::remove_file(p);
-        }
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
-        }
+        remove_wallet_db(&db_path);
         return Err(e);
     }
     // Prove the sealed file opens before telling the operator it is safe.
@@ -1185,6 +1225,7 @@ async fn init_watch_only(
         .map_err(|_| anyhow::anyhow!("not a Unified Full Viewing Key of this network"))?;
     let backend = chain::Backend::from_config(&config)?;
     let account_birthday = backend.birthday(BlockHeight::from_u32(birthday)).await?;
+    claim_wallet_db(&db_path, &config.datadir)?;
     let result = (|| -> Result<()> {
         let mut db = wallet::open(&db_path, network)?;
         wallet::init_or_migrate(&mut db, None)?;
@@ -1192,10 +1233,7 @@ async fn init_watch_only(
         Ok(())
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&db_path);
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
-        }
+        remove_wallet_db(&db_path);
         return Err(e);
     }
     eprintln!(
