@@ -471,7 +471,7 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         let store = handle.store.lock().await;
         if let Some(id) = store.account_of(&handle.owner) {
             let stored = store.accounts.iter().find(|a| a.id == id).map(|a| a.ufvk.as_str());
-            return check_same_account(&handle.owner, stored, found.as_ref().map(|f| f.0.as_str()));
+            return check_same_account_on(&handle.owner, stored, found.as_ref().map(|f| f.0.as_str()), Some(&network));
         }
     }
     let Some((ufvk, birthday, derivation)) = found else { return Ok(()) };
@@ -513,9 +513,37 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
 /// Whether the shared store's account `owner` (viewing key `stored`) is the
 /// wallet's own (viewing key `wallet`, `None` while a watch-only wallet waits
 /// for its key).
+#[cfg(test)]
 fn check_same_account(owner: &str, stored: Option<&str>, wallet: Option<&str>) -> Result<()> {
+    check_same_account_on(owner, stored, wallet, None::<&zcash_protocol::consensus::Network>)
+}
+
+/// [`check_same_account`], comparing the two viewing keys as keys rather than
+/// as text when `network` is given: a key written by an older build may be
+/// encoded differently (receiver order, newer key types) and is still the
+/// same account. Text that does not decode is compared as text.
+fn check_same_account_on<P: zcash_protocol::consensus::Parameters>(
+    owner: &str,
+    stored: Option<&str>,
+    wallet: Option<&str>,
+    network: Option<&P>,
+) -> Result<()> {
+    let same = |s: &str, w: &str| {
+        s == w
+            || network.is_some_and(|n| {
+                use zcash_keys::keys::UnifiedFullViewingKey as Ufvk;
+                match (Ufvk::decode(n, s), Ufvk::decode(n, w)) {
+                    (Ok(a), Ok(b)) => {
+                        a.orchard() == b.orchard()
+                            && a.sapling().map(|k| k.to_bytes()) == b.sapling().map(|k| k.to_bytes())
+                            && a.p2pkh().map(|k| k.serialize()) == b.p2pkh().map(|k| k.serialize())
+                    }
+                    _ => false,
+                }
+            })
+    };
     match (stored, wallet) {
-        (Some(s), Some(w)) if s == w => Ok(()),
+        (Some(s), Some(w)) if same(s, w) => Ok(()),
         (_, None) => bail!(
             "refusing to load: the shared node store has an account named {owner} but this wallet has no viewing \
              key, so that account belongs to another wallet of the same name"
