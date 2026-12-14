@@ -99,6 +99,8 @@ pub fn prepare_unsigned(
         .ok_or_else(|| SendError::new(code::IN_WARMUP, "The wallet has not synced yet"))?;
     let expiry = tip + 1 + expiry_blocks;
     let pczt = crate::lean_db::propose_pczt(db, account, job, Some(BlockHeight::from_u32(expiry)))?;
+    // Lowered below a network upgrade's activation when it would cross it.
+    let expiry = *pczt.global().expiry_height();
     let pczt = add_change_paths(db, account, &owner, pczt)?;
     let est_bytes = crate::tx_size::check(&pczt)?;
     Ok(Unproved { pczt, expiry, owner, est_bytes })

@@ -479,13 +479,14 @@ where
     if let Ok(shape) = crate::tx_size::Shape::of_proposal(proposal, &network) {
         crate::tx_size::check_shape(&shape, None)?;
     }
+    let expiry = crate::lean_db::upgrade_safe_expiry(&network, proposal, None)?;
     create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,
         &network,
         account_id,
         OvkPolicy::Sender,
         proposal,
-        None,
+        expiry,
         BundlePadding::DEFAULT,
     )
     .map_err(|e| SendError::new(code::WALLET_ERROR, format!("Could not create the transaction: {e}")))

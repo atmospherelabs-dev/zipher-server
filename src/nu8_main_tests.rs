@@ -273,3 +273,122 @@ fn bonsai_stays_refused_on_mainnet_after_activation() {
     assert!(e.contains("test networks"), "{e}");
     crate::lean_pq::allowed(&Network::TestNetwork).unwrap();
 }
+
+/// zcashd's rule at an upgrade boundary, on Mainnet's NU8: an expiry that
+/// would cross activation is lowered to the block before it; within the last
+/// blocks before it a send is refused (nodes would call it expiring soon);
+/// after activation nothing changes.
+#[test]
+fn expiry_is_clamped_below_mainnet_nu8() {
+    use crate::net::{EXPIRING_SOON_BLOCKS, clamp_expiry, next_upgrade};
+    let h = BlockHeight::from_u32;
+    assert_eq!(next_upgrade(&MAIN, h(NU8 - 10)), Some(("nu8", h(NU8))));
+    assert_eq!(next_upgrade(&MAIN, h(NU8)), None);
+    // Built 10 blocks before: the default expiry (40 blocks scaled by the spacing ratio) becomes 3,684,999.
+    let target = h(NU8 - 10);
+    let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(&MAIN, target);
+    assert_eq!(clamp_expiry(&MAIN, target, target + delta).unwrap(), h(3_684_999));
+    // An expiry that already ends before activation is kept.
+    assert_eq!(clamp_expiry(&MAIN, h(NU8 - 100), h(NU8 - 60)).unwrap(), h(NU8 - 60));
+    // No expiry (0) is never clamped.
+    assert_eq!(clamp_expiry(&MAIN, target, h(0)).unwrap(), h(0));
+    // The last blocks: refused with the height to retry at.
+    for before in 1..=EXPIRING_SOON_BLOCKS {
+        let e = clamp_expiry(&MAIN, h(NU8 - before), h(NU8 + 40)).unwrap_err();
+        assert!(e.contains("NU8") && e.contains("3685000") && e.contains("retry"), "{e}");
+    }
+    assert_eq!(clamp_expiry(&MAIN, h(NU8 - 4), h(NU8 + 40)).unwrap(), h(NU8 - 1));
+    // From activation, unaffected.
+    for t in [NU8, NU8 + 1, NU8 + 10_000] {
+        let e = h(t) + zcash_primitives::transaction::builder::default_tx_expiry_delta(&MAIN, h(t));
+        assert_eq!(clamp_expiry(&MAIN, h(t), e).unwrap(), e);
+    }
+    // Post-quantum payments, whose expiry cannot be lowered, are refused across it.
+    assert!(crate::net::check_default_expiry(&MAIN, h(NU8 - 10)).is_err());
+    assert!(crate::net::check_default_expiry(&MAIN, h(NU8 - delta - 1)).is_ok());
+    assert!(crate::net::check_default_expiry(&MAIN, h(NU8 - delta)).is_err());
+    assert!(crate::net::check_default_expiry(&MAIN, h(NU8)).is_ok());
+}
+
+/// The recorded blocks scanned under a local network whose NU8 activates 11
+/// blocks after the tip: a wallet send and an offline-signing PCZT built now
+/// expire at the block before activation, under the current branch, and
+/// hold their notes only until then. Built 2 blocks before, a send is refused.
+#[test]
+fn sends_built_just_before_an_upgrade_expire_before_it() {
+    use crate::lean_db::LeanDb;
+    use crate::send::{Job, Recipient, Source};
+    let f = crate::difftest::fixture();
+    let keys = crate::difftest::ufvks();
+    let from = f.blocks[0].height as u32;
+    let tip = f.blocks.last().unwrap().height as u32;
+    let net = |nu8: u32| {
+        let mut l = crate::net::all_at_1();
+        l.nu8 = Some(BlockHeight::from_u32(nu8));
+        Network::Regtest(l)
+    };
+    let build = |nu8: u32, expiry_blocks: Option<u32>| {
+        let n = net(nu8);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        for (i, k) in keys.iter().enumerate() {
+            store
+                .add_account(AccountRow {
+                    id: i as u32,
+                    name: None,
+                    ufvk: k.encode(&n).unwrap(),
+                    birthday: from,
+                    seed_fingerprint: Some([1; 32]),
+                    zip32_index: Some(i as u32),
+                })
+                .unwrap();
+        }
+        store.start_from(from, &f.tree_state).unwrap();
+        store.node_roots = f.roots.clone();
+        assert_eq!(store.apply_compact(&n, f.blocks.clone()).unwrap(), None);
+        store.chain_tip = Some(tip);
+        let to = keys[1].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&n);
+        let request = crate::send::build_request(
+            n,
+            &[Recipient { address: to, amount: Zatoshis::const_from_u64(50_000), memo: None }],
+        )
+        .unwrap();
+        let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+        let mut db = LeanDb::new(&mut store, n);
+        let r = match expiry_blocks {
+            Some(b) => crate::pczt_wallet::build_unsigned(&mut db, 0, std::path::Path::new("/nonexistent"), job, b)
+                .map(|u| (*u.pczt.global().expiry_height(), u.summary.branch, Some(u.txid), u.expiry)),
+            None => crate::lean_db::propose_pczt(&mut db, 0, job, None).map(|p| {
+                (
+                    *p.global().expiry_height(),
+                    format!("{:?}", BranchId::try_from(*p.global().consensus_branch_id()).unwrap()),
+                    None,
+                    0,
+                )
+            }),
+        };
+        let held: Vec<_> = store.notes.iter().filter_map(|n| n.pending).collect();
+        (r, held)
+    };
+    let nu8 = tip + 11;
+    // A wallet send (the libraries' default expiry) and an offline-signing PCZT (100 blocks).
+    let (r, _) = build(nu8, None);
+    let (expiry, branch, _, _) = r.unwrap();
+    assert_eq!(expiry, nu8 - 1);
+    assert_ne!(branch, format!("{:?}", BranchId::Nu8), "built for the current branch");
+    let (r, held) = build(nu8, Some(100));
+    let (expiry, _, txid, recorded) = r.unwrap();
+    assert_eq!((expiry, recorded), (nu8 - 1, nu8 - 1));
+    assert!(!held.is_empty() && held.iter().all(|&(t, e)| t == *txid.unwrap().as_ref() && e == nu8 - 1), "{held:?}");
+    // Two blocks before activation: refused, nothing held.
+    let (r, held) = build(tip + 2, None);
+    let e = r.expect_err("refused");
+    assert!(e.message.contains("retry once height"), "{}", e.message);
+    assert!(held.is_empty());
+    // Long after activation: the libraries' expiry, unchanged.
+    let (r, _) = build(from - 1_000, None);
+    let (expiry, _, _, _) = r.unwrap();
+    let target = BlockHeight::from_u32(tip + 1);
+    let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(&net(from - 1_000), target);
+    assert_eq!(expiry, tip + 1 + delta);
+}

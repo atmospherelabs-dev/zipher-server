@@ -699,6 +699,16 @@ refused on Mainnet (see above).
   that activates NU8 at another height fails the pass, and one that reports
   no NU8 (an older Zakura) is logged as a warning naming the version to run.
   `nu8_height` is Testnet only and is refused in a Mainnet configuration.
+- Sends near an upgrade (NU8 or any later one), as zcashd builds them: a
+  transaction whose expiry would cross the activation height expires at the
+  block before it instead, under the current branch, so a node never drops
+  it at activation with its inputs and idempotency key held for the full
+  expiry. In the last 3 blocks before activation (what nodes call expiring
+  soon) a send is refused with the height to retry at; nothing is held and
+  the key can be retried. A transaction that expires unmined settles as
+  `final_not_paid` at its (shortened) expiry, as any other. Offline-signing
+  PCZTs and payouts follow the same rule; post-quantum payments, whose
+  expiry cannot be lowered, are refused across an upgrade.
 - Zakura v1.10.0's `getblocksubsidy` and `fundingstreams` changes do not
   affect zipherd, which calls neither; it reads verbose `getblock` replies
   without `nextblockhash` or empty trees, as at the chain tip.

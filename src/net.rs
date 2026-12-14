@@ -120,6 +120,55 @@ pub async fn follow_node_client(network: Network, client: &crate::node_rpc::Node
     }
 }
 
+/// zcashd's `TX_EXPIRING_SOON_THRESHOLD`: a node refuses a transaction that
+/// expires within this many blocks of the next one.
+pub const EXPIRING_SOON_BLOCKS: u32 = 3;
+
+/// The first upgrade not yet active at `target` (the height a new
+/// transaction is built for), with its activation height.
+pub fn next_upgrade(network: &Network, target: BlockHeight) -> Option<(&'static str, BlockHeight)> {
+    UPGRADES.iter().find_map(|(nu, key)| network.activation_height(*nu).filter(|h| *h > target).map(|h| (*key, h)))
+}
+
+/// The expiry height a transaction built for `target` may use, as zcashd
+/// sets it: `expiry` lowered to the block before the next upgrade activates,
+/// since nodes drop a transaction carrying the old branch ID at activation
+/// (Zakura: `WrongConsensusBranchId`), and it would hold its inputs until
+/// its expiry. A transaction it leaves expiring within
+/// [`EXPIRING_SOON_BLOCKS`] is refused instead, as nodes would refuse it
+/// ("tx-expiring-soon"); built for the next branch instead, it would be
+/// invalid until activation. 0 (no expiry) is never clamped.
+pub fn clamp_expiry(network: &Network, target: BlockHeight, expiry: BlockHeight) -> Result<BlockHeight, String> {
+    let Some((name, activation)) = next_upgrade(network, target) else { return Ok(expiry) };
+    if u32::from(expiry) == 0 || expiry < activation {
+        return Ok(expiry);
+    }
+    let last = activation - 1;
+    if u32::from(target) + EXPIRING_SOON_BLOCKS > u32::from(last) {
+        return Err(format!(
+            "network upgrade {} activates at height {activation}: a transaction built now would expire before \
+             nodes accept it; retry once height {activation} is reached",
+            name.to_ascii_uppercase()
+        ));
+    }
+    Ok(last)
+}
+
+/// For builders that set the default expiry themselves (post-quantum
+/// payments): refuse when that expiry would cross the next upgrade, since it
+/// cannot be lowered.
+pub fn check_default_expiry(network: &Network, target: BlockHeight) -> Result<(), String> {
+    let expiry = target + zcash_primitives::transaction::builder::default_tx_expiry_delta(network, target);
+    match next_upgrade(network, target) {
+        Some((name, activation)) if expiry >= activation => Err(format!(
+            "network upgrade {} activates at height {activation}: this payment would expire after it; retry once \
+             height {activation} is reached",
+            name.to_ascii_uppercase()
+        )),
+        _ => Ok(()),
+    }
+}
+
 /// A Mainnet node's NU8 height (`getblockchaininfo.upgrades`) against
 /// [`MAIN_NU8_HEIGHT`]: another height is an error (the wallet would parse its
 /// blocks under other rules); none is a warning, since such a node (Zakura

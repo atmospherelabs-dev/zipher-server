@@ -1332,6 +1332,7 @@ pub fn pay_signed(
         PqSource::Bonsai => None,
     };
     let amount = amount.map_or(PaymentAmount::Max, PaymentAmount::Exact);
+    crate::net::check_default_expiry(&network, target).map_err(|e| anyhow!(e))?;
     let quoted = propose(&network, target, &selected, &destination, amount, change.as_ref(), &FeeRule::standard())
         .map_err(|e| anyhow!("post-quantum payment: {e:?}"))?;
     let fee_zat = quoted.fee.into_u64();
