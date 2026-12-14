@@ -8,22 +8,27 @@ description = "Shielded Zcash wallet server for exchanges and mining pools, spea
 publish = false
 
 [dependencies]
-# Zakura wallet stack (one Common family: 7.0 alpha, test-network Bonsai)
-zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "4991bd169cfa0fab58c85446ba7d3916e85bfd3e", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "4991bd169cfa0fab58c85446ba7d3916e85bfd3e", features = ["orchard", "transparent-inputs", "serde"] }
-zcash_keys = { package = "zakura-keys", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
-zcash_protocol = { package = "zakura-protocol", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", features = ["local-consensus"] }
-zcash_address = { package = "zakura-address", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a" }
-zcash_primitives = { package = "zakura-primitives", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a" }
-zip321 = { package = "zakura-zip321", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a" }
-pczt = { package = "zakura-pczt", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "4991bd169cfa0fab58c85446ba7d3916e85bfd3e", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
-zcash_note_encryption = { package = "zakura-note-encryption", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a" }
-orchard = { package = "zakura-orchard", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", default-features = false, features = ["circuit", "backend-halo2"] }
+# Zakura wallet stack, one Common family. Common 7.0.0-rc.1 (2a8261e, crates.io)
+# carries the Mainnet NU8 height (3,685,000) and ZIP 317 revision 3 fees. It is
+# 7.0.0 (910a126) but for Bonsai 0.4.0-rc.3, which is code-identical to 0.4.0;
+# the wallet libraries' newest commit (baf6b11) pins Bonsai =0.4.0-rc.3, so
+# 7.0.0 cannot join it until they move. The [patch] below resolves their
+# git Common (2f2ab0f) to the same release.
+zcash_client_backend = { package = "zakura-client-backend", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard", "transparent-inputs", "serde"] }
+zcash_keys = { package = "zakura-keys", version = "=7.0.0-rc.1", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
+zcash_protocol = { package = "zakura-protocol", version = "=7.0.0-rc.1", features = ["local-consensus"] }
+zcash_address = { package = "zakura-address", version = "=7.0.0-rc.1" }
+zcash_primitives = { package = "zakura-primitives", version = "=7.0.0-rc.1" }
+zip321 = { package = "zakura-zip321", version = "=7.0.0-rc.1" }
+pczt = { package = "zakura-pczt", version = "0.2.0-alpha.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
+zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0-rc.1" }
+orchard = { package = "zakura-orchard", version = "=7.0.0-rc.1", default-features = false, features = ["circuit", "backend-halo2"] }
 zip32 = "0.2"
-zcash_script = { package = "zakura-zcash-script", version = "0.0.4-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", default-features = false }
-sapling = { package = "zakura-sapling-crypto", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a" }
-zcash_transparent = { package = "zakura-transparent", version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", features = ["transparent-inputs"] }
-zakura-pq-keys = { version = "0.0.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "4991bd169cfa0fab58c85446ba7d3916e85bfd3e" }
+zcash_script = { package = "zakura-zcash-script", version = "=0.0.4-rc.1", default-features = false }
+sapling = { package = "zakura-sapling-crypto", version = "=7.0.0-rc.1" }
+zcash_transparent = { package = "zakura-transparent", version = "=7.0.0-rc.1", features = ["transparent-inputs"] }
+zakura-pq-keys = { version = "0.0.1", git = "https://github.com/zakura-core/wallet-libraries.git", rev = "baf6b11fcaec46606827bd251d0d29fc4ee477a3" }
 nonempty = { version = "0.11", default-features = false }
 secp256k1 = { version = "0.33", default-features = false, features = ["alloc", "recovery"] }
 
@@ -68,7 +73,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 url = "2"
 subtle = "2.6"
 rpassword = "7"
-zcash_proofs = { version = "7.0.0-alpha.5", git = "https://github.com/zakura-core/common.git", rev = "6fb8499be01c1601ec0ee409ba34141fb7b6e01a", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
+zcash_proofs = { version = "=7.0.0-rc.1", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
 tokio-socks = "0.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
 http = "1"
@@ -89,3 +94,28 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring"]
 lto = "thin"
 codegen-units = 1
 
+[patch."https://github.com/zakura-core/common.git"]
+zakura-address = { version = "=7.0.0-rc.1" }
+zakura-bellman = { version = "=7.0.0-rc.1" }
+zakura-bls12-381 = { version = "=7.0.0-rc.1" }
+zakura-equihash = { version = "=7.0.0-rc.1" }
+zakura-halo2-gadgets = { version = "=7.0.0-rc.1" }
+zakura-halo2-poseidon = { version = "=7.0.0-rc.1" }
+zakura-halo2-proofs = { version = "=7.0.0-rc.1" }
+zakura-jubjub = { version = "=7.0.0-rc.1" }
+zakura-keys = { version = "=7.0.0-rc.1" }
+zakura-note-encryption = { version = "=7.0.0-rc.1" }
+zakura-orchard = { version = "=7.0.0-rc.1" }
+zakura-orchard-legacy = { version = "=7.0.0-rc.1" }
+zakura-pairing = { version = "=7.0.0-rc.1" }
+zakura-pasta-curves = { version = "=7.0.0-rc.1" }
+zakura-primitives = { version = "=7.0.0-rc.1" }
+zakura-proofs = { version = "=7.0.0-rc.1" }
+zakura-protocol = { version = "=7.0.0-rc.1" }
+zakura-reddsa = { version = "=7.0.0-rc.1" }
+zakura-redjubjub = { version = "=7.0.0-rc.1" }
+zakura-sapling-crypto = { version = "=7.0.0-rc.1" }
+zakura-sinsemilla = { version = "=7.0.0-rc.1" }
+zakura-transparent = { version = "=7.0.0-rc.1" }
+zakura-zip321 = { version = "=7.0.0-rc.1" }
+zakura-zcash-script = { version = "=0.0.4-rc.1" }

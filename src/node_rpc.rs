@@ -1084,6 +1084,16 @@ mod tests {
     use super::*;
     use axum::{Json, Router, routing::post};
 
+    /// A verbose `getblock` at the tip, as Zakura (v1.10.0 and earlier)
+    /// returns it: no `nextblockhash`, and empty commitment trees left out.
+    /// zipherd reads only `hash` and the tree sizes, absent ones as 0.
+    #[test]
+    fn a_tip_block_without_optional_fields_reads() {
+        let tip = json!({"hash": "00ab", "height": 3_685_000, "trees": {"orchard": {"size": 5}}});
+        assert_eq!(sizes_of(&tip), (0, 5, 0));
+        assert_eq!(sizes_of(&json!({"hash": "00ab"})), (0, 0, 0));
+    }
+
     const BLOCK_415000: &str = include_str!("../testdata/block_mainnet_415000.hex");
 
     /// Profile block conversion on real blocks: `ZB_BLOCKS=<file of "height hex" lines>

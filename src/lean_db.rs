@@ -2017,6 +2017,7 @@ fn pay_pq(
     notes.sort_by_key(|n| std::cmp::Reverse(n.value_zat));
     let mut selected = vec![];
     let mut nullifiers = vec![];
+    crate::net::check_default_expiry(&network, target).map_err(wallet_err)?;
     let mut quoted = None;
     for n in &notes {
         let note = LeanDb::orchard_note(n).map_err(|e| wallet_err(format!("{e}")))?;
@@ -2059,7 +2060,7 @@ fn pay_pq(
     let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
     pczt.sign_ironwood(&ask).map_err(|e| wallet_err(format!("signing Ironwood spends: {e:?}")))?;
     let pczt = pczt.finalize().map_err(|e| wallet_err(format!("finalizing signatures: {e:?}")))?;
-    let tx = pczt.extract(&[]).map_err(|e| wallet_err(format!("extracting the transaction: {e:?}")))?;
+    let tx = pczt.extract().map_err(|e| wallet_err(format!("extracting the transaction: {e:?}")))?;
     let mut raw = vec![];
     tx.write(&mut raw).map_err(|e| wallet_err(format!("serializing: {e}")))?;
     Ok(crate::send::Signed {
@@ -2212,6 +2213,22 @@ pub(crate) fn max_inputs_beside(outputs: usize) -> usize {
     n
 }
 
+/// The expiry to build `proposal` with: `requested`, or the libraries'
+/// default, clamped below the next network upgrade ([`crate::net::clamp_expiry`]).
+/// `None` keeps the libraries' own choice when nothing needs clamping.
+pub(crate) fn upgrade_safe_expiry<FeeRuleT, N>(
+    network: &crate::net::Network,
+    proposal: &zcash_client_backend::proposal::Proposal<FeeRuleT, N>,
+    requested: Option<BlockHeight>,
+) -> Result<Option<BlockHeight>, crate::send::SendError> {
+    let target = BlockHeight::from(proposal.min_target_height());
+    let expiry = requested
+        .unwrap_or_else(|| target + zcash_primitives::transaction::builder::default_tx_expiry_delta(network, target));
+    let clamped = crate::net::clamp_expiry(network, target, expiry)
+        .map_err(|e| crate::send::SendError::new(crate::rpc::code::WALLET_ERROR, e))?;
+    Ok(if clamped == expiry { requested } else { Some(clamped) })
+}
+
 pub(crate) fn lean_pczt<FeeRuleT, N>(
     db: &mut LeanDb<'_>,
     id: LeanAccountId,
@@ -2236,6 +2253,7 @@ where
         let hint = size_hint(db, id, proposal);
         crate::tx_size::check_shape(&shape, hint.as_deref())?;
     }
+    let expiry = upgrade_safe_expiry(&network, proposal, expiry)?;
     zcash_client_backend::data_api::wallet::create_pczt_from_proposal::<_, _, Infallible, _, Infallible, _>(
         db,
         &network,

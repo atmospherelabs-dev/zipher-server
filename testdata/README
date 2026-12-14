@@ -1,6 +1,12 @@
 block_mainnet_415000.hex: raw mainnet block 415,000 (hex), from the public
 chain, used to test block parsing.
 
+bonsai_recovery_vectors.txt: the Bonsai recovery vectors published by the
+wallet libraries (librustzcash/zcash_client_backend/src/pq_transparent/
+bonsai_recovery_vectors.txt at wallet-libraries baf6b11), copied unchanged:
+public seed 00..1f, regular keys on Mainnet, Testnet and Regtest. Checked by
+src/lean_pq.rs.
+
 pq_receiver_vectors.json: post-quantum receiver vectors published by Zakura
 Common (crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json at
 common b8eb58fa, 7.0.0-alpha.8, #885), copied unchanged. An independent
@@ -12,6 +18,13 @@ v7_coinbase_bonsai.json: a v7 (NU8) coinbase as a Zakura node returns it,
 raw and verbose: block 4,723,902 of the Bonsai test network (a fork of
 Testnet with NU8 at 4,720,144). Its verbose `vin` is empty and it carries a
 `coinbase` object. Checked by src/nu8_tests.rs.
+
+pczt_main_47f7487/: an unsigned PCZT (the wallet's copy and the signer's
+redacted copy, as text) and its txid, written by main at 47f7487
+(wallet-libraries 4991bd1, Common 6fb8499) for a 50,000-zatoshi payment
+from the recorded testnet blocks (tests/fixtures) with the public test seed.
+Checked by src/pczt_wallet.rs: this build reads, signs, combines and
+finalizes a PCZT made before the move to Common 7.0.
 
 tls/: a private test CA (ca.pem; its key was discarded) and a server
 certificate it signed for 127.0.0.1 and localhost (server.pem, with its
