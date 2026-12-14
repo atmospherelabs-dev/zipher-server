@@ -34,6 +34,8 @@ mod note_select;
 mod notes_rpc;
 mod notify;
 #[cfg(test)]
+mod nu8_main_tests;
+#[cfg(test)]
 mod nu8_tests;
 mod offline;
 mod offline_cli;
@@ -304,6 +306,19 @@ enum Command {
     },
 }
 
+/// Whether `command` talks to the node (and so checks it and reads its NU8
+/// height); the offline commands never do.
+fn uses_node(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::Run
+            | Command::DumpFixture { .. }
+            | Command::LeanBench { .. }
+            | Command::Rescan { .. }
+            | Command::Init { offline: false, .. }
+    )
+}
+
 fn main() -> Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -366,9 +381,16 @@ fn main() -> Result<()> {
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     note_select::set_mode(config.note_selection);
     let rt = tokio::runtime::Runtime::new()?;
+    let command = cli.command.unwrap_or(Command::Run);
     // Test networks: take NU8 from the node before anything parses blocks or
-    // derives post-quantum keys. Sync passes keep following it.
-    if let Ok(chain::Backend::Node(client)) = chain::Backend::from_config(&config) {
+    // derives post-quantum keys. Sync passes keep following it. Mainnet: check
+    // the node's NU8 height against Common's (a mismatch fails every sync pass).
+    // Commands that never reach the node (the offline signer, decoding a
+    // PCZT, asking the daemon) keep Common's or the configured height: a
+    // PCZT names its own branch ID, which is all the signer needs.
+    if uses_node(&command)
+        && let Ok(chain::Backend::Node(client)) = chain::Backend::from_config(&config)
+    {
         let network = config.chain.network();
         match rt.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(15), net::follow_node_client(network, &client)).await
@@ -387,15 +409,7 @@ fn main() -> Result<()> {
         );
     }
     create_private_dir(&config.datadir)?;
-    let command = cli.command.unwrap_or(Command::Run);
-    if matches!(
-        command,
-        Command::Run
-            | Command::DumpFixture { .. }
-            | Command::LeanBench { .. }
-            | Command::Rescan { .. }
-            | Command::Init { offline: false, .. }
-    ) {
+    if uses_node(&command) {
         rt.block_on(chain::Backend::check_network(&config, matches!(command, Command::Run)))?;
         rt.block_on(chain::Backend::check_node_indexer(&config))?;
     }
@@ -1432,5 +1446,33 @@ mod signal_tests {
             .await
             .expect("shutdown signalled")
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod command_tests {
+    use super::*;
+
+    /// The offline signer and the other commands that never reach the node do
+    /// not ask it for NU8 (or anything else); the daemon and node-backed
+    /// commands do.
+    #[test]
+    fn only_node_backed_commands_ask_the_node() {
+        let cmd = |args: &[&str]| {
+            let cli = Cli::try_parse_from(std::iter::once("zipherd").chain(args.iter().copied())).unwrap();
+            cli.command.unwrap_or(Command::Run)
+        };
+        for offline in [
+            &["signpczt", "--in", "a", "--out", "b"][..],
+            &["decodepczt", "--in", "a"],
+            &["export-watch"],
+            &["init", "--offline"],
+            &["fetch-params"],
+        ] {
+            assert!(!uses_node(&cmd(offline)), "{offline:?}");
+        }
+        for online in [&[][..], &["run"], &["init"], &["rescan"]] {
+            assert!(uses_node(&cmd(online)), "{online:?}");
+        }
     }
 }

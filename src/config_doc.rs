@@ -137,7 +137,8 @@ pub const KEYS: &[Key] = &[
         Some("\"http://127.0.0.1:8232\""),
         "",
         "Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port \
-         (testnet default: port 18232).",
+         (testnet default: port 18232). Mainnet from NU8 (height 3,685,000) needs Zakura v1.10.0 or later; \
+         Zakura 1.9.x stops following Mainnet at 3,678,627.",
     ),
     Key {
         secret: true,
@@ -281,7 +282,8 @@ pub const KEYS: &[Key] = &[
         None,
         "4720144",
         "Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the \
-         node's, which moves when a test network forks again; a node that differs is refused.",
+         node's, which moves when a test network forks again; a node that differs is refused. Refused on \
+         Mainnet, where NU8 activates at 3,685,000.",
     ),
     key(
         "note_pool_target",
