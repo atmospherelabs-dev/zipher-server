@@ -34,6 +34,8 @@ mod note_select;
 mod notes_rpc;
 mod notify;
 #[cfg(test)]
+mod nu8_main_tests;
+#[cfg(test)]
 mod nu8_tests;
 mod offline;
 mod offline_cli;
@@ -366,7 +368,8 @@ fn main() -> Result<()> {
     note_select::set_mode(config.note_selection);
     let rt = tokio::runtime::Runtime::new()?;
     // Test networks: take NU8 from the node before anything parses blocks or
-    // derives post-quantum keys. Sync passes keep following it.
+    // derives post-quantum keys. Sync passes keep following it. Mainnet: check
+    // the node's NU8 height against Common's (a mismatch fails every sync pass).
     if let Ok(chain::Backend::Node(client)) = chain::Backend::from_config(&config) {
         let network = config.chain.network();
         match rt.block_on(async {

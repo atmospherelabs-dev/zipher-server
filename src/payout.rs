@@ -763,6 +763,37 @@ mod tests {
 
     use super::*;
 
+    /// The payout estimate is Common's ZIP 317 fee for the same shape
+    /// (shielded outputs plus change in Ironwood actions, P2PKH outputs), on
+    /// Mainnet before and after NU8: payouts spend shielded notes only, so
+    /// revision 3's transparent input weights leave them unchanged.
+    #[test]
+    fn the_fee_estimate_is_commons_zip317_fee_before_and_after_nu8() {
+        use zcash_primitives::transaction::fees::{FeeRule as _, zip317::FeeRule};
+        use zcash_protocol::consensus::BlockHeight;
+        let main = crate::net::Network::MainNetwork;
+        for height in [crate::net::MAIN_NU8_HEIGHT - 1, crate::net::MAIN_NU8_HEIGHT] {
+            for shielded in 1..40 {
+                for transparent in 0..15 {
+                    let common = FeeRule::standard()
+                        .fee_required(
+                            &main,
+                            BlockHeight::from_u32(height),
+                            [],
+                            std::iter::repeat_n(34, transparent),
+                            0,
+                            0,
+                            0,
+                            shielded + 1,
+                        )
+                        .unwrap()
+                        .into_u64();
+                    assert_eq!(estimate_fee(shielded, transparent), common, "{height} {shielded} {transparent}");
+                }
+            }
+        }
+    }
+
     fn kinds(s: usize, t: usize) -> Vec<Kind> {
         let mut v = vec![Kind::Shielded; s];
         v.extend(vec![Kind::Transparent; t]);

@@ -26,7 +26,7 @@ must be readable by its owner only (`chmod 600`).
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
 | `chain` | `"main"` | required | Which network: "main", "test" or "regtest" (a local test node). Change it for testnet (the --testnet flag also does) or regtest (--regtest). |
-| `node_rpc` | `"http://127.0.0.1:8232"` | required | Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232). |
+| `node_rpc` | `"http://127.0.0.1:8232"` | required | Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232). Mainnet from NU8 (height 3,685,000) needs Zakura v1.10.0 or later; Zakura 1.9.x stops following Mainnet at 3,678,627. |
 
 ## Network and node
 
@@ -39,7 +39,7 @@ must be readable by its owner only (`chmod 600`).
 | `node_rpc_ca_file` | unset | expert | Set when the node's https endpoint uses a certificate from a private CA: a PEM file of CA certificates trusted in addition to the default roots, for node_rpc, compact_blocks and node_indexer. Checked at startup and by `zipherd config`. |
 | `lightwalletd` | unset | expert | Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). |
 | `proxy` | unset | expert | Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. |
-| `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. |
+| `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. Refused on Mainnet, where NU8 activates at 3,685,000. |
 
 ## Block source
 
@@ -182,7 +182,7 @@ The output of `zipherd example-config`:
 # ---- Required ----
 # [required] Which network: "main", "test" or "regtest" (a local test node). Change it for testnet (the --testnet flag also does) or regtest (--regtest).
 chain = "main"
-# [required] Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232).
+# [required] Your Zakura or Zebra node's JSON-RPC. Change it when the node is on another host or port (testnet default: port 18232). Mainnet from NU8 (height 3,685,000) needs Zakura v1.10.0 or later; Zakura 1.9.x stops following Mainnet at 3,678,627.
 node_rpc = "http://127.0.0.1:8232"
 
 # ---- Network and node ----
@@ -200,7 +200,7 @@ node_rpc = "http://127.0.0.1:8232"
 # lightwalletd = "https://lightwalletd.example:443"
 # [expert] Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. (Unset by default.)
 # proxy = "127.0.0.1:9050"
-# [expert] Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. (Unset by default.)
+# [expert] Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. Refused on Mainnet, where NU8 activates at 3,685,000. (Unset by default.)
 # nu8_height = 4720144
 
 # ---- Block source ----

@@ -13,6 +13,13 @@ raw and verbose: block 4,723,902 of the Bonsai test network (a fork of
 Testnet with NU8 at 4,720,144). Its verbose `vin` is empty and it carries a
 `coinbase` object. Checked by src/nu8_tests.rs.
 
+pczt_main_47f7487/: an unsigned PCZT (the wallet's copy and the signer's
+redacted copy, as text) and its txid, written by main at 47f7487
+(wallet-libraries 4991bd1, Common 6fb8499) for a 50,000-zatoshi payment
+from the recorded testnet blocks (tests/fixtures) with the public test seed.
+Checked by src/pczt_wallet.rs: this build reads, signs, combines and
+finalizes a PCZT made before the move to Common 7.0.
+
 tls/: a private test CA (ca.pem; its key was discarded) and a server
 certificate it signed for 127.0.0.1 and localhost (server.pem, with its
 key server.key), valid for 100 years. Test-only: they serve a local TLS

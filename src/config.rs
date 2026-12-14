@@ -604,7 +604,13 @@ impl Config {
             rpc_addr: SocketAddr::new(bind, file.rpcport.unwrap_or(chain.default_rpc_port())),
             rpc_credentials,
             sync_interval_secs: file.sync_interval_secs.unwrap_or(10).max(1),
-            nu8_height: file.nu8_height,
+            nu8_height: match (file.nu8_height, chain) {
+                (Some(_), Chain::Main) => bail!(
+                    "nu8_height is for Testnet only: Mainnet activates NU8 at the height the libraries define \
+                     (3,685,000); remove it"
+                ),
+                (h, _) => h,
+            },
             pq_gap_limit: match file.pq_gap_limit {
                 None => crate::lean_pq::DEFAULT_GAP,
                 Some(n) if (1..=1_000).contains(&n) => n,
@@ -909,6 +915,16 @@ mod tests {
         assert_eq!(c.rpc_addr, "127.0.0.1:8282".parse().unwrap());
         assert!(c.rpc_credentials.is_none());
         assert_eq!(c.datadir, Path::new("/d/main"));
+    }
+
+    /// `nu8_height` pins a test network's fork; Mainnet's height is Common's.
+    #[test]
+    fn nu8_height_is_refused_on_mainnet() {
+        let load = |t: &str| Config::load_from(Path::new("/d"), file(t), None, None);
+        let e = load("nu8_height = 3685000").unwrap_err().to_string();
+        assert!(e.contains("Testnet only"), "{e}");
+        let c = load("chain = \"test\"\nnu8_height = 4720144").unwrap();
+        assert_eq!(c.nu8_height, Some(4_720_144));
     }
 
     #[test]

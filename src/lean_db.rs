@@ -2059,7 +2059,7 @@ fn pay_pq(
     let ask = orchard::keys::SpendAuthorizingKey::from(usk.orchard());
     pczt.sign_ironwood(&ask).map_err(|e| wallet_err(format!("signing Ironwood spends: {e:?}")))?;
     let pczt = pczt.finalize().map_err(|e| wallet_err(format!("finalizing signatures: {e:?}")))?;
-    let tx = pczt.extract(&[]).map_err(|e| wallet_err(format!("extracting the transaction: {e:?}")))?;
+    let tx = pczt.extract().map_err(|e| wallet_err(format!("extracting the transaction: {e:?}")))?;
     let mut raw = vec![];
     tx.write(&mut raw).map_err(|e| wallet_err(format!("serializing: {e}")))?;
     Ok(crate::send::Signed {

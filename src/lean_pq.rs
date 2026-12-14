@@ -114,6 +114,46 @@ fn policy(profile: PqProfile) -> PqKeyPolicy {
     PqKeyPolicy { scheme: PqScheme::Bonsai, profile }
 }
 
+/// The signer origin (ZIP 333) of the account's external key at `index`.
+fn key_origin(
+    network: &Network,
+    account: zip32::AccountId,
+    index: u32,
+    profile: PqProfile,
+) -> Result<zakura_pq_keys::PqKeyOrigin> {
+    Ok(zakura_pq_keys::PqKeyOrigin {
+        network: network.network_type(),
+        account,
+        policy: policy(profile),
+        scope: zakura_pq_keys::PqKeyScope::External,
+        index: PqKeyIndex::new(index).ok_or_else(|| anyhow!("bad key index"))?,
+    })
+}
+
+/// The PCZT key origin (ZIP 374) of the same key: ZIP 333 and the full path
+/// after it, `[coin_type, account, scope, index]`, with the scheme and mode bytes.
+fn pczt_key_origin(
+    fingerprint: [u8; 32],
+    network: &Network,
+    account: u32,
+    index: u32,
+    profile: PqProfile,
+) -> zcash_primitives::transaction::pq::pczt::KeyOrigin {
+    use zcash_protocol::consensus::NetworkConstants;
+    zcash_primitives::transaction::pq::pczt::KeyOrigin::new(
+        fingerprint,
+        u32::from(zakura_pq_keys::ZIP_NUMBER),
+        vec![
+            network.network_type().coin_type(),
+            account,
+            u32::from(zakura_pq_keys::PqKeyScope::External.code()),
+            index,
+        ],
+        policy(profile).scheme.code(),
+        profile.code(),
+    )
+}
+
 /// Received funds are spendable at this depth (ZIP 315, as for t-addresses).
 pub const MIN_CONF: u32 = 10;
 
@@ -1080,19 +1120,31 @@ const P2PKH_INPUT_BYTES: usize = 150 + 2;
 const NON_INPUT_ROOM: usize = 12_000;
 
 /// The fee a payment spending `n` coins of `source` can need, by the
-/// libraries' ZIP 317 rule at `target` (from NU8, 160 aggregate transparent
-/// input bytes per logical action): two transparent or Bonsai outputs, and
-/// two Ironwood actions in case the payment shields. The payment's real fee
-/// comes from the libraries' proposal; this only decides how many coins to
-/// take.
+/// libraries' ZIP 317 rule at `target`: two transparent or Bonsai outputs, and
+/// two Ironwood actions in case the payment shields. From NU8 (ZIP 317
+/// revision 3) one logical action covers 160 legacy transparent input bytes
+/// or 800 post-quantum input bytes, summed over all inputs before rounding,
+/// as Common's `fee_required_with_pq` and Zakura's mempool (v1.10.0) count
+/// them. The payment's real fee comes from the libraries' proposal; this
+/// only decides how many coins to take.
 pub(crate) fn selection_fee(network: &Network, target: BlockHeight, source: PqSource, n: usize) -> Result<u64> {
     use zcash_primitives::transaction::fees::{FeeRule as _, transparent::InputSize, zip317::FeeRule};
-    let size = match source {
-        PqSource::Transparent => P2PKH_INPUT_BYTES,
-        PqSource::Bonsai => BONSAI_INPUT_BYTES,
+    let (legacy, pq) = match source {
+        PqSource::Transparent => (n, 0),
+        PqSource::Bonsai => (0, n),
     };
     let fee = FeeRule::standard()
-        .fee_required(network, target, std::iter::repeat_n(InputSize::Known(size), n), [42, 42], 0, 0, 0, 2)
+        .fee_required_with_pq(
+            network,
+            target,
+            std::iter::repeat_n(InputSize::Known(P2PKH_INPUT_BYTES), legacy),
+            std::iter::repeat_n(BONSAI_INPUT_BYTES, pq),
+            [42, 42],
+            0,
+            0,
+            0,
+            2,
+        )
         .map_err(|e| anyhow!("estimating the fee: {e:?}"))?;
     Ok(fee.into_u64())
 }
@@ -1162,7 +1214,6 @@ pub fn pay_signed(
     use zcash_client_backend::pq_transparent::payment::{Change, Destination, PaymentAmount, SelectedCoin, propose};
     use zcash_primitives::transaction::Transaction;
     use zcash_primitives::transaction::fees::zip317::FeeRule;
-    use zcash_primitives::transaction::pq::pczt::KeyOrigin;
     use zcash_protocol::consensus::BranchId;
 
     allowed(&network)?;
@@ -1238,14 +1289,7 @@ pub fn pay_signed(
                     outpoint: zcash_transparent::bundle::OutPoint::new(*txid, *index),
                     coin,
                     public_key,
-                    origin: KeyOrigin::new(
-                        fingerprint,
-                        zip32_raw,
-                        zakura_pq_keys::PqKeyScope::External.code(),
-                        *key,
-                        profile.code(),
-                        1,
-                    ),
+                    origin: pczt_key_origin(fingerprint, &network, zip32_raw, *key, profile),
                 });
             }
         }
@@ -1286,8 +1330,10 @@ pub fn pay_signed(
         .map_err(|e| anyhow!("Orchard circuit unavailable: {e:?}"))?;
         pczt.prove(pk).map_err(|e| anyhow!("proving: {e:?}"))?;
     }
+    // Every claimed coin must be the funding transaction's output, before any signature.
+    pczt.verify_spent_coins(&funding).map_err(|e| anyhow!("checking the spent coins: {e:?}"))?;
     if !legacy_keys.is_empty() {
-        pczt.sign_legacy_batch(legacy_keys.iter().enumerate(), &funding)
+        pczt.sign_legacy_batch(legacy_keys.iter().enumerate())
             .map_err(|e| anyhow!("signing transparent inputs: {e:?}"))?;
     }
     if source == PqSource::Bonsai {
@@ -1303,18 +1349,12 @@ pub fn pay_signed(
                     .iter()
                     .find(|k| k.account == account && k.index == *key)
                     .ok_or_else(|| anyhow!("post-quantum key {key} missing"))?;
-                let origin = zakura_pq_keys::PqKeyOrigin {
-                    network: network.network_type(),
-                    account: zip32_index,
-                    policy: policy(profile),
-                    scope: zakura_pq_keys::PqKeyScope::External,
-                    index: PqKeyIndex::new(*key).ok_or_else(|| anyhow!("bad key index"))?,
-                };
+                let origin = key_origin(&network, zip32_index, *key, profile)?;
                 origins.insert(k.public_key.clone(), origin);
             }
         }
         // A signature rebuilds its key from the seed, a custody key on every core.
-        pczt.sign_bonsai(&funding, |req| {
+        pczt.sign_bonsai(|req| {
             let Some(origin) = origins.get(req.public_key()) else { return Ok(None) };
             signer
                 .sign(&[zakura_pq_keys::PqSignRequest {
@@ -1327,7 +1367,7 @@ pub fn pay_signed(
         .map_err(|e| anyhow!("signing post-quantum inputs: {e:?}"))?;
     }
     let pczt = pczt.finalize().map_err(|e| anyhow!("finalizing signatures: {e:?}"))?;
-    let tx = pczt.extract(&funding).map_err(|e| anyhow!("extracting the transaction: {e:?}"))?;
+    let tx = pczt.extract().map_err(|e| anyhow!("extracting the transaction: {e:?}"))?;
     let mut raw = vec![];
     tx.write(&mut raw)?;
     let expiry = u32::from(tx.expiry_height());
@@ -1647,7 +1687,8 @@ mod tests {
         let again2 = crate::pq_rpc::zipherd_pqsend(&state, &ctx, &params).await.unwrap();
         let paid = again["txid"].as_str().unwrap().to_string();
         assert_eq!(again2["txid"], again["txid"]);
-        assert_eq!(again["fee"], json!(0.0025));
+        // One Bonsai input: 10 logical actions under ZIP 317 revision 3.
+        assert_eq!(again["fee"], json!(0.0005));
         // One transaction: in the send log (sendstatus) and committed once.
         assert!(state.store.lock().unwrap().send_raw(&paid).unwrap().is_some(), "in the send log");
         let lean = state.backend.lean().unwrap().lock().await;
@@ -1777,8 +1818,9 @@ mod tests {
         let mut pczt = quoted.pczt;
         pczt.finalize_io().unwrap();
         let funding = [seed_tx];
-        pczt.sign_legacy_batch([(0, &sk)], &funding).unwrap();
-        let tx = pczt.finalize().unwrap().extract(&funding).unwrap();
+        pczt.verify_spent_coins(&funding).unwrap();
+        pczt.sign_legacy_batch([(0, &sk)]).unwrap();
+        let tx = pczt.finalize().unwrap().extract().unwrap();
         let legacy_outputs = tx.transparent_bundle().map_or(0, |b| b.vout.len());
         let outputs = tx.pq_parts().unwrap().outputs();
         let pq_index = outputs.iter().position(|o| o.commitment() == commitment).unwrap();
@@ -1823,11 +1865,13 @@ mod tests {
         let prepared = tx.prepare_pq_inputs(&[], &[coin]).unwrap();
         prepared.verify(0).unwrap();
         assert_eq!(zcash_transparent::pq::output::SIGNING_CONTEXT, b"ZcashT");
-        // One Bonsai input of 7,903 bytes: from NU8 ZIP 317 counts transparent
-        // inputs in 160-byte units, so 50 logical actions (53 at 150 bytes).
+        // One Bonsai input of 7,903 bytes: from NU8 ZIP 317 revision 3 counts
+        // post-quantum inputs in 800-byte units, so 10 logical actions (50
+        // under the earlier 160-byte rule), as Zakura v1.10.0's mempool does.
         assert_eq!(BONSAI_INPUT_BYTES, 7_903);
-        assert_eq!(fee_zat, BONSAI_INPUT_BYTES.div_ceil(160) as u64 * 5_000);
-        assert_eq!(fee_zat, 250_000);
+        assert_eq!(fee_zat, BONSAI_INPUT_BYTES.div_ceil(800) as u64 * 5_000);
+        assert_eq!(fee_zat, 50_000);
+        assert_eq!(fee_zat, node_conventional_actions(&tx) * 5_000, "the node counts the same actions");
         // The selection estimate covers it.
         let target = BlockHeight::from_u32(TIP + 1);
         assert!(selection_fee(&NET, target, PqSource::Bonsai, 1).unwrap() >= fee_zat);
@@ -1843,5 +1887,105 @@ mod tests {
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
+    }
+
+    /// Logical actions as Zakura v1.10.0's mempool counts them
+    /// (`zakura-chain` `zip317::conventional_actions`, 5ccb8cc): legacy input
+    /// bytes (with v7's 2-byte `sighashInfo`) plus the post-quantum input
+    /// bytes divided by 5, in 160-byte actions, i.e. one action per 800
+    /// post-quantum bytes; outputs in 34-byte actions, a Bonsai output 42
+    /// bytes. For transparent-only transactions.
+    fn node_conventional_actions(tx: &zcash_primitives::transaction::Transaction) -> u64 {
+        let cs = |n: usize| match n {
+            0..=252 => 1,
+            253..=0xFFFF => 3,
+            _ => 5,
+        };
+        assert!(tx.sapling_bundle().is_none() && tx.orchard_bundle().is_none() && tx.ironwood_bundle().is_none());
+        let legacy_in: usize = tx.transparent_bundle().map_or(0, |b| {
+            b.vin.iter().map(|i| 36 + 4 + 2 + cs(i.script_sig().0.0.len()) + i.script_sig().0.0.len()).sum()
+        });
+        let pq_in: usize = tx.pq_parts().map_or(0, |p| {
+            p.inputs().iter().map(|i| 36 + 4 + 2 + cs(i.script_sig().0.0.len()) + i.script_sig().0.0.len()).sum()
+        });
+        let out: usize = tx.transparent_bundle().map_or(0, |b| {
+            b.vout.iter().map(|o| 8 + cs(o.script_pubkey().0.0.len()) + o.script_pubkey().0.0.len()).sum()
+        }) + tx.pq_parts().map_or(0, |p| p.outputs().len() * 42);
+        let input_actions = (legacy_in + pq_in.div_ceil(5)).div_ceil(160);
+        input_actions.max(out.div_ceil(34)).max(2) as u64
+    }
+
+    /// ZIP 317 revision 3 (Common 7.0's `fee_required_with_pq`, Zakura
+    /// v1.10.0's mempool): two single-key Bonsai inputs, 15,806 bytes, are 20
+    /// logical actions (99 under the earlier 160-byte rule). The fee the
+    /// libraries propose, the node's count and the selection estimate agree.
+    #[test]
+    fn two_bonsai_inputs_pay_the_revision_3_fee() {
+        use zcash_primitives::transaction::Transaction;
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let addr = new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let key = s.pq_key_by_address(&addr).unwrap().clone();
+        let mut raws = vec![];
+        let mut reported = vec![];
+        for value in [100_000_000, 100_000_001] {
+            let (raw, txid, index, _) = bonsai_funding(&addr, &key.commitment, value);
+            reported.push(Utxo {
+                address: addr.clone(),
+                txid,
+                index,
+                script: vec![],
+                value_zat: value,
+                height: TIP - 30,
+            });
+            raws.push(raw);
+        }
+        s.replace_pq_utxos(&reported).unwrap();
+        let to = {
+            use zcash_address::ToAddress;
+            zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
+        };
+        const PAY: u64 = 150_000_000;
+        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+        assert_eq!(coins.len(), 2);
+        let (paid, fee_zat) =
+            pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &raws, &to, Zatoshis::from_u64(PAY).ok())
+                .unwrap();
+        let tx = Transaction::read(&paid.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(TIP + 1))).unwrap();
+        assert_eq!(tx.pq_parts().unwrap().inputs().len(), 2);
+        assert_eq!(fee_zat, 100_000);
+        assert_eq!(fee_zat, (2 * BONSAI_INPUT_BYTES).div_ceil(800) as u64 * 5_000);
+        assert_eq!(fee_zat, node_conventional_actions(&tx) * 5_000);
+        // Zakura's mempool asks 400 zatoshis per action; the standard 5,000 is well over it.
+        assert!(fee_zat >= node_conventional_actions(&tx) * 400);
+        // The earlier rule charged 99 actions.
+        assert_eq!((2 * BONSAI_INPUT_BYTES).div_ceil(160), 99);
+        let target = BlockHeight::from_u32(TIP + 1);
+        assert!(selection_fee(&NET, target, PqSource::Bonsai, 2).unwrap() >= fee_zat);
+    }
+
+    /// The selection estimate counts Bonsai inputs as post-quantum bytes (800
+    /// per action) and legacy inputs as legacy bytes (160 per action), summed
+    /// before rounding, as Common's rule does.
+    #[test]
+    fn the_selection_fee_follows_zip317_revision_3() {
+        use zcash_primitives::transaction::pq::{pq_input_size, single_key_script_sig_len};
+        let target = BlockHeight::from_u32(TIP + 1);
+        assert!(NET.is_nu_active(zcash_protocol::consensus::NetworkUpgrade::Nu8, target));
+        // Common's own size of a single-key Bonsai input.
+        assert_eq!(
+            pq_input_size(single_key_script_sig_len(zcash_transparent::pq::ParameterSet::Bonsai, 42)),
+            BONSAI_INPUT_BYTES
+        );
+        // Bonsai: max(ceil(7,903n / 800), 3 output actions) + 2 Ironwood actions.
+        for (n, actions) in [(1, 10 + 2), (2, 20 + 2), (10, 99 + 2), (30, 297 + 2)] {
+            assert_eq!(selection_fee(&NET, target, PqSource::Bonsai, n).unwrap(), actions * 5_000, "{n} inputs");
+        }
+        // Legacy: 152-byte inputs, 160 bytes per action.
+        for (n, actions) in [(1, 3 + 2), (10, 10 + 2), (30, 29 + 2)] {
+            assert_eq!(selection_fee(&NET, target, PqSource::Transparent, n).unwrap(), actions * 5_000, "{n} inputs");
+        }
     }
 }

@@ -10,8 +10,11 @@
 //! fork at another height. With a node backend zipherd reads it from the node
 //! (`getblockchaininfo`) at startup and on every sync pass, so it follows a
 //! test network that moves its fork; `nu8_height` in the configuration pins
-//! it instead. Mainnet never takes it from the node, and regtest takes it
-//! from `[regtest] nu8` like every other upgrade.
+//! it instead. Mainnet never takes it from the node: Common 7.0 fixes it at
+//! 3,685,000 ([`MAIN_NU8_HEIGHT`]), and a node that reports another height,
+//! or none (Zakura before v1.10.0, which stops at 3,678,627), is reported
+//! ([`check_mainnet_node`]). Regtest takes it from `[regtest] nu8` like every
+//! other upgrade.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -44,8 +47,13 @@ pub const UPGRADES: [(NetworkUpgrade, &str); 12] = [
     (NetworkUpgrade::Nu8, "nu8"),
 ];
 
+/// NU8's Mainnet activation height (Common 7.0, Zakura v1.10.0).
+pub const MAIN_NU8_HEIGHT: u32 = 3_685_000;
+
 /// 0 = not set.
 static NU8_HEIGHT: AtomicU32 = AtomicU32::new(0);
+/// The Mainnet node's missing NU8 was reported (once per process).
+static MAIN_NU8_WARNED: AtomicBool = AtomicBool::new(false);
 /// Set from the configuration: the node's value is checked, not adopted.
 static PINNED: AtomicBool = AtomicBool::new(false);
 
@@ -96,11 +104,38 @@ fn next_height(current: u32, pinned: bool, node: Option<u32>) -> Result<Option<u
 
 /// Read NU8 from `client` when `network` is Testnet (regtest heights are
 /// configured and checked against the node in [`check_node`]).
+/// On Mainnet, check the node's NU8 height against the wallet's instead.
 pub async fn follow_node_client(network: Network, client: &crate::node_rpc::NodeClient) -> Result<()> {
-    if network != Network::TestNetwork {
-        return Ok(());
+    match network {
+        Network::TestNetwork => follow_node(client.activation_height("NU8").await?),
+        Network::MainNetwork => {
+            if let Some(warning) = check_mainnet_node(client.activation_height("NU8").await?)?
+                && !MAIN_NU8_WARNED.swap(true, Ordering::SeqCst)
+            {
+                tracing::warn!("{warning}");
+            }
+            Ok(())
+        }
+        Network::Regtest(_) => Ok(()),
     }
-    follow_node(client.activation_height("NU8").await?)
+}
+
+/// A Mainnet node's NU8 height (`getblockchaininfo.upgrades`) against
+/// [`MAIN_NU8_HEIGHT`]: another height is an error (the wallet would parse its
+/// blocks under other rules); none is a warning, since such a node (Zakura
+/// before v1.10.0) cannot follow Mainnet past NU8.
+pub fn check_mainnet_node(node: Option<u32>) -> Result<Option<String>> {
+    match node {
+        Some(MAIN_NU8_HEIGHT) => Ok(None),
+        Some(other) => bail!(
+            "the node activates NU8 at {other} but Mainnet activates it at {MAIN_NU8_HEIGHT}; \
+             run a node with Mainnet's NU8 height (Zakura v1.10.0 or later)"
+        ),
+        None => Ok(Some(format!(
+            "the node does not report NU8, which activates on Mainnet at {MAIN_NU8_HEIGHT}: upgrade it to \
+             Zakura v1.10.0 or later (Zakura 1.9.x stops following Mainnet at 3,678,627)"
+        ))),
+    }
 }
 
 /// The variant names are Common's `consensus::Network`'s, so code written

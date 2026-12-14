@@ -376,6 +376,26 @@ mod tests {
         );
     }
 
+    /// A PCZT that main (47f7487: wallet-libraries 4991bd1, Common 6fb8499)
+    /// created from this fixture, before the move to Common 7.0: an operator
+    /// may hold one for the offline signer across the upgrade. This build
+    /// reads it, the offline signer signs it, and it combines with the
+    /// online copy and finalizes to the same transaction.
+    #[test]
+    fn a_pczt_from_the_previous_libraries_is_signed_and_finalized() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/testdata/pczt_main_47f7487");
+        let read = |f: &str| std::fs::read_to_string(format!("{dir}/{f}")).unwrap();
+        let txid = read("txid.txt");
+        let unsigned = decode(read("unsigned.txt").trim()).unwrap();
+        let view = decode(read("signer_view.txt").trim()).unwrap();
+        let (signed, summary) = offline::sign(view, &NET, &seed(PHRASE), zip32::AccountId::ZERO).unwrap();
+        assert_eq!(summary.txid, txid.trim());
+        assert_eq!(summary.external_zat(), 50_000);
+        let combined = combine(unsigned, decode(&encode(signed).unwrap()).unwrap()).unwrap();
+        let tx = crate::send::finish_presigned(combined, std::path::Path::new("/nonexistent")).unwrap();
+        assert_eq!(tx.txid.to_string(), txid.trim(), "signatures do not change the txid");
+    }
+
     #[test]
     fn a_signer_refuses_another_seed_and_mismatched_pczts_do_not_combine() {
         let dir = tempfile::tempdir().unwrap();

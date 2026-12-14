@@ -4,7 +4,7 @@ A shielded Zcash wallet server for exchanges, custodians and mining pools.
 It speaks Bitcoin Core's JSON-RPC dialect, so existing `bitcoind` integrations
 work with few changes, and it is built directly on the
 [Zakura](https://github.com/zakura-core/wallet-libraries) wallet libraries
-(Common 5.4), the same foundation as Zakura nodes.
+(Common 7.0), the same foundation as Zakura nodes.
 
 **Status: early (0.1.0). Testnet only, not audited. Sends work from Orchard/Ironwood funds.**
 
@@ -98,9 +98,12 @@ work with few changes, and it is built directly on the
     takes an `Idempotency-Key` (a retry pays once), is recorded in the send
     log before the wallet commits it, shows in `zipherd_sendstatus` and is
     rebroadcast until mined or expired. A single-key Bonsai input is 7,903 bytes. From NU8,
-    ZIP 317 counts transparent inputs in 160-byte units (150 before), so one
-    input costs 50 logical actions (0.0025 ZEC at the standard rate; 53 under
-    the old rule).
+    ZIP 317 (revision 3) counts one logical action per 800 post-quantum input
+    bytes and per 160 legacy transparent input bytes, summed over the inputs
+    before rounding, as Common 7.0 and Zakura v1.10.0's mempool do: one Bonsai
+    input costs 10 logical actions (0.0005 ZEC at the standard rate), two cost
+    20 (0.001 ZEC). Earlier builds, at 160 bytes per action for every input,
+    charged 50 and 99.
   - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
     `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
     2^21, which is what a server that signs often needs. Building one takes
@@ -131,21 +134,24 @@ work with few changes, and it is built directly on the
     nodes from v1.9.2 relay up to 320,000 bytes by default (ZIP 273's limit);
     v1.9.1 and earlier relay 250,000, so the default stays there and a wallet
     whose node relays more can raise `max_tx_bytes`.
-  - NU8 height: read from the node at startup and on every sync pass, so the
-    wallet follows a test network that moves its fork (`nu8_height` pins it;
-    a node that disagrees is then an error).
+  - NU8 height: on Testnet, read from the node at startup and on every sync
+    pass, so the wallet follows a test network that moves its fork
+    (`nu8_height` pins it; a node that disagrees is then an error).
   - Mainnet is refused: the key derivation is not final, and funds sent to
-    keys derived today could become unrecoverable from the seed.
+    keys derived today could become unrecoverable from the seed. This does
+    not change at Mainnet's NU8 activation (below): zipherd issues no Bonsai
+    address and spends no Bonsai coin there.
   - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
     coinbase bundle (or Zakura's `coinbase` object), so its transparent and
     Bonsai outputs wait 100 blocks like any coinbase output.
   - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
     for one is refused.
-  - Versions: wallet-libraries `4991bd1` with the Common it pins, `6fb8499`
-    (Common `38ce631` plus the 160-byte transparent input fee rule from NU8),
-    Bonsai `zpq-blake2-160` 0.4.0-rc.2. Common's newer releases (7.0.0-alpha.6
-    to alpha.8) wait for the wallet libraries to adopt them; see the pull
-    request. Addresses are checked against Common's published post-quantum
+  - Versions: wallet-libraries `baf6b11`, with Common 7.0.0-rc.1 (`2a8261e`)
+    for every Common crate, and Bonsai `zpq-blake2-160` 0.4.0-rc.3. Common
+    7.0.0 (`910a126`) differs from rc.1 only in taking Bonsai 0.4.0, which
+    has the same code as rc.3; the wallet libraries pin rc.3 exactly, so
+    zipherd moves to 7.0.0 once they do. Keys and signatures from 0.4.0-rc.2
+    builds remain valid. Addresses are checked against Common's published post-quantum
     receiver vectors (`testdata/pq_receiver_vectors.json`). Spends are signed under the fixed context
     `ZcashT`, the same on every network. This follows the Bonsai test network
     reset: the same seed now gives different Bonsai keys and addresses than
@@ -672,6 +678,27 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
 - Deposit addresses are never handed out past what a restore from the seed
   would find (the last funded one plus `deposit_gap_limit`). Keep your own
   address-to-customer records and back up the data directory.
+
+## Mainnet NU8
+
+NU8 activates on Mainnet at height **3,685,000** (Common 7.0). From there
+zipherd builds transactions for the NU8 branch and parses, scans and accounts
+for v7 transactions and v7 coinbases, including ones from others with
+post-quantum (Bonsai) inputs or outputs; Bonsai addresses and payments stay
+refused on Mainnet (see above).
+
+- **The node must be Zakura v1.10.0 or later.** Zakura 1.9.x does not know
+  Mainnet's NU8 and stops following Mainnet at height 3,678,627, before
+  activation. Upgrade the node before that height; zipherd needs no other
+  change.
+- Mainnet's NU8 height is fixed by the libraries, not read from the node.
+  zipherd checks the node's `getblockchaininfo` on every sync pass: a node
+  that activates NU8 at another height fails the pass, and one that reports
+  no NU8 (an older Zakura) is logged as a warning naming the version to run.
+  `nu8_height` is Testnet only and is refused in a Mainnet configuration.
+- Zakura v1.10.0's `getblocksubsidy` and `fundingstreams` changes do not
+  affect zipherd, which calls neither; it reads verbose `getblock` replies
+  without `nextblockhash` or empty trees, as at the chain tip.
 
 ## Backend
 
