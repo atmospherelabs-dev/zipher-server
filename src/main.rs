@@ -1084,6 +1084,35 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
 /// Create `dir` owner-only, failing with `AlreadyExists` if it is there:
 /// unlike [`create_private_dir`], two callers can never both get it, so the
 /// one that did owns everything in it.
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (what systemd and `docker stop`
+/// send): both take the same graceful shutdown. The handlers are installed
+/// here, before the future is polled, so a signal arriving right after
+/// startup is not missed.
+fn stop_signal() -> Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    let mut int = Box::pin(tokio::signal::ctrl_c());
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            r = &mut int => match r {
+                Ok(()) => tracing::info!("SIGINT received, stopping"),
+                // No SIGINT handler: SIGTERM still stops.
+                Err(_) => {
+                    term.recv().await;
+                    tracing::info!("SIGTERM received, stopping");
+                }
+            },
+            _ = term.recv() => tracing::info!("SIGTERM received, stopping"),
+        }
+        #[cfg(not(unix))]
+        if int.await.is_ok() {
+            tracing::info!("Ctrl-C received, stopping");
+        }
+    })
+}
+
 pub(crate) fn create_new_private_dir(dir: &Path) -> std::io::Result<()> {
     let mut b = std::fs::DirBuilder::new();
     #[cfg(unix)]
@@ -1362,11 +1391,11 @@ async fn run(config: Config) -> Result<()> {
     }
 
     let mut stop = shutdown_rx.clone();
-    let ctrl_c_tx = shutdown_tx.clone();
+    let signal_tx = shutdown_tx.clone();
+    let stop_signal = stop_signal()?;
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctrl_c_tx.send(true);
-        }
+        stop_signal.await;
+        let _ = signal_tx.send(true);
     });
     axum::serve(listener, rpc::router(state))
         .with_graceful_shutdown(async move {
@@ -1381,4 +1410,27 @@ async fn run(config: Config) -> Result<()> {
     }
     tracing::info!("zipherd stopped");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod signal_tests {
+    /// SIGTERM (systemd's and `docker stop`'s signal) starts the same
+    /// graceful shutdown as SIGINT. The handler replaces the default action,
+    /// so the test process itself is not terminated.
+    #[tokio::test]
+    async fn sigterm_starts_the_graceful_shutdown() {
+        let stop = super::stop_signal().unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            stop.await;
+            let _ = tx.send(true);
+        });
+        let status =
+            std::process::Command::new("kill").args(["-TERM", &std::process::id().to_string()]).status().unwrap();
+        assert!(status.success());
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.wait_for(|s| *s))
+            .await
+            .expect("shutdown signalled")
+            .unwrap();
+    }
 }
