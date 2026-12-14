@@ -9,6 +9,138 @@ work with few changes, and it is built directly on the
 **Status: early (0.1.0). Built and tested on testnet, not audited. Sends work from Orchard/Ironwood funds.**
 **The default chain is mainnet: pass `--testnet` (or set `chain = "test"` in `zipherd.toml`) to use testnet.**
 
+## Install
+
+zipherd runs on Linux next to your own node: **Zakura 1.10.0 or newer
+(required for mainnet NU8), or Zebra, with the transparent address index**
+(see [Backend](#backend)). Release binaries are built for x86_64 and aarch64
+and need glibc 2.35 or newer (Ubuntu 22.04+, Debian 12+). Each
+[release](https://github.com/atmospherelabs-dev/zipher-server/releases) has
+the tarballs, `install.sh`, a `SHA256SUMS` file and build provenance
+attestations from the release workflow. The options below go from simplest
+to most manual.
+
+### Download and verify a release
+
+```sh
+VERSION=X.Y.Z    # a release from the releases page
+ARCH=x86_64      # or aarch64
+base=https://github.com/atmospherelabs-dev/zipher-server/releases/download/v$VERSION
+curl -fsSLO "$base/zipherd-$VERSION-$ARCH-linux-gnu.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS
+# Optional, with the GitHub CLI: proves the release workflow built it from this repository.
+gh attestation verify "zipherd-$VERSION-$ARCH-linux-gnu.tar.gz" --repo atmospherelabs-dev/zipher-server
+tar -xzf "zipherd-$VERSION-$ARCH-linux-gnu.tar.gz"
+sudo install -m 0755 "zipherd-$VERSION-$ARCH-linux-gnu/zipherd" /usr/local/bin/zipherd
+zipherd --version
+```
+
+The tarball also holds the systemd unit (`contrib/systemd/`), the licences,
+this README and the changelog.
+
+### Or with install.sh
+
+`install.sh` does the steps above: it picks the release (the latest, or
+`--version`) and the tarball for this machine, checks it against
+`SHA256SUMS`, checks the attestation when `gh` is installed and logged in
+(`--attestation require` insists), and installs `/usr/local/bin/zipherd`.
+With `--systemd` it also creates a `zipherd` system user, `/var/lib/zipherd`
+(mode 700), `/etc/zipherd` and the systemd unit, without starting anything.
+It lists every step that needs root and asks before running it through sudo
+(`--yes` skips the question, `--dry-run` only shows them). From a mirror
+(`--releases-url`) it insists on the attestation check. It never asks for
+or stores a seed or passphrase. Download it and read it first:
+
+```sh
+curl -fsSLO https://github.com/atmospherelabs-dev/zipher-server/releases/latest/download/install.sh
+curl -fsSLO https://github.com/atmospherelabs-dev/zipher-server/releases/latest/download/SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
+less install.sh
+sh install.sh --systemd --dry-run   # what it would do
+sh install.sh --systemd             # or: --version X.Y.Z
+```
+
+To upgrade, run it again with the new `--version` and restart the service.
+
+### Create the wallet
+
+`zipherd init` creates a wallet (or `--restore`s one), asks for the wallet
+passphrase, shows the 24-word phrase once and writes a commented
+`zipherd.toml` in the data directory. As the service user (from
+`install.sh --systemd` or the manual steps in the next section):
+
+```sh
+sudo -u zipherd -H zipherd --datadir /var/lib/zipherd init
+sudoedit /var/lib/zipherd/zipherd.toml    # chain ("main" or "test"), node_rpc, RPC logins
+sudo -u zipherd -H zipherd --datadir /var/lib/zipherd config
+```
+
+If the node uses cookie authentication, `node_rpc_cookie` must point at a
+file the `zipherd` user can read.
+
+### Run it with systemd
+
+[`contrib/systemd/zipherd.service`](contrib/systemd/zipherd.service) runs
+`zipherd --datadir /var/lib/zipherd run` as the `zipherd` user with a
+hardened sandbox (no new privileges, read-only system, private /tmp and
+devices, no capabilities, a system call filter), restarts it on failure and
+logs to the journal. The daemon does not need the wallet passphrase: sends
+are unlocked over RPC with `walletpassphrase`, so the passphrase never goes
+into the unit or its files. An RPC password can go in
+`/etc/zipherd/zipherd.env` (root, mode 600; see
+[`zipherd.env.example`](contrib/systemd/zipherd.env.example)) or, with
+`LoadCredential`, in a credential file. `install.sh --systemd` installs the
+unit; by hand, from the unpacked tarball:
+
+```sh
+sudo useradd --system --user-group --home-dir /var/lib/zipherd --shell /usr/sbin/nologin zipherd
+sudo install -d -m 0700 -o zipherd -g zipherd /var/lib/zipherd
+sudo install -m 0644 contrib/systemd/zipherd.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now zipherd
+journalctl -u zipherd -f
+```
+
+Put local changes (for example `After=zakurad.service`) in a drop-in with
+`sudo systemctl edit zipherd`. A `walletnotify` command runs inside the same
+sandbox; the unit's `MemoryDenyWriteExecute=yes` breaks scripts on JIT
+runtimes (Node.js, Java), so such a script needs
+`MemoryDenyWriteExecute=no` in a drop-in.
+
+### Run it with Docker
+
+`ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z` (also `:X.Y` and `:latest`) is a
+minimal image for linux/amd64 and linux/arm64 holding the release binary
+([`contrib/docker/Dockerfile`](contrib/docker/Dockerfile)). It runs as user
+65532 with its data directory in `/data`. zipherd listens on loopback only,
+so use the host's network: it reaches the node on `127.0.0.1` and its RPC
+stays on the host's loopback.
+
+```sh
+gh attestation verify oci://ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z --repo atmospherelabs-dev/zipher-server
+sudo install -d -m 0700 -o 65532 -g 65532 /srv/zipherd
+docker run --rm -it --network host -v /srv/zipherd:/data \
+  ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z init      # asks for the passphrase
+sudoedit /srv/zipherd/zipherd.toml
+docker run -d --name zipherd --restart unless-stopped --stop-timeout 120 --network host \
+  -v /srv/zipherd:/data ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z
+docker logs -f zipherd
+```
+
+The container stops cleanly on `docker stop` (SIGINT); `--stop-timeout 120`
+gives a large store time to close, as the systemd unit does.
+
+### Build from source
+
+```sh
+git clone https://github.com/atmospherelabs-dev/zipher-server.git
+cd zipher-server
+git checkout vX.Y.Z
+cargo build --locked --release    # Rust 1.97
+sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
+```
+
 ## What works
 
 - `zipherd init`: creates a wallet (24-word phrase, shown once) or restores one

@@ -1,0 +1,331 @@
+name: Release
+
+# Publishes zipherd vX.Y.Z when CI has passed on a commit pushed to main that
+# changes the version in Cargo.toml (see RELEASING.md):
+#
+#   plan     reads the version, checks it is new, greater than every earlier
+#            release, and that the commit is on main
+#   build    Linux x86_64 and aarch64 tarballs from that commit (build.yml)
+#   publish  the tarballs, install.sh, SHA256SUMS and build provenance
+#            attestations as a GitHub Release with notes from CHANGELOG.md;
+#            publishing it creates the tag on that commit. An existing tag or
+#            release is never touched.
+#   image    the container image on ghcr.io, from the same binaries
+#
+# workflow_dispatch (from main) releases main's head instead, for when CI
+# failed on the commit that bumped the version and passed on a later one.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      sha: ${{ steps.commit.outputs.sha }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      latest: ${{ steps.plan.outputs.latest }}
+    steps:
+      - name: Pick the commit
+        id: commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            if [ "$REF" != refs/heads/main ]; then
+              echo "::error::run the release workflow from main"
+              exit 1
+            fi
+            sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+            ci=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$sha" \
+              --jq '.workflow_runs | sort_by(.run_number, .run_attempt) | last | .conclusion // "none"')
+            if [ "$ci" != success ]; then
+              echo "::error::CI on main's head $sha is '$ci', not success"
+              exit 1
+            fi
+          else
+            sha=$RUN_SHA
+          fi
+          # Still on main: main's head is this commit or descends from it.
+          status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$sha...main" --jq .status)
+          case "$status" in
+            identical | ahead) ;;
+            *) echo "::error::$sha is not on main ($status)"; exit 1 ;;
+          esac
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.commit.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Decide
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version_at() {
+            git show "$1:Cargo.toml" | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["package"]["version"])'
+          }
+          version=$(version_at HEAD)
+          if ! printf '%s\n' "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Cargo.toml version '$version' is not X.Y.Z or X.Y.Z-pre"
+            exit 1
+          fi
+          tag="v$version"
+          {
+            echo "version=$version"
+            echo "tag=$tag"
+          } >> "$GITHUB_OUTPUT"
+          git fetch --quiet --force --tags origin
+          if git rev-parse -q --verify "refs/tags/$tag" > /dev/null; then
+            echo "::notice::$tag already exists; nothing to release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$EVENT" = workflow_run ] && git rev-parse -q --verify HEAD^1 > /dev/null &&
+             [ "$(version_at HEAD^1)" = "$version" ]; then
+            echo "::notice::this commit does not change the version ($version); nothing to release"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Newer than every release so far (semver order; a pre-release
+          # sorts before its release). Highest and latest go together.
+          git tag -l 'v*' | python3 -c '
+          import re, sys
+          new = sys.argv[1]
+          pat = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$")
+          def key(v):
+              m = pat.match("v" + v)
+              pre = m.group(4)
+              ids = [] if pre is None else [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in pre.split(".")]
+              return (int(m.group(1)), int(m.group(2)), int(m.group(3)), pre is None, ids)
+          old = [t[1:] for t in sys.stdin.read().split() if pat.match(t)]
+          top = max(old, key=key) if old else None
+          if top is not None and key(new) <= key(top):
+              print(f"::error::version {new} is not newer than the latest release v{top}")
+              sys.exit(1)
+          ' "$version"
+          if [ "${version#*-}" != "$version" ]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "latest=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+            echo "latest=true" >> "$GITHUB_OUTPUT"
+          fi
+          echo "release=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::releasing $tag from $(git rev-parse HEAD)"
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.release == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/build.yml
+    with:
+      ref: ${{ needs.plan.outputs.sha }}
+      version: ${{ needs.plan.outputs.version }}
+
+  publish:
+    needs: [plan, build]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TAG: ${{ needs.plan.outputs.tag }}
+      SHA: ${{ needs.plan.outputs.sha }}
+      PRERELEASE: ${{ needs.plan.outputs.prerelease }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zipherd-*-linux-gnu
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          ls -l
+          for a in x86_64 aarch64; do
+            test -f "zipherd-$VERSION-$a-linux-gnu.tar.gz"
+          done
+          sha256sum -c ./*.tar.gz.sha256
+          cat ./*.tar.gz.sha256 > SHA256SUMS
+          rm ./*.tar.gz.sha256
+          install -m 0644 ../install.sh install.sh
+          sha256sum install.sh >> SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          base="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG"
+          contrib/release/changelog-section.sh "$VERSION" > notes.md
+          if [ -s notes.md ]; then echo >> notes.md; fi
+          cat >> notes.md <<EOF
+          ## Install
+
+          Linux x86_64 and aarch64, glibc 2.35 or newer. See the README's Install section.
+
+          \`\`\`sh
+          curl -fsSLO $base/zipherd-$VERSION-x86_64-linux-gnu.tar.gz
+          curl -fsSLO $base/SHA256SUMS
+          sha256sum --ignore-missing -c SHA256SUMS
+          gh attestation verify zipherd-$VERSION-x86_64-linux-gnu.tar.gz --repo $GITHUB_REPOSITORY
+          \`\`\`
+
+          Container image: \`ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/zipherd:$VERSION\`
+
+          Built from $SHA.
+          EOF
+          cat notes.md
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            echo "::error::a release (or draft) named $TAG exists already; delete a leftover draft and re-run"
+            exit 1
+          fi
+          if git ls-remote --exit-code --tags origin "refs/tags/$TAG" > /dev/null; then
+            echo "::error::tag $TAG exists already"
+            exit 1
+          fi
+          args=(--draft --target "$SHA" --title "zipherd $VERSION" --notes-file notes.md)
+          if [ "$PRERELEASE" = true ]; then args+=(--prerelease); fi
+          if [ -z "$(contrib/release/changelog-section.sh "$VERSION")" ]; then args+=(--generate-notes); fi
+          # A draft first, with every asset; publishing it creates the tag.
+          gh release create "$TAG" "${args[@]}" dist/*
+          gh release edit "$TAG" --draft=false --latest="$LATEST"
+          tagged=$(git ls-remote --tags origin "refs/tags/$TAG" | cut -f1)
+          if [ "$tagged" != "$SHA" ]; then
+            echo "::error::$TAG points at '$tagged', expected $SHA"
+            exit 1
+          fi
+          echo "::notice::published $TAG at $SHA"
+
+  image:
+    needs: [plan, build, publish]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      LATEST: ${{ needs.plan.outputs.latest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: zipherd-*-linux-gnu
+          path: dist
+          merge-multiple: true
+      - name: Build context
+        id: ctx
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -c ./*.tar.gz.sha256)
+          for pair in x86_64:amd64 aarch64:arm64; do
+            a=${pair%:*} p=${pair#*:} n="zipherd-$VERSION-${pair%:*}-linux-gnu"
+            mkdir -p "ctx/dist/$p"
+            tar -xzf "dist/$n.tar.gz" -C "ctx/dist/$p" --strip-components=1 "$n/zipherd"
+            echo "$a -> linux/$p"
+          done
+          echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/zipherd" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Build and push
+        id: push
+        env:
+          IMAGE: ${{ steps.ctx.outputs.image }}
+          REVISION: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Reproducible: file times from the commit, no buildx provenance
+          # manifests (the attestation below replaces them). So a re-run
+          # builds the same digest and can tell its own earlier push apart
+          # from anything else under the tag.
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          build() {
+            docker buildx build ctx -f contrib/docker/Dockerfile \
+              --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+              --label "org.opencontainers.image.version=$VERSION" \
+              --label "org.opencontainers.image.revision=$REVISION" "$@"
+          }
+          build --output "type=oci,dest=$RUNNER_TEMP/image.tar,rewrite-timestamp=true" --metadata-file built.json
+          digest=$(jq -r '."containerimage.digest"' built.json)
+          echo "built $digest"
+          if existing=$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{json .Manifest}}' 2> /dev/null | jq -r .digest); then
+            if [ "$existing" != "$digest" ]; then
+              echo "::error::$IMAGE:$VERSION exists with digest $existing, not this build's $digest; image tags are never overwritten"
+              exit 1
+            fi
+            echo "::notice::$IMAGE:$VERSION is this build ($digest), pushed by an earlier attempt; attesting it"
+          else
+            tags=(-t "$IMAGE:$VERSION")
+            if [ "$LATEST" = true ]; then
+              tags+=(-t "$IMAGE:${VERSION%.*}" -t "$IMAGE:latest")
+            fi
+            build "${tags[@]}" --output "type=image,push=true,rewrite-timestamp=true" --metadata-file meta.json
+            pushed=$(jq -r '."containerimage.digest"' meta.json)
+            if [ "$pushed" != "$digest" ]; then
+              echo "::warning::pushed digest $pushed differs from the first build's $digest (build not reproducible)"
+              digest=$pushed
+            fi
+          fi
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.ctx.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false

@@ -34,3 +34,57 @@ jobs:
             echo "duplicate zakura crates in the dependency graph" >&2
             exit 1
           fi
+
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          # Built from source by version; the Go module checksum database
+          # verifies it.
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$RUNNER_TEMP/bin/actionlint" -color
+      - name: shellcheck
+        run: shellcheck install.sh contrib/release/*.sh
+      - name: install.sh against a local fake release, with --systemd
+        run: contrib/release/test-install.sh --systemd
+      - name: Container image from a stand-in binary
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/dist/amd64
+          cp /bin/true ctx/dist/amd64/zipherd
+          docker build -f contrib/docker/Dockerfile -t zipherd:ci ctx
+          docker run --rm zipherd:ci
+          test "$(docker image inspect -f '{{.Config.User}}' zipherd:ci)" = 65532:65532
+          test "$(docker image inspect -f '{{.Config.StopSignal}}' zipherd:ci)" = SIGINT
+          # A new named volume takes /data's owner from the image, so the
+          # non-root user can write to it. (zipherd keeps each chain's
+          # directory under it at mode 700 itself.)
+          docker run --rm -v zipherd-ci:/data zipherd:ci
+          busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          owner=$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u' /data)
+          echo "/data in a new volume: owner $owner"
+          test "$owner" = 65532
+          docker volume rm zipherd-ci
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Container image builds reproducibly (release re-runs rely on it)
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/dist/arm64
+          cp ctx/dist/amd64/zipherd ctx/dist/arm64/zipherd
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          for n in 1 2; do
+            docker buildx build ctx -f contrib/docker/Dockerfile --no-cache \
+              --platform linux/amd64,linux/arm64 --provenance=false --sbom=false \
+              --label org.opencontainers.image.version=0.0.0 \
+              --output "type=oci,dest=$RUNNER_TEMP/image$n.tar,rewrite-timestamp=true" \
+              --metadata-file "meta$n.json"
+          done
+          a=$(jq -r '."containerimage.digest"' meta1.json)
+          b=$(jq -r '."containerimage.digest"' meta2.json)
+          echo "$a"; echo "$b"
+          test "$a" = "$b"
