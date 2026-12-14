@@ -1,0 +1,85 @@
+# systemd unit for zipherd. Install as /etc/systemd/system/zipherd.service.
+#
+# Expects a `zipherd` system user and the wallet in /var/lib/zipherd, set up
+# with `zipherd --datadir /var/lib/zipherd init` run as that user. Settings,
+# including the chain (`chain = "test"` for testnet), live in
+# /var/lib/zipherd/zipherd.toml. Logs go to the journal: journalctl -u zipherd.
+#
+# The daemon never needs the wallet passphrase: it syncs and hands out
+# addresses without it, and sends are unlocked over RPC with
+# `walletpassphrase`. Do not put the passphrase in this unit or its
+# environment file.
+#
+# Local changes belong in a drop-in (systemctl edit zipherd), so an upgrade of
+# this file does not overwrite them.
+
+[Unit]
+Description=zipherd shielded Zcash wallet server
+Documentation=https://github.com/atmospherelabs-dev/zipher-server
+Wants=network-online.target
+After=network-online.target
+# If the node runs on this host under systemd, order zipherd after it in a
+# drop-in, e.g. After=zakurad.service (or zebrad.service).
+StartLimitIntervalSec=600
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=zipherd
+Group=zipherd
+Environment=HOME=/var/lib/zipherd
+ExecStart=/usr/local/bin/zipherd --datadir /var/lib/zipherd run
+
+# Optional secrets, such as ZIPHERD_RPC_PASSWORD when rpcuser is set. systemd
+# reads this file as root before starting zipherd, so keep it root-owned with
+# mode 600 (contrib/systemd/zipherd.env.example lists what it may hold).
+EnvironmentFile=-/etc/zipherd/zipherd.env
+# Alternatively hand the RPC password over as a credential: uncomment, and set
+# rpcpassword_file = "/run/credentials/zipherd.service/rpcpassword"
+# in zipherd.toml. The source file stays root-only (mode 600).
+#LoadCredential=rpcpassword:/etc/zipherd/rpcpassword
+
+# zipherd shuts down cleanly on SIGINT (as on Ctrl-C): it stops its wallets
+# and removes its cookie. Give a large store time to close.
+KillSignal=SIGINT
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=15
+
+StateDirectory=zipherd
+StateDirectoryMode=0700
+UMask=0077
+LimitNOFILE=65536
+SyslogIdentifier=zipherd
+
+# Hardening. zipherd needs network access, its data directory and nothing
+# else. A walletnotify command runs under the same restrictions.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+DevicePolicy=closed
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RemoveIPC=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target

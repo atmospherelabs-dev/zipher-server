@@ -34,3 +34,34 @@ jobs:
             echo "duplicate zakura crates in the dependency graph" >&2
             exit 1
           fi
+
+  packaging:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          # Built from source by version; the Go module checksum database
+          # verifies it.
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/rhysd/actionlint/cmd/actionlint@v1.7.12
+          "$RUNNER_TEMP/bin/actionlint" -color
+      - name: shellcheck
+        run: shellcheck install.sh contrib/release/*.sh
+      - name: install.sh against a local fake release, with --systemd
+        run: contrib/release/test-install.sh --systemd
+      - name: Container image from a stand-in binary
+        run: |
+          set -euo pipefail
+          mkdir -p ctx/dist/amd64
+          cp /bin/true ctx/dist/amd64/zipherd
+          docker build -f contrib/docker/Dockerfile -t zipherd:ci ctx
+          docker run --rm zipherd:ci
+          test "$(docker image inspect -f '{{.Config.User}}' zipherd:ci)" = 65532:65532
+          test "$(docker image inspect -f '{{.Config.StopSignal}}' zipherd:ci)" = SIGINT
+          # A new named volume takes /data's owner and mode from the image.
+          docker run --rm -v zipherd-ci:/data zipherd:ci
+          busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          test "$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u %a' /data)" = "65532 700"
+          docker volume rm zipherd-ci
