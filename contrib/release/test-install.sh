@@ -20,7 +20,7 @@ with_systemd=0
 tmp=$(mktemp -d)
 server_pid=""
 cleanup() {
-    [ -n "$server_pid" ] && kill "$server_pid" 2> /dev/null || true
+    if [ -n "$server_pid" ]; then kill "$server_pid" 2> /dev/null || true; fi
     rm -rf "$tmp"
 }
 trap cleanup EXIT
@@ -30,7 +30,7 @@ case "$(uname -m)" in
     aarch64 | arm64) arch=aarch64 ;;
     *) echo "unsupported test host" >&2; exit 1 ;;
 esac
-other=$([ "$arch" = x86_64 ] && echo aarch64 || echo x86_64)
+if [ "$arch" = x86_64 ]; then other=aarch64; else other=x86_64; fi
 export ZIPHERD_INSTALL_OS=Linux # lets the binary cases run on a macOS laptop too
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
