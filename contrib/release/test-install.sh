@@ -86,7 +86,22 @@ server_pid=$!
 for _ in $(seq 50); do [ -s "$tmp/port" ] && break; sleep 0.1; done
 url="http://127.0.0.1:$(cat "$tmp/port")"
 
-inst() { sh "$root/install.sh" --releases-url "$url" --attestation skip --yes "$@"; }
+# A stand-in gh: FAKE_GH=ok (verifies), bad (attestation fails) or nologin.
+mkdir -p "$tmp/gh"
+cat > "$tmp/gh/gh" << 'EOF'
+#!/bin/sh
+case "$1 ${FAKE_GH:-}" in
+    "auth nologin") exit 1 ;;
+    "auth "*) exit 0 ;;
+    "attestation ok") echo "verified" ;;
+    *) echo "no matching attestation" >&2; exit 1 ;;
+esac
+EOF
+chmod +x "$tmp/gh/gh"
+export PATH="$tmp/gh:$PATH" FAKE_GH=ok
+
+# A local mirror is http, so it is accepted only with --attestation require.
+inst() { sh "$root/install.sh" --releases-url "$url" --attestation require --yes "$@"; }
 
 # Latest release into a user-writable prefix.
 mkdir -p "$tmp/p1"
@@ -136,37 +151,42 @@ expect_fail "an unknown release" "download of SHA256SUMS" --prefix "$tmp/p4" --v
 expect_fail "a malformed version" "not a release version" --prefix "$tmp/p4" --version 'latest;rm'
 expect_fail "an unknown architecture" "no release build" --prefix "$tmp/p4" --arch riscv64
 expect_fail "a relative prefix" "absolute path" --prefix bin
+expect_fail "a --systemd prefix under /home" "ProtectHome" --prefix /home/op/bin --systemd
+expect_fail "a --systemd prefix with odd characters" "may only hold" --prefix '/opt/a|b' --systemd
 [ ! -e "$tmp/p4/zipherd" ] || fail "a refused install left a binary"
 
-# Attestation, with a stand-in gh: FAKE_GH=ok|bad|nologin.
-mkdir -p "$tmp/gh"
-cat > "$tmp/gh/gh" << 'EOF'
-#!/bin/sh
-case "$1 ${FAKE_GH:-}" in
-    "auth nologin") exit 1 ;;
-    "auth "*) exit 0 ;;
-    "attestation ok") echo "verified" ;;
-    *) echo "no matching attestation" >&2; exit 1 ;;
-esac
-EOF
-chmod +x "$tmp/gh/gh"
-ghinst() { PATH="$tmp/gh:$PATH" sh "$root/install.sh" --releases-url "$url" --yes --prefix "$tmp/p5" "$@"; }
+# A mirror is trusted only through the attestation.
+mir() { sh "$root/install.sh" --releases-url "$url" --yes --prefix "$tmp/p5" "$@"; }
+expect_mir_fail() {
+    local what=$1 pattern=$2
+    shift 2
+    if mir "$@" > "$tmp/log" 2>&1; then cat "$tmp/log"; fail "$what: succeeded"; fi
+    grep -q "$pattern" "$tmp/log" || { cat "$tmp/log"; fail "$what: no '$pattern'"; }
+    pass "$what is refused"
+}
 mkdir -p "$tmp/p5"
-FAKE_GH=ok ghinst > "$tmp/log" 2>&1 || { cat "$tmp/log"; fail "attestation ok"; }
-grep -q "attestation ok" "$tmp/log" || fail "attestation not checked"
-FAKE_GH=nologin ghinst > "$tmp/log" 2>&1 || { cat "$tmp/log"; fail "attestation auto, gh logged out"; }
-grep -q "gh is not logged in" "$tmp/log" || fail "logged-out gh not reported"
-pass "attestation: checked when gh is logged in, skipped with a note otherwise"
-rm -f "$tmp/p5/zipherd"
-if FAKE_GH=bad ghinst > "$tmp/log" 2>&1; then fail "a failed attestation installed"; fi
-grep -q "attestation check failed" "$tmp/log" || fail "failed attestation not reported"
-if FAKE_GH=nologin ghinst --attestation require > "$tmp/log" 2>&1; then fail "require passed without attestation"; fi
-[ ! -e "$tmp/p5/zipherd" ] || fail "a refused attestation left a binary"
-pass "a failed attestation is refused (auto and require)"
+expect_mir_fail "an http mirror without an explicit --attestation require" "not https"
+expect_mir_fail "an http mirror with --attestation auto" "not https" --attestation auto
+expect_mir_fail "an http mirror with --attestation skip" "not https" --attestation skip
+expect_fail "an https mirror with --attestation skip" "skip is refused" \
+    --releases-url "https://mirror.invalid/releases" --attestation skip
+FAKE_GH=nologin expect_mir_fail "a mirror with gh logged out" "logged in" --attestation require
+FAKE_GH=bad expect_mir_fail "a mirror whose attestation fails" "attestation check failed" --attestation require
+mkdir -p "$tmp/nogh"
+for c in sh curl tar gzip awk grep sed sha256sum shasum mktemp uname id dirname wc tr cat mkdir rm install mv; do
+    if p=$(command -v "$c"); then ln -sf "$p" "$tmp/nogh/$c"; fi
+done
+PATH="$tmp/nogh" expect_mir_fail "a mirror without gh" "needs the GitHub CLI" --attestation require
+[ ! -e "$tmp/p5/zipherd" ] || fail "a refused mirror install left a binary"
+mir --attestation require > "$tmp/log" 2>&1 || { cat "$tmp/log"; fail "mirror with attestation"; }
+grep -q "attestation ok" "$tmp/log" || fail "mirror attestation not checked"
+pass "a mirror installs once the attestation checks out"
+[ ! -e "$tmp/p4/zipherd" ] || fail "a refused install left a binary"
+
 ZIPHERD_INSTALL_OS=Darwin expect_fail "a non-Linux host" "built for Linux" --prefix "$tmp/p4"
 
 # Root steps are never run without a confirmation or --yes.
-if sh "$root/install.sh" --releases-url "$url" --attestation skip --prefix /nonexistent-root-only/bin \
+if sh "$root/install.sh" --releases-url "$url" --attestation require --prefix /nonexistent-root-only/bin \
     < /dev/null > "$tmp/log" 2>&1 && [ "$(id -u)" != 0 ]; then
     cat "$tmp/log"
     fail "root step ran without confirmation"

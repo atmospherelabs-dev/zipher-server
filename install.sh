@@ -14,7 +14,8 @@
 #      checks the tarball's SHA-256 against SHA256SUMS;
 #   3. if the GitHub CLI (gh) is installed and logged in, checks the
 #      tarball's build provenance attestation (--attestation require makes
-#      that mandatory, --attestation skip turns it off);
+#      that mandatory, --attestation skip turns it off; a --releases-url
+#      other than GitHub's always requires it);
 #   4. checks that the binary runs here and reports the expected version;
 #   5. installs it as <prefix>/zipherd (default /usr/local/bin);
 #   6. with --systemd only: creates the `zipherd` system user, the data
@@ -30,10 +31,12 @@
 set -eu
 
 REPO="atmospherelabs-dev/zipher-server"
-RELEASES_URL="${ZIPHERD_RELEASES_URL:-https://github.com/${REPO}/releases}"
+DEFAULT_RELEASES_URL="https://github.com/${REPO}/releases"
+RELEASES_URL="${ZIPHERD_RELEASES_URL:-$DEFAULT_RELEASES_URL}"
 PREFIX="/usr/local/bin"
 VERSION=""
 ATTESTATION="auto"
+ATTESTATION_GIVEN=0
 ARCH=""
 SYSTEMD=0
 ASSUME_YES=0
@@ -59,7 +62,10 @@ Usage: sh install.sh [options]
   --dry-run            Download and verify, then only print what would be
                        installed and which commands would run as root
   --releases-url URL   Download from a mirror of the GitHub releases page
-                       (default: ${RELEASES_URL}); also ZIPHERD_RELEASES_URL
+                       (default: ${DEFAULT_RELEASES_URL}); also
+                       ZIPHERD_RELEASES_URL. A mirror needs the attestation
+                       check (gh, logged in); an http:// mirror also needs
+                       --attestation require given explicitly
   -h, --help           Show this help
 EOF
 }
@@ -73,8 +79,8 @@ while [ "$#" -gt 0 ]; do
         --version=*) VERSION=${1#*=}; shift ;;
         --prefix) [ "$#" -ge 2 ] || die "--prefix needs a value"; PREFIX=$2; shift 2 ;;
         --prefix=*) PREFIX=${1#*=}; shift ;;
-        --attestation) [ "$#" -ge 2 ] || die "--attestation needs a value"; ATTESTATION=$2; shift 2 ;;
-        --attestation=*) ATTESTATION=${1#*=}; shift ;;
+        --attestation) [ "$#" -ge 2 ] || die "--attestation needs a value"; ATTESTATION=$2; ATTESTATION_GIVEN=1; shift 2 ;;
+        --attestation=*) ATTESTATION=${1#*=}; ATTESTATION_GIVEN=1; shift ;;
         --arch) [ "$#" -ge 2 ] || die "--arch needs a value"; ARCH=$2; shift 2 ;;
         --arch=*) ARCH=${1#*=}; shift ;;
         --releases-url) [ "$#" -ge 2 ] || die "--releases-url needs a value"; RELEASES_URL=$2; shift 2 ;;
@@ -89,7 +95,29 @@ done
 
 case "$ATTESTATION" in auto | require | skip) ;; *) die "--attestation must be auto, require or skip" ;; esac
 case "$PREFIX" in /*) ;; *) die "--prefix must be an absolute path" ;; esac
+if [ "$SYSTEMD" = 1 ]; then
+    # The unit names the binary in ExecStart, and its sandbox hides home
+    # directories (ProtectHome).
+    case "$PREFIX" in
+        *[!A-Za-z0-9/._+-]*) die "--systemd: --prefix may only hold letters, digits and / . _ + -" ;;
+        /home | /home/* | /root | /root/* | /run/user/*) die "--systemd: the unit cannot run a binary under $PREFIX (ProtectHome=yes); use a prefix such as /usr/local/bin" ;;
+    esac
+fi
 RELEASES_URL=${RELEASES_URL%/}
+
+# Files from anywhere but GitHub's own releases page are trusted only through
+# the attestation: SHA256SUMS comes from the same place as the tarball.
+if [ "$RELEASES_URL" != "$DEFAULT_RELEASES_URL" ]; then
+    case "$RELEASES_URL" in
+        https://*) ;;
+        *) [ "$ATTESTATION_GIVEN" = 1 ] && [ "$ATTESTATION" = require ] ||
+            die "$RELEASES_URL is not https: pass --attestation require to accept it on the attestation alone" ;;
+    esac
+    case "$ATTESTATION" in
+        skip) die "--releases-url $RELEASES_URL is not GitHub's releases page: the attestation check is required there, so --attestation skip is refused" ;;
+        auto) ATTESTATION=require; say "$RELEASES_URL is not GitHub's releases page: the attestation check is required" ;;
+    esac
+fi
 
 # --- platform ---------------------------------------------------------------
 
@@ -122,8 +150,8 @@ fi
 
 curl_opts="-fsSL --retry 3"
 case "$RELEASES_URL" in
-    https://*) curl_opts="$curl_opts --proto =https --tlsv1.2" ;;
-    *) say "warning: $RELEASES_URL is not https; relying on SHA256SUMS alone" ;;
+    https://*) curl_opts="$curl_opts --proto =https --proto-redir =https --tlsv1.2" ;;
+    *) say "warning: $RELEASES_URL is not https; relying on the attestation" ;;
 esac
 
 # --- which release ----------------------------------------------------------
@@ -175,7 +203,8 @@ attest() {
 case "$ATTESTATION" in
     skip) say "attestation: skipped (--attestation skip)" ;;
     require)
-        command -v gh > /dev/null 2>&1 || die "--attestation require needs the GitHub CLI (gh)"
+        command -v gh > /dev/null 2>&1 || die "the attestation check needs the GitHub CLI (gh)"
+        gh auth status > /dev/null 2>&1 || die "the attestation check needs gh to be logged in (gh auth login)"
         attest || { cat "$work/attestation.log" >&2; die "attestation check failed"; }
         say "attestation ok: built by $REPO's release workflow"
         ;;

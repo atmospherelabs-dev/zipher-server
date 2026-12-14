@@ -21,6 +21,21 @@ failed, and nothing that exists is changed: the workflow stops if the tag,
 the release or the image tag already exists, and it refuses a version that
 is not newer than the latest release.
 
+## Repository settings (once)
+
+- **Environment `release`** (Settings → Environments; the publish job
+  creates it on first use): set its deployment branches to `main` only, and
+  optionally add required reviewers so each release waits for an approval.
+- **Tag ruleset** (Settings → Rules → Rulesets → New tag ruleset) for
+  `v*`: restrict updates and deletions, so a published tag cannot be moved
+  or removed. Leave creation allowed: publishing the release creates it.
+- **Immutable releases** (Settings → General → Releases): once published, a
+  release's assets and tag cannot change.
+- **Branch protection on `main`**: pull requests and the CI checks `check`
+  and `packaging` required, since every commit there can become a release.
+- After the first release, make the `zipherd` container package public
+  (the organization's Packages → zipherd → Package settings).
+
 ## Cut a release
 
 1. On a branch, set `version` in `Cargo.toml` and run `cargo check` so
@@ -48,7 +63,10 @@ Commits that do not change the version release nothing.
   failed jobs. If it stopped after creating a draft release, delete that
   draft first (Releases → the draft → Delete); a draft has no tag.
 - **Only the image job failed:** re-run it; the release is already out and
-  the job reuses the same binaries.
+  the job reuses the same binaries. The image builds reproducibly, so if an
+  earlier attempt pushed it but failed to attest it, the re-run checks the
+  pushed digest is the one it builds and attests it; any other image under
+  the tag stops the job.
 
 ## Hotfix
 

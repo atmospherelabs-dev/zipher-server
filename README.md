@@ -47,7 +47,8 @@ this README and the changelog.
 With `--systemd` it also creates a `zipherd` system user, `/var/lib/zipherd`
 (mode 700), `/etc/zipherd` and the systemd unit, without starting anything.
 It lists every step that needs root and asks before running it through sudo
-(`--yes` skips the question, `--dry-run` only shows them). It never asks for
+(`--yes` skips the question, `--dry-run` only shows them). From a mirror
+(`--releases-url`) it insists on the attestation check. It never asks for
 or stores a seed or passphrase. Download it and read it first:
 
 ```sh
@@ -101,7 +102,10 @@ journalctl -u zipherd -f
 ```
 
 Put local changes (for example `After=zakurad.service`) in a drop-in with
-`sudo systemctl edit zipherd`.
+`sudo systemctl edit zipherd`. A `walletnotify` command runs inside the same
+sandbox; the unit's `MemoryDenyWriteExecute=yes` breaks scripts on JIT
+runtimes (Node.js, Java), so such a script needs
+`MemoryDenyWriteExecute=no` in a drop-in.
 
 ### Run it with Docker
 
@@ -118,12 +122,13 @@ sudo install -d -m 0700 -o 65532 -g 65532 /srv/zipherd
 docker run --rm -it --network host -v /srv/zipherd:/data \
   ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z init      # asks for the passphrase
 sudoedit /srv/zipherd/zipherd.toml
-docker run -d --name zipherd --restart unless-stopped --network host \
+docker run -d --name zipherd --restart unless-stopped --stop-timeout 120 --network host \
   -v /srv/zipherd:/data ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z
 docker logs -f zipherd
 ```
 
-The container stops cleanly on `docker stop` (SIGINT).
+The container stops cleanly on `docker stop` (SIGINT); `--stop-timeout 120`
+gives a large store time to close, as the systemd unit does.
 
 ### Build from source
 
