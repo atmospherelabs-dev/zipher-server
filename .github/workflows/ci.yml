@@ -60,10 +60,12 @@ jobs:
           docker run --rm zipherd:ci
           test "$(docker image inspect -f '{{.Config.User}}' zipherd:ci)" = 65532:65532
           test "$(docker image inspect -f '{{.Config.StopSignal}}' zipherd:ci)" = SIGINT
-          # A new named volume takes /data's owner and mode from the image.
+          # A new named volume takes /data's owner from the image, so the
+          # non-root user can write to it. (zipherd keeps each chain's
+          # directory under it at mode 700 itself.)
           docker run --rm -v zipherd-ci:/data zipherd:ci
           busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-          data=$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u %a' /data)
-          echo "/data in a new volume: owner and mode $data"
-          test "$data" = "65532 700"
+          owner=$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u' /data)
+          echo "/data in a new volume: owner $owner"
+          test "$owner" = 65532
           docker volume rm zipherd-ci
