@@ -63,5 +63,7 @@ jobs:
           # A new named volume takes /data's owner and mode from the image.
           docker run --rm -v zipherd-ci:/data zipherd:ci
           busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
-          test "$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u %a' /data)" = "65532 700"
+          data=$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u %a' /data)
+          echo "/data in a new volume: owner and mode $data"
+          test "$data" = "65532 700"
           docker volume rm zipherd-ci

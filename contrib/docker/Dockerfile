@@ -28,7 +28,7 @@ LABEL org.opencontainers.image.source="https://github.com/atmospherelabs-dev/zip
       org.opencontainers.image.description="Shielded Zcash wallet server with a Bitcoin Core-compatible JSON-RPC" \
       org.opencontainers.image.licenses="MIT OR Apache-2.0"
 COPY --chmod=0755 dist/${TARGETARCH}/zipherd /usr/local/bin/zipherd
-COPY --from=prep --chown=65532:65532 /out/data /data
+COPY --from=prep --chown=65532:65532 --chmod=0700 /out/data /data
 ENV ZIPHERD_DATADIR=/data \
     HOME=/data
 USER 65532:65532
