@@ -7,9 +7,11 @@
 //! address index answers for those strings like it does for t-addresses, so
 //! coins are found the same way: one `getaddressutxos` per pass.
 //!
-//! The key derivation is provisional in the wallet libraries (a later change
-//! would make funds unrecoverable from the seed), so receivers are issued on
-//! test networks only.
+//! Receivers are issued on test networks only. The key derivation matches
+//! the published vectors on every network, Mainnet's included (see the
+//! tests), but Common 7.0 still gives the post-quantum receiver a provisional
+//! typecode (0x04): an address issued under it is not durable, and moves when
+//! the ZIP assigns the permanent one.
 //!
 //! Key profile: Bonsai keys are "custody" (unpruned: a 2^28-signature budget,
 //! ~0.4 s to derive or sign) or "regular" (pruned: 2^21 signatures, ~30-50 ms).
@@ -201,8 +203,8 @@ impl PqUtxo {
 pub fn allowed(network: &Network) -> Result<()> {
     if network.network_type() == NetworkType::Main {
         bail!(
-            "post-quantum (Bonsai) addresses are only issued on test networks: their key derivation is not final, \
-             and funds sent to them could become unrecoverable from the seed"
+            "post-quantum (Bonsai) addresses are only issued on test networks: their receiver typecode is still \
+             provisional (Common 7.0), so an address issued now would not be durable"
         );
     }
     Ok(())
@@ -515,6 +517,19 @@ fn derive_key(
     profile: PqProfile,
 ) -> Result<PqKey> {
     allowed(&network)?;
+    derive_key_on(ctx, network, seed, account, index, profile)
+}
+
+/// [`derive_key`] without the network guard: the derivation itself, which the
+/// published vectors check on every network.
+fn derive_key_on(
+    ctx: &KeyCtx,
+    network: Network,
+    seed: &SecretVec<u8>,
+    account: u32,
+    index: u32,
+    profile: PqProfile,
+) -> Result<PqKey> {
     let row = &ctx.row;
     let zip32_raw = row.zip32_index.ok_or_else(|| anyhow!("this account has no seed (watch-only)"))?;
     let zip32_index = zip32::AccountId::try_from(zip32_raw).map_err(|_| anyhow!("bad account index"))?;
@@ -1987,5 +2002,121 @@ mod tests {
         for (n, actions) in [(1, 3 + 2), (10, 10 + 2), (30, 29 + 2)] {
             assert_eq!(selection_fee(&NET, target, PqSource::Transparent, n).unwrap(), actions * 5_000, "{n} inputs");
         }
+    }
+
+    /// A key context for `account` of the fixture seed on `net`, at `tip`.
+    fn fixture_ctx(net: Network, account: u32, tip: u32) -> KeyCtx {
+        use crate::wallet::UfvkText;
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
+            &net,
+            fixture_seed().expose_secret(),
+            zip32::AccountId::try_from(account).unwrap(),
+        )
+        .unwrap();
+        KeyCtx {
+            row: crate::lean::AccountRow {
+                id: account,
+                name: None,
+                ufvk: usk.to_unified_full_viewing_key().text(&net).unwrap(),
+                birthday: 1,
+                seed_fingerprint: None,
+                zip32_index: Some(account),
+            },
+            tip,
+        }
+    }
+
+    /// Every row of the wallet libraries' published Bonsai recovery vectors
+    /// (`testdata/bonsai_recovery_vectors.txt`, wallet-libraries baf6b11:
+    /// regular profile, seed 00..1f, ZIP 333 external keys), Mainnet's
+    /// included: zipherd's derivation gives the same public key, commitment
+    /// and address. Mainnet is derived with the guard set aside; issuing
+    /// stays refused there.
+    #[test]
+    fn every_published_bonsai_recovery_vector_matches() {
+        let text = include_str!("../testdata/bonsai_recovery_vectors.txt");
+        let mut checked = std::collections::BTreeMap::new();
+        for line in text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty()) {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let [network, account, index, public_key, commitment, address] = f[..] else { panic!("{line}") };
+            let (net, tip) = match network {
+                "main" => (Network::MainNetwork, crate::net::MAIN_NU8_HEIGHT),
+                "test" => (NET, TIP),
+                "regtest" => (Network::regtest_default(), 1_000),
+                other => panic!("{other}"),
+            };
+            let (account, index) = (account.parse().unwrap(), index.parse().unwrap());
+            let ctx = fixture_ctx(net, account, tip);
+            let k = derive_key_on(&ctx, net, &fixture_seed(), account, index, PqProfile::Regular).unwrap();
+            assert_eq!(hex::encode(&k.public_key), public_key, "{line}");
+            assert_eq!(hex::encode(k.commitment), commitment, "{line}");
+            assert_eq!(k.address, address, "{line}");
+            *checked.entry(network).or_insert(0) += 1;
+        }
+        assert_eq!(checked, [("main", 1), ("regtest", 3), ("test", 1)].into_iter().collect());
+        // The guarded path still refuses Mainnet.
+        let ctx = fixture_ctx(Network::MainNetwork, 0, crate::net::MAIN_NU8_HEIGHT);
+        assert!(derive_key(&ctx, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).is_err());
+    }
+
+    /// The origin zipherd hands the signer gives the key material of the
+    /// libraries' independent ZIP 333 vectors (zakura-pq-keys
+    /// `derivation_vectors`: BLAKE2b-256 of `secret || pk_seed` for seed 00..1f,
+    /// account 3, index 9, regular, computed outside the libraries from ZIP 32's
+    /// registered derivation). There are no published vectors for custody
+    /// (high-volume) keys; theirs differs from the regular key only in the
+    /// tag's mode byte, checked here against the same derivation.
+    #[test]
+    fn signer_origins_match_the_zip_333_derivation_vectors() {
+        let fp = |net: Network, profile| {
+            let origin = key_origin(&net, zip32::AccountId::try_from(3).unwrap(), 9, profile).unwrap();
+            let m = zakura_pq_keys::derive_pq_key_material(&fixture_seed(), &origin).unwrap();
+            blake2b_simd::Params::new().hash_length(32).hash(m.expose_secret()).to_hex().to_string()
+        };
+        let test = "9fdafed532c0836a9cf98429187ec4d91c56148e4e9a7fa210bc5f2f9f4739d6";
+        let main = "18e82520bec669bad757ca697a3cd0dbac45263135ff5a8ebc40a23e6e29e927";
+        assert_eq!(fp(NET, PqProfile::Regular), test);
+        assert_eq!(fp(Network::regtest_default(), PqProfile::Regular), test);
+        assert_eq!(fp(Network::MainNetwork, PqProfile::Regular), main);
+        for net in [NET, Network::MainNetwork] {
+            assert_ne!(fp(net, PqProfile::HighVolume), fp(net, PqProfile::Regular));
+        }
+        assert_eq!(policy(PqProfile::Regular), PqKeyPolicy::first_slice());
+        assert_eq!((PqProfile::Regular.code(), PqProfile::HighVolume.code()), (0, 1));
+    }
+
+    /// The PCZT origin of a key (ZIP 374 v3, Common #907 and #900): ZIP 333
+    /// and the full path `[coin_type, account, scope, index]`, scheme 1
+    /// (Bonsai), mode 0 regular or 1 custody.
+    #[test]
+    fn pczt_origins_carry_the_full_zip_333_path() {
+        for (net, coin) in [(NET, 1), (Network::regtest_default(), 1), (Network::MainNetwork, 133)] {
+            for (profile, mode) in [(PqProfile::Regular, 0), (PqProfile::HighVolume, 1)] {
+                let o = pczt_key_origin([7; 32], &net, 2, 9, profile);
+                assert_eq!(o.seed_fingerprint(), &[7; 32]);
+                assert_eq!(o.zip_number(), 333);
+                assert_eq!(o.path(), &[coin, 2, 0, 9]);
+                assert_eq!((o.scheme(), o.mode()), (1, mode));
+            }
+        }
+    }
+
+    /// Keys issued by earlier builds stay theirs: custody (high-volume) keys,
+    /// zipherd's default profile, have no published vector, so this pins
+    /// what this build derives for seed 00..1f on Testnet, which equals what
+    /// main (Common 6fb8499, Bonsai 0.4.0-rc.2) derived: same ZIP 333 path and
+    /// tag, and Bonsai 0.4.0 restores rc.2 keys in both modes.
+    #[test]
+    fn custody_keys_are_unchanged_from_the_previous_libraries() {
+        // Printed by zakura-pq-keys at wallet-libraries 4991bd1 (main's pin),
+        // and the same at baf6b11.
+        const CUSTODY_KEY_0: &str = "5642f6af78f6099a73383e9951ebc1bf74c9ecb37456a3a501921d97cf4a4fa38754d33c6f6a55b3";
+        let ctx = fixture_ctx(NET, 0, TIP);
+        let k = derive_key_on(&ctx, NET, &fixture_seed(), 0, 0, PqProfile::HighVolume).unwrap();
+        assert_eq!(hex::encode(&k.public_key), CUSTODY_KEY_0);
+        let commitment =
+            zcash_transparent::pq::single_key::commitment(zcash_transparent::pq::ParameterSet::Bonsai, &k.public_key)
+                .unwrap();
+        assert_eq!(k.commitment, commitment);
     }
 }

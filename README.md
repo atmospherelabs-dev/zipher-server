@@ -137,10 +137,13 @@ work with few changes, and it is built directly on the
   - NU8 height: on Testnet, read from the node at startup and on every sync
     pass, so the wallet follows a test network that moves its fork
     (`nu8_height` pins it; a node that disagrees is then an error).
-  - Mainnet is refused: the key derivation is not final, and funds sent to
-    keys derived today could become unrecoverable from the seed. This does
-    not change at Mainnet's NU8 activation (below): zipherd issues no Bonsai
-    address and spends no Bonsai coin there.
+  - Mainnet is refused, at NU8 activation too (below): zipherd issues no
+    Bonsai address and spends no Bonsai coin there. Its key derivation
+    matches the wallet libraries' published recovery vectors and ZIP 333
+    derivation vectors on Mainnet as on Testnet, but Common 7.0 still marks
+    the post-quantum receiver's typecode (0x04) provisional: an address
+    issued under it is not durable. Keys and addresses issued on test
+    networks by earlier builds are unchanged.
   - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
     coinbase bundle (or Zakura's `coinbase` object), so its transparent and
     Bonsai outputs wait 100 blocks like any coinbase output.

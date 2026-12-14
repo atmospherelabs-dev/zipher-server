@@ -1,6 +1,12 @@
 block_mainnet_415000.hex: raw mainnet block 415,000 (hex), from the public
 chain, used to test block parsing.
 
+bonsai_recovery_vectors.txt: the Bonsai recovery vectors published by the
+wallet libraries (librustzcash/zcash_client_backend/src/pq_transparent/
+bonsai_recovery_vectors.txt at wallet-libraries baf6b11), copied unchanged:
+public seed 00..1f, regular keys on Mainnet, Testnet and Regtest. Checked by
+src/lean_pq.rs.
+
 pq_receiver_vectors.json: post-quantum receiver vectors published by Zakura
 Common (crates/zcash_address/src/kind/unified/pq_ua_lookup_vectors.json at
 common b8eb58fa, 7.0.0-alpha.8, #885), copied unchanged. An independent
