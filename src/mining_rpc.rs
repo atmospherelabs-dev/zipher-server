@@ -595,7 +595,9 @@ pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
         db(state, |d| d.batch(id))?.ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No payout with that id"))?;
     let txs = db(state, |d| d.txs(id))?;
     let rows = db(state, |d| d.recipients(id))?;
-    let tip = state.status.read().await.node_tip.map(u32::from);
+    // Confirmations as `zipherd_sendstatus` counts them: from the wallet's
+    // scanned height, not the node's tip.
+    let tip = crate::rpc::confirmation_tip(state).await?;
     // Fill in fees learned since.
     let mut fees: HashMap<usize, u64> = HashMap::new();
     for t in &txs {

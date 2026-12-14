@@ -93,6 +93,8 @@ pub async fn walletpassphrasechange(state: &Arc<AppState>, params: &[Value]) -> 
     };
     let old = zeroize::Zeroizing::new(text(0, "oldpassphrase")?);
     let new = zeroize::Zeroizing::new(text(1, "newpassphrase")?);
+    // The same minimum as `zipherd init` and `createwallet`.
+    crate::secrets::check_new_passphrase(&new).map_err(|e| param_err(format!("newpassphrase: {e}")))?;
     let Ok(_one_at_a_time) = state.unlock_lock.try_lock() else {
         return Err(RpcError::new(code::WALLET_ERROR, "Another passphrase call is in progress"));
     };
@@ -1702,7 +1704,7 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
         .first()
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid or key required"))?;
-    let tip = state.status.read().await.node_tip.map(u32::from);
+    let tip = crate::rpc::confirmation_tip(state).await?;
     let report = send_report(&*state.store.lock().map_err(poisoned)?, id, tip).map_err(RpcError::from)?;
     // A key with nothing recorded (never used, or released because its only
     // transaction was signed but never committed or broadcast) is free: a
@@ -1715,7 +1717,8 @@ pub async fn zipherd_sendstatus(state: &Arc<AppState>, params: &[Value]) -> Resu
     })
 }
 
-/// `zipherd_sendstatus` from the send log at node tip `tip`. A payment is one
+/// `zipherd_sendstatus` from the send log at the wallet's scanned height
+/// `tip` ([`crate::rpc::confirmation_tip`]). A payment is one
 /// idempotency key, which may have several transactions (an invalid send and
 /// its replacements): by key, `outcome` is the payment's (paid if any of them
 /// is mined 10 deep, not paid only once all expired) and the transaction shown

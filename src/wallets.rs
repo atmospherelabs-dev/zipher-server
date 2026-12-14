@@ -67,6 +67,8 @@ pub struct Registry {
     loaded: RwLock<BTreeMap<String, Loaded>>,
     /// The default wallet's node store and sync status, which named wallets share.
     node_store: std::sync::Mutex<Option<(crate::wstore::LeanHandle, sync::SharedStatus)>>,
+    /// Held across `createwallet`: one wallet is created at a time.
+    creating: tokio::sync::Mutex<()>,
     me: Weak<Registry>,
 }
 
@@ -92,6 +94,7 @@ impl Registry {
             shared,
             loaded: RwLock::new(BTreeMap::new()),
             node_store: Default::default(),
+            creating: Default::default(),
             me: me.clone(),
         })
     }
@@ -331,9 +334,8 @@ impl Registry {
     /// at the current chain tip; then load it. Returns the wallet directory.
     pub async fn create(&self, name: &str, passphrase: Zeroizing<String>) -> Result<PathBuf> {
         check_name(name)?;
-        if passphrase.chars().count() < 12 {
-            bail!("passphrase must be at least 12 characters");
-        }
+        secrets::check_new_passphrase(&passphrase)?;
+        let _one_at_a_time = self.creating.lock().await;
         let config = self.config_for(name);
         if config.datadir.exists() {
             bail!("Wallet \"{name}\" already exists");
@@ -342,30 +344,10 @@ impl Registry {
         let birthday = backend.birthday(backend.tip().await?).await?;
 
         std::fs::create_dir_all(self.wallets_dir())?;
-        crate::create_private_dir(&config.datadir)?;
         let dir = config.datadir.clone();
-        let made = {
-            let config = config.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let phrase =
-                    Zeroizing::new(Mnemonic::<English>::generate(bip0039::Count::Words24).phrase().to_string());
-                let mnemonic = Mnemonic::<English>::from_phrase(phrase.as_str())?;
-                let seed = SecretVec::new(mnemonic.to_seed("").to_vec());
-                let network = config.chain.network();
-                let mut db = wallet::open(&config.wallet_db_path(), network)?;
-                wallet::init_or_migrate(&mut db, Some(&seed))?;
-                wallet::create_account(&mut db, &seed, &birthday)?;
-                let chain = config.chain.bitcoind_name();
-                secrets::write_sealed(&config.seed_path(), phrase.as_str(), passphrase.as_str(), chain)?;
-                // Prove the sealed seed opens before reporting success.
-                secrets::read_sealed(&config.seed_path(), passphrase.as_str(), chain)?;
-                Ok(())
-            })
-            .await?
-        };
-        if let Err(e) = made {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+        {
+            let (config, name) = (config.clone(), name.to_string());
+            tokio::task::spawn_blocking(move || make_seeded(&config, &name, &birthday, &passphrase)).await??;
         }
         self.load_and_remember(name).await?;
         // A new seed has no post-quantum history: record its key profile so
@@ -384,24 +366,22 @@ impl Registry {
     /// seed, waiting for `z_importviewingkey`.
     pub async fn create_watch_only(&self, name: &str) -> Result<PathBuf> {
         check_name(name)?;
+        let _one_at_a_time = self.creating.lock().await;
         let config = self.config_for(name);
         if config.datadir.exists() {
             bail!("Wallet \"{name}\" already exists");
         }
         std::fs::create_dir_all(self.wallets_dir())?;
-        crate::create_private_dir(&config.datadir)?;
         let dir = config.datadir.clone();
-        let made = {
-            let config = config.clone();
-            tokio::task::spawn_blocking(move || -> Result<()> {
-                let mut db = wallet::open(&config.wallet_db_path(), config.chain.network())?;
-                wallet::init_or_migrate(&mut db, None)
+        {
+            let (config, name) = (config.clone(), name.to_string());
+            tokio::task::spawn_blocking(move || {
+                make_in_new_dir(&config, &name, || {
+                    let mut db = wallet::open(&config.wallet_db_path(), config.chain.network())?;
+                    wallet::init_or_migrate(&mut db, None)
+                })
             })
-            .await?
-        };
-        if let Err(e) = made {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(e);
+            .await??;
         }
         self.load_and_remember(name).await?;
         Ok(dir)
@@ -417,14 +397,56 @@ impl Registry {
     }
 }
 
+/// Create wallet `name`'s directory, which must not exist yet, and fill it
+/// with `make`. The directory is created exclusively: of two calls for the
+/// same name only one gets it, so a failure here removes only what this call
+/// made, never another call's wallet.
+fn make_in_new_dir(config: &Config, name: &str, make: impl FnOnce() -> Result<()>) -> Result<()> {
+    let dir = &config.datadir;
+    match crate::create_new_private_dir(dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => bail!("Wallet \"{name}\" already exists"),
+        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+    }
+    let made = make();
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    made
+}
+
+/// A new wallet `name` in `config`'s directory: a new seed sealed with
+/// `passphrase`, its account born at `birthday`.
+fn make_seeded(
+    config: &Config,
+    name: &str,
+    birthday: &zcash_client_backend::data_api::AccountBirthday,
+    passphrase: &str,
+) -> Result<()> {
+    make_in_new_dir(config, name, || {
+        let phrase = Zeroizing::new(Mnemonic::<English>::generate(bip0039::Count::Words24).phrase().to_string());
+        let mnemonic = Mnemonic::<English>::from_phrase(phrase.as_str())?;
+        let seed = SecretVec::new(mnemonic.to_seed("").to_vec());
+        let network = config.chain.network();
+        let mut db = wallet::open(&config.wallet_db_path(), network)?;
+        wallet::init_or_migrate(&mut db, Some(&seed))?;
+        wallet::create_account(&mut db, &seed, birthday)?;
+        let chain = config.chain.bitcoind_name();
+        secrets::write_sealed(&config.seed_path(), phrase.as_str(), passphrase, chain)?;
+        // Prove the sealed seed opens before reporting success.
+        secrets::read_sealed(&config.seed_path(), passphrase, chain)?;
+        Ok(())
+    })
+}
+
 /// Add wallet `config`'s account to the shared node store `handle` if it is
 /// not there yet: the viewing key and birthday of the account in its
 /// `wallet.sqlite` (none yet for a watch-only wallet waiting for its key),
-/// then the addresses it handed out and the sends it recorded.
+/// then the addresses it handed out and the sends it recorded. An account
+/// already there under this wallet's name must have the same viewing key: one
+/// left by another wallet of that name (deleted, then created again) is
+/// refused, never taken as this wallet's.
 async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) -> Result<()> {
-    if handle.store.lock().await.account_of(&handle.owner).is_some() {
-        return Ok(());
-    }
     let network = config.chain.network();
     let path = config.wallet_db_path();
     let found = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -445,6 +467,13 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         Ok(Some((ufvk, birthday, derivation)))
     })
     .await??;
+    {
+        let store = handle.store.lock().await;
+        if let Some(id) = store.account_of(&handle.owner) {
+            let stored = store.accounts.iter().find(|a| a.id == id).map(|a| a.ufvk.as_str());
+            return check_same_account_on(&handle.owner, stored, found.as_ref().map(|f| f.0.as_str()), Some(&network));
+        }
+    }
     let Some((ufvk, birthday, derivation)) = found else { return Ok(()) };
     let crate::chain::Backend::Node(client) = crate::chain::Backend::from_config(config)? else {
         bail!("a shared node store needs a node backend");
@@ -479,6 +508,51 @@ async fn join_node_store(config: &Config, handle: &crate::wstore::LeanHandle) ->
         ),
     }
     Ok(())
+}
+
+/// Whether the shared store's account `owner` (viewing key `stored`) is the
+/// wallet's own (viewing key `wallet`, `None` while a watch-only wallet waits
+/// for its key).
+#[cfg(test)]
+fn check_same_account(owner: &str, stored: Option<&str>, wallet: Option<&str>) -> Result<()> {
+    check_same_account_on(owner, stored, wallet, None::<&zcash_protocol::consensus::Network>)
+}
+
+/// [`check_same_account`], comparing the two viewing keys as keys rather than
+/// as text when `network` is given: a key written by an older build may be
+/// encoded differently (receiver order, newer key types) and is still the
+/// same account. Text that does not decode is compared as text.
+fn check_same_account_on<P: zcash_protocol::consensus::Parameters>(
+    owner: &str,
+    stored: Option<&str>,
+    wallet: Option<&str>,
+    network: Option<&P>,
+) -> Result<()> {
+    let same = |s: &str, w: &str| {
+        s == w
+            || network.is_some_and(|n| {
+                use zcash_keys::keys::UnifiedFullViewingKey as Ufvk;
+                match (Ufvk::decode(n, s), Ufvk::decode(n, w)) {
+                    (Ok(a), Ok(b)) => {
+                        a.orchard() == b.orchard()
+                            && a.sapling().map(|k| k.to_bytes()) == b.sapling().map(|k| k.to_bytes())
+                            && a.p2pkh().map(|k| k.serialize()) == b.p2pkh().map(|k| k.serialize())
+                    }
+                    _ => false,
+                }
+            })
+    };
+    match (stored, wallet) {
+        (Some(s), Some(w)) if same(s, w) => Ok(()),
+        (_, None) => bail!(
+            "refusing to load: the shared node store has an account named {owner} but this wallet has no viewing \
+             key, so that account belongs to another wallet of the same name"
+        ),
+        _ => bail!(
+            "refusing to load: the shared node store's account named {owner} has a different viewing key than this \
+             wallet, so it belongs to another wallet of the same name"
+        ),
+    }
 }
 
 /// Raise the issued-address marks in zipherd's service database to what the
@@ -561,5 +635,117 @@ mod tests {
         for bad in ["", "default", "../x", "a/b", "a b", "é", &"a".repeat(65), "."] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
+    }
+
+    fn registry(dir: &std::path::Path, node: Option<&str>) -> Arc<Registry> {
+        use crate::config::{Chain, FileConfig};
+        let file = FileConfig { node_rpc: node.map(String::from), ..Default::default() };
+        let lwd = node.is_none().then(|| "https://127.0.0.1:1".to_string());
+        let config = Config::load_from(dir, file, Some(Chain::Test), lwd).unwrap();
+        std::fs::create_dir_all(config.datadir.join("wallets")).unwrap();
+        let (shutdown, _) = watch::channel(false);
+        Registry::new(
+            config,
+            Shared { auth: crate::auth::Auth::single("__cookie__:secret"), shutdown, started: Instant::now() },
+        )
+    }
+
+    fn birthday() -> zcash_client_backend::data_api::AccountBirthday {
+        use zcash_client_backend::data_api::chain::ChainState;
+        use zcash_primitives::block::BlockHash;
+        use zcash_protocol::consensus::BlockHeight;
+        zcash_client_backend::data_api::AccountBirthday::from_parts(
+            ChainState::empty(BlockHeight::from_u32(279_999), BlockHash([0; 32])),
+            None,
+        )
+    }
+
+    /// Concurrent `createwallet` calls for one name: exactly one creates the
+    /// wallet, the others are refused, and none removes the winner's files
+    /// (its sealed seed opens with its passphrase). A later failed create
+    /// leaves the wallet alone too.
+    #[test]
+    fn concurrent_creates_of_one_name_leave_one_intact_wallet() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = registry(dir.path(), None).config_for("hot");
+        let n = 6;
+        let start = Arc::new(std::sync::Barrier::new(n));
+        let results: Vec<(String, Result<()>)> = (0..n)
+            .map(|i| {
+                let (config, start) = (config.clone(), Arc::clone(&start));
+                std::thread::spawn(move || {
+                    let passphrase = format!("passphrase number {i}");
+                    start.wait();
+                    let r = make_seeded(&config, "hot", &birthday(), &passphrase);
+                    (passphrase, r)
+                })
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .collect();
+        let won: Vec<&String> = results.iter().filter(|(_, r)| r.is_ok()).map(|(p, _)| p).collect();
+        assert_eq!(won.len(), 1, "exactly one create succeeds");
+        for (_, r) in results.iter().filter(|(_, r)| r.is_err()) {
+            let e = format!("{:#}", r.as_ref().unwrap_err());
+            assert!(e.contains("already exists"), "{e}");
+        }
+        let check = || {
+            secrets::read_sealed(&config.seed_path(), won[0], "test").expect("the winner's seed opens");
+            let db = wallet::open(&config.wallet_db_path(), config.chain.network()).unwrap();
+            assert!(wallet::has_account(&db).unwrap());
+        };
+        check();
+        // A create that fails later on (here: the directory exists) removes
+        // nothing it did not make.
+        assert!(make_in_new_dir(&config, "hot", || Ok(())).is_err());
+        assert!(make_in_new_dir(&config, "hot", || anyhow::bail!("failed midway")).is_err());
+        check();
+    }
+
+    /// A named wallet joining the shared node store: an account already there
+    /// under its name with another viewing key (a deleted wallet of the same
+    /// name) is refused, the wallet's own account is taken as is.
+    #[tokio::test]
+    async fn a_shared_store_account_with_another_viewing_key_is_refused() {
+        use zcash_client_backend::data_api::{Account, WalletRead};
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), Some("http://127.0.0.1:1"));
+        let hot = reg.config_for("hot");
+        assert!(crate::wstore::uses_lean(&hot));
+        let network = hot.chain.network();
+        std::fs::create_dir_all(&hot.datadir).unwrap();
+        let seed = SecretVec::new(vec![9u8; 32]);
+        let mut db = wallet::open(&hot.wallet_db_path(), network).unwrap();
+        wallet::init_or_migrate(&mut db, Some(&seed)).unwrap();
+        wallet::create_account(&mut db, &seed, &birthday()).unwrap();
+        let id = wallet::default_account(&db).unwrap();
+        let own =
+            crate::wallet::UfvkText::text(db.get_account(id).unwrap().unwrap().ufvk().unwrap(), &network).unwrap();
+        drop(db);
+
+        let other =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[7u8; 32], zip32::AccountId::ZERO).unwrap();
+        let other = other.to_unified_full_viewing_key().encode(&network).unwrap();
+        let store_with = |ufvk: &str| {
+            let base = reg.config_for(DEFAULT);
+            let path = crate::wstore::lean_db_path(&base);
+            let _ = std::fs::remove_file(&path);
+            let mut lean = crate::wstore::open_lean(&base).unwrap();
+            lean.add_account(crate::lean::AccountRow {
+                id: 1,
+                name: Some(crate::wstore::owner_name("hot")),
+                ufvk: ufvk.to_string(),
+                birthday: 280_000,
+                seed_fingerprint: None,
+                zip32_index: None,
+            })
+            .unwrap();
+            crate::wstore::LeanHandle::own(lean).follower("hot")
+        };
+        let e = join_node_store(&hot, &store_with(&other)).await.unwrap_err();
+        assert!(format!("{e:#}").contains("different viewing key"), "{e:#}");
+        join_node_store(&hot, &store_with(&own)).await.expect("its own account");
+        assert!(check_same_account("wallet/hot", Some(&own), None).is_err(), "a wallet with no key yet");
     }
 }

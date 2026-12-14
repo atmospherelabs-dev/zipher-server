@@ -18,6 +18,18 @@ use zeroize::{Zeroize, Zeroizing};
 
 const VERSION: u32 = 1;
 
+/// The shortest passphrase a seed may be sealed under, in characters: for
+/// `zipherd init`, `createwallet` and `walletpassphrasechange` alike.
+pub const MIN_PASSPHRASE_CHARS: usize = 12;
+
+/// Refuse a new passphrase shorter than [`MIN_PASSPHRASE_CHARS`].
+pub fn check_new_passphrase(passphrase: &str) -> Result<()> {
+    if passphrase.chars().count() < MIN_PASSPHRASE_CHARS {
+        bail!("passphrase must be at least {MIN_PASSPHRASE_CHARS} characters");
+    }
+    Ok(())
+}
+
 #[derive(Serialize, Deserialize)]
 struct SealedSeed {
     version: u32,
@@ -95,6 +107,7 @@ fn open_str(sealed: &str, passphrase: &str, network: &str) -> Result<Zeroizing<S
 
 /// Seal `phrase` and write it to `path`, which must not exist yet.
 pub fn write_sealed(path: &Path, phrase: &str, passphrase: &str, network: &str) -> Result<()> {
+    check_new_passphrase(passphrase)?;
     let text = seal_with(phrase, passphrase, network, KdfParams::DEFAULT)?;
     write_new_private_file(path, text.as_bytes())
 }
@@ -108,6 +121,7 @@ pub fn read_sealed(path: &Path, passphrase: &str, network: &str) -> Result<Zeroi
 /// The new file is written beside it, synced, then renamed over it, so a
 /// crash leaves either the old file or the new one, never neither.
 pub fn reseal(path: &Path, old: &str, new: &str, network: &str) -> Result<()> {
+    check_new_passphrase(new)?;
     reseal_with(path, old, new, network, KdfParams::DEFAULT)
 }
 
@@ -140,8 +154,12 @@ pub fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         opts.mode(0o600);
     }
     let mut f = opts.open(path).with_context(|| format!("creating {}", path.display()))?;
-    f.write_all(bytes)?;
-    f.sync_all()?;
+    // This call created the file: a failed write removes it (and only it).
+    if let Err(e) = f.write_all(bytes).and_then(|()| f.sync_all()) {
+        drop(f);
+        let _ = std::fs::remove_file(path);
+        return Err(e).with_context(|| format!("writing {}", path.display()));
+    }
     Ok(())
 }
 

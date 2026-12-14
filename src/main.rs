@@ -93,7 +93,8 @@ struct Cli {
     /// Data directory (default: ~/.zipherd)
     #[arg(long, global = true, env = "ZIPHERD_DATADIR")]
     datadir: Option<PathBuf>,
-    /// Use Zcash testnet
+    /// Use Zcash testnet. Without --testnet or --regtest the chain is `chain`
+    /// in zipherd.toml, else mainnet
     #[arg(long, global = true)]
     testnet: bool,
     /// Use a local regtest node (activation heights from `[regtest]`)
@@ -1094,6 +1095,76 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Create `dir` owner-only, failing with `AlreadyExists` if it is there:
+/// unlike [`create_private_dir`], two callers can never both get it, so the
+/// one that did owns everything in it.
+/// Resolves on SIGINT (Ctrl-C) or SIGTERM (what systemd and `docker stop`
+/// send): both take the same graceful shutdown. The handlers are installed
+/// here, before the future is polled, so a signal arriving right after
+/// startup is not missed.
+fn stop_signal() -> Result<impl std::future::Future<Output = ()> + Send + 'static> {
+    #[cfg(unix)]
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .context("installing the SIGTERM handler")?;
+    let mut int = Box::pin(tokio::signal::ctrl_c());
+    Ok(async move {
+        #[cfg(unix)]
+        tokio::select! {
+            r = &mut int => match r {
+                Ok(()) => tracing::info!("SIGINT received, stopping"),
+                // No SIGINT handler: SIGTERM still stops.
+                Err(_) => {
+                    term.recv().await;
+                    tracing::info!("SIGTERM received, stopping");
+                }
+            },
+            _ = term.recv() => tracing::info!("SIGTERM received, stopping"),
+        }
+        #[cfg(not(unix))]
+        if int.await.is_ok() {
+            tracing::info!("Ctrl-C received, stopping");
+        }
+    })
+}
+
+pub(crate) fn create_new_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        b.mode(0o700);
+    }
+    b.create(dir)
+}
+
+/// Create the empty wallet database file at `path` (owner-only), refusing if
+/// it exists, so a wallet being created there belongs to this call alone.
+/// SQLite treats an empty file as a new database.
+fn claim_wallet_db(path: &Path, datadir: &Path) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(path) {
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("a wallet already exists in {}", datadir.display())
+        }
+        Err(e) => Err(e).with_context(|| format!("creating {}", path.display())),
+    }
+}
+
+/// Remove the wallet database this call created, with its WAL files.
+fn remove_wallet_db(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    for suffix in ["-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
 pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
     let p = match std::env::var("ZIPHERD_PASSPHRASE") {
         Ok(p) => Zeroizing::new(p),
@@ -1111,9 +1182,7 @@ pub(crate) fn read_passphrase(confirm: bool) -> Result<Zeroizing<String>> {
             p
         }
     };
-    if p.chars().count() < 12 {
-        bail!("passphrase must be at least 12 characters");
-    }
+    secrets::check_new_passphrase(&p)?;
     Ok(p)
 }
 
@@ -1144,20 +1213,20 @@ async fn init(config: Config, restore: bool, birthday: Option<u32>) -> Result<()
 
     let seed = SecretVec::new(mnemonic.to_seed("").to_vec());
     let network = config.chain.network();
+    // Claimed first: a second `init` racing this one stops here, so the
+    // clean-up below only ever removes files this call created.
+    claim_wallet_db(&db_path, &config.datadir)?;
     let result = (|| -> Result<()> {
         let mut db = wallet::open(&db_path, network)?;
         wallet::init_or_migrate(&mut db, Some(&seed))?;
         wallet::create_account(&mut db, &seed, &account_birthday)?;
+        // Writes the seed file only if there is none (and removes what it
+        // wrote if it fails): a seed there already is never touched.
         secrets::write_sealed(&seed_path, phrase.as_str(), passphrase.as_str(), config.chain.bitcoind_name())
     })();
     if let Err(e) = result {
         // Leave nothing half-made behind.
-        for p in [&db_path, &seed_path] {
-            let _ = std::fs::remove_file(p);
-        }
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
-        }
+        remove_wallet_db(&db_path);
         return Err(e);
     }
     // Prove the sealed file opens before telling the operator it is safe.
@@ -1199,6 +1268,7 @@ async fn init_watch_only(
         .map_err(|_| anyhow::anyhow!("not a Unified Full Viewing Key of this network"))?;
     let backend = chain::Backend::from_config(&config)?;
     let account_birthday = backend.birthday(BlockHeight::from_u32(birthday)).await?;
+    claim_wallet_db(&db_path, &config.datadir)?;
     let result = (|| -> Result<()> {
         let mut db = wallet::open(&db_path, network)?;
         wallet::init_or_migrate(&mut db, None)?;
@@ -1206,10 +1276,7 @@ async fn init_watch_only(
         Ok(())
     })();
     if let Err(e) = result {
-        let _ = std::fs::remove_file(&db_path);
-        for suffix in ["-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", db_path.display()));
-        }
+        remove_wallet_db(&db_path);
         return Err(e);
     }
     eprintln!(
@@ -1338,11 +1405,11 @@ async fn run(config: Config) -> Result<()> {
     }
 
     let mut stop = shutdown_rx.clone();
-    let ctrl_c_tx = shutdown_tx.clone();
+    let signal_tx = shutdown_tx.clone();
+    let stop_signal = stop_signal()?;
     tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            let _ = ctrl_c_tx.send(true);
-        }
+        stop_signal.await;
+        let _ = signal_tx.send(true);
     });
     axum::serve(listener, rpc::router(state))
         .with_graceful_shutdown(async move {
@@ -1357,6 +1424,29 @@ async fn run(config: Config) -> Result<()> {
     }
     tracing::info!("zipherd stopped");
     Ok(())
+}
+
+#[cfg(all(test, unix))]
+mod signal_tests {
+    /// SIGTERM (systemd's and `docker stop`'s signal) starts the same
+    /// graceful shutdown as SIGINT. The handler replaces the default action,
+    /// so the test process itself is not terminated.
+    #[tokio::test]
+    async fn sigterm_starts_the_graceful_shutdown() {
+        let stop = super::stop_signal().unwrap();
+        let (tx, mut rx) = tokio::sync::watch::channel(false);
+        tokio::spawn(async move {
+            stop.await;
+            let _ = tx.send(true);
+        });
+        let status =
+            std::process::Command::new("kill").args(["-TERM", &std::process::id().to_string()]).status().unwrap();
+        assert!(status.success());
+        tokio::time::timeout(std::time::Duration::from_secs(10), rx.wait_for(|s| *s))
+            .await
+            .expect("shutdown signalled")
+            .unwrap();
+    }
 }
 
 #[cfg(test)]

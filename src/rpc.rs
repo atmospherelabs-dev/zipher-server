@@ -876,6 +876,22 @@ async fn node_tip_or_ask(seen: Option<BlockHeight>, config: &crate::config::Conf
     }
 }
 
+/// The height a send's confirmations and finality are counted from: the
+/// wallet's own scanned height, as the event and webhook path counts them
+/// (`notify::scan`), never the node's tip. The node can be ahead of what the
+/// wallet has processed, a reorg included, so counting from its tip could
+/// report a payment final early. Below the node's tip when that is lower (a
+/// reorg onto a shorter chain the wallet has not followed yet). `None` before
+/// the wallet has scanned anything.
+pub(crate) async fn confirmation_tip(state: &Arc<AppState>) -> Result<Option<u32>, RpcError> {
+    let scanned = with_w(state, |w| w.scanned_height()).await?;
+    let node = state.status.read().await.node_tip.map(u32::from);
+    Ok(match (scanned, node) {
+        (Some(s), Some(n)) => Some(s.min(n)),
+        (s, _) => s,
+    })
+}
+
 async fn scanned_height(state: &Arc<AppState>) -> Result<BlockHeight, RpcError> {
     with_w(state, |w| Ok(w.scanned_height()?.map(BlockHeight::from_u32)))
         .await?
@@ -2774,5 +2790,100 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path(), file, Some(Chain::Test), None).unwrap();
         assert_eq!(super::node_tip_or_ask(None, &config).await, None);
+    }
+
+    /// A send mined at 995 by a wallet scanned to 1,000, while the node is
+    /// already at 2,000 (a reorg there the wallet has not followed would undo
+    /// it): 6 confirmations, not final, in `zipherd_sendstatus` and in
+    /// `zipherd_getpayout`. Counted from the node's tip it read final.
+    #[tokio::test]
+    async fn status_rpcs_count_confirmations_from_the_scanned_height() {
+        use crate::payout::{Created, Kind, Payee};
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(2_000));
+        let mined = |txid: &str, key: &str| {
+            let mut st = s.store.lock().unwrap();
+            st.claim(key, "m", "h").unwrap();
+            st.record_prepared(Some(key), txid, b"raw", 1_100).unwrap();
+            st.mark_committed(txid).unwrap();
+            st.observe(txid, Some(995), 1_000).unwrap();
+        };
+        let (t1, t2) = (format!("{:064x}", 1), format!("{:064x}", 2));
+        mined(&t1, "w-1");
+        for id in [t1.as_str(), "w-1"] {
+            let r =
+                post_with(s.clone(), None, &format!(r#"{{"method":"zipherd_sendstatus","params":["{id}"],"id":1}}"#))
+                    .await
+                    .1;
+            assert_eq!(r["result"]["confirmations"], json!(6), "{r}");
+            assert_eq!(r["result"]["outcome"], json!("unresolved"), "{r}");
+        }
+
+        let payee = Payee { address: "addr".into(), amount_zat: 1_000, memo: None, kind: Kind::Shielded };
+        let Created::New(id) =
+            crate::mining::db(&s, |d| d.create("p", "h", None, &[payee], &[(0..1, 10_000)])).unwrap()
+        else {
+            panic!("a new batch")
+        };
+        mined(&t2, &crate::payout::send_key(&id, 0));
+        crate::mining::db(&s, |d| d.set_sent(&id, 0, &t2, Some(10_000))).unwrap();
+        let r = crate::mining_rpc::batch_status(&s, &id).await.unwrap();
+        assert_eq!(r["txs"][0]["confirmations"], json!(6), "{r}");
+        assert_eq!(r["state"], json!("sent"), "not complete: {r}");
+
+        // Once the wallet has scanned past the margin, both read final.
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(1_004));
+        s.backend.lean().unwrap().lock().await.blocks.push_back((1_004, vec![0xac; 32], [0, 0, 0]));
+        let r = post_with(s.clone(), None, r#"{"method":"zipherd_sendstatus","params":["w-1"],"id":1}"#).await.1;
+        assert_eq!((&r["result"]["confirmations"], &r["result"]["outcome"]), (&json!(10), &json!("final_paid")), "{r}");
+        let r = crate::mining_rpc::batch_status(&s, &id).await.unwrap();
+        assert_eq!(r["state"], json!("complete"), "{r}");
+    }
+
+    /// `waitforsync` at the node's tip is not synced while the last sync pass
+    /// failed, and reports the error; synced once a pass succeeds.
+    #[tokio::test]
+    async fn waitforsync_is_not_synced_after_a_failed_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut st = s.status.write().await;
+            st.node_tip = Some(BlockHeight::from_u32(1_000));
+            st.last_error = Some("node unreachable".into());
+        }
+        let w = post_with(s.clone(), None, r#"{"method":"waitforsync","params":[1],"id":1}"#).await.1;
+        assert_eq!(w["result"]["height"], json!(1_000), "{w}");
+        assert_eq!(w["result"]["synced"], json!(false), "{w}");
+        assert_eq!(w["result"]["last_error"], json!("node unreachable"));
+        s.status.write().await.last_error = None;
+        let w = post_with(s.clone(), None, r#"{"method":"waitforsync","params":[1],"id":1}"#).await.1;
+        assert_eq!(w["result"]["synced"], json!(true), "{w}");
+        // Behind the node: not synced.
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(1_001));
+        let w = post_with(s, None, r#"{"method":"waitforsync","params":[1],"id":1}"#).await.1;
+        assert_eq!(w["result"]["synced"], json!(false), "{w}");
+    }
+
+    /// `walletpassphrasechange` refuses a new passphrase shorter than the
+    /// minimum `zipherd init` and `createwallet` require, and keeps the old one.
+    #[tokio::test]
+    async fn walletpassphrasechange_requires_the_minimum_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let short = "x".repeat(crate::secrets::MIN_PASSPHRASE_CHARS - 1);
+        let body =
+            format!(r#"{{"method":"walletpassphrasechange","params":["correct horse battery","{short}"],"id":1}}"#);
+        let (_, v) = post_with(s.clone(), None, &body).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("at least 12"), "{v}");
+        assert!(crate::secrets::read_sealed(&s.config.seed_path(), "correct horse battery", "test").is_ok());
+        // Below the RPC too: the sealing functions refuse it.
+        assert!(crate::secrets::reseal(&s.config.seed_path(), "correct horse battery", &short, "test").is_err());
+        let ok = "y".repeat(crate::secrets::MIN_PASSPHRASE_CHARS);
+        let body = format!(r#"{{"method":"walletpassphrasechange","params":["correct horse battery","{ok}"],"id":1}}"#);
+        let (_, v) = post_with(s.clone(), None, &body).await;
+        assert_eq!(v["error"], Value::Null, "{v}");
+        assert!(crate::secrets::read_sealed(&s.config.seed_path(), &ok, "test").is_ok());
     }
 }
