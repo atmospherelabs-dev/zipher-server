@@ -15,6 +15,21 @@ transparent history takes one extra pass.
 
 ### Fixed
 
+- A wallet joining a shared node store is added together with the notes
+  its catch-up scan found, in one write: a crash in between no longer leaves
+  it joined without its past notes (which the scanner, going forward only,
+  never finds).
+- Joining a shared node store holds the store's lock only for local work
+  (merge, new addresses, history classified again, off the async runtime);
+  the new account's transparent coins and history are fetched by the
+  scanner's next pass, so RPCs no longer wait on the node meanwhile.
+- A chain reorg rewind is saved in one write with its history and the sends
+  it un-mines: a crash midway no longer leaves history rewound and blocks
+  not. A failed rewind reloads the store from disk.
+- After a `zipherd rescan`, carried-over holds on notes are deleted in the
+  same write that puts them on the notes, so a crash cannot free a note an
+  unsent transaction still spends.
+- The end of a scan pass (save, witness trees) runs off the async runtime.
 - Seed restores find transparent deposits behind a gap that only spent
   deposits bridge: addresses derived after a pass have their history asked
   for from the birthday, so each spent deposit extends the gap to the next.

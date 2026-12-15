@@ -648,6 +648,7 @@ pub(crate) fn verbose_is_coinbase(v: &serde_json::Value) -> Result<bool> {
 
 /// Refresh the store's UTXOs from the node, extending the address gap while
 /// newly funded addresses turn up.
+#[cfg(test)]
 pub async fn refresh(client: &NodeClient, network: Network, store: &mut Store) -> Result<RefreshStats> {
     let mut stats = RefreshStats::default();
     for _ in 0..16 {
