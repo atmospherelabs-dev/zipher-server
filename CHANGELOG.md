@@ -6,6 +6,17 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-15
+
+Moves to the final Common 7.0.0 libraries. Upgrading needs no action: NU8
+on Mainnet (3,685,000), fees, keys, addresses and stored data are unchanged.
+
+### Changed
+
+- Common 7.0.0 and Bonsai `zpq-blake2-160` 0.4.0 replace 7.0.0-rc.1 and
+  0.4.0-rc.3, and the wallet libraries come from their 0.2.0-rc.3 release on
+  crates.io instead of a git commit. Every Zakura crate is pinned exactly.
+
 ## [0.2.1] - 2026-12-15
 
 Fixes from a review of 0.2.0. Upgrading needs no action; the first sync
