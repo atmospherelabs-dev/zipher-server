@@ -402,6 +402,7 @@ const METHODS: &[(&str, &str)] = &[
     ("decodepczt", "decodepczt \"pczt\""),
     ("sendpczt", "sendpczt \"signed-pczt\""),
     ("listpczts", "listpczts"),
+    ("getpczt", "getpczt \"txid\"  (an open PCZT's signer copy, as walletcreatefundedpczt returns it)"),
     ("abandonpczt", "abandonpczt \"txid\""),
     (
         "createwallet",
@@ -496,6 +497,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "decodepczt" => crate::pczt_rpc::decodepczt(state, params).await,
         "sendpczt" => crate::pczt_rpc::sendpczt(state, ctx, params).await,
         "listpczts" => crate::pczt_rpc::listpczts(state).await,
+        "getpczt" => crate::pczt_rpc::getpczt(state, params).await,
         "abandonpczt" => crate::pczt_rpc::abandonpczt(state, params).await,
         "sendmany" => send_rpc::sendmany(state, ctx, params).await,
         "z_sendmany" => send_rpc::z_sendmany(state, ctx, params).await,

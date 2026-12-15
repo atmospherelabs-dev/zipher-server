@@ -11,6 +11,8 @@
 //! - `sendpczt` takes the signed PCZT back, combines it into the wallet's copy,
 //!   then stores and broadcasts it like any send (idempotent, rebroadcast,
 //!   `zipherd_sendstatus`).
+//! - `getpczt` returns an open PCZT's signer copy again (one the wallet
+//!   created on its own, such as a watch-only coinbase sweep).
 //! - `listpczts`, `abandonpczt`.
 //!
 //! The PCZT is signed with `zipherd signpczt` on an offline machine (or any
@@ -259,6 +261,44 @@ pub async fn listpczts(state: &Arc<AppState>) -> Result<Value, RpcError> {
     ))
 }
 
+/// `getpczt "txid"` → an open PCZT this wallet created, as
+/// `walletcreatefundedpczt` returned it: `{"pczt": base64, "txid", "fee",
+/// "expiry_height", "inputs", "outputs"}` (the signer's copy). The way to
+/// fetch one the wallet created on its own (a watch-only coinbase sweep), or
+/// whose first reply was lost. Only open, unexpired PCZTs: a sent, abandoned
+/// or expired one has nothing left to sign.
+pub async fn getpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    let txid = params
+        .first()
+        .and_then(Value::as_str)
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "txid must be a string"))?
+        .to_string();
+    let stored = state.store.lock().map_err(poisoned)?.pczt(&txid).map_err(RpcError::from)?;
+    let Some((bytes, expiry, st)) = stored else {
+        return Err(param_err(format!("no PCZT {txid} in this wallet")));
+    };
+    if st != "open" {
+        return Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} is {st}, not waiting for a signature")));
+    }
+    let tip = state.status.read().await.node_tip.map(u32::from);
+    if tip.is_some_and(|t| t + 1 > expiry) {
+        return Err(RpcError::new(
+            code::WALLET_ERROR,
+            format!("PCZT {txid} expired at height {expiry}; create a new one"),
+        ));
+    }
+    let p = pczt::Pczt::parse(&bytes)
+        .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("the wallet's copy: {e:?}")))?;
+    let network = state.config.chain.network();
+    let owner = crate::rpc::with_w(state, |w| w.pczt_owner()).await?;
+    let summary = crate::offline::summarize(&p, &network, Some(&owner), false)
+        .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("the wallet's copy: {e}")))?;
+    let view = pczt_wallet::encode(pczt_wallet::signer_view(&p)).map_err(|e| RpcError::new(code::WALLET_ERROR, e))?;
+    let mut out = summary_json(&summary);
+    out["pczt"] = json!(view);
+    Ok(out)
+}
+
 /// `abandonpczt "txid"` → release the inputs of a PCZT that will not be sent.
 /// A signature made for it stays valid until it expires: destroy that signed
 /// copy, or the transaction could still be broadcast by whoever holds it.
@@ -299,6 +339,39 @@ pub async fn abandonpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
         .map_err(RpcError::from)?;
     state.store.lock().map_err(poisoned)?.set_pczt_state(&txid, "abandoned").map_err(RpcError::from)?;
     Ok(json!({"txid": txid, "released": released}))
+}
+
+/// At start: settle the node store's PCZT holds of this wallet against the
+/// PCZTs it keeps open or is sending (see [`pczt_wallet::reconcile_holds`]).
+/// Run after the interrupted sends are settled, so a committed one holds its
+/// inputs as a send.
+pub(crate) async fn reconcile_holds(
+    backend: &crate::wstore::Backend,
+    store: &Arc<std::sync::Mutex<crate::store::Store>>,
+) -> anyhow::Result<()> {
+    let crate::wstore::Backend::Lean(h) = backend else { return Ok(()) };
+    let mut guard = h.store.clone().lock_owned().await;
+    let (owner, store) = (h.owner.clone(), Arc::clone(store));
+    tokio::task::spawn_blocking(move || {
+        let Some(account) = guard.account_of(&owner) else { return Ok(()) };
+        // Read under the node store's lock: a PCZT being created holds its
+        // inputs and is saved under that lock too, so none is seen half made.
+        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        let mut open = vec![];
+        for (txid, ..) in s.list_pczts()?.into_iter().filter(|r| matches!(r.3.as_str(), "open" | "sending")) {
+            let Some((bytes, expiry, _)) = s.pczt(&txid)? else { continue };
+            let mut id: [u8; 32] = hex::decode(&txid)
+                .ok()
+                .and_then(|b| b.try_into().ok())
+                .ok_or_else(|| anyhow::anyhow!("bad PCZT txid {txid}"))?;
+            id.reverse();
+            let p = pczt::Pczt::parse(&bytes).map_err(|e| anyhow::anyhow!("PCZT {txid}: {e:?}"))?;
+            open.push((id, p, expiry));
+        }
+        drop(s);
+        pczt_wallet::reconcile_holds(&mut guard, account, &open).map(drop)
+    })
+    .await?
 }
 
 /// Build a proved, unsigned PCZT for `job`, hold its inputs and keep the

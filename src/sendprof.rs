@@ -511,3 +511,173 @@ fn a_live_replacement_keeps_its_holds_when_the_original_comes_back() {
     crate::pczt_wallet::release(&mut store, *o_id.as_ref()).unwrap();
     assert_eq!(holder(&store, &r_id), r_holds);
 }
+
+/// The history write after a send is recorded fails (a full disk, say): the
+/// send and the holds on its inputs are already on disk, so the commit
+/// succeeds and the send is broadcast, never abandoned with its inputs held.
+#[test]
+fn a_send_whose_history_write_fails_stays_committed() {
+    use crate::wstore::WalletOps;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    store.chain_tip = Some(store.scanned_height().unwrap());
+    let mut ops = crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) };
+    let generation = ops.generation();
+    let signed =
+        ops.build_signed(&fixture_seed(), std::path::Path::new("/nonexistent"), pay_job(&keys, 20_000)).unwrap();
+    let txid = signed.txid;
+    ops.store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER no_history BEFORE INSERT ON txs BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let sends = std::sync::Mutex::new(crate::store::Store::open(&dir.path().join("sends.sqlite")).unwrap());
+    let built = crate::send_rpc::record_and_commit(
+        &mut ops,
+        &sends,
+        crate::send_rpc::Record { key: None, generation, replacing: None, anchor: None, network: NET },
+        signed,
+    )
+    .unwrap();
+    assert_eq!(built.txid, txid.to_string());
+    assert_eq!(sends.lock().unwrap().status(&built.txid).unwrap().unwrap().state, "pending");
+    assert!(ops.has_tx(&txid).unwrap());
+    assert!(ops.store.notes.iter().any(|n| n.pending.is_some_and(|(p, _)| p == *txid.as_ref())), "inputs held");
+}
+
+/// Wallet operations whose commit stores the transaction and then reports an
+/// error, as a write after the transaction's own could.
+struct FailsAfterStoring<'a>(crate::wstore::LeanOps<'a>);
+
+impl crate::wstore::WalletOps for FailsAfterStoring<'_> {
+    fn has_account(&self) -> anyhow::Result<bool> {
+        self.0.has_account()
+    }
+    fn ufvk(&self) -> anyhow::Result<Option<zcash_keys::keys::UnifiedFullViewingKey>> {
+        self.0.ufvk()
+    }
+    fn scanned_height(&self) -> anyhow::Result<Option<u32>> {
+        self.0.scanned_height()
+    }
+    fn node_tip(&self) -> anyhow::Result<Option<u32>> {
+        self.0.node_tip()
+    }
+    fn scan_token(&self) -> anyhow::Result<i64> {
+        self.0.scan_token()
+    }
+    fn block_hash_hex(&self, height: u32) -> anyhow::Result<Option<String>> {
+        self.0.block_hash_hex(height)
+    }
+    fn height_of_block(&self, display_hash: &str) -> anyhow::Result<Option<u32>> {
+        self.0.height_of_block(display_hash)
+    }
+    fn balances(
+        &self,
+        policy: zcash_client_backend::data_api::wallet::ConfirmationsPolicy,
+    ) -> anyhow::Result<crate::wallet::Balances> {
+        self.0.balances(policy)
+    }
+    fn set_node_tip(&mut self, tip: u32) {
+        self.0.set_node_tip(tip)
+    }
+    fn new_address(&mut self) -> anyhow::Result<String> {
+        self.0.new_address()
+    }
+    fn new_transparent_address(&mut self) -> anyhow::Result<String> {
+        self.0.new_transparent_address()
+    }
+    fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> anyhow::Result<String> {
+        self.0.new_pq_address(seed)
+    }
+    fn address_for_account(
+        &mut self,
+        kind: crate::parity_rpc::AddressKind,
+        index: Option<u128>,
+    ) -> anyhow::Result<(String, u128, Vec<&'static str>)> {
+        self.0.address_for_account(kind, index)
+    }
+    fn handed_out_addresses(&self) -> anyhow::Result<Vec<String>> {
+        self.0.handed_out_addresses()
+    }
+    fn transparent_receivers(&self) -> anyhow::Result<crate::wstore::Receivers> {
+        self.0.transparent_receivers()
+    }
+    fn history(&self, filter: crate::history::Filter<'_>) -> anyhow::Result<Vec<crate::history::Entry>> {
+        self.0.history(filter)
+    }
+    fn raw_tx(&self, txid: &[u8]) -> anyhow::Result<Option<Vec<u8>>> {
+        self.0.raw_tx(txid)
+    }
+    fn tx_height(&self, txid: &zcash_protocol::TxId) -> anyhow::Result<Option<u32>> {
+        self.0.tx_height(txid)
+    }
+    fn has_tx(&self, txid: &zcash_protocol::TxId) -> anyhow::Result<bool> {
+        self.0.has_tx(txid)
+    }
+    fn spendable_utxos(
+        &mut self,
+        addrs: &[zcash_transparent::address::TransparentAddress],
+        minconf: u32,
+    ) -> anyhow::Result<Vec<crate::wstore::UtxoRow>> {
+        self.0.spendable_utxos(addrs, minconf)
+    }
+    fn prepare(
+        &mut self,
+        seed: &SecretVec<u8>,
+        sapling_params: &std::path::Path,
+        job: crate::send::Job,
+    ) -> Result<crate::send::Prepared, crate::send::SendError> {
+        self.0.prepare(seed, sapling_params, job)
+    }
+    fn check_anchor(
+        &mut self,
+        height: u32,
+        node: &zcash_client_backend::data_api::chain::ChainState,
+    ) -> anyhow::Result<()> {
+        self.0.check_anchor(height, node)
+    }
+    fn generation(&self) -> u64 {
+        self.0.generation()
+    }
+    fn still_valid(&self, generation: u64, signed: &crate::send::Signed) -> Result<(), crate::send::SendError> {
+        self.0.still_valid(generation, signed)
+    }
+    fn commit(&mut self, signed: crate::send::Signed) -> Result<(), crate::send::SendError> {
+        self.0.commit(signed)?;
+        Err(crate::send::wallet_err("simulated error after storing"))
+    }
+}
+
+/// A commit that reports an error after the wallet stored the transaction
+/// (with the holds on its inputs) is a committed send: it is kept for
+/// broadcast, not abandoned while the wallet keeps its inputs held.
+#[test]
+fn a_send_the_wallet_kept_after_a_commit_error_is_not_abandoned() {
+    use crate::wstore::WalletOps;
+
+    let f = fixture();
+    let keys = ufvks();
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = lean_store(&f, &keys, &dir.path().join("lean.sqlite"));
+    store.chain_tip = Some(store.scanned_height().unwrap());
+    let mut ops = FailsAfterStoring(crate::wstore::LeanOps { store: &mut store, network: NET, account: Some(0) });
+    let generation = ops.0.generation();
+    let signed =
+        ops.0.build_signed(&fixture_seed(), std::path::Path::new("/nonexistent"), pay_job(&keys, 20_000)).unwrap();
+    let txid = signed.txid;
+    let sends = std::sync::Mutex::new(crate::store::Store::open(&dir.path().join("sends.sqlite")).unwrap());
+    let built = crate::send_rpc::record_and_commit(
+        &mut ops,
+        &sends,
+        crate::send_rpc::Record { key: None, generation, replacing: None, anchor: None, network: NET },
+        signed,
+    )
+    .unwrap();
+    assert_eq!(built.txid, txid.to_string());
+    assert_eq!(sends.lock().unwrap().status(&built.txid).unwrap().unwrap().state, "pending");
+    assert!(ops.has_tx(&txid).unwrap());
+}

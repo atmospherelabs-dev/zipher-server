@@ -115,30 +115,35 @@ pub fn sign(
     let seed = load_seed(config)?;
     let network = config.chain.network();
     let index = zip32::AccountId::try_from(account).map_err(|_| anyhow!("bad --account"))?;
-    let (signed, summary) =
-        crate::offline::sign(pczt, &network, &seed, index).map_err(|e| anyhow!("refusing to sign: {e}"))?;
-    eprintln!("{}", summary.render());
-    if let Some(allowed) = &allowed {
-        crate::offline::check_allowlist(&summary, allowed).map_err(|e| anyhow!("refusing to sign: {e}"))?;
-        eprintln!("Every recipient is on the allowlist.");
-    }
-    if !yes {
-        eprint!("Sign this transaction? Type yes to sign: ");
-        std::io::stderr().flush()?;
-        let mut answer = String::new();
-        std::io::stdin().lock().read_line(&mut answer)?;
-        if answer.trim() != "yes" {
-            bail!("not signed");
+    let mut signer =
+        crate::offline::SeedSigner::new(&network, &seed, index).map_err(|e| anyhow!("refusing to sign: {e}"))?;
+    // Everything that decides whether to sign (the strict checks, the
+    // allowlist, the operator's answer) comes before any signature exists.
+    let review = |summary: &crate::offline::Summary| -> Result<(), String> {
+        eprintln!("{}", summary.render());
+        if let Some(allowed) = &allowed {
+            crate::offline::check_allowlist(summary, allowed).map_err(|e| format!("refusing to sign: {e}"))?;
+            eprintln!("Every recipient is on the allowlist.");
         }
-    }
-    let text = crate::pczt_wallet::encode(signed).map_err(|e| anyhow!(e))?;
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .with_context(|| format!("creating {}", output.display()))?;
-    f.write_all(text.as_bytes())?;
-    f.write_all(b"\n")?;
+        if !yes {
+            eprint!("Sign this transaction? Type yes to sign: ");
+            let mut answer = String::new();
+            std::io::stderr()
+                .flush()
+                .and_then(|()| std::io::stdin().lock().read_line(&mut answer))
+                .map_err(|e| format!("reading the answer: {e}"))?;
+            if answer.trim() != "yes" {
+                return Err("not signed".into());
+            }
+        }
+        Ok(())
+    };
+    let (signed, summary) =
+        crate::offline::sign_after_review(pczt, &network, &mut signer, review).map_err(|e| anyhow!(e))?;
+    let mut text = crate::pczt_wallet::encode(signed).map_err(|e| anyhow!(e))?;
+    text.push('\n');
+    // Owner-only: a signed PCZT is a spendable transaction until it expires.
+    crate::secrets::write_new_private_file(output, text.as_bytes())?;
     eprintln!(
         "Signed {}. Take {} back to the online machine and send it with `sendpczt`.",
         summary.txid,

@@ -466,7 +466,7 @@ pub fn sweep_fee_cap(n: usize) -> u64 {
 }
 
 /// A watch-only wallet cannot sign: the sweep becomes a PCZT for the offline
-/// signer (`listpczts`, `zipherd signpczt`, `sendpczt`). One at a time.
+/// signer (`getpczt`, `zipherd signpczt`, `sendpczt`). One at a time.
 async fn sweep_offline(state: &Arc<AppState>, s: &Sweep) -> Result<()> {
     let tip = state.status.read().await.node_tip.map(u32::from).unwrap_or(0);
     if let Some(txid) = db(state, |d| d.meta("sweep_pczt")).map_err(|e| anyhow!(e.message))? {
@@ -496,7 +496,7 @@ async fn sweep_offline(state: &Arc<AppState>, s: &Sweep) -> Result<()> {
             db(state, |d| d.set_meta("sweep_pczt", Some(&txid))).map_err(|e| anyhow!(e.message))?;
             tracing::info!(
                 "coinbase sweep: PCZT {txid} spends {n} mature coinbase notes to {}; sign it offline \
-                 (listpczts, zipherd signpczt) and send it with sendpczt",
+                 (getpczt {txid}, zipherd signpczt) and send it with sendpczt",
                 s.to
             );
         }

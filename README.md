@@ -590,8 +590,8 @@ Paying from cold storage:
    you type `yes`.
 3. Online: `sendpczt "<signed>"` broadcasts it and returns the txid. It is a
    send like any other: idempotent, rebroadcast until mined,
-   `zipherd_sendstatus`. `decodepczt`, `listpczts` and `abandonpczt` complete
-   the set.
+   `zipherd_sendstatus`. `decodepczt`, `listpczts`, `getpczt` (an open
+   PCZT's signer copy again) and `abandonpczt` complete the set.
 
 The offline signer trusts nothing the online machine says. It signs only
 inputs whose keys derive from its own seed (BIP 44 paths under its seed
@@ -1035,7 +1035,8 @@ minimum, they are sent to `sweep_to` (as many per transaction as fit). zipherd
 refuses to start if the address is invalid or belongs to another network. A
 seeded wallet sweeps while it is unlocked. A watch-only wallet (offline
 signing) creates a PCZT instead, one at a time: sign it with
-`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it). Shielded
+`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it, `getpczt
+"txid"` returns it for the signer). Shielded
 coinbase only; transparent coinbase is shielded with `z_shieldcoinbase`.
 
 **Consolidation (opt-in).** `consolidate_min_notes` (2 to 1,000) turns it on:

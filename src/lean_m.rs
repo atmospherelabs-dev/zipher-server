@@ -419,8 +419,19 @@ impl Store {
         }
         // A hold never moves from a live send of ours to another transaction
         // (a dropped send seen again, a copy elsewhere): the live one keeps it,
-        // so releasing the other never frees what the live send spends.
-        let ours = self.sent_txids()?;
+        // so releasing the other never frees what the live send spends. An
+        // unexpired PCZT waiting for its signature is one too: were its hold
+        // moved, the other transaction leaving the mempool would free inputs
+        // the PCZT still spends.
+        let mut ours = self.sent_txids()?;
+        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let pczts = self
+            .conn
+            .prepare_cached("SELECT txid FROM pczt_holds WHERE expiry_height > ?1")?
+            .query_map([tip], |r| r.get::<_, Vec<u8>>(0))?
+            .map(|r| arr(&r?))
+            .collect::<Result<Vec<_>>>()?;
+        ours.extend(pczts);
         let held_by_other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
         let mut held = 0;
         for k in keys {

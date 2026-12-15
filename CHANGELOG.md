@@ -61,6 +61,20 @@ transparent history takes one extra pass.
   its own (a mined hop with an expired payment reported `final_paid`); only
   the payment's outcome is reported. Before it is mined, the hop's output
   is shown as held by the payment, not as pending transparent funds.
+- A send whose history write fails after the wallet stored it (a full
+  disk) stays committed and is broadcast, instead of being abandoned with its
+  inputs held; a commit error is checked against the wallet before a send is
+  abandoned.
+- PCZT holds are settled at start: inputs held for a PCZT that was never
+  saved (an interruption while creating it) are released, and an open PCZT's
+  unheld inputs are held again. A conflicting mempool transaction no longer
+  takes over an open PCZT's hold (which freed the input when it left).
+- A watch-only coinbase sweep's PCZT can be fetched for signing: new
+  `getpczt "txid"` returns an open PCZT's signer copy, as
+  `walletcreatefundedpczt` does.
+- `zipherd signpczt` shows memo text on one line with control characters
+  escaped, signs only after the allowlist and the operator accept, and
+  writes the signed file owner-only.
 
 ### Changed
 

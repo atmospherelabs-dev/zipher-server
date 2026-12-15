@@ -1456,8 +1456,21 @@ async fn a_pczt_dry_run_holds_nothing_and_a_real_one_shows_as_held() {
     let listed = u["result"].as_array().unwrap();
     assert!(!listed.is_empty() && listed.iter().all(|n| n.get("held").is_none()), "left out by default: {u}");
 
+    // `getpczt` hands the signer's copy out again (a watch-only sweep's
+    // PCZT is created without a reply to carry it), as created.
+    let (g, _) = call(&s, "getpczt", json!([txid])).await;
+    assert_eq!(g["result"]["pczt"], v["result"]["pczt"], "{g}");
+    for k in ["txid", "fee", "expiry_height", "inputs", "outputs"] {
+        assert_eq!(g["result"][k], v["result"][k], "{k}: {g}");
+    }
+    let (e, _) = call(&s, "getpczt", json!(["00".repeat(32)])).await;
+    assert!(e["error"]["message"].as_str().unwrap().contains("no PCZT"), "{e}");
+
     let (a, _) = call(&s, "abandonpczt", json!([txid])).await;
     assert!(a["result"]["released"].as_u64().unwrap() >= 1, "{a}");
     let (b, _) = call(&s, "getbalances", json!([])).await;
     assert_eq!(b["result"], before["result"], "released");
+    // Nothing left to sign.
+    let (e, _) = call(&s, "getpczt", json!([txid])).await;
+    assert!(e["error"]["message"].as_str().unwrap().contains("abandoned"), "{e}");
 }
