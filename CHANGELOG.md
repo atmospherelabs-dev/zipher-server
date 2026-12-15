@@ -6,6 +6,49 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+Fixes from a review of 0.2.0. Upgrading needs no action; the first sync
+after the upgrade asks the node once more about the history of every
+transparent address (see the H5 fix below), which on a wallet with a large
+transparent history takes one extra pass.
+
+### Fixed
+
+- Seed restores find transparent deposits behind a gap that only spent
+  deposits bridge: addresses derived after a pass have their history asked
+  for from the birthday, so each spent deposit extends the gap to the next.
+- Transparent change of a payment the wallet funds is recorded as change,
+  not as a receive, so it raises no `deposit.*` event.
+- Transparent change stays within what a restore from the seed scans: a
+  `walletcreatefundedpczt` dry run reserves no change address, and past the
+  internal gap the last restorable change address is used again (logged).
+- `sendpczt` retried after its transaction was sent reports that txid at any
+  height, instead of calling the PCZT expired and asking for a new one; a
+  PCZT whose send was found never committed is open again, so a retry sends
+  it instead of reporting a txid that was never broadcast. The expiry check
+  matches the wallet's own (one block later than before).
+- A named wallet cannot be loaded again while it is still being unloaded
+  (its running send's idempotency key could be freed), and a send whose key
+  claim is gone records nothing and sends nothing.
+- An Idempotency-Key batch with `sendpczt` and another sending method is
+  refused like other batches with several withdrawals.
+- Webhook delivery errors no longer include the webhook URL (which can carry
+  a token) in logs or `zipherd_listevents`.
+- A transaction the node no longer has (dropped from the mempool, or on a
+  replaced chain) leaves history waiting for it instead of failing the
+  sync pass, which backed the scanner off for up to five minutes.
+- After a crash in the middle of a reorg rewind, the inputs of our own
+  unmined sends are held again.
+
+### Changed
+
+- History is fetched in JSON-RPC batches of `getrawtransaction`
+  (`ZIPHERD_HIST_FETCH_BATCH`, default 32; `ZIPHERD_HIST_FETCH_INFLIGHT`,
+  default 8, 4 with `sync_memory = "low"`); a transaction whose batch fails
+  is fetched again on its own. Hex is decoded with the faster table decoder.
+- The sync debug line reports the time spent bringing witness trees up to date.
+
 ## [0.2.0] - 2026-12-14
 
 First tagged release. Mainnet NU8 activates at height 3,685,000: run this

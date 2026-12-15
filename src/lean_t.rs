@@ -80,6 +80,7 @@ pub(crate) const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS taddrs(
       account INTEGER NOT NULL, scope INTEGER NOT NULL, idx INTEGER NOT NULL,
       address TEXT NOT NULL, script BLOB NOT NULL, exposed_at INTEGER, used INTEGER NOT NULL,
+      hist_pending INTEGER NOT NULL DEFAULT 1,
       PRIMARY KEY(account, scope, idx)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS utxos(
       txid BLOB NOT NULL, idx INTEGER NOT NULL, value_zat INTEGER NOT NULL, height INTEGER NOT NULL,
@@ -92,7 +93,18 @@ pub(crate) const TABLES: &str = "
       txid BLOB NOT NULL, idx INTEGER NOT NULL, spender BLOB NOT NULL, expiry INTEGER NOT NULL,
       PRIMARY KEY(txid, idx)) WITHOUT ROWID;";
 
-fn derive(ufvk: &UnifiedFullViewingKey, scope: u8, from: u32, to: u32) -> Result<Vec<TransparentAddress>> {
+/// Stores written before `hist_pending` existed: every address is asked
+/// about from the birthday once more (what is already stored is skipped), so
+/// spent deposits a restore missed (H5) are found.
+pub(crate) fn migrate(conn: &rusqlite::Connection) -> Result<()> {
+    let has: bool = conn.prepare("SELECT 1 FROM pragma_table_info('taddrs') WHERE name = 'hist_pending'")?.exists([])?;
+    if !has {
+        conn.execute_batch("ALTER TABLE taddrs ADD COLUMN hist_pending INTEGER NOT NULL DEFAULT 1")?;
+    }
+    Ok(())
+}
+
+pub(crate) fn derive(ufvk: &UnifiedFullViewingKey, scope: u8, from: u32, to: u32) -> Result<Vec<TransparentAddress>> {
     let Some(apk) = ufvk.p2pkh() else { return Ok(vec![]) };
     let addr = |i: u32| -> Result<TransparentAddress> {
         let i = NonHardenedChildIndex::from_index(i).ok_or_else(|| anyhow!("address index {i} out of range"))?;
@@ -260,6 +272,20 @@ impl Store {
         funded.map_or(gap.saturating_sub(1), |f| f.saturating_add(gap))
     }
 
+    /// The highest change (internal) index a restore from the seed finds: the
+    /// internal gap past the last change address that received funds.
+    pub fn internal_horizon(&self, account: u32) -> u32 {
+        let funded = self
+            .taddrs
+            .iter()
+            .filter(|a| a.account == account && a.scope == INTERNAL && a.used)
+            .map(|a| a.index)
+            .max()
+            .max(self.used_floor(account, INTERNAL));
+        let gap = crate::wallet::gap_limits().internal();
+        funded.map_or(gap.saturating_sub(1), |f| f.saturating_add(gap))
+    }
+
     /// Whether a restore from the seed finds every deposit address this wallet
     /// has handed out (false only after `allow_beyond_restore` was used).
     pub fn restorable(&self, account: u32) -> bool {
@@ -347,7 +373,23 @@ impl Store {
     /// Hand out the next unused address of `scope` and mark it exposed at the
     /// current chain tip.
     pub fn next_taddr(&mut self, network: &Network, account: u32, scope: u8) -> Result<TAddr> {
-        let next = self.next_taddr_index(account, scope)?;
+        let mut next = self.next_taddr_index(account, scope)?;
+        // Change goes no further than a restore from the seed scans (the
+        // internal gap past the last change address that received funds).
+        // Reservations that were never paid (failed builds, PCZTs abandoned
+        // or still open) would otherwise move it out of reach; past the
+        // horizon the last restorable change address is used again.
+        if scope == INTERNAL {
+            let horizon = self.internal_horizon(account);
+            if next > horizon {
+                tracing::warn!(
+                    "transparent change: {} unpaid change addresses in a row; reusing index {horizon} so a restore \
+                     from the seed finds the change",
+                    next - horizon
+                );
+                next = horizon;
+            }
+        }
         // A deposit address past the restore horizon would be credited by this
         // running wallet but not found by a restore from the seed.
         if scope == EXTERNAL && !self.allow_beyond_restore {
@@ -367,6 +409,9 @@ impl Store {
             .iter()
             .position(|a| a.account == account && a.scope == scope && a.index == next)
             .ok_or_else(|| anyhow!("account {account} has no transparent key"))?;
+        if self.dry_reservations || self.taddrs[i].exposed_at.is_some() {
+            return Ok(self.taddrs[i].clone());
+        }
         let at = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
         self.taddrs[i].exposed_at = Some(at);
         self.conn.execute(
@@ -747,6 +792,33 @@ mod tests {
         assert!(!p.spendable(150, 10, all), "spent by our unexpired transaction");
         assert!(p.spendable(151, 10, all), "that transaction expired");
         assert!(!TUtxo { pending: Some(([9; 32], 0)), ..u }.spendable(10_000, 10, all), "no expiry");
+    }
+
+    /// Change addresses reserved but never paid (dry runs, failed builds,
+    /// abandoned PCZTs) cannot move the next change past what a restore from
+    /// the seed scans: a dry run reserves nothing, and past the internal gap
+    /// the last restorable change address is used again.
+    #[test]
+    fn change_stays_within_what_a_restore_from_the_seed_finds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.chain_tip = Some(1_000);
+        let gap = crate::wallet::gap_limits().internal();
+        s.dry_reservations = true;
+        for _ in 0..3 {
+            assert_eq!(s.next_taddr(&NET, 0, INTERNAL).unwrap().index, 0, "a dry run reserves nothing");
+        }
+        s.dry_reservations = false;
+        let got: Vec<u32> = (0..gap + 3).map(|_| s.next_taddr(&NET, 0, INTERNAL).unwrap().index).collect();
+        let want: Vec<u32> = (0..gap).chain(std::iter::repeat_n(gap - 1, 3)).collect();
+        assert_eq!(got, want);
+        assert_eq!(s.internal_horizon(0), gap - 1);
+        // Change paid at the horizon: the next ones go further again.
+        let i = s.taddrs.iter().position(|a| a.scope == INTERNAL && a.index == gap - 1).unwrap();
+        s.taddrs[i].used = true;
+        assert_eq!(s.internal_horizon(0), 2 * gap - 1);
+        assert_eq!(s.next_taddr(&NET, 0, INTERNAL).unwrap().index, gap);
     }
 
     #[test]

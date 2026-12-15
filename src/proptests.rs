@@ -577,7 +577,13 @@ fn address_allocation_is_ordered_unique_and_restorable() {
                         let scope = if matches!(op, AddrOp::Deposit) { EXTERNAL } else { INTERNAL };
                         let prev = handed.get(&scope).and_then(|v| v.iter().max().copied());
                         let used = if scope == EXTERNAL { funded.iter().max().copied() } else { None };
-                        let expect = prev.max(used).map_or(0, |i| i + 1);
+                        let mut expect = prev.max(used).map_or(0, |i| i + 1);
+                        // Change never goes past what a restore scans (no
+                        // change is funded here: the internal gap from 0); the
+                        // last restorable change address is used again.
+                        if scope == INTERNAL {
+                            expect = expect.min(gap.internal() - 1);
+                        }
                         let a = s.next_taddr(&NET, 0, scope).unwrap();
                         prop_assert_eq!(a.index, expect, "next index");
                         prop_assert!(a.index < 1 << 31);
@@ -607,9 +613,16 @@ fn address_allocation_is_ordered_unique_and_restorable() {
                     }
                 }
                 // Invariants after every step.
-                for v in handed.values() {
+                for (scope, v) in &handed {
                     let set: HashSet<_> = v.iter().collect();
-                    prop_assert_eq!(set.len(), v.len(), "an address handed out twice");
+                    if *scope == EXTERNAL {
+                        prop_assert_eq!(set.len(), v.len(), "a deposit address handed out twice");
+                    } else {
+                        let horizon = gap.internal() - 1;
+                        let repeats = v.len() - set.len();
+                        let at_horizon = v.iter().filter(|&&i| i == horizon).count();
+                        prop_assert!(repeats == at_horizon.saturating_sub(1), "change reused below the horizon");
+                    }
                 }
                 prop_assert!(s.restorable(0), "a deposit address past the restore horizon");
                 prop_assert!(s.taddrs.windows(2).all(|w| w[0].key() < w[1].key()), "addresses sorted and unique");

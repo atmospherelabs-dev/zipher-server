@@ -669,6 +669,10 @@ pub struct Store {
     pub rebroadcast: bool,
     /// Hand out deposit addresses past the restore horizon (off by default).
     pub allow_beyond_restore: bool,
+    /// A dry run is building: transparent addresses it reserves (change) are
+    /// not marked handed out, so dry runs cannot push the next change index
+    /// past what a restore from the seed scans.
+    pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
@@ -753,6 +757,7 @@ impl Store {
         }
         conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
+        crate::lean_t::migrate(&conn)?;
         conn.execute_batch(crate::lean_pq::TABLES)?;
         crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
@@ -779,6 +784,7 @@ impl Store {
             mempool_seen: Default::default(),
             prefer_spends: Default::default(),
             allow_beyond_restore: false,
+            dry_reservations: false,
             post_scan: true,
             rebroadcast: true,
             shards: std::array::from_fn(|_| ShardState::fresh(0)),
@@ -1054,10 +1060,13 @@ impl Store {
         self.invalidate_trees();
         self.rewind_history(height)?;
         // Our own sends un-mined by the reorg hold their inputs again until they
-        // are mined again or expire, as when they were first sent.
+        // are mined again or expire, as when they were first sent. Sends
+        // already unmined count too: the UPDATE at the end commits on its own,
+        // so after a crash before the next persist this rewind runs again and
+        // finds them with `mined_height` NULL.
         let ours: HashMap<Bytes32, u32> = self
             .conn
-            .prepare("SELECT txid, expiry_height FROM sent_txs WHERE mined_height > ?1")?
+            .prepare("SELECT txid, expiry_height FROM sent_txs WHERE mined_height IS NULL OR mined_height > ?1")?
             .query_map([height], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)))?
             .map(|r| {
                 let (t, e) = r?;

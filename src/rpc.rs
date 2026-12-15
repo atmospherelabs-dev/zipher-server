@@ -267,7 +267,7 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
                     .filter(|r| {
                         r.get("method")
                             .and_then(Value::as_str)
-                            .is_some_and(|m| SENDING_METHODS.contains(&m) || m == "zipherd_payout")
+                            .is_some_and(|m| SENDING_METHODS.contains(&m) || m == "zipherd_payout" || m == "sendpczt")
                     })
                     .count()
                     > 1

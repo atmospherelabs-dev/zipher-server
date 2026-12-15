@@ -290,9 +290,11 @@ impl Store {
              CREATE INDEX IF NOT EXISTS sends_to_report ON sends(state) WHERE reported_at IS NULL;",
         )?;
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
-        // otherwise still open.
+        // otherwise still open. A recorded send that is later found never
+        // committed is abandoned, which opens its PCZT again (`abandon`).
         conn.execute(
-            "UPDATE pczts SET state = CASE WHEN txid IN (SELECT txid FROM sends) THEN 'sent' ELSE 'open' END
+            "UPDATE pczts SET state = CASE WHEN txid IN (SELECT txid FROM sends WHERE state != 'abandoned')
+                THEN 'sent' ELSE 'open' END
              WHERE state = 'sending'",
             [],
         )?;
@@ -364,8 +366,13 @@ impl Store {
     }
 
     /// Whether the wallet recorded `txid` as one of its sends.
+    /// The wallet recorded `txid` as a send it may have committed or sent.
+    /// An abandoned one (signed, never committed) does not count: nothing of
+    /// it reached the wallet or the network.
     pub fn is_send(&self, txid: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT count(*) FROM sends WHERE txid = ?1", [txid], |r| r.get::<_, i64>(0))? > 0)
+        Ok(self.conn.query_row("SELECT count(*) FROM sends WHERE txid = ?1 AND state != 'abandoned'", [txid], |r| {
+            r.get::<_, i64>(0)
+        })? > 0)
     }
 
     pub fn set_pczt_state(&self, txid: &str, state: &str) -> Result<()> {
@@ -500,10 +507,19 @@ impl Store {
             params![txid, raw, expiry_height, key, replaces, anchor.map(|a| a.0), anchor.map(|a| a.1)],
         )?;
         if let Some(k) = key {
-            tx.execute(
-                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch() WHERE key = ?1",
-                params![k, txid],
+            // The key must still be this request's claim. If it is gone (a
+            // second open of this wallet's store freed it as left over from a
+            // crash) another request may hold it now: refuse, before anything
+            // is committed or broadcast, rather than send twice for one key.
+            // (A replacement continues a key already inflight.)
+            let n = tx.execute(
+                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch()
+                 WHERE key = ?1 AND (state = 'building' OR ?3)",
+                params![k, txid, replaces.is_some()],
             )?;
+            if n != 1 {
+                anyhow::bail!("idempotency key {k} is no longer claimed by this send; nothing was sent");
+            }
         }
         tx.commit()?;
         Ok(())
@@ -535,10 +551,18 @@ impl Store {
                 r.get(0)
             })
             .optional()?;
-        tx.execute(
+        let abandoned = tx.execute(
             "UPDATE sends SET state = 'abandoned', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
             params![txid],
         )?;
+        // A PCZT sent as this transaction was not sent after all: open again,
+        // so a retried `sendpczt` sends it instead of reporting it sent.
+        if abandoned > 0 {
+            tx.execute(
+                "UPDATE pczts SET state = 'open', updated_at = unixepoch() WHERE txid = ?1 AND state IN ('sent','sending')",
+                params![txid],
+            )?;
+        }
         if let Some(Some(k)) = key {
             let earlier: Option<String> = tx
                 .query_row(
@@ -1728,5 +1752,48 @@ mod pczt_table_tests {
         // Reopening resets an interrupted send that was never recorded.
         let s = Store::open(&path).unwrap();
         assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open");
+    }
+
+    /// A send interrupted after it was recorded and before the wallet
+    /// committed it is abandoned at the next start; its PCZT is open again,
+    /// so a retried `sendpczt` sends it instead of reporting a txid that was
+    /// never broadcast.
+    #[test]
+    fn an_abandoned_send_opens_its_pczt_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut s = Store::open(&path).unwrap();
+        s.save_pczt("aa", b"p", 100, 10_000).unwrap();
+        assert!(s.claim_pczt("aa").unwrap());
+        s.record_prepared(None, "aa", b"raw", 100).unwrap();
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "sent", "recorded: may have been committed");
+        assert!(s.is_send("aa").unwrap());
+        // Reconciliation finds the wallet never committed it.
+        s.abandon("aa").unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open");
+        assert!(!s.is_send("aa").unwrap(), "an abandoned send was not sent");
+        assert!(s.claim_pczt("aa").unwrap(), "it can be sent again");
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open", "an interrupted send of it again: still open");
+    }
+
+    /// A second open of the same store (a wallet loaded again while its
+    /// first instance was still finishing a send) frees keys still
+    /// `building`; the first instance's send must then not record under the
+    /// key another request may have claimed since.
+    #[test]
+    fn a_send_whose_key_claim_was_freed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut first = Store::open(&path).unwrap();
+        assert!(matches!(first.claim("k", "sendtoaddress", "h").unwrap(), KeyState::New));
+        let mut second = Store::open(&path).unwrap();
+        assert!(matches!(second.claim("k", "sendtoaddress", "h").unwrap(), KeyState::New), "freed, claimed again");
+        second.record_prepared(Some("k"), "B", b"b", 100).unwrap();
+        assert!(first.record_prepared(Some("k"), "A", b"a", 100).is_err(), "the stale send must not record");
+        assert!(!first.is_send("A").unwrap());
     }
 }

@@ -155,7 +155,7 @@ pub async fn walletcreatefundedpczt(state: &Arc<AppState>, params: &[Value]) -> 
 async fn dry_run(state: &Arc<AppState>, job: send::Job, expiry_blocks: u32) -> Result<Value, RpcError> {
     let network = state.config.chain.network();
     let (summary, est) = crate::wstore::with_once(&state.config, &state.backend, move |w| {
-        Ok(w.prepare_unsigned(job, expiry_blocks)
+        Ok(w.dry_run_unsigned(job, expiry_blocks)
             .and_then(|p| pczt_wallet::summarize_unproved(&p, &network).map(|s| (s, p.est_bytes))))
     })
     .await
@@ -200,8 +200,17 @@ pub async fn sendpczt(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
     let Some((bytes, expiry, _)) = stored else {
         return Err(param_err(format!("PCZT {txid} was not created by this wallet (walletcreatefundedpczt)")));
     };
+    // Sent already (a retry whose first reply was lost): report it, whatever
+    // the height. Only an unsent PCZT can have expired, and only then may
+    // the operator be told to build a new one.
+    let sent = state.store.lock().map_err(poisoned)?.pczt(&txid).map_err(RpcError::from)?.map(|p| p.2);
+    if sent.as_deref() == Some("sent") {
+        return Ok(json!(txid));
+    }
     let tip = state.status.read().await.node_tip.map(u32::from);
-    if tip.is_some_and(|t| t + 1 >= expiry) {
+    // The wallet sends a transaction while the next block's height is at
+    // most its expiry height (`spend_guard::still_valid`).
+    if tip.is_some_and(|t| t + 1 > expiry) {
         return Err(RpcError::new(
             code::WALLET_ERROR,
             format!("PCZT {txid} expired at height {expiry}; create a new one"),
