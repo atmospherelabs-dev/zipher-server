@@ -359,9 +359,8 @@ impl Store {
             .notes
             .iter()
             .filter(|n| n.account == account && n.spent.is_none() && !held(n.pending))
-            // zipherd cannot spend Sapling notes (`getbalances` reports them
-            // as `unspendable_sapling`).
-            .filter(|n| n.pool != Pool::Sapling)
+            // Sapling notes count, as in zcashd (scripts reconcile against
+            // this total), though zipherd does not spend them.
             .filter(|n| n.mature_at(target) && deep(n.height))
             .map(|n| n.value_zat)
             .sum();
@@ -378,15 +377,14 @@ impl Store {
             let mined: HashSet<&[u8]> =
                 self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
             // As in `balances`: an output a live send of ours spends (a TEX
-            // hop) is not the wallet's any more. Sapling outputs (code 2)
-            // are left out as above.
+            // hop) is not the wallet's any more.
             let rows: Vec<(u8, i64, Vec<u8>)> = self
                 .conn
                 .prepare_cached(&format!(
                     "SELECT o.pool, o.value_zat, t.txid FROM tx_outputs o JOIN txs t ON t.txid = o.txid
                      WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2
                        AND o.kind IN (?3, ?4) AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)
-                       AND {HOP_SPENDER} IS NULL AND o.pool != 2"
+                       AND {HOP_SPENDER} IS NULL"
                 ))?
                 .query_map(rusqlite::params![target, account, RECEIVE, CHANGE], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
@@ -884,7 +882,7 @@ mod tests {
 
     /// Regression (review M5): zipherd spends only Orchard and Ironwood
     /// notes, so a mature Sapling note is reported apart, never as
-    /// spendable, pending or in `z_gettotalbalance`'s `private`.
+    /// spendable or pending; `z_gettotalbalance` still counts it, as zcashd.
     #[test]
     fn sapling_notes_are_not_spendable_balance() {
         let (_d, mut s) = store_with_account();
@@ -897,8 +895,8 @@ mod tests {
         let b = s.balances(0, crate::wallet::default_policy()).unwrap();
         assert_eq!((b.spendable, b.pending, b.unspendable_sapling), (100_000, 0, 75_000));
         assert_eq!(b.total(), 175_000, "still the wallet's");
-        assert_eq!(s.total_balance(0, 1).unwrap().1, 100_000);
-        assert_eq!(s.total_balance(0, 0).unwrap().1, 100_000);
+        assert_eq!(s.total_balance(0, 1).unwrap().1, 175_000);
+        assert_eq!(s.total_balance(0, 0).unwrap().1, 175_000);
     }
 
     /// Regression (review M6): a TEX payment's hop pays the wallet's

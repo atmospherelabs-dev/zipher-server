@@ -56,7 +56,8 @@ transparent history takes one extra pass.
   the input of a send that may already be mined is not shown as available.
 - Mature Sapling notes are no longer counted as spendable (zipherd does not
   spend them): `getbalances` reports them as `mine.unspendable_sapling`, and
-  `getbalance` and `z_gettotalbalance` leave them out.
+  `getbalance` leaves them out (`z_gettotalbalance` still counts them, as
+  zcashd does).
 - A TEX payment's one-time hop no longer reports a `withdrawal.final_*` of
   its own (a mined hop with an expired payment reported `final_paid`); only
   the payment's outcome is reported. Before it is mined, the hop's output
