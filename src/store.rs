@@ -39,6 +39,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// A PCZT this wallet created: (txid, expiry height, fee, state, created at).
 pub type PcztRow = (String, u32, u64, String, i64);
 
+/// The method a payout batch's key, and each of its transactions' keys, is
+/// claimed under.
+pub const PAYOUT_METHOD: &str = "zipherd_payout";
+
 /// Blocks past expiry (or below the tip, for mined) before an outcome is final.
 pub const FINALITY_MARGIN: u32 = 10;
 
@@ -289,6 +293,18 @@ impl Store {
              CREATE INDEX IF NOT EXISTS sends_by_replaces ON sends(replaces);
              CREATE INDEX IF NOT EXISTS sends_to_report ON sends(state) WHERE reported_at IS NULL;",
         )?;
+        // Payout batches made before their idempotency key was reserved here
+        // too (`reserve_key`): reserve it now, so an ordinary send cannot reuse
+        // a payout's key. A key an ordinary send already holds stays with it.
+        let has_payouts: bool =
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payout_batches'")?.exists([])?;
+        if has_payouts {
+            conn.execute(
+                "INSERT OR IGNORE INTO idempotency_keys (key, method, request_hash, state, created_at, updated_at)
+                 SELECT idempotency_key, ?1, request_hash, 'done', created_at, unixepoch() FROM payout_batches",
+                params![PAYOUT_METHOD],
+            )?;
+        }
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
         // otherwise still open. A recorded send that is later found never
         // committed is abandoned, which opens its PCZT again (`abandon`).
@@ -456,6 +472,45 @@ impl Store {
             "inflight" => KeyState::InFlight { txid: txid.unwrap_or_default(), rejected: None, expiry_height: 0 },
             _ => KeyState::Building,
         }))
+    }
+
+    /// The method and request hash `key` was claimed or reserved for, if it was.
+    pub fn key_identity(&self, key: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT method, request_hash FROM idempotency_keys WHERE key = ?1", params![key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// Reserve `key` for good for a request that is not one transaction (a
+    /// payout batch, whose transactions have keys of their own), so no other
+    /// request can use it. Atomic. Returns whether the key is this request's:
+    /// newly reserved, or reserved before for the same method and request.
+    ///
+    /// The reservation is `done` with no transaction, so it outlives restarts
+    /// and any other request with the key gets a conflict from [`Self::claim`].
+    pub fn reserve_key(&mut self, key: &str, method: &str, request_hash: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row("SELECT method, request_hash FROM idempotency_keys WHERE key = ?1", params![key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let ours = match existing {
+            Some((m, h)) => m == method && h == request_hash,
+            None => {
+                tx.execute(
+                    "INSERT INTO idempotency_keys (key, method, request_hash, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'done', unixepoch(), unixepoch())",
+                    params![key, method, request_hash],
+                )?;
+                true
+            }
+        };
+        tx.commit()?;
+        Ok(ours)
     }
 
     /// Keys starting with `prefix` whose current transaction is `invalid`: a

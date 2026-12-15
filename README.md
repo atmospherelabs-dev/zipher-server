@@ -988,13 +988,17 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   order. A retry with the same `idempotency_key` (option or HTTP header;
   required) returns the existing batch; a crash at any point resumes where it
   stopped, and a transaction whose key already holds a txid is never built
-  again. A transaction that cannot be built yet (funds not spendable, wallet
+  again. The batch's key is one payment wallet-wide: a key an ordinary send
+  used is refused for a payout and the other way round, and client keys
+  starting with `zipherd-payout/` are refused. A transaction that cannot be built yet (funds not spendable, wallet
   locked, fee over budget) leaves the batch pending: it resumes on its own
   (15 s doubling to 10 min between attempts) while the wallet is unlocked.
 - Fees follow ZIP 317 and are paid by the wallet on top of the amounts.
   `max_fee_zat` caps the batch's total: the planned fees must fit at creation,
   and each transaction is refused before signing if it would leave too little
-  for the ones after it.
+  for the ones after it. The budget counts the actual fee of every transaction
+  sent; while one is not known (a crash before it was recorded) nothing more
+  is built.
 - Status: `zipherd_getpayout "batch_id"|"key"` lists every transaction
   (txid, fee, confirmations) and recipient (`pending`, `broadcast`, `mined`,
   `failed`, `cancelled`) with its share of its transaction's fee; the batch is

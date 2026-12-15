@@ -40,6 +40,17 @@ transparent history takes one extra pass.
   sync pass, which backed the scanner off for up to five minutes.
 - After a crash in the middle of a reorg rewind, the inputs of our own
   unmined sends are held again.
+- One Idempotency-Key names one payment across ordinary sends and
+  `zipherd_payout`: a payout refuses a key a send used and the other way
+  round (existing batches' keys are reserved at startup). Keys starting with
+  `zipherd-payout/` are refused, and a payout transaction whose key another
+  request used is never counted paid (the batch is blocked instead). An
+  Idempotency-Key batch with `zipherd_pqsend` and another payment is refused.
+- A payout's `max_fee_zat` holds across a crash and across several
+  replacements: no further transaction is built until the actual fees of
+  the ones sent are known, and each replacement is capped after the last.
+- `zipherd_miningreport` lists a payout transaction replaced after a reorg
+  and then mined after all, with its fee, as `zipherd_getpayout` does.
 
 ### Changed
 
