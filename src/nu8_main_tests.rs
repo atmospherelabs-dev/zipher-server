@@ -1,8 +1,8 @@
 //! Mainnet NU8 (Common 7.0, Zakura v1.10.0): activation at 3,685,000 with
 //! branch ID NU8; v7 transactions and v7 coinbases from others parse, scan
 //! and are accounted for at Mainnet heights after it; a shielded send at such
-//! a height is built for NU8; and post-quantum (Bonsai) keys and payments stay
-//! refused on Mainnet. Fixtures recorded on test networks are read at Mainnet
+//! a height is built for NU8; and post-quantum (Bonsai) keys and payments start
+//! with the activation block. Fixtures recorded on test networks are read at Mainnet
 //! heights: a transaction's bytes and its branch ID do not name a network.
 
 use bip0039::{English, Mnemonic};
@@ -264,14 +264,14 @@ fn a_shielded_send_after_mainnet_activation_is_built_for_nu8() {
     );
 }
 
-/// Bonsai receiving and sending stay off on Mainnet after activation: the
-/// guard does not depend on NU8 being active.
+/// Bonsai receiving and sending start on Mainnet with the block that
+/// activates NU8, and not one block before.
 #[test]
-fn bonsai_stays_refused_on_mainnet_after_activation() {
+fn bonsai_starts_on_mainnet_at_activation() {
     assert!(MAIN.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(NU8)));
-    let e = crate::lean_pq::allowed(&MAIN).unwrap_err().to_string();
-    assert!(e.contains("test networks"), "{e}");
-    crate::lean_pq::allowed(&Network::TestNetwork).unwrap();
+    let e = crate::lean_pq::active(&MAIN, NU8 - 1).unwrap_err().to_string();
+    assert!(e.contains("start at NU8 (block 3685000)"), "{e}");
+    crate::lean_pq::active(&MAIN, NU8).unwrap();
 }
 
 /// zcashd's rule at an upgrade boundary, on Mainnet's NU8: an expiry that

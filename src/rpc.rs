@@ -587,6 +587,25 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                             "Error: Please enter the wallet passphrase with walletpassphrase first.",
                         ));
                     };
+                    // A restore whose discovery never ran (the wallet was
+                    // unlocked before NU8): run it first, or the seed's
+                    // funded keys would be handed out again as new.
+                    if let Some(h) = state.backend.handle() {
+                        let due = {
+                            let s = h.store.lock().await;
+                            match s.account_of(&h.owner) {
+                                Some(a) => crate::lean_pq::discovery_due(&s, a)
+                                    .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("{e:#}")))?,
+                                None => false,
+                            }
+                        };
+                        if due && send_rpc::start_pq_discovery(state).await {
+                            return Err(RpcError::new(
+                                code::WALLET_ERROR,
+                                "post-quantum discovery started for this restored wallet; retry shortly",
+                            ));
+                        }
+                    }
                     with_w(state, move |w| w.new_pq_address(&seed)).await?
                 }
                 Some(t) => {
@@ -671,7 +690,7 @@ fn format_money(zat: u64) -> String {
 /// `mine.unspendable_sapling`), immature coinbase and outputs our unmined
 /// transactions spend left out; `minconf` 0 adds the
 /// outputs of unmined transactions to us. `transparent` includes Bonsai
-/// coins (test networks). A wallet without spending keys reports zero
+/// coins (from NU8). A wallet without spending keys reports zero
 /// unless `includeWatchonly` is true. On the SDK store it falls back to
 /// `getbalances`' spendable funds at `minconf` (at least 1).
 async fn z_gettotalbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult {

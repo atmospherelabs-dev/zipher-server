@@ -217,7 +217,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   payment to the `tex` address with the hop's fee, and the hop as a fee-only
   send. If the payment never confirms, the hop's output stays in the wallet as
   transparent funds. Needs the node store.
-- Post-quantum transparent (Bonsai, NU8; **test networks only, alpha**):
+- Post-quantum transparent (Bonsai, NU8; **from NU8 on Mainnet and test networks, alpha**):
   - Addresses: `getnewaddress "" "bonsai"` issues a key from the unlocked seed
     and returns its `tu…` address (`tutest…` on Testnet); `validateaddress`
     reports it as `post_quantum`, `ismine`. Coins are found through the node's
@@ -270,13 +270,28 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   - NU8 height: on Testnet, read from the node at startup and on every sync
     pass, so the wallet follows a test network that moves its fork
     (`nu8_height` pins it; a node that disagrees is then an error).
-  - Mainnet is refused, at NU8 activation too (below): zipherd issues no
-    Bonsai address and spends no Bonsai coin there. Its key derivation
+  - Starts at NU8 on every network: addresses, key derivation, discovery
+    and payments are refused until the next block is NU8's activation block
+    (Mainnet 3,685,000), with an error that names it. The key derivation
     matches the wallet libraries' published recovery vectors and ZIP 333
-    derivation vectors on Mainnet as on Testnet, but Common 7.0 still marks
-    the post-quantum receiver's typecode (0x04) provisional: an address
-    issued under it is not durable. Keys and addresses issued on test
-    networks by earlier builds are unchanged.
+    derivation vectors on Mainnet as on Testnet.
+  - The address typecode is provisional: Common 7.0 and ZIP 273 (Draft)
+    give the post-quantum receiver typecode 0x04 until the ZIP process
+    assigns a permanent one. If it changes, `tu…` addresses already handed
+    out stop parsing in updated wallets and must be issued again; coins
+    already received stay spendable, since an output holds the key's
+    commitment, not the typecode. Other wallets on the same libraries (for
+    example Vizor's vault) issue the same 0x04 addresses.
+  - Key profile: new accounts use "custody" keys (`pq_profile`), so one seed
+    gives different Bonsai addresses in zipherd than in a wallet on the
+    libraries' "regular" profile. The profile is recorded when a wallet is
+    created (`init`, `createwallet`), so `pq_profile = "regular"` must be set
+    before then; a restore adopts the profile its funds are under. Keys and
+    addresses issued on test networks by earlier builds are unchanged.
+  - A restore runs its discovery after `walletpassphrase` once NU8 is
+    active. Unlocked earlier, it waits (logged): the first `getnewaddress ""
+    "bonsai"` after activation starts it and asks to retry, so funded keys
+    are never handed out again as new.
   - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
     coinbase bundle (or Zakura's `coinbase` object), so its transparent and
     Bonsai outputs wait 100 blocks like any coinbase output.
@@ -532,7 +547,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   (which zipherd does not spend) and outputs an unmined transaction of ours
   spends are left out. `minconf` 0 adds the
   outputs of unmined transactions to the wallet (our sends' change, payments
-  seen in the mempool). `transparent` includes Bonsai coins on test networks.
+  seen in the mempool). `transparent` includes Bonsai coins.
   As in zcashd, a wallet without spending keys reports zero unless
   `includeWatchonly` is true. On the SDK store (`wallet_store = "sdk"`) it
   reports `getbalances`' spendable funds at `minconf` (at least 1) instead.
@@ -827,8 +842,8 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
 NU8 activates on Mainnet at height **3,685,000** (Common 7.0). From there
 zipherd builds transactions for the NU8 branch and parses, scans and accounts
 for v7 transactions and v7 coinbases, including ones from others with
-post-quantum (Bonsai) inputs or outputs; Bonsai addresses and payments stay
-refused on Mainnet (see above).
+post-quantum (Bonsai) inputs or outputs. Bonsai addresses and payments start
+with the activation block (see above).
 
 - **The node must be Zakura v1.10.0 or later.** Zakura 1.9.x does not know
   Mainnet's NU8 and stops following Mainnet at height 3,678,627, before

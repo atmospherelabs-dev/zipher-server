@@ -123,11 +123,11 @@ pub enum Job {
     /// one-time transparent hop: two transactions (node store only).
     PayTex { tex: [u8; 20], amount: Zatoshis, policy: ConfirmationsPolicy },
     /// Pay `amount` to a post-quantum (Bonsai) address from Ironwood notes
-    /// (node store, test networks).
+    /// (node store, from NU8).
     PayPq { to: String, amount: Zatoshis, policy: ConfirmationsPolicy },
     /// Pay `to` (or "shield") `amount` (everything when `None`) from the
     /// account's legacy transparent or Bonsai coins (`zipherd_pqsend`, node
-    /// store, test networks). `coins` and their raw funding transactions are
+    /// store, from NU8). `coins` and their raw funding transactions are
     /// chosen and fetched from the node before the build.
     PqSend {
         source: crate::lean_pq::PqSource,

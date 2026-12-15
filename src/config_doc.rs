@@ -263,7 +263,7 @@ pub const KEYS: &[Key] = &[
         Expert,
         Some("\"custody\""),
         "",
-        "Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, \"custody\" \
+        "Bonsai (post-quantum transparent) key profile of new accounts, \"custody\" \
          (unpruned) or \"regular\" (pruned); a restore adopts the profile the seed's funds are under.",
     ),
     key(
@@ -272,7 +272,7 @@ pub const KEYS: &[Key] = &[
         Expert,
         Some("20"),
         "",
-        "Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out \
+        "Unfunded Bonsai addresses in a row a restore checks and new_address may hand out \
          past the last funded one (1 to 1000).",
     ),
     key(
