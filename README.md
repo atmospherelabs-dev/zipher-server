@@ -282,11 +282,10 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     Bonsai outputs wait 100 blocks like any coinbase output.
   - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
     for one is refused.
-  - Versions: wallet-libraries `baf6b11`, with Common 7.0.0-rc.1 (`2a8261e`)
-    for every Common crate, and Bonsai `zpq-blake2-160` 0.4.0-rc.3. Common
-    7.0.0 (`910a126`) differs from rc.1 only in taking Bonsai 0.4.0, which
-    has the same code as rc.3; the wallet libraries pin rc.3 exactly, so
-    zipherd moves to 7.0.0 once they do. Keys and signatures from 0.4.0-rc.2
+  - Versions: wallet-libraries 0.2.0-rc.3 (`364a7f8`) and Common 7.0.0
+    (`910a126`) for every Common crate, all from crates.io, with Bonsai
+    `zpq-blake2-160` 0.4.0 (the same code as the 0.4.0-rc.3 that 0.2.1 and
+    earlier used). Keys and signatures from 0.4.0-rc.2
     builds remain valid. Addresses are checked against Common's published post-quantum
     receiver vectors (`testdata/pq_receiver_vectors.json`). Spends are signed under the fixed context
     `ZcashT`, the same on every network. This follows the Bonsai test network
