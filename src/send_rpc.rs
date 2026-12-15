@@ -68,11 +68,16 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
     // With the seed at hand, find post-quantum keys a restore does not know
     // yet, in the background: custody keys take seconds to derive.
     if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
-        && crate::lean_pq::allowed(&state.config.chain.network()).is_ok()
         && let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config)
     {
-        let account = h.store.lock().await.account_of(&h.owner);
-        if let Some(account) = account {
+        // Before NU8 there is nothing to find: discovery starts at activation.
+        let (account, next) = {
+            let s = h.store.lock().await;
+            (s.account_of(&h.owner), s.pq_next_height())
+        };
+        if let Some(account) = account
+            && crate::lean_pq::active(&state.config.chain.network(), next).is_ok()
+        {
             crate::lean_pq::spawn_discovery(client, state.config.chain.network(), h.store.clone(), seed, account).await;
         }
     }
@@ -607,7 +612,7 @@ pub enum Work {
         max_fee_zat: Option<u64>,
     },
     /// A post-quantum payment from legacy transparent or Bonsai coins
-    /// (`zipherd_pqsend`, test networks): `amount` `None` sends everything.
+    /// (`zipherd_pqsend`, from NU8): `amount` `None` sends everything.
     PqSend {
         source: crate::lean_pq::PqSource,
         to: String,

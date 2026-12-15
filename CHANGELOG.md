@@ -6,6 +6,26 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-15
+
+Post-quantum transparent (Bonsai) addresses and payments on Mainnet, from
+NU8 (block 3,685,000). Upgrading needs no action; nothing changes before
+activation.
+
+### Changed
+
+- Bonsai addresses (`getnewaddress "" "bonsai"`), key discovery after
+  `walletpassphrase`, payments into Bonsai addresses and `zipherd_pqsend`
+  now work on Mainnet as on test networks. On every network they start when
+  the next block is NU8's activation block; before it they are refused with
+  an error naming that block (until now Mainnet refused them outright).
+- The post-quantum receiver typecode (0x04) is still provisional in Common
+  7.0 and ZIP 273. If the ZIP assigns another, addresses already handed out
+  must be issued again; coins received stay spendable.
+- `pq_profile` and `pq_gap_limit` apply on Mainnet too. New accounts keep
+  "custody" keys, so a seed gives different Bonsai addresses than wallets on
+  the libraries' "regular" profile unless `pq_profile = "regular"`.
+
 ## [0.2.2] - 2026-12-15
 
 Moves to the final Common 7.0.0 libraries. Upgrading needs no action: NU8

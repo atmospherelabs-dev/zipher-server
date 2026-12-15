@@ -671,7 +671,7 @@ fn format_money(zat: u64) -> String {
 /// `mine.unspendable_sapling`), immature coinbase and outputs our unmined
 /// transactions spend left out; `minconf` 0 adds the
 /// outputs of unmined transactions to us. `transparent` includes Bonsai
-/// coins (test networks). A wallet without spending keys reports zero
+/// coins (from NU8). A wallet without spending keys reports zero
 /// unless `includeWatchonly` is true. On the SDK store it falls back to
 /// `getbalances`' spendable funds at `minconf` (at least 1).
 async fn z_gettotalbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult {

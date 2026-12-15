@@ -68,8 +68,8 @@ must be readable by its owner only (`chmod 600`).
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
 | `deposit_gap_limit` | `1000` | common | Raise it when many issued deposit addresses stay unfunded (10 to 100000); use the same value or larger when restoring. |
-| `pq_profile` | `"custody"` | expert | Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under. |
-| `pq_gap_limit` | `20` | expert | Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000). |
+| `pq_profile` | `"custody"` | expert | Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under. |
+| `pq_gap_limit` | `20` | expert | Unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000). |
 
 ## Sending
 
@@ -228,9 +228,9 @@ node_rpc = "http://127.0.0.1:8232"
 # ---- Deposit addresses ----
 # [common] Raise it when many issued deposit addresses stay unfunded (10 to 100000); use the same value or larger when restoring.
 # deposit_gap_limit = 1000
-# [expert] Test networks only: Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under.
+# [expert] Bonsai (post-quantum transparent) key profile of new accounts, "custody" (unpruned) or "regular" (pruned); a restore adopts the profile the seed's funds are under.
 # pq_profile = "custody"
-# [expert] Test networks only: unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000).
+# [expert] Unfunded Bonsai addresses in a row a restore checks and new_address may hand out past the last funded one (1 to 1000).
 # pq_gap_limit = 20
 
 # ---- Sending ----

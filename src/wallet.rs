@@ -310,7 +310,7 @@ pub struct Balances {
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
     pub transparent_pending: Zatoshis,
-    /// Post-quantum (Bonsai) transparent coins (node store, test networks).
+    /// Post-quantum (Bonsai) transparent coins (node store, from NU8).
     pub pq_spendable: Zatoshis,
     pub pq_pending: Zatoshis,
     /// Bonsai key profile of the account ("custody" or "regular"), if known.

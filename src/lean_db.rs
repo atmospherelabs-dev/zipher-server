@@ -1675,7 +1675,7 @@ pub fn prepare(
     let job = match job {
         Job::Presigned(p) => return Ok(Prepared::Presigned(p)),
         // Ironwood into a Bonsai address: built, proved and signed in one go
-        // (test networks only).
+        // (from NU8).
         Job::PayPq { to, amount, policy } => {
             return Ok(Prepared::Signed(Box::new(pay_pq(db, account, seed, &to, amount, policy)?)));
         }
@@ -1996,7 +1996,7 @@ fn pay_pq(
     use zcash_primitives::transaction::fees::zip317::FeeRule;
 
     let network = db.network;
-    crate::lean_pq::allowed(&network).map_err(wallet_err)?;
+    crate::lean_pq::active(&network, db.store.pq_next_height()).map_err(wallet_err)?;
     let row =
         db.store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| wallet_err("no such account"))?;
     let index =

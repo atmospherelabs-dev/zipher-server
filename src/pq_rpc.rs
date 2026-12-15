@@ -1,5 +1,5 @@
 //! `zipherd_pqsend "transparent"|"bonsai" "toaddress" amount|"max" ( minconf )`:
-//! a post-quantum transparent (Bonsai) payment. Test networks only (alpha):
+//! a post-quantum transparent (Bonsai) payment, from NU8 (alpha):
 //! from legacy transparent coins into a Bonsai address, or from Bonsai coins
 //! to any transparent or Bonsai address, or into the wallet's own Ironwood
 //! pool with "shield" as the destination.
@@ -46,10 +46,11 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
             .filter(|n| *n >= 1)
             .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "minconf must be at least 1"))?,
     };
-    crate::lean_pq::allowed(&state.config.chain.network()).map_err(err)?;
     let Some(h) = state.backend.handle() else {
         return Err(err("post-quantum payments need the node store"));
     };
+    let next = h.store.lock().await.pq_next_height();
+    crate::lean_pq::active(&state.config.chain.network(), next).map_err(err)?;
     let work = crate::send_rpc::Work::PqSend { source, to, amount, min_conf };
     let txid = crate::send_rpc::execute(state, ctx, "zipherd_pqsend", params, work).await?;
     let fee = sent_fee(h, &txid).await.unwrap_or(0);

@@ -7,11 +7,12 @@
 //! address index answers for those strings like it does for t-addresses, so
 //! coins are found the same way: one `getaddressutxos` per pass.
 //!
-//! Receivers are issued on test networks only. The key derivation matches
-//! the published vectors on every network, Mainnet's included (see the
-//! tests), but Common 7.0 still gives the post-quantum receiver a provisional
-//! typecode (0x04): an address issued under it is not durable, and moves when
-//! the ZIP assigns the permanent one.
+//! Everything here starts at NU8, on every network ([`active`]): Mainnet's
+//! 3,685,000. The key derivation matches the published vectors on every
+//! network (see the tests). Common 7.0 still gives the post-quantum receiver a
+//! provisional typecode (0x04): if the ZIP assigns another, addresses issued
+//! under 0x04 must be issued again (coins received stay spendable: an output
+//! holds the commitment, not the typecode).
 //!
 //! Key profile: Bonsai keys are "custody" (unpruned: a 2^28-signature budget,
 //! ~0.4 s to derive or sign) or "regular" (pruned: 2^21 signatures, ~30-50 ms).
@@ -26,7 +27,7 @@ use anyhow::{Result, anyhow, bail};
 use secrecy::{ExposeSecret, SecretVec};
 use zakura_pq_keys::{PqKeyIndex, PqKeyPolicy, PqProfile, PqScheme, PqSigner, SeedPqSigner};
 use zcash_client_backend::pq_transparent::PqTransparentReceiver;
-use zcash_protocol::consensus::{BlockHeight, NetworkType, Parameters};
+use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
 
 use crate::lean::{Bytes32, Store, arr};
 use crate::net::Network;
@@ -199,18 +200,29 @@ impl PqUtxo {
     }
 }
 
-/// Whether post-quantum receivers may be issued on `network`.
-pub fn allowed(network: &Network) -> Result<()> {
-    if network.network_type() == NetworkType::Main {
-        bail!(
-            "post-quantum (Bonsai) addresses are only issued on test networks: their receiver typecode is still \
-             provisional (Common 7.0), so an address issued now would not be durable"
-        );
+/// Post-quantum (Bonsai) keys, addresses and payments start at NU8, on every
+/// network: `next` is the height of the next block, the one a payment built
+/// now would be mined in. Mainnet activates NU8 at 3,685,000.
+pub fn active(network: &Network, next: u32) -> Result<()> {
+    if network.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(next)) {
+        return Ok(());
     }
-    Ok(())
+    match network.activation_height(NetworkUpgrade::Nu8) {
+        Some(at) => bail!(
+            "post-quantum (Bonsai) addresses and payments start at NU8 (block {at}); the wallet's next block is {next}"
+        ),
+        None => bail!("post-quantum (Bonsai) addresses and payments need NU8, which this network does not schedule"),
+    }
 }
 
 impl Store {
+    /// The next block's height as post-quantum keys and payments see it: one
+    /// past the node's tip, or past the last scanned block before the node
+    /// has reported one.
+    pub(crate) fn pq_next_height(&self) -> u32 {
+        self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1
+    }
+
     pub(crate) fn load_pq(&mut self) -> Result<()> {
         let keys = self
             .conn
@@ -516,7 +528,7 @@ fn derive_key(
     index: u32,
     profile: PqProfile,
 ) -> Result<PqKey> {
-    allowed(&network)?;
+    active(&network, ctx.tip + 1)?;
     derive_key_on(ctx, network, seed, account, index, profile)
 }
 
@@ -644,7 +656,7 @@ fn gap_needed(keys: &[PqKey], account: u32, index: u32) -> u32 {
 /// Hand out the next Bonsai address of `account`: a key found by discovery and
 /// not handed out yet, or a new one issued from the seed.
 pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, account: u32) -> Result<String> {
-    allowed(&network)?;
+    active(&network, store.pq_next_height())?;
     new_address_with(store, account, default_profile(), gap(), |ctx, profile, index| {
         derive_key(ctx, network, seed, account, index, profile)
     })
@@ -770,7 +782,8 @@ pub async fn discover(
     seed: &SecretVec<u8>,
     account: u32,
 ) -> Result<usize> {
-    allowed(&network)?;
+    let next = shared.lock().await.pq_next_height();
+    active(&network, next)?;
     // Keys are derived without holding the store, a batch at a time, and the
     // node is asked about a batch's addresses in one request.
     let started = std::time::Instant::now();
@@ -1231,7 +1244,7 @@ pub fn pay_signed(
     use zcash_primitives::transaction::fees::zip317::FeeRule;
     use zcash_protocol::consensus::BranchId;
 
-    allowed(&network)?;
+    active(&network, store.pq_next_height())?;
     let row = store.accounts.iter().find(|a| a.id == account).cloned().ok_or_else(|| anyhow!("no such account"))?;
     let zip32_raw = row.zip32_index.ok_or_else(|| anyhow!("this account has no seed (watch-only)"))?;
     let zip32_index = zip32::AccountId::try_from(zip32_raw).map_err(|_| anyhow!("bad account index"))?;
@@ -1420,6 +1433,7 @@ pub fn commit(store: &mut Store, network: Network, r: &PqRecord) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use zcash_protocol::consensus::NetworkType;
 
     /// Key discovery waits while a send is built, and goes on after.
     #[test]
@@ -1456,6 +1470,7 @@ mod tests {
     fn found_keys_are_handed_out_first_and_the_gap_is_never_passed() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = store(&dir);
+        s.chain_tip = Some(TIP);
         let seed = SecretVec::new(vec![0u8; 32]);
         // Discovery left keys 3 and 4 unfunded and not handed out.
         for k in
@@ -1473,47 +1488,70 @@ mod tests {
         }
         let e = new_address(&mut s, net, &seed, 0).unwrap_err().to_string();
         assert!(e.contains("beyond what a restore"), "{e}");
-        // Mainnet is refused outright while the key derivation is provisional.
-        assert!(new_address(&mut s, Network::MainNetwork, &seed, 0).unwrap_err().to_string().contains("test networks"));
+        // Before NU8 nothing is handed out, found keys included.
+        s.chain_tip = Some(u32::from(net.activation_height(NetworkUpgrade::Nu8).unwrap()) - 2);
+        let e = new_address(&mut s, net, &seed, 0).unwrap_err().to_string();
+        assert!(e.contains("start at NU8"), "{e}");
     }
 
-    /// The wallet libraries no longer refuse Mainnet themselves (wallet-libraries
-    /// derives PQ keys on Mainnet since 4991bd1), so zipherd's own guard is the
-    /// only one: every way into a post-quantum key or payment refuses Mainnet.
+    /// Every way into a post-quantum key or payment starts at NU8, on Mainnet
+    /// as on test networks. With the next block one before activation each is
+    /// refused before a key is derived or the node is asked; with the next
+    /// block at activation (Mainnet's 3,685,000) Mainnet keys and addresses
+    /// are issued, the same ones the published vectors give.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn mainnet_is_refused_at_every_post_quantum_entry_point() {
+    async fn post_quantum_starts_at_nu8_at_every_entry_point() {
         let main = Network::MainNetwork;
-        let refused = |e: anyhow::Error| assert!(e.to_string().contains("test networks"), "{e:#}");
-        refused(allowed(&main).unwrap_err());
+        let nu8 = crate::net::MAIN_NU8_HEIGHT;
+        let before = |e: anyhow::Error| assert!(e.to_string().contains("start at NU8 (block 3685000)"), "{e:#}");
+        before(active(&main, nu8 - 1).unwrap_err());
+        active(&main, nu8).unwrap();
+        for net in [NET, Network::regtest_default()] {
+            let at = u32::from(net.activation_height(NetworkUpgrade::Nu8).unwrap());
+            assert!(active(&net, at - 1).unwrap_err().to_string().contains("start at NU8"));
+            active(&net, at).unwrap();
+        }
         let dir = tempfile::tempdir().unwrap();
-        let mut s = seeded_store(&dir);
+        let mut s = seeded_store_on(&dir, main);
+        s.chain_tip = Some(nu8 - 2);
         let seed = fixture_seed();
         // Addresses (getnewaddress "" "bonsai") and the key derivation under them.
-        refused(new_address(&mut s, main, &seed, 0).unwrap_err());
+        before(new_address(&mut s, main, &seed, 0).unwrap_err());
         let ctx = key_ctx(&s, 0).unwrap();
         for profile in [PqProfile::Regular, PqProfile::HighVolume] {
-            refused(derive_key(&ctx, main, &seed, 0, 0, profile).unwrap_err());
+            before(derive_key(&ctx, main, &seed, 0, 0, profile).unwrap_err());
         }
         // Payments from Bonsai or transparent coins (zipherd_pqsend).
         for source in [PqSource::Bonsai, PqSource::Transparent] {
-            refused(pay(&mut s, main, &seed, 0, source, &[], &[], "shield", None).err().expect("refused"));
+            before(pay(&mut s, main, &seed, 0, source, &[], &[], "shield", None).err().expect("refused"));
         }
         // Discovery after walletpassphrase: refused before the node is asked.
         let client = crate::node_rpc::NodeClient::new("http://127.0.0.1:9/", None, main).unwrap();
-        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(Store::open(&dir.path().join("d.sqlite")).unwrap()));
-        refused(discover(&client, main, &shared, &seed, 0).await.unwrap_err());
+        let mut early = Store::open(&dir.path().join("d.sqlite")).unwrap();
+        early.chain_tip = Some(nu8 - 2);
+        let shared = std::sync::Arc::new(tokio::sync::Mutex::new(early));
+        before(discover(&client, main, &shared, &seed, 0).await.unwrap_err());
         // Shielded funds into a Bonsai address (sendtoaddress, z_sendmany).
-        let mut db = crate::lean_db::LeanDb::new(&mut s, main);
-        let job = crate::send::Job::PayPq {
-            to: "tu1any".into(),
-            amount: zcash_protocol::value::Zatoshis::const_from_u64(1),
-            policy: crate::wallet::default_policy(),
-        };
-        let e = crate::lean_db::prepare(&mut db, 0, &seed, job).err().expect("refused");
-        assert!(e.message.contains("test networks"), "{}", e.message);
-        // Every test network is allowed.
-        allowed(&Network::TestNetwork).unwrap();
-        allowed(&Network::regtest_default()).unwrap();
+        {
+            let mut db = crate::lean_db::LeanDb::new(&mut s, main);
+            let job = crate::send::Job::PayPq {
+                to: "tu1any".into(),
+                amount: zcash_protocol::value::Zatoshis::const_from_u64(1),
+                policy: crate::wallet::default_policy(),
+            };
+            let e = crate::lean_db::prepare(&mut db, 0, &seed, job).err().expect("refused");
+            assert!(e.message.contains("start at NU8"), "{}", e.message);
+        }
+        // From activation: a Mainnet key, the one the unguarded derivation
+        // (checked against the published vectors) gives, and its address.
+        s.chain_tip = Some(nu8 - 1);
+        let ctx = key_ctx(&s, 0).unwrap();
+        let k = derive_key(&ctx, main, &seed, 0, 0, PqProfile::Regular).unwrap();
+        let unguarded = derive_key_on(&ctx, main, &seed, 0, 0, PqProfile::Regular).unwrap();
+        assert_eq!((k.commitment, &k.address), (unguarded.commitment, &unguarded.address));
+        assert!(k.address.starts_with("tu1"), "{}", k.address);
+        let issued = new_address(&mut s, main, &seed, 0).unwrap();
+        assert_eq!(issued, k.address, "the account's first key");
     }
 
     #[test]
@@ -1730,9 +1768,14 @@ mod tests {
 
     /// A store at `TIP` with account 0 from the fixture seed, regular profile.
     fn seeded_store(dir: &tempfile::TempDir) -> Store {
+        seeded_store_on(dir, NET)
+    }
+
+    /// [`seeded_store`] for `net`'s keys (its tip is still [`TIP`]).
+    fn seeded_store_on(dir: &tempfile::TempDir, net: Network) -> Store {
         use crate::wallet::UfvkText;
         let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(
-            &NET,
+            &net,
             fixture_seed().expose_secret(),
             zip32::AccountId::ZERO,
         )
@@ -1742,7 +1785,7 @@ mod tests {
         s.add_account(crate::lean::AccountRow {
             id: 0,
             name: None,
-            ufvk: usk.to_unified_full_viewing_key().text(&NET).unwrap(),
+            ufvk: usk.to_unified_full_viewing_key().text(&net).unwrap(),
             birthday: TIP - 100,
             seed_fingerprint: None,
             zip32_index: Some(0),
@@ -1777,7 +1820,8 @@ mod tests {
             assert_eq!(hex::encode(k.commitment), commitment, "key {index}");
             assert!(k.address.starts_with("tutest1"), "{}", k.address);
         }
-        // Mainnet stays refused.
+        // Mainnet's keys come from Mainnet's seed derivation (tested against
+        // the published vectors below), not from this Testnet account.
         assert!(derive_key(&ctx, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).is_err());
     }
 
@@ -2031,8 +2075,8 @@ mod tests {
     /// (`testdata/bonsai_recovery_vectors.txt`, wallet-libraries baf6b11:
     /// regular profile, seed 00..1f, ZIP 333 external keys), Mainnet's
     /// included: zipherd's derivation gives the same public key, commitment
-    /// and address. Mainnet is derived with the guard set aside; issuing
-    /// stays refused there.
+    /// and address. The guarded path gives the same Mainnet key from NU8
+    /// and refuses one block before it.
     #[test]
     fn every_published_bonsai_recovery_vector_matches() {
         let text = include_str!("../testdata/bonsai_recovery_vectors.txt");
@@ -2055,9 +2099,14 @@ mod tests {
             *checked.entry(network).or_insert(0) += 1;
         }
         assert_eq!(checked, [("main", 1), ("regtest", 3), ("test", 1)].into_iter().collect());
-        // The guarded path still refuses Mainnet.
-        let ctx = fixture_ctx(Network::MainNetwork, 0, crate::net::MAIN_NU8_HEIGHT);
-        assert!(derive_key(&ctx, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).is_err());
+        // The guarded path: refused one block before NU8, the vector's key from it.
+        let nu8 = crate::net::MAIN_NU8_HEIGHT;
+        let early = fixture_ctx(Network::MainNetwork, 0, nu8 - 2);
+        assert!(derive_key(&early, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).is_err());
+        let ctx = fixture_ctx(Network::MainNetwork, 0, nu8 - 1);
+        let k = derive_key(&ctx, Network::MainNetwork, &fixture_seed(), 0, 0, PqProfile::Regular).unwrap();
+        let main_row = text.lines().find(|l| l.starts_with("main ")).unwrap();
+        assert!(main_row.ends_with(&k.address), "{main_row}");
     }
 
     /// The origin zipherd hands the signer gives the key material of the
