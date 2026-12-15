@@ -498,8 +498,8 @@ async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean
         } else {
             tracing::warn!("the node replaced blocks {}..={h}; rewinding to {fork} and rescanning", fork + 1);
         }
+        // Saved by the rewind itself.
         store.rewind(fork)?;
-        store.persist()?;
     }
     Ok(())
 }

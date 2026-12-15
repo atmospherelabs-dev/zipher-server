@@ -284,13 +284,10 @@ impl Store {
                 held += 1;
             }
         }
-        if done {
-            self.conn.execute("DELETE FROM held_nullifiers", [])?;
-        }
-        for (pool, nf) in gone {
-            self.conn
-                .execute("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2", rusqlite::params![pool, nf])?;
-        }
+        // Deleted by the next persist, which also writes the holds just set:
+        // deleted now, a crash before it would lose them.
+        self.held_drop_all |= done;
+        self.held_drop.extend(gone);
         Ok(held)
     }
 
@@ -304,14 +301,18 @@ impl Store {
     pub(crate) fn finish_rescan(&mut self) -> Result<()> {
         if self.warmup_until().is_some_and(|w| self.scanned_height().is_some_and(|h| h >= w)) {
             self.rehold_notes()?;
-            self.conn.execute("DELETE FROM meta WHERE key IN ('warmup_until', 'scan_from', 'rescan_backup')", [])?;
-            // The chain is scanned again: which addresses are paid is read from
-            // it (`used`, by the UTXO and history passes) and from what this
-            // store handed out (`exposed_at`), so a payment seen only on the
-            // abandoned chain no longer pushes new addresses out. Until history
-            // has caught up, a new transparent address is first checked with
-            // the node (`lean_t::skip_paid`).
-            self.conn.execute("DELETE FROM meta WHERE key LIKE 'taddr_used_floor:%'", [])?;
+            // The holds and the end of the rescan are saved together.
+            self.persist_with(|tx| {
+                tx.execute("DELETE FROM meta WHERE key IN ('warmup_until', 'scan_from', 'rescan_backup')", [])?;
+                // The chain is scanned again: which addresses are paid is read
+                // from it (`used`, by the UTXO and history passes) and from what
+                // this store handed out (`exposed_at`), so a payment seen only on
+                // the abandoned chain no longer pushes new addresses out. Until
+                // history has caught up, a new transparent address is first
+                // checked with the node (`lean_t::skip_paid`).
+                tx.execute("DELETE FROM meta WHERE key LIKE 'taddr_used_floor:%'", [])?;
+                Ok(())
+            })?;
         }
         Ok(())
     }

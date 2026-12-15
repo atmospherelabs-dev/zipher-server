@@ -143,6 +143,21 @@ pub struct Mined {
     pub block_time: Option<i64>,
 }
 
+/// The rows [`Store::rewind_history`] changes, written on `c` (inside the
+/// caller's transaction: `Store::rewind` saves them with the rest of the
+/// rewind).
+pub(crate) fn rewind_history_rows(c: &rusqlite::Connection, height: u32) -> Result<()> {
+    c.execute(
+        "DELETE FROM tx_outputs WHERE txid IN (SELECT txid FROM txs WHERE height > ?1
+           AND txid NOT IN (SELECT txid FROM sent_txs))",
+        [height],
+    )?;
+    c.execute("DELETE FROM txs WHERE height > ?1 AND txid NOT IN (SELECT txid FROM sent_txs)", [height])?;
+    c.execute("UPDATE txs SET height = NULL, block_hash = NULL, block_time = NULL WHERE height > ?1", [height])?;
+    c.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [height])?;
+    Ok(())
+}
+
 impl Store {
     /// Run `f` in one SQLite transaction. If it fails or panics, the
     /// transaction is rolled back and the store read back from disk (memory
@@ -655,19 +670,14 @@ impl Store {
     }
 
     /// Forget what was mined above `height`: our own sends become unmined
-    /// again, everything else is fetched again after the rescan.
+    /// again, everything else is fetched again after the rescan. (`rewind`
+    /// writes the same rows in its own save.)
+    #[cfg(test)]
     pub(crate) fn rewind_history(&mut self, height: u32) -> Result<()> {
         // Heights learned from the node may belong to the abandoned chain.
         self.hist_cache = None;
         let t = self.conn.unchecked_transaction()?;
-        t.execute(
-            "DELETE FROM tx_outputs WHERE txid IN (SELECT txid FROM txs WHERE height > ?1
-               AND txid NOT IN (SELECT txid FROM sent_txs))",
-            [height],
-        )?;
-        t.execute("DELETE FROM txs WHERE height > ?1 AND txid NOT IN (SELECT txid FROM sent_txs)", [height])?;
-        t.execute("UPDATE txs SET height = NULL, block_hash = NULL, block_time = NULL WHERE height > ?1", [height])?;
-        t.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [height])?;
+        rewind_history_rows(&t, height)?;
         t.commit()?;
         Ok(())
     }
@@ -1451,6 +1461,7 @@ pub(crate) fn mined_txids(conn: &rusqlite::Connection) -> Result<HashSet<Bytes32
 /// The store a history pass writes to: held by the caller, or shared and
 /// locked only to apply each chunk.
 pub(crate) enum Target<'a> {
+    #[cfg(test)]
     Held(&'a mut Store),
     Shared(&'a crate::lean::SharedStore),
 }
@@ -1459,6 +1470,7 @@ impl Target<'_> {
     /// Run `f` on the store, off the async runtime when the store is shared.
     async fn with<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Store) -> R + Send + 'static) -> Result<R> {
         match self {
+            #[cfg(test)]
             Target::Held(s) => Ok(f(s)),
             Target::Shared(shared) => {
                 let mut guard = (*shared).clone().lock_owned().await;
@@ -2299,25 +2311,6 @@ fn apply_chunk(
         s.checkpoint_if_large(WAL_LIMIT)?;
     }
     Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
-}
-
-/// History on a store the caller holds, to the scanned height: passes until
-/// none is left (or a pass makes no progress).
-pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -> Result<EnhanceStats> {
-    let mut total = EnhanceStats::default();
-    loop {
-        let s = enhance_with(client, network, Target::Held(store)).await?;
-        total.fetched += s.fetched;
-        total.stored += s.stored;
-        total.chunks += s.chunks;
-        total.max_hold_ms = total.max_hold_ms.max(s.max_hold_ms);
-        (total.stopped, total.remaining, total.complete_to) = (s.stopped, s.remaining, s.complete_to);
-        total.unfetchable = s.unfetchable;
-        total.advanced |= s.advanced;
-        if s.remaining == 0 || !s.advanced {
-            return Ok(total);
-        }
-    }
 }
 
 /// A history pass on a shared store: the lock is taken to plan and to apply
