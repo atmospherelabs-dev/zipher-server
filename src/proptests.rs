@@ -176,7 +176,11 @@ fn balance_buckets_partition_the_wallet() {
                         .filter(|u| s.taddrs[u.addr].account == account && !live_hold(u.pending, target))
                         .map(|u| u.value_zat)
                         .sum();
-                    prop_assert_eq!(b.spendable + b.pending + b.immature, shielded, "shielded buckets");
+                    prop_assert_eq!(
+                        b.spendable + b.pending + b.immature + b.unspendable_sapling,
+                        shielded,
+                        "shielded buckets"
+                    );
                     prop_assert_eq!(
                         b.transparent_spendable + b.transparent_pending + b.transparent_immature,
                         transparent,

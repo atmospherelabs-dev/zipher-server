@@ -40,6 +40,16 @@ transparent history takes one extra pass.
   sync pass, which backed the scanner off for up to five minutes.
 - After a crash in the middle of a reorg rewind, the inputs of our own
   unmined sends are held again.
+- While the wallet catches up to the node (after a restart or a failed
+  pass), balances judge holds and confirmations at the scanned height, so
+  the input of a send that may already be mined is not shown as available.
+- Mature Sapling notes are no longer counted as spendable (zipherd does not
+  spend them): `getbalances` reports them as `mine.unspendable_sapling`, and
+  `getbalance` and `z_gettotalbalance` leave them out.
+- A TEX payment's one-time hop no longer reports a `withdrawal.final_*` of
+  its own (a mined hop with an expired payment reported `final_paid`); only
+  the payment's outcome is reported. Before it is mined, the hop's output
+  is shown as held by the payment, not as pending transparent funds.
 
 ### Changed
 

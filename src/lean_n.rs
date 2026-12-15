@@ -394,7 +394,10 @@ mod tests {
         let sum = s.note_summary(0, policy).unwrap();
         assert!(s.notes_saved(), "the census saved the notes first");
         let b = s.balances(0, policy).unwrap();
-        assert_eq!(sum.spendable.value_zat, b.spendable);
+        // The census goes by depth; balances keep Sapling notes (here only
+        // note 5, deep enough) out of `spendable`, as zipherd cannot spend them.
+        assert_eq!(sum.spendable.value_zat, b.spendable + b.unspendable_sapling);
+        assert_eq!(b.unspendable_sapling, 500_000_000);
         assert_eq!(sum.immature.value_zat, b.immature);
         assert_eq!(sum.pending.value_zat, b.pending, "no unmined change here, so pending is notes only");
         assert_eq!(sum.spendable.count, 4);
@@ -402,7 +405,7 @@ mod tests {
         assert_eq!(sum.immature.count, 1);
         assert_eq!(sum.held, Tally { count: 1, value_zat: 50_000 });
         assert_eq!(sum.total.count, 10);
-        assert_eq!(sum.total.value_zat, b.spendable + b.pending + b.immature + 50_000);
+        assert_eq!(sum.total.value_zat, b.spendable + b.pending + b.immature + b.unspendable_sapling + 50_000);
         assert_eq!(sum.pools[0], Tally { count: 1, value_zat: 500_000_000 });
         assert_eq!(sum.pools[2], Tally { count: 2, value_zat: 10_000 });
         assert_eq!(sum.pools.iter().map(|p| p.count).sum::<u64>(), 10);

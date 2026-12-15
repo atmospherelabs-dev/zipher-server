@@ -516,14 +516,22 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   mined yet and can still be, as `total`, `unmined_sends`, `pczt` (open
   unsigned PCZTs from `walletcreatefundedpczt`) and `mempool` (a transaction
   this wallet did not send). Held value is in none of the other buckets; an
-  unmined send's change is in `untrusted_pending`. `getwalletinfo` has
+  unmined send's change is in `untrusted_pending`, and the one-time
+  transparent output of an unmined TEX hop is held by its payment. Mature
+  Sapling notes (a restored wallet's) are reported under
+  `mine.unspendable_sapling`, not `trusted` or `untrusted_pending`: zipherd
+  does not spend Sapling notes. Spendability, maturity and holds are judged
+  at the height the wallet has scanned, not at the node's tip: while the
+  wallet catches up, a send that may already be mined keeps its inputs
+  held. `getwalletinfo` has
   `balance`, `unconfirmed_balance` and `immature_balance` (shielded). For
   scripts written for zcashd,
   `z_gettotalbalance ( minconf includeWatchonly )` returns `{"transparent",
   "private", "total"}` as decimal strings ("1.50", "0.00"), counted as zcashd
   does: every unspent output with at least `minconf` confirmations (default
-  1), change and small outputs included; immature coinbase and outputs an
-  unmined transaction of ours spends are left out. `minconf` 0 adds the
+  1), change and small outputs included; immature coinbase, Sapling notes
+  (which zipherd does not spend) and outputs an unmined transaction of ours
+  spends are left out. `minconf` 0 adds the
   outputs of unmined transactions to the wallet (our sends' change, payments
   seen in the mempool). `transparent` includes Bonsai coins on test networks.
   As in zcashd, a wallet without spending keys reports zero unless
