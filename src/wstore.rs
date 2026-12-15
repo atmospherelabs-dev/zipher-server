@@ -161,6 +161,11 @@ pub trait WalletOps {
     fn prepare_unsigned(&mut self, _job: Job, _expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
         Err(SendError::new(crate::rpc::code::WALLET_ERROR, "Offline signing needs the node store"))
     }
+    /// [`Self::prepare_unsigned`] for a dry run: nothing it reserves (change
+    /// addresses) is marked handed out.
+    fn dry_run_unsigned(&mut self, job: Job, expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
+        self.prepare_unsigned(job, expiry_blocks)
+    }
     /// Hold the inputs of a proved unsigned PCZT prepared at `generation`,
     /// once nothing it spends was spent or held meanwhile (node store).
     fn hold_unsigned(&mut self, _generation: u64, _u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
@@ -897,7 +902,7 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         let id = self.id()?;
         let (transparent, private) = self.store.total_balance(id, minconf)?;
-        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let target = self.store.verified_tip() + 1;
         let (pq_spendable, pq_pending) = self.store.pq_balance(id, target);
         // Bonsai coins are counted as transparent (test networks); their
         // depth rule is the store's own.
@@ -907,14 +912,15 @@ impl WalletOps for LeanOps<'_> {
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
         self.ready()?;
         let b = self.store.balances(self.id()?, policy)?;
-        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let target = self.store.verified_tip() + 1;
         let pq = self.store.pq_balance(self.id()?, target);
         let z = |v: u64| Zatoshis::from_u64(v).map_err(|_| anyhow!("balance out of range"));
         Ok(wallet::Balances {
             spendable: z(b.spendable)?,
             pending: z(b.pending)?,
             immature: z(b.immature)?,
-            total: z(b.spendable + b.pending + b.immature)?,
+            unspendable_sapling: z(b.unspendable_sapling)?,
+            total: z(b.spendable + b.pending + b.immature + b.unspendable_sapling)?,
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
             pq_spendable: z(pq.0)?,
@@ -1123,6 +1129,12 @@ impl WalletOps for LeanOps<'_> {
         let network = self.network;
         let account = self.id().map_err(|e| crate::send::wallet_err(e.to_string()))?;
         crate::pczt_wallet::prepare_unsigned(&mut LeanDb::new(self.store, network), account, job, expiry_blocks)
+    }
+    fn dry_run_unsigned(&mut self, job: Job, expiry_blocks: u32) -> Result<crate::pczt_wallet::Unproved, SendError> {
+        self.store.dry_reservations = true;
+        let r = self.prepare_unsigned(job, expiry_blocks);
+        self.store.dry_reservations = false;
+        r
     }
     fn hold_unsigned(&mut self, generation: u64, u: &crate::pczt_wallet::Unsigned) -> Result<(), SendError> {
         let txid = *u.txid.as_ref();

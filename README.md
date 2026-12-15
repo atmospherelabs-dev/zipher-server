@@ -516,14 +516,22 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   mined yet and can still be, as `total`, `unmined_sends`, `pczt` (open
   unsigned PCZTs from `walletcreatefundedpczt`) and `mempool` (a transaction
   this wallet did not send). Held value is in none of the other buckets; an
-  unmined send's change is in `untrusted_pending`. `getwalletinfo` has
+  unmined send's change is in `untrusted_pending`, and the one-time
+  transparent output of an unmined TEX hop is held by its payment. Mature
+  Sapling notes (a restored wallet's) are reported under
+  `mine.unspendable_sapling`, not `trusted` or `untrusted_pending`: zipherd
+  does not spend Sapling notes. Spendability, maturity and holds are judged
+  at the height the wallet has scanned, not at the node's tip: while the
+  wallet catches up, a send that may already be mined keeps its inputs
+  held. `getwalletinfo` has
   `balance`, `unconfirmed_balance` and `immature_balance` (shielded). For
   scripts written for zcashd,
   `z_gettotalbalance ( minconf includeWatchonly )` returns `{"transparent",
   "private", "total"}` as decimal strings ("1.50", "0.00"), counted as zcashd
   does: every unspent output with at least `minconf` confirmations (default
-  1), change and small outputs included; immature coinbase and outputs an
-  unmined transaction of ours spends are left out. `minconf` 0 adds the
+  1), change and small outputs included; immature coinbase, Sapling notes
+  (which zipherd does not spend) and outputs an unmined transaction of ours
+  spends are left out. `minconf` 0 adds the
   outputs of unmined transactions to the wallet (our sends' change, payments
   seen in the mempool). `transparent` includes Bonsai coins on test networks.
   As in zcashd, a wallet without spending keys reports zero unless
@@ -582,8 +590,8 @@ Paying from cold storage:
    you type `yes`.
 3. Online: `sendpczt "<signed>"` broadcasts it and returns the txid. It is a
    send like any other: idempotent, rebroadcast until mined,
-   `zipherd_sendstatus`. `decodepczt`, `listpczts` and `abandonpczt` complete
-   the set.
+   `zipherd_sendstatus`. `decodepczt`, `listpczts`, `getpczt` (an open
+   PCZT's signer copy again) and `abandonpczt` complete the set.
 
 The offline signer trusts nothing the online machine says. It signs only
 inputs whose keys derive from its own seed (BIP 44 paths under its seed
@@ -988,13 +996,17 @@ curl -s -u "$(cat ~/.zipherd/main/.cookie)" --data-binary '{"jsonrpc":"1.0","id"
   order. A retry with the same `idempotency_key` (option or HTTP header;
   required) returns the existing batch; a crash at any point resumes where it
   stopped, and a transaction whose key already holds a txid is never built
-  again. A transaction that cannot be built yet (funds not spendable, wallet
+  again. The batch's key is one payment wallet-wide: a key an ordinary send
+  used is refused for a payout and the other way round, and client keys
+  starting with `zipherd-payout/` are refused. A transaction that cannot be built yet (funds not spendable, wallet
   locked, fee over budget) leaves the batch pending: it resumes on its own
   (15 s doubling to 10 min between attempts) while the wallet is unlocked.
 - Fees follow ZIP 317 and are paid by the wallet on top of the amounts.
   `max_fee_zat` caps the batch's total: the planned fees must fit at creation,
   and each transaction is refused before signing if it would leave too little
-  for the ones after it.
+  for the ones after it. The budget counts the actual fee of every transaction
+  sent; while one is not known (a crash before it was recorded) nothing more
+  is built.
 - Status: `zipherd_getpayout "batch_id"|"key"` lists every transaction
   (txid, fee, confirmations) and recipient (`pending`, `broadcast`, `mined`,
   `failed`, `cancelled`) with its share of its transaction's fee; the batch is
@@ -1023,7 +1035,8 @@ minimum, they are sent to `sweep_to` (as many per transaction as fit). zipherd
 refuses to start if the address is invalid or belongs to another network. A
 seeded wallet sweeps while it is unlocked. A watch-only wallet (offline
 signing) creates a PCZT instead, one at a time: sign it with
-`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it). Shielded
+`zipherd signpczt` and send it with `sendpczt` (`listpczts` shows it, `getpczt
+"txid"` returns it for the signer). Shielded
 coinbase only; transparent coinbase is shielded with `z_shieldcoinbase`.
 
 **Consolidation (opt-in).** `consolidate_min_notes` (2 to 1,000) turns it on:

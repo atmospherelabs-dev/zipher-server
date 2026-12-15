@@ -303,6 +303,9 @@ pub struct Balances {
     pub pending: Zatoshis,
     /// Shielded coinbase not yet spendable (node store only; zero otherwise).
     pub immature: Zatoshis,
+    /// Mature Sapling notes, which zipherd does not spend (node store only;
+    /// zero otherwise). In neither `spendable` nor `pending`; in `total`.
+    pub unspendable_sapling: Zatoshis,
     pub total: Zatoshis,
     /// Transparent funds: not spendable by sends until shielded.
     pub transparent_spendable: Zatoshis,
@@ -329,6 +332,7 @@ impl Default for Balances {
             spendable: Zatoshis::ZERO,
             pending: Zatoshis::ZERO,
             immature: Zatoshis::ZERO,
+            unspendable_sapling: Zatoshis::ZERO,
             total: Zatoshis::ZERO,
             transparent_spendable: Zatoshis::ZERO,
             transparent_pending: Zatoshis::ZERO,
@@ -360,6 +364,7 @@ pub fn balances(db: &Db, policy: ConfirmationsPolicy) -> Result<Balances> {
         spendable: b.spendable_value(),
         pending,
         immature: Zatoshis::ZERO,
+        unspendable_sapling: Zatoshis::ZERO,
         total: b.total(),
         transparent_spendable: t.spendable_value(),
         transparent_pending,

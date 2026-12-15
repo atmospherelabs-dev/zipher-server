@@ -302,6 +302,9 @@ pub async fn run_forever(
     if let Err(e) = reconcile_prepared(&config, &backend, &store).await {
         tracing::error!("reconciling prepared sends failed: {e:#}");
     }
+    if let Err(e) = crate::pczt_rpc::reconcile_holds(&backend, &store).await {
+        tracing::error!("reconciling PCZT holds failed: {e:#}");
+    }
     let mut backoff = Duration::from_secs(config.sync_interval_secs);
     // Wallets sharing a node store follow its scanner: they wake when it
     // finishes a pass and only look for their own sends and events.
@@ -498,8 +501,8 @@ async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean
         } else {
             tracing::warn!("the node replaced blocks {}..={h}; rewinding to {fork} and rescanning", fork + 1);
         }
+        // Saved by the rewind itself.
         store.rewind(fork)?;
-        store.persist()?;
     }
     Ok(())
 }
@@ -587,12 +590,13 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             record_scanned(status, shared).await;
             if stats.blocks > 0 {
                 tracing::debug!(
-                    "lean: scanned {} blocks to {tip} (waiting for blocks {} ms, decrypting {} ms, saving {} ms; \
-                     utxos {} ms, history {} ms, mempool {} ms)",
+                    "lean: scanned {} blocks to {tip} (waiting for blocks {} ms, decrypting {} ms, saving {} ms, \
+                     witness trees {} ms; utxos {} ms, history {} ms, mempool {} ms)",
                     stats.blocks,
                     stats.fetch_wait_ms,
                     stats.scan_ms,
                     stats.store_ms,
+                    stats.tree_ms,
                     stats.utxo_ms,
                     stats.hist_ms,
                     stats.mempool_ms

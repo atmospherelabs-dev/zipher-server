@@ -69,6 +69,10 @@ pub struct Registry {
     node_store: std::sync::Mutex<Option<(crate::wstore::LeanHandle, sync::SharedStatus)>>,
     /// Held across `createwallet`: one wallet is created at a time.
     creating: tokio::sync::Mutex<()>,
+    /// Wallets being unloaded: out of `loaded`, but a send of theirs may
+    /// still be finishing. Loading one again then would open its store a
+    /// second time, which frees the running send's idempotency key.
+    closing: std::sync::Mutex<std::collections::BTreeSet<String>>,
     me: Weak<Registry>,
 }
 
@@ -95,6 +99,7 @@ impl Registry {
             loaded: RwLock::new(BTreeMap::new()),
             node_store: Default::default(),
             creating: Default::default(),
+            closing: Default::default(),
             me: me.clone(),
         })
     }
@@ -209,6 +214,9 @@ impl Registry {
         if self.loaded.read().await.contains_key(name) {
             bail!("Wallet \"{name}\" is already loaded");
         }
+        if self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.contains(name) {
+            bail!("Wallet \"{name}\" is still being unloaded; try again when unloadwallet has returned");
+        }
         let config = self.config_for(name);
         let db_path = config.wallet_db_path();
         if !db_path.exists() {
@@ -245,6 +253,9 @@ impl Registry {
         let mut loaded = self.loaded.write().await;
         if loaded.contains_key(name) {
             bail!("Wallet \"{name}\" is already loaded");
+        }
+        if self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.contains(name) {
+            bail!("Wallet \"{name}\" is still being unloaded; try again when unloadwallet has returned");
         }
         let store = Arc::new(std::sync::Mutex::new(store::Store::open(&config.store_path())?));
         let events = Arc::new(std::sync::Mutex::new(events::EventDb::open(&config.store_path())?));
@@ -323,8 +334,15 @@ impl Registry {
         if name == DEFAULT {
             bail!("The default wallet cannot be unloaded");
         }
-        let l = self.loaded.write().await.remove(name).ok_or_else(|| anyhow!("Wallet \"{name}\" is not loaded"))?;
+        let l = {
+            let mut loaded = self.loaded.write().await;
+            let l = loaded.remove(name).ok_or_else(|| anyhow!("Wallet \"{name}\" is not loaded"))?;
+            // Under the same lock as the removal: a load sees it loaded or closing.
+            self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.insert(name.to_string());
+            l
+        };
         stop_wallet(&l.stop, l.sync, &l.state.send_lock).await;
+        self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.remove(name);
         self.set_autoload(name, false)?;
         tracing::info!("wallet \"{name}\" unloaded");
         Ok(())

@@ -143,6 +143,21 @@ pub struct Mined {
     pub block_time: Option<i64>,
 }
 
+/// The rows [`Store::rewind_history`] changes, written on `c` (inside the
+/// caller's transaction: `Store::rewind` saves them with the rest of the
+/// rewind).
+pub(crate) fn rewind_history_rows(c: &rusqlite::Connection, height: u32) -> Result<()> {
+    c.execute(
+        "DELETE FROM tx_outputs WHERE txid IN (SELECT txid FROM txs WHERE height > ?1
+           AND txid NOT IN (SELECT txid FROM sent_txs))",
+        [height],
+    )?;
+    c.execute("DELETE FROM txs WHERE height > ?1 AND txid NOT IN (SELECT txid FROM sent_txs)", [height])?;
+    c.execute("UPDATE txs SET height = NULL, block_hash = NULL, block_time = NULL WHERE height > ?1", [height])?;
+    c.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [height])?;
+    Ok(())
+}
+
 impl Store {
     /// Run `f` in one SQLite transaction. If it fails or panics, the
     /// transaction is rolled back and the store read back from disk (memory
@@ -476,10 +491,14 @@ impl Store {
                         value_zat: value,
                         memo: None,
                     };
-                    if a.scope == crate::lean_t::EPHEMERAL && funder == Some(a.account) {
-                        // The one-time hop of our own TEX payment: an internal
-                        // step, like change (the payment is the next transaction).
-                        rows.push(OutRow { kind: CHANGE, ..row });
+                    if (a.scope == crate::lean_t::EPHEMERAL || a.scope == crate::lean_t::INTERNAL)
+                        && funder == Some(a.account)
+                    {
+                        // The one-time hop of our own TEX payment (an internal
+                        // step: the payment is the next transaction), or the
+                        // transparent change of a payment we funded: change,
+                        // never a receive (which would raise a deposit event).
+                        rows.push(OutRow { kind: CHANGE, address: None, ..row });
                         continue;
                     }
                     // A transparent output we paid to one of our own addresses
@@ -651,19 +670,14 @@ impl Store {
     }
 
     /// Forget what was mined above `height`: our own sends become unmined
-    /// again, everything else is fetched again after the rescan.
+    /// again, everything else is fetched again after the rescan. (`rewind`
+    /// writes the same rows in its own save.)
+    #[cfg(test)]
     pub(crate) fn rewind_history(&mut self, height: u32) -> Result<()> {
         // Heights learned from the node may belong to the abandoned chain.
         self.hist_cache = None;
         let t = self.conn.unchecked_transaction()?;
-        t.execute(
-            "DELETE FROM tx_outputs WHERE txid IN (SELECT txid FROM txs WHERE height > ?1
-               AND txid NOT IN (SELECT txid FROM sent_txs))",
-            [height],
-        )?;
-        t.execute("DELETE FROM txs WHERE height > ?1 AND txid NOT IN (SELECT txid FROM sent_txs)", [height])?;
-        t.execute("UPDATE txs SET height = NULL, block_hash = NULL, block_time = NULL WHERE height > ?1", [height])?;
-        t.execute("UPDATE meta SET value = ?1 WHERE key = 'hist_height' AND value > ?1", [height])?;
+        rewind_history_rows(&t, height)?;
         t.commit()?;
         Ok(())
     }
@@ -1050,6 +1064,20 @@ pub(crate) trait TxSource: Sync {
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>>;
     /// A transaction and where it was mined, if the node has it.
     fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>>;
+    /// Several transactions in one round trip where the source can (one
+    /// result per id, in order). The default asks one at a time.
+    fn transactions<'a>(
+        &'a self,
+        txids: &'a [Bytes32],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Result<Option<Fetched>>>>> {
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(txids.len());
+            for t in txids {
+                out.push(self.transaction(*t).await);
+            }
+            Ok(out)
+        })
+    }
     /// The node's tip, to tell whether a long history pass should give way
     /// to a scan of new blocks. `None`: unknown (the pass then gives way at
     /// its time budget).
@@ -1086,24 +1114,87 @@ impl TxSource for NodeClient {
 
     fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
         Box::pin(async move {
-            let v = self.call("getrawtransaction", json!([crate::history::display_hex(&txid), 1])).await?;
-            let Some(hex) = v["hex"].as_str() else { return Ok(None) };
-            let mined = Mined {
-                height: v["height"].as_u64().filter(|h| *h > 0).map(|h| h as u32),
-                block_hash: v["blockhash"]
-                    .as_str()
-                    .and_then(crate::history::internal_bytes)
-                    .map(|b| arr(&b))
-                    .transpose()?,
-                block_time: v["blocktime"].as_i64(),
-            };
-            Ok(Some((hex::decode(hex)?, mined)))
+            let r = self.call("getrawtransaction", json!([crate::history::display_hex(&txid), 1])).await;
+            fetched_from(r)
+        })
+    }
+
+    fn transactions<'a>(
+        &'a self,
+        txids: &'a [Bytes32],
+    ) -> futures_util::future::BoxFuture<'a, Result<Vec<Result<Option<Fetched>>>>> {
+        Box::pin(async move {
+            let calls: Vec<(&str, serde_json::Value)> =
+                txids.iter().map(|t| ("getrawtransaction", json!([crate::history::display_hex(t), 1]))).collect();
+            Ok(self.call_many(&calls).await?.into_iter().map(fetched_from).collect())
         })
     }
 }
 
-/// Transactions fetched at once from the node.
-const FETCH_INFLIGHT: usize = 16;
+/// A verbose `getrawtransaction` reply as raw bytes and where it was mined.
+/// A transaction the node no longer has (dropped from the mempool, or on a
+/// replaced chain) is missing (`None`), not an error: an error fails the
+/// whole sync pass and backs the scanner off, while a missing transaction is
+/// left for a later pass.
+fn fetched_from(r: Result<serde_json::Value>) -> Result<Option<Fetched>> {
+    let v = match r {
+        Err(e) if crate::node_rpc::is_tx_not_found(&e) => return Ok(None),
+        r => r?,
+    };
+    let Some(hex) = v["hex"].as_str() else { return Ok(None) };
+    let mined = Mined {
+        height: v["height"].as_u64().filter(|h| *h > 0).map(|h| h as u32),
+        block_hash: v["blockhash"].as_str().and_then(crate::history::internal_bytes).map(|b| arr(&b)).transpose()?,
+        block_time: v["blocktime"].as_i64(),
+    };
+    Ok(Some((crate::node_rpc::decode_hex(hex.as_bytes())?, mined)))
+}
+
+/// Fetch `ids` from `source` in order: [`crate::tune::hist_fetch_batch`] per
+/// request, [`crate::tune::hist_fetch_inflight`] requests at once. A
+/// transaction whose batched fetch failed (or a whole batch that failed) is
+/// fetched again on its own with [`fetch_one`]'s retries, so a batch fails no
+/// more often than single calls did. `None` ids are skipped in the request and
+/// stand for an already known result, passed through as `Some(known)`.
+fn fetch_stream<'a>(
+    source: &'a dyn TxSource,
+    ids: Vec<(Bytes32, Option<Fetched>)>,
+) -> impl futures_util::Stream<Item = Result<(Bytes32, Option<Fetched>)>> + 'a {
+    let batch = crate::tune::hist_fetch_batch();
+    let mut groups: Vec<Vec<(Bytes32, Option<Fetched>)>> = Vec::new();
+    let mut iter = ids.into_iter().peekable();
+    while iter.peek().is_some() {
+        groups.push(iter.by_ref().take(batch).collect());
+    }
+    futures_util::stream::iter(groups)
+        .map(move |group| async move {
+            let want: Vec<Bytes32> = group.iter().filter(|(_, k)| k.is_none()).map(|(t, _)| *t).collect();
+            let mut got = if want.len() > 1 {
+                match source.transactions(&want).await {
+                    Ok(v) if v.len() == want.len() => v.into_iter().map(Some).collect(),
+                    Ok(_) | Err(_) => (0..want.len()).map(|_| None).collect::<Vec<_>>(),
+                }
+            } else {
+                (0..want.len()).map(|_| None).collect()
+            }
+            .into_iter();
+            let mut out = Vec::with_capacity(group.len());
+            for (t, known) in group {
+                if known.is_some() {
+                    out.push(Ok((t, known)));
+                    continue;
+                }
+                let r = match got.next().flatten() {
+                    Some(Ok(f)) => Ok(f),
+                    Some(Err(_)) | None => fetch_one(source, t).await,
+                };
+                out.push(r.map(|f| (t, f)));
+            }
+            futures_util::stream::iter(out)
+        })
+        .buffered(crate::tune::hist_fetch_inflight())
+        .flatten()
+}
 
 /// Transactions of unknown height looked at per batch (between checks of
 /// the pass's time).
@@ -1290,6 +1381,14 @@ pub struct EnhancePlan {
     chain_tip: Option<u32>,
     /// Transparent addresses and the first height to ask the node about.
     query: Option<(Vec<String>, u32)>,
+    /// Transparent addresses derived after earlier passes (`hist_pending`):
+    /// their history below `query`'s start is asked for too, from the
+    /// birthday, so a deposit to one of them that was spent before this
+    /// store saw it (a restore whose gap is bridged only by spent deposits)
+    /// is found and the gap extends past it. Cleared when a pass completes.
+    backfill: Vec<String>,
+    /// The earliest account birthday (where a backfill starts).
+    birthday: u32,
     /// The transactions behind our notes, spends and UTXOs, with their
     /// heights (those already stored are dropped without the lock).
     candidates: Vec<(Bytes32, u32)>,
@@ -1308,17 +1407,26 @@ pub fn enhance_plan(store: &Store, network: &Network) -> Result<Option<EnhancePl
     // Transparent activity since the last pass, including spent deposits.
     let start =
         store.hist_height().map_or_else(|| store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1), |h| h + 1);
+    let backfill: Vec<String> = store
+        .conn
+        .prepare("SELECT address FROM taddrs WHERE hist_pending = 1")?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let backfill_due = store.hist_height().is_some() && !backfill.is_empty();
     // Our Bonsai addresses are asked about like transparent ones.
-    let query = (start <= scanned && !(store.taddrs.is_empty() && store.pq_keys.is_empty())).then(|| {
-        let addrs =
-            store.taddrs.iter().map(|a| a.encoded.clone()).chain(store.pq_keys.iter().map(|k| k.address.clone()));
-        (addrs.collect(), start)
-    });
+    let query =
+        ((start <= scanned || backfill_due) && !(store.taddrs.is_empty() && store.pq_keys.is_empty())).then(|| {
+            let addrs =
+                store.taddrs.iter().map(|a| a.encoded.clone()).chain(store.pq_keys.iter().map(|k| k.address.clone()));
+            (addrs.collect(), start)
+        });
     Ok(Some(EnhancePlan {
         scanned,
         tip_hash,
         chain_tip: store.chain_tip,
         query,
+        backfill,
+        birthday: store.accounts.iter().map(|a| a.birthday).min().unwrap_or(1).max(1),
         candidates: candidates(store),
         path: store.conn.path().filter(|p| !p.is_empty()).map(str::to_string),
         keys: store.tx_keys(network)?,
@@ -1353,6 +1461,7 @@ pub(crate) fn mined_txids(conn: &rusqlite::Connection) -> Result<HashSet<Bytes32
 /// The store a history pass writes to: held by the caller, or shared and
 /// locked only to apply each chunk.
 pub(crate) enum Target<'a> {
+    #[cfg(test)]
     Held(&'a mut Store),
     Shared(&'a crate::lean::SharedStore),
 }
@@ -1361,6 +1470,7 @@ impl Target<'_> {
     /// Run `f` on the store, off the async runtime when the store is shared.
     async fn with<R: Send + 'static>(&mut self, f: impl FnOnce(&mut Store) -> R + Send + 'static) -> Result<R> {
         match self {
+            #[cfg(test)]
             Target::Held(s) => Ok(f(s)),
             Target::Shared(shared) => {
                 let mut guard = (*shared).clone().lock_owned().await;
@@ -1454,11 +1564,10 @@ async fn order(
     // Fetch `ids` to learn their heights, keeping the bytes while they fit.
     let mut look = async |ids: Vec<Bytes32>, learned: &mut HashMap<Bytes32, u32>| -> Result<()> {
         let t = std::time::Instant::now();
-        let mut looked = futures_util::stream::iter(ids)
-            .map(|t| async move { (t, fetch_one(source, t).await) })
-            .buffer_unordered(FETCH_INFLIGHT);
-        while let Some((t, r)) = looked.next().await {
-            let Some((raw, mined)) = r?.filter(|(_, m)| m.height.is_some()) else {
+        let mut looked = std::pin::pin!(fetch_stream(source, ids.into_iter().map(|t| (t, None)).collect()));
+        while let Some(r) = looked.next().await {
+            let (t, f) = r?;
+            let Some((raw, mined)) = f.filter(|(_, m)| m.height.is_some()) else {
                 unplaced.get_or_insert(t);
                 continue;
             };
@@ -1489,6 +1598,16 @@ async fn order(
             let t = std::time::Instant::now();
             listed.extend(source.address_txids(addrs, from, plan.scanned).await?);
             steps.index_ms += t.elapsed().as_millis();
+        }
+        // Addresses new since the last pass: their history below `start` too.
+        if plan.hist_before.is_some() && !plan.backfill.is_empty() {
+            let birthday = plan.birthday;
+            let end = (*start).min(plan.scanned + 1).saturating_sub(1);
+            if birthday <= end {
+                let t = std::time::Instant::now();
+                listed.extend(source.address_txids(&plan.backfill, birthday, end).await?);
+                steps.index_ms += t.elapsed().as_millis();
+            }
         }
         let mut seen = HashSet::new();
         listed.retain(|t| !mined.contains(t) && seen.insert(*t));
@@ -1710,7 +1829,7 @@ struct Round {
 }
 
 /// A round of a history pass: plan, order, then fetch (continuously, up to
-/// [`FETCH_INFLIGHT`] at once, in order), decrypt and apply chunk by chunk,
+/// [`fetch_stream`], in order), decrypt and apply chunk by chunk,
 /// and mark history complete as far as it got.
 async fn round(
     source: &dyn TxSource,
@@ -1785,7 +1904,7 @@ async fn round(
     };
     let mut keys = plan.keys.clone();
     // Every transaction of the round is fetched by one stream, in order,
-    // [`FETCH_INFLIGHT`] at a time, a few chunks ahead of the one being
+    // [`fetch_stream`], a few chunks ahead of the one being
     // decrypted and applied: the node is kept busy across chunk edges.
     // The store's WAL is copied into the database by a checkpointer of its
     // own while the round writes, not by the chunk commits under the lock
@@ -1799,14 +1918,7 @@ async fn round(
     // soon as it returns (whatever the reason), and the others stop.
     let producer = async move {
         let tx = tx;
-        let mut fetched = futures_util::stream::iter(ids)
-            .map(|(t, k)| async move {
-                match k {
-                    Some(f) => Ok((t, Some(f))),
-                    None => fetch_one(source, t).await.map(|f| (t, f)),
-                }
-            })
-            .buffered(FETCH_INFLIGHT);
+        let mut fetched = std::pin::pin!(fetch_stream(source, ids));
         while let Some(item) = fetched.next().await {
             if tx.send(item).await.is_err() {
                 break;
@@ -1973,7 +2085,19 @@ async fn round(
         }
     }
     let p = plan.clone();
-    let marked = target.with(move |s| finish_pass(s, &p, to)).await??;
+    // Backfilled addresses are done once the whole pass is, with nothing the
+    // node failed to return (a missing transaction below the height history
+    // was complete to is otherwise not asked for again).
+    let all = to >= plan.scanned && lowest_missing.is_none();
+    let marked = target
+        .with(move |s| {
+            let m = finish_pass(s, &p, to)?;
+            if all && m.is_some() {
+                s.clear_hist_pending(&p.backfill)?;
+            }
+            Ok::<_, anyhow::Error>(m)
+        })
+        .await??;
     r.stopped = marked.is_none();
     r.complete_to = marked;
     r.advanced = marked.is_some_and(|m| plan.hist_before.is_none_or(|h| m > h));
@@ -1987,6 +2111,17 @@ async fn round(
         target.with(|s| s.hist_cache = None).await?;
     }
     Ok(r)
+}
+
+impl Store {
+    /// History of `addrs` is asked for from the birthday by now.
+    fn clear_hist_pending(&self, addrs: &[String]) -> Result<()> {
+        let mut q = self.conn.prepare_cached("UPDATE taddrs SET hist_pending = 0 WHERE address = ?1")?;
+        for a in addrs {
+            q.execute([a])?;
+        }
+        Ok(())
+    }
 }
 
 /// Mark the pass done up to `to` (`hist_height`, never lowered), unless the
@@ -2176,25 +2311,6 @@ fn apply_chunk(
         s.checkpoint_if_large(WAL_LIMIT)?;
     }
     Ok(Some(ChunkOutcome { stored, hold_ms: t.elapsed().as_millis(), keys }))
-}
-
-/// History on a store the caller holds, to the scanned height: passes until
-/// none is left (or a pass makes no progress).
-pub async fn enhance(client: &NodeClient, network: Network, store: &mut Store) -> Result<EnhanceStats> {
-    let mut total = EnhanceStats::default();
-    loop {
-        let s = enhance_with(client, network, Target::Held(store)).await?;
-        total.fetched += s.fetched;
-        total.stored += s.stored;
-        total.chunks += s.chunks;
-        total.max_hold_ms = total.max_hold_ms.max(s.max_hold_ms);
-        (total.stopped, total.remaining, total.complete_to) = (s.stopped, s.remaining, s.complete_to);
-        total.unfetchable = s.unfetchable;
-        total.advanced |= s.advanced;
-        if s.remaining == 0 || !s.advanced {
-            return Ok(total);
-        }
-    }
 }
 
 /// A history pass on a shared store: the lock is taken to plan and to apply
@@ -2854,6 +2970,93 @@ mod tests {
                 "chunk {chunk}"
             );
         }
+    }
+
+    /// A transparent payment we fund with transparent change to our internal
+    /// address: the change is change, not a receive (so no deposit event),
+    /// and the payment is one send of the amount paid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transparent_change_of_our_payment_is_not_a_receive() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, mut node) = history_setup(&dir, 3);
+        s.ensure_gap(&NET).unwrap();
+        let script =
+            |scope, index| s.taddrs.iter().find(|a| a.scope == scope && a.index == index).unwrap().script.clone();
+        let (deposit, change) = (script(crate::lean_t::EXTERNAL, 0), script(crate::lean_t::INTERNAL, 0));
+        let h = FIRST + 1;
+        let parent = big::transparent_tx(1, &[([0xEE; 32], 0)], &[(deposit, 100_000)]);
+        let pid = *parent.0.txid().as_ref();
+        let child = big::transparent_tx(1, &[(pid, 0)], &[(vec![0x6a], 50_000), (change, 40_000)]);
+        let mined = Mined { height: Some(h), block_hash: Some([1; 32]), block_time: Some(0) };
+        for (tx, raw) in [&parent, &child] {
+            node.txs.insert(*tx.txid().as_ref(), (raw.clone(), mined.clone()));
+            node.addr.push(*tx.txid().as_ref());
+        }
+        enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+        let entries = s.history(0, Filter::Txid(child.0.txid().as_ref())).unwrap();
+        let got: Vec<_> = entries.iter().map(|e| (e.category, e.amount_zat)).collect();
+        assert!(!got.iter().any(|(c, _)| *c == "receive"), "change listed as a receive: {got:?}");
+        assert!(got.contains(&("send", -50_000)), "{got:?}");
+    }
+
+    /// A restore whose deposit-address gap is bridged only by deposits that
+    /// were spent since (so the UTXO set does not show them): each pass
+    /// finds the next one from the history of the addresses the last one
+    /// made the wallet derive, asked about from the birthday, until a whole
+    /// gap past the last deposit is empty.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spent_deposits_bridging_the_gap_are_found_on_restore() {
+        struct Indexed {
+            base: FakeNode,
+            by_addr: HashMap<String, Vec<Bytes32>>,
+        }
+        impl TxSource for Indexed {
+            fn address_txids<'a>(
+                &'a self,
+                addrs: &'a [String],
+                start: u32,
+                end: u32,
+            ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+                let height = |t: &Bytes32| self.base.txs.get(t).and_then(|(_, m)| m.height);
+                Box::pin(async move {
+                    Ok(addrs
+                        .iter()
+                        .flat_map(|a| self.by_addr.get(a).into_iter().flatten())
+                        .filter(|t| height(t).is_some_and(|h| (start..=end).contains(&h)))
+                        .copied()
+                        .collect())
+                })
+            }
+            fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+                self.base.transaction(txid)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, base) = history_setup(&dir, 1);
+        s.ensure_gap(&NET).unwrap();
+        let mut node = Indexed { base, by_addr: HashMap::new() };
+        let ufvk = UnifiedFullViewingKey::decode(&NET, &big::account_row().ufvk).unwrap();
+        let gap = crate::wallet::gap_limits().external();
+        let deposits = [gap - 1, 2 * gap - 1, 3 * gap - 1];
+        for (k, i) in deposits.into_iter().enumerate() {
+            let a = crate::lean_t::derive(&ufvk, crate::lean_t::EXTERNAL, i, i + 1).unwrap()[0];
+            let (tx, raw) =
+                big::transparent_tx(k as u32, &[([0xEE; 32], k as u32)], &[(crate::wallet::script_bytes(&a), 70_000)]);
+            let t = *tx.txid().as_ref();
+            let mined = Mined { height: Some(FIRST + 2 + k as u32), block_hash: Some([1; 32]), block_time: Some(0) };
+            node.base.txs.insert(t, (raw, mined));
+            node.by_addr.entry(crate::wallet::encode_taddr(&a, NET)).or_default().push(t);
+        }
+        for _ in 0..5 {
+            let st = enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+            assert!(!st.stopped, "{st:?}");
+            s.ensure_gap(&NET).unwrap();
+        }
+        for i in deposits {
+            let a = s.taddrs.iter().find(|a| a.scope == crate::lean_t::EXTERNAL && a.index == i);
+            assert!(a.is_some_and(|a| a.used), "deposit at index {i} found");
+        }
+        assert_eq!(s.restore_horizon(0), 4 * gap - 1);
     }
 
     /// A chunk whose SQLite transaction fails halfway leaves nothing of it:
@@ -3686,5 +3889,99 @@ mod tests {
         assert_eq!(chunk_ranges(&o, 2), vec![0..3, 3..6, 6..7]);
         assert_eq!(chunk_ranges(&o, 100), vec![0..7]);
         assert!(chunk_ranges(&[], 2).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fetch_stream_tests {
+    use super::*;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Transaction `[i; 32]` is `[i]` mined at `100 + i`. Batches that hold
+    /// `[7; 32]` fail as a whole, `[9; 32]` fails inside a batch (and once
+    /// more on its own), `[5; 32]` is unknown to the node.
+    struct Fake {
+        batches: Mutex<Vec<usize>>,
+        singles: AtomicUsize,
+        nine_failures: AtomicUsize,
+    }
+
+    fn mined(i: u8) -> Fetched {
+        (vec![i], Mined { height: Some(100 + i as u32), block_hash: None, block_time: None })
+    }
+
+    impl TxSource for Fake {
+        fn address_txids<'a>(
+            &'a self,
+            _: &'a [String],
+            _: u32,
+            _: u32,
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<Bytes32>>> {
+            Box::pin(async { Ok(vec![]) })
+        }
+        fn transaction(&self, txid: Bytes32) -> futures_util::future::BoxFuture<'_, Result<Option<Fetched>>> {
+            Box::pin(async move {
+                self.singles.fetch_add(1, Ordering::Relaxed);
+                match txid[0] {
+                    5 => Ok(None),
+                    9 if self.nine_failures.fetch_add(1, Ordering::Relaxed) < 2 => Err(anyhow!("flaky")),
+                    i => Ok(Some(mined(i))),
+                }
+            })
+        }
+        fn transactions<'a>(
+            &'a self,
+            txids: &'a [Bytes32],
+        ) -> futures_util::future::BoxFuture<'a, Result<Vec<Result<Option<Fetched>>>>> {
+            Box::pin(async move {
+                self.batches.lock().unwrap().push(txids.len());
+                if txids.iter().any(|t| t[0] == 7) {
+                    anyhow::bail!("batch refused");
+                }
+                Ok(txids
+                    .iter()
+                    .map(|t| match t[0] {
+                        5 => Ok(None),
+                        9 => {
+                            self.nine_failures.fetch_add(1, Ordering::Relaxed);
+                            Err(anyhow!("flaky"))
+                        }
+                        i => Ok(Some(mined(i))),
+                    })
+                    .collect())
+            })
+        }
+    }
+
+    /// Batched fetching gives exactly what single fetches give, in order:
+    /// known results pass through, failed batches and failed items are
+    /// fetched again one by one, unknown transactions are `None`.
+    #[tokio::test]
+    async fn batched_fetch_equals_single_fetches() {
+        let fake =
+            Fake { batches: Mutex::new(vec![]), singles: AtomicUsize::new(0), nine_failures: AtomicUsize::new(0) };
+        let ids: Vec<(Bytes32, Option<Fetched>)> =
+            (1..=70u8).map(|i| ([i; 32], if i == 3 { Some((vec![33], Mined::default())) } else { None })).collect();
+        let got: Vec<(Bytes32, Option<Fetched>)> =
+            fetch_stream(&fake, ids.clone()).collect::<Vec<_>>().await.into_iter().collect::<Result<_>>().unwrap();
+        assert_eq!(got.len(), 70);
+        for (i, (t, f)) in got.iter().enumerate() {
+            let n = i as u8 + 1;
+            assert_eq!(*t, [n; 32], "in order");
+            match n {
+                3 => assert_eq!(f.as_ref().unwrap().0, vec![33], "known result passed through"),
+                5 => assert!(f.is_none()),
+                _ => {
+                    let (raw, m) = f.as_ref().unwrap();
+                    assert_eq!((raw.clone(), m.height), (vec![n], Some(100 + n as u32)));
+                }
+            }
+        }
+        let batch = crate::tune::hist_fetch_batch();
+        assert!(fake.batches.lock().unwrap().iter().all(|&n| n <= batch));
+        // The refused batch's members and the flaky one, again on their own.
+        let refused = (1..=70u8).filter(|i| (i - 1) as usize / batch == 6 / batch && *i != 3).count();
+        assert_eq!(fake.singles.load(Ordering::Relaxed), refused + 2, "refused batch + two tries of 9");
     }
 }

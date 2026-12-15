@@ -426,7 +426,10 @@ impl NodeClient {
                         let i = r.id.as_ref().and_then(Value::as_u64).map(|i| i as usize);
                         let Some(i) = i.filter(|i| *i < calls.len()) else { bail!("node batch reply with a bad id") };
                         out[i] = Some(match (r.result, r.error) {
-                            (_, Some(e)) => Err(anyhow!("{}: node error {}: {}", calls[i].0, e.code, e.message)),
+                            (_, Some(e)) => {
+                                Err(NodeError { method: calls[i].0.to_string(), code: e.code, message: e.message }
+                                    .into())
+                            }
                             (Some(v), None) => Ok(v),
                             (None, None) => Err(anyhow!("{}: empty reply", calls[i].0)),
                         });
@@ -793,7 +796,7 @@ fn parse_chunk(hexes: Vec<String>, network: Network, start: u32) -> Result<Vec<p
 /// Hex to bytes through a lookup table. Accepts and rejects exactly what
 /// `hex::decode` does (odd lengths and non-hex characters are errors); about
 /// 4x faster, which matters for blocks: the node sends every block as hex.
-fn decode_hex(s: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn decode_hex(s: &[u8]) -> Result<Vec<u8>> {
     const fn table() -> [u8; 256] {
         let mut t = [0xffu8; 256];
         let mut i = 0;

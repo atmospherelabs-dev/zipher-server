@@ -39,6 +39,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 /// A PCZT this wallet created: (txid, expiry height, fee, state, created at).
 pub type PcztRow = (String, u32, u64, String, i64);
 
+/// The method a payout batch's key, and each of its transactions' keys, is
+/// claimed under.
+pub const PAYOUT_METHOD: &str = "zipherd_payout";
+
 /// Blocks past expiry (or below the tip, for mined) before an outcome is final.
 pub const FINALITY_MARGIN: u32 = 10;
 
@@ -284,15 +288,36 @@ impl Store {
         if !has_refused {
             conn.execute_batch("ALTER TABLE sends ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")?;
         }
+        // The one-time hop of a TEX payment: the payment's txid. The hop is an
+        // internal step, not a payment: its outcome is the payment's.
+        let has_hop_for: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'hop_for'")?.exists([])?;
+        if !has_hop_for {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN hop_for TEXT")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
              CREATE INDEX IF NOT EXISTS sends_by_replaces ON sends(replaces);
              CREATE INDEX IF NOT EXISTS sends_to_report ON sends(state) WHERE reported_at IS NULL;",
         )?;
+        // Payout batches made before their idempotency key was reserved here
+        // too (`reserve_key`): reserve it now, so an ordinary send cannot reuse
+        // a payout's key. A key an ordinary send already holds stays with it.
+        let has_payouts: bool =
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'payout_batches'")?.exists([])?;
+        if has_payouts {
+            conn.execute(
+                "INSERT OR IGNORE INTO idempotency_keys (key, method, request_hash, state, created_at, updated_at)
+                 SELECT idempotency_key, ?1, request_hash, 'done', created_at, unixepoch() FROM payout_batches",
+                params![PAYOUT_METHOD],
+            )?;
+        }
         // A PCZT whose send was interrupted: sent if the wallet recorded it,
-        // otherwise still open.
+        // otherwise still open. A recorded send that is later found never
+        // committed is abandoned, which opens its PCZT again (`abandon`).
         conn.execute(
-            "UPDATE pczts SET state = CASE WHEN txid IN (SELECT txid FROM sends) THEN 'sent' ELSE 'open' END
+            "UPDATE pczts SET state = CASE WHEN txid IN (SELECT txid FROM sends WHERE state != 'abandoned')
+                THEN 'sent' ELSE 'open' END
              WHERE state = 'sending'",
             [],
         )?;
@@ -364,8 +389,13 @@ impl Store {
     }
 
     /// Whether the wallet recorded `txid` as one of its sends.
+    /// The wallet recorded `txid` as a send it may have committed or sent.
+    /// An abandoned one (signed, never committed) does not count: nothing of
+    /// it reached the wallet or the network.
     pub fn is_send(&self, txid: &str) -> Result<bool> {
-        Ok(self.conn.query_row("SELECT count(*) FROM sends WHERE txid = ?1", [txid], |r| r.get::<_, i64>(0))? > 0)
+        Ok(self.conn.query_row("SELECT count(*) FROM sends WHERE txid = ?1 AND state != 'abandoned'", [txid], |r| {
+            r.get::<_, i64>(0)
+        })? > 0)
     }
 
     pub fn set_pczt_state(&self, txid: &str, state: &str) -> Result<()> {
@@ -451,6 +481,45 @@ impl Store {
         }))
     }
 
+    /// The method and request hash `key` was claimed or reserved for, if it was.
+    pub fn key_identity(&self, key: &str) -> Result<Option<(String, String)>> {
+        Ok(self
+            .conn
+            .query_row("SELECT method, request_hash FROM idempotency_keys WHERE key = ?1", params![key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?)
+    }
+
+    /// Reserve `key` for good for a request that is not one transaction (a
+    /// payout batch, whose transactions have keys of their own), so no other
+    /// request can use it. Atomic. Returns whether the key is this request's:
+    /// newly reserved, or reserved before for the same method and request.
+    ///
+    /// The reservation is `done` with no transaction, so it outlives restarts
+    /// and any other request with the key gets a conflict from [`Self::claim`].
+    pub fn reserve_key(&mut self, key: &str, method: &str, request_hash: &str) -> Result<bool> {
+        let tx = self.conn.transaction()?;
+        let existing: Option<(String, String)> = tx
+            .query_row("SELECT method, request_hash FROM idempotency_keys WHERE key = ?1", params![key], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()?;
+        let ours = match existing {
+            Some((m, h)) => m == method && h == request_hash,
+            None => {
+                tx.execute(
+                    "INSERT INTO idempotency_keys (key, method, request_hash, state, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, 'done', unixepoch(), unixepoch())",
+                    params![key, method, request_hash],
+                )?;
+                true
+            }
+        };
+        tx.commit()?;
+        Ok(ours)
+    }
+
     /// Keys starting with `prefix` whose current transaction is `invalid`: a
     /// retry with the key builds a replacement (`KeyState::Replace`).
     pub fn keys_to_replace(&self, prefix: &str) -> Result<Vec<String>> {
@@ -475,9 +544,25 @@ impl Store {
         Ok(())
     }
 
-    /// A signed transaction about to be committed to the wallet.
+    /// A signed transaction about to be committed to the wallet (tests; sends
+    /// record with [`Self::record_send`] and [`Self::record_hop`]).
+    #[cfg(test)]
     pub fn record_prepared(&mut self, key: Option<&str>, txid: &str, raw: &[u8], expiry_height: u32) -> Result<()> {
         self.record_send(key, txid, raw, expiry_height, None, None)
+    }
+
+    /// [`Self::record_prepared`] for the hop of a TEX payment (`payment`, the
+    /// payment's txid, recorded next). The hop is reported by its payment
+    /// alone: if the hop is mined and the payment expires, nothing was paid
+    /// (the hop's output stays in the wallet), so the hop never produces a
+    /// `withdrawal.final_*` of its own (see [`Self::settled`]).
+    pub fn record_hop(&mut self, txid: &str, raw: &[u8], expiry_height: u32, payment: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sends (txid, raw, expiry_height, state, hop_for, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, unixepoch(), unixepoch())",
+            params![txid, raw, expiry_height, payment],
+        )?;
+        Ok(())
     }
 
     /// [`Self::record_prepared`] with the block the transaction is anchored on
@@ -500,10 +585,19 @@ impl Store {
             params![txid, raw, expiry_height, key, replaces, anchor.map(|a| a.0), anchor.map(|a| a.1)],
         )?;
         if let Some(k) = key {
-            tx.execute(
-                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch() WHERE key = ?1",
-                params![k, txid],
+            // The key must still be this request's claim. If it is gone (a
+            // second open of this wallet's store freed it as left over from a
+            // crash) another request may hold it now: refuse, before anything
+            // is committed or broadcast, rather than send twice for one key.
+            // (A replacement continues a key already inflight.)
+            let n = tx.execute(
+                "UPDATE idempotency_keys SET state = 'inflight', txid = ?2, updated_at = unixepoch()
+                 WHERE key = ?1 AND (state = 'building' OR ?3)",
+                params![k, txid, replaces.is_some()],
             )?;
+            if n != 1 {
+                anyhow::bail!("idempotency key {k} is no longer claimed by this send; nothing was sent");
+            }
         }
         tx.commit()?;
         Ok(())
@@ -535,10 +629,18 @@ impl Store {
                 r.get(0)
             })
             .optional()?;
-        tx.execute(
+        let abandoned = tx.execute(
             "UPDATE sends SET state = 'abandoned', updated_at = unixepoch() WHERE txid = ?1 AND state = 'prepared'",
             params![txid],
         )?;
+        // A PCZT sent as this transaction was not sent after all: open again,
+        // so a retried `sendpczt` sends it instead of reporting it sent.
+        if abandoned > 0 {
+            tx.execute(
+                "UPDATE pczts SET state = 'open', updated_at = unixepoch() WHERE txid = ?1 AND state IN ('sent','sending')",
+                params![txid],
+            )?;
+        }
         if let Some(Some(k)) = key {
             let earlier: Option<String> = tx
                 .query_row(
@@ -887,6 +989,8 @@ impl Store {
     /// that did not. Once the caller has recorded it, [`Self::mark_reported`]
     /// [`Self::mark_reported_all`] takes the payment out of later passes, so a pass only looks at
     /// payments still open (indexed: `sends_to_report`, `sends_by_key`).
+    /// The hop of a TEX payment ([`Self::record_hop`]) is no payment: only
+    /// its payment is reported, and reporting it marks the hop too.
     pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
         let row = |r: &rusqlite::Row<'_>| {
             let state: String = r.get(1)?;
@@ -905,7 +1009,7 @@ impl Store {
             .conn
             .prepare(&format!(
                 "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
-                 WHERE idempotency_key IS NULL AND {finished}"
+                 WHERE idempotency_key IS NULL AND hop_for IS NULL AND {finished}"
             ))?
             .query_map(params![margin, tip], row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -939,11 +1043,15 @@ impl Store {
         for s in settled {
             match &s.idempotency_key {
                 Some(k) => tx.execute(
-                    "UPDATE sends SET reported_at = unixepoch() WHERE idempotency_key = ?1 AND reported_at IS NULL",
+                    "UPDATE sends SET reported_at = unixepoch()
+                     WHERE (idempotency_key = ?1
+                            OR hop_for IN (SELECT txid FROM sends WHERE idempotency_key = ?1))
+                       AND reported_at IS NULL",
                     params![k],
                 )?,
                 None => tx.execute(
-                    "UPDATE sends SET reported_at = unixepoch() WHERE txid = ?1 AND reported_at IS NULL",
+                    "UPDATE sends SET reported_at = unixepoch()
+                     WHERE (txid = ?1 OR hop_for = ?1) AND reported_at IS NULL",
                     params![s.txid],
                 )?,
             };
@@ -960,11 +1068,12 @@ impl Store {
     /// would un-mine them. Only sends at or below `tip`, the height the wallet
     /// has scanned: a wallet still catching up (a rescan from its birthday, or
     /// the move to the node store) has not seen the blocks above it, so a send
-    /// missing from it there is not a reorg.
+    /// missing from it there is not a reorg. A TEX hop is left out: its
+    /// payment is watched, and a reorg undoing the hop undoes the payment.
     pub fn recently_paid(&self, tip: u32) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT txid FROM sends WHERE state = 'mined' AND reported_at IS NOT NULL AND mined_height + ?1 > ?2
-               AND mined_height <= ?2",
+               AND mined_height <= ?2 AND hop_for IS NULL",
         )?;
         let rows = stmt.query_map(params![REORG_WATCH, tip], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1639,6 +1748,36 @@ mod tests {
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
     }
 
+    /// Regression (review M6): a TEX payment's hop is mined and the payment
+    /// itself expires. Nothing reached the recipient: the payment reports
+    /// `final_not_paid` and the hop (an internal transfer) reports nothing,
+    /// not a `final_paid` of its own; reporting the payment closes the hop,
+    /// and the hop is not watched for reorgs on its own.
+    #[test]
+    fn a_tex_hop_is_reported_only_through_its_payment() {
+        for key in [Some("k"), None] {
+            let (_d, mut s) = store();
+            if let Some(k) = key {
+                s.claim(k, "m", "h").unwrap();
+            }
+            s.record_hop("hop", b"h", 110, "pay").unwrap();
+            s.record_prepared(key, "pay", b"p", 110).unwrap();
+            s.mark_committed("hop").unwrap();
+            s.mark_committed("pay").unwrap();
+            s.observe("hop", Some(100), 130).unwrap();
+            s.observe("pay", None, 130).unwrap();
+            let settled = s.settled(130, FINALITY_MARGIN).unwrap();
+            let outcomes: Vec<(&str, bool)> = settled.iter().map(|x| (x.txid.as_str(), x.paid)).collect();
+            assert_eq!(outcomes, vec![("pay", false)], "key {key:?}");
+            s.mark_reported_all(&settled, &[]).unwrap();
+            let open: i64 =
+                s.conn.query_row("SELECT count(*) FROM sends WHERE reported_at IS NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0, "the hop is closed with its payment");
+            assert!(s.settled(140, FINALITY_MARGIN).unwrap().is_empty());
+            assert!(s.recently_paid(130).unwrap().is_empty(), "the hop is no paid withdrawal");
+        }
+    }
+
     /// A send reported paid and then un-mined by a reorg deeper than the
     /// finality margin: its payment is open again and a notice is due once.
     #[test]
@@ -1728,5 +1867,48 @@ mod pczt_table_tests {
         // Reopening resets an interrupted send that was never recorded.
         let s = Store::open(&path).unwrap();
         assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open");
+    }
+
+    /// A send interrupted after it was recorded and before the wallet
+    /// committed it is abandoned at the next start; its PCZT is open again,
+    /// so a retried `sendpczt` sends it instead of reporting a txid that was
+    /// never broadcast.
+    #[test]
+    fn an_abandoned_send_opens_its_pczt_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut s = Store::open(&path).unwrap();
+        s.save_pczt("aa", b"p", 100, 10_000).unwrap();
+        assert!(s.claim_pczt("aa").unwrap());
+        s.record_prepared(None, "aa", b"raw", 100).unwrap();
+        drop(s);
+        let mut s = Store::open(&path).unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "sent", "recorded: may have been committed");
+        assert!(s.is_send("aa").unwrap());
+        // Reconciliation finds the wallet never committed it.
+        s.abandon("aa").unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open");
+        assert!(!s.is_send("aa").unwrap(), "an abandoned send was not sent");
+        assert!(s.claim_pczt("aa").unwrap(), "it can be sent again");
+        drop(s);
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.pczt("aa").unwrap().unwrap().2, "open", "an interrupted send of it again: still open");
+    }
+
+    /// A second open of the same store (a wallet loaded again while its
+    /// first instance was still finishing a send) frees keys still
+    /// `building`; the first instance's send must then not record under the
+    /// key another request may have claimed since.
+    #[test]
+    fn a_send_whose_key_claim_was_freed_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("zipherd.sqlite");
+        let mut first = Store::open(&path).unwrap();
+        assert!(matches!(first.claim("k", "sendtoaddress", "h").unwrap(), KeyState::New));
+        let mut second = Store::open(&path).unwrap();
+        assert!(matches!(second.claim("k", "sendtoaddress", "h").unwrap(), KeyState::New), "freed, claimed again");
+        second.record_prepared(Some("k"), "B", b"b", 100).unwrap();
+        assert!(first.record_prepared(Some("k"), "A", b"a", 100).is_err(), "the stale send must not record");
+        assert!(!first.is_send("A").unwrap());
     }
 }

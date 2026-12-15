@@ -669,6 +669,10 @@ pub struct Store {
     pub rebroadcast: bool,
     /// Hand out deposit addresses past the restore horizon (off by default).
     pub allow_beyond_restore: bool,
+    /// A dry run is building: transparent addresses it reserves (change) are
+    /// not marked handed out, so dry runs cannot push the next change index
+    /// past what a restore from the seed scans.
+    pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
@@ -701,6 +705,12 @@ pub struct Store {
     pub(crate) spent_dirty: Vec<usize>,
     path_dirty: Vec<usize>,
     pub(crate) rewrite_notes: bool,
+    /// Nullifier holds carried over by a rescan that are done with (see
+    /// `rehold_notes`): deleted by the next persist, in the same SQLite
+    /// transaction that writes the holds they became, so a crash never loses
+    /// a hold. `held_drop_all` deletes them all.
+    pub(crate) held_drop: Vec<(u8, Vec<u8>)>,
+    pub(crate) held_drop_all: bool,
 }
 
 impl Store {
@@ -753,6 +763,7 @@ impl Store {
         }
         conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
+        crate::lean_t::migrate(&conn)?;
         conn.execute_batch(crate::lean_pq::TABLES)?;
         crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
@@ -779,6 +790,7 @@ impl Store {
             mempool_seen: Default::default(),
             prefer_spends: Default::default(),
             allow_beyond_restore: false,
+            dry_reservations: false,
             post_scan: true,
             rebroadcast: true,
             shards: std::array::from_fn(|_| ShardState::fresh(0)),
@@ -795,6 +807,8 @@ impl Store {
             spent_dirty: vec![],
             path_dirty: vec![],
             rewrite_notes: false,
+            held_drop: vec![],
+            held_drop_all: false,
         };
         store.load()?;
         Ok(store)
@@ -1044,6 +1058,11 @@ impl Store {
 
     /// Undo everything above `height` (a reorg). Fails if `height` is older
     /// than the kept history; the wallet must then rescan from its birthday.
+    ///
+    /// The rewind is saved before this returns, history included, in one
+    /// SQLite transaction: a crash leaves the store either as it was or fully
+    /// rewound, never with its history rewound and its blocks not. If saving
+    /// fails, memory is read back from disk (as it was before).
     pub fn rewind(&mut self, height: u32) -> Result<()> {
         let sizes = self
             .blocks
@@ -1051,13 +1070,26 @@ impl Store {
             .find(|b| b.0 == height)
             .map(|b| b.2)
             .ok_or_else(|| anyhow!("cannot rewind to {height}: older than the last {REORG_DEPTH} blocks"))?;
+        let r = self.rewind_to(height, sizes);
+        if r.is_err()
+            && let Err(re) = self.reload()
+        {
+            tracing::error!("reloading the store after a failed rewind failed: {re:#}");
+        }
+        r
+    }
+
+    fn rewind_to(&mut self, height: u32, sizes: [u64; 3]) -> Result<()> {
         self.invalidate_trees();
-        self.rewind_history(height)?;
+        // Heights learned from the node may belong to the abandoned chain.
+        self.hist_cache = None;
         // Our own sends un-mined by the reorg hold their inputs again until they
-        // are mined again or expire, as when they were first sent.
+        // are mined again or expire, as when they were first sent. Sends
+        // already unmined count too (one seen mined in a block, then rewound
+        // before a persist recorded it, still has `mined_height` NULL).
         let ours: HashMap<Bytes32, u32> = self
             .conn
-            .prepare("SELECT txid, expiry_height FROM sent_txs WHERE mined_height > ?1")?
+            .prepare("SELECT txid, expiry_height FROM sent_txs WHERE mined_height IS NULL OR mined_height > ?1")?
             .query_map([height], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)))?
             .map(|r| {
                 let (t, e) = r?;
@@ -1092,9 +1124,14 @@ impl Store {
         }
         self.by_nf = self.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
         self.rewrite_notes = true;
-        self.mined_ours.clear();
-        self.conn.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
-        Ok(())
+        // Sends seen mined since the last persist stay recorded if their
+        // block stays.
+        self.mined_ours.retain(|&(_, h)| h <= height);
+        self.persist_with(|tx| {
+            crate::lean_h::rewind_history_rows(tx, height)?;
+            tx.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
+            Ok(())
+        })
     }
 
     /// Write everything that changed since the last persist, in one transaction.
@@ -1107,6 +1144,12 @@ impl Store {
     pub(crate) fn persist_with(&mut self, extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>) -> Result<()> {
         let tx = self.conn.transaction()?;
         extra(&tx)?;
+        if self.held_drop_all {
+            tx.execute("DELETE FROM held_nullifiers", [])?;
+        }
+        for (pool, nf) in &self.held_drop {
+            tx.execute("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2", rusqlite::params![pool, nf])?;
+        }
         {
             let (start, rewrite) = if self.rewrite_notes {
                 tx.execute("DELETE FROM notes", [])?;
@@ -1207,6 +1250,8 @@ impl Store {
             }
         }
         tx.commit()?;
+        self.held_drop.clear();
+        self.held_drop_all = false;
         self.new_from = self.notes.len();
         self.mined_ours.clear();
         self.spent_dirty.clear();
@@ -1225,21 +1270,16 @@ impl Store {
     }
 
     pub fn add_account(&mut self, row: AccountRow) -> Result<()> {
+        self.check_new_account(&row)?;
+        insert_account(&self.conn, &row)?;
+        self.accounts.push(row);
+        Ok(())
+    }
+
+    pub(crate) fn check_new_account(&self, row: &AccountRow) -> Result<()> {
         if self.accounts.iter().any(|a| a.id == row.id || a.ufvk == row.ufvk) {
             bail!("account {} is already in the store", row.id);
         }
-        self.conn.execute(
-            "INSERT INTO accounts(id, name, ufvk, birthday, seed_fingerprint, zip32_index) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            rusqlite::params![
-                row.id,
-                row.name,
-                row.ufvk,
-                row.birthday,
-                row.seed_fingerprint.map(|f| f.to_vec()),
-                row.zip32_index
-            ],
-        )?;
-        self.accounts.push(row);
         Ok(())
     }
 
@@ -1568,6 +1608,22 @@ impl Store {
     }
 }
 
+/// Write `row` to the `accounts` table.
+pub(crate) fn insert_account(c: &rusqlite::Connection, row: &AccountRow) -> Result<()> {
+    c.execute(
+        "INSERT INTO accounts(id, name, ufvk, birthday, seed_fingerprint, zip32_index) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        rusqlite::params![
+            row.id,
+            row.name,
+            row.ufvk,
+            row.birthday,
+            row.seed_fingerprint.map(|f| f.to_vec()),
+            row.zip32_index
+        ],
+    )?;
+    Ok(())
+}
+
 /// A lean store shared between the sync task and RPC handlers.
 pub type SharedStore = std::sync::Arc<tokio::sync::Mutex<Store>>;
 
@@ -1676,7 +1732,7 @@ pub async fn scan_shared(
             drop(guard);
             break;
         }
-        let (mut guard, outcome, store_ms) = tokio::task::spawn_blocking(move || {
+        let (guard, outcome, store_ms) = tokio::task::spawn_blocking(move || {
             let mut s = guard;
             let t = Instant::now();
             let n = outs.len() as u64;
@@ -1715,28 +1771,36 @@ pub async fn scan_shared(
                 for (_, _, handle) in queue.drain(..) {
                     handle.abort();
                 }
-                guard.rewind(target)?;
-                guard.persist()?;
+                // Saved by the rewind itself (blocking: off the async workers).
+                tokio::task::spawn_blocking(move || {
+                    let mut g = guard;
+                    g.rewind(target)
+                })
+                .await??;
                 stats.reorgs += 1;
                 next = target + 1;
             }
         }
     }
-    let mut store = shared.lock().await;
-    store.chain_tip = Some(store.chain_tip.map_or(to, |t| t.max(to)));
-    store.persist()?;
-    store.finish_rescan()?;
-    // Bring the witness trees up to the new tip now, so a send does not.
-    let t = Instant::now();
-    crate::lean_db::LeanDb::new(&mut store, network).warm_trees();
-    stats.tree_ms = t.elapsed().as_millis();
-    if !store.post_scan {
+    // Saving and the witness trees are blocking work: off the async workers.
+    let guard = shared.clone().lock_owned().await;
+    let (post_scan, rebroadcast, tree_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
+        let mut store = guard;
+        store.chain_tip = Some(store.chain_tip.map_or(to, |t| t.max(to)));
+        store.persist()?;
+        store.finish_rescan()?;
+        // Bring the witness trees up to the new tip now, so a send does not.
+        let t = Instant::now();
+        crate::lean_db::LeanDb::new(&mut store, network).warm_trees();
+        Ok((store.post_scan, store.rebroadcast, t.elapsed().as_millis()))
+    })
+    .await??;
+    stats.tree_ms = tree_ms;
+    if !post_scan {
         return Ok(stats);
     }
-    let rebroadcast = store.rebroadcast;
     // UTXOs, history and the mempool ask the node: RPCs must not wait on
     // that, so each step takes the lock only to plan and to apply.
-    drop(store);
     let t = Instant::now();
     crate::lean_t::refresh_shared(client, network, shared).await?;
     crate::lean_pq::refresh_shared(client, shared).await?;
@@ -2137,6 +2201,51 @@ pub(crate) mod tests {
         assert!(main.merge_account(&short, 1).is_err());
     }
 
+    /// An account joins with its caught-up notes in one write: a failure (or
+    /// crash) while saving them leaves no account behind on disk, which a
+    /// restart would take as joined and never scan the past of.
+    #[test]
+    fn an_account_joins_with_its_notes_or_not_at_all() {
+        let row = |id: u32| AccountRow {
+            id,
+            name: Some(format!("wallet/{id}")),
+            ufvk: format!("key {id}"),
+            birthday: 100,
+            seed_fingerprint: None,
+            zip32_index: None,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut main = new_store(&dir, 40_001, 99);
+        main.add_account(row(0)).unwrap();
+        assert_eq!(main.apply(chain(40_001, 50_000, 997, 100, &[45_000])).unwrap(), None);
+        main.persist().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut temp = new_store(&dir2, 40_001, 99);
+        let mut theirs = chain(40_001, 50_000, 997, 100, &[48_000, 49_000]);
+        theirs.iter_mut().flat_map(|b| &mut b.notes).for_each(|n| n.account = 1);
+        assert_eq!(temp.apply(theirs).unwrap(), None);
+
+        // Saving the merged notes fails, as a crash there would stop.
+        main.conn
+            .execute_batch("CREATE TRIGGER crash BEFORE INSERT ON notes BEGIN SELECT RAISE(ABORT, 'crash'); END")
+            .unwrap();
+        assert!(main.add_merged_account(row(1), &temp).is_err());
+        assert_eq!(main.account_of("wallet/1"), None, "not added in memory");
+        assert_eq!(main.notes.len(), 1);
+        let reopened = Store::open(&path).unwrap();
+        assert_eq!(reopened.account_of("wallet/1"), None, "no account without its notes on disk");
+        drop(reopened);
+
+        main.conn.execute_batch("DROP TRIGGER crash").unwrap();
+        assert_eq!(main.add_merged_account(row(1), &temp).unwrap(), 2);
+        assert!(main.add_merged_account(row(1), &temp).is_err(), "added once");
+        drop(main);
+        let main = Store::open(&path).unwrap();
+        assert_eq!(main.account_of("wallet/1"), Some(1));
+        assert_eq!(main.notes.iter().filter(|n| n.account == 1).count(), 2);
+    }
+
     #[test]
     fn an_account_with_an_older_birthday_joins_a_store_started_mid_shard() {
         // The store started at position 54,956 of shard 0. The joining account's
@@ -2302,6 +2411,61 @@ pub(crate) mod tests {
         blocks[5].prev_hash = vec![7; 32];
         assert_eq!(s.apply(blocks).unwrap(), Some(105));
         assert_eq!(s.scanned_height(), Some(104));
+    }
+
+    /// A rewind's history, its sends un-mined and its blocks are one write: a
+    /// failure (or crash) while saving leaves the store as it was, on disk and
+    /// in memory; once it returns, it is on disk without another persist.
+    #[test]
+    fn a_rewind_is_saved_with_its_history_in_one_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 2_000, 10, 100, &[500])).unwrap();
+        let (tip, fork) = (s.scanned_height().unwrap(), 250);
+        // Our send mined above the fork, spending the note, and its history.
+        s.notes[0].spent = Some((fork + 5, leaf(9)));
+        s.conn
+            .execute_batch(&format!(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix, mined_height)
+                   VALUES (x'{t}', x'00', {h}, {e}, 10000, 0, 0, {h});
+                 INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (x'{o}', {h}, 0, 0, x'');
+                 INSERT INTO meta(key, value) VALUES ('hist_height', {tip});",
+                t = hex::encode(leaf(9)),
+                o = hex::encode([7u8; 32]),
+                h = fork + 5,
+                e = fork + 40,
+            ))
+            .unwrap();
+        s.persist().unwrap();
+        let on_disk = |path: &Path| {
+            let c = rusqlite::Connection::open(path).unwrap();
+            let q = |sql: &str| c.query_row(sql, [], |r| r.get::<_, Option<u32>>(0)).unwrap();
+            (
+                q("SELECT max(height) FROM blocks"),
+                q("SELECT mined_height FROM sent_txs"),
+                q("SELECT count(*) FROM txs"),
+                q("SELECT value FROM meta WHERE key = 'hist_height'"),
+            )
+        };
+        let before = (Some(tip), Some(fork + 5), Some(1), Some(tip));
+        assert_eq!(on_disk(&path), before);
+
+        // Saving the blocks fails, as a crash there would stop.
+        s.conn
+            .execute_batch("CREATE TRIGGER crash BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'crash'); END")
+            .unwrap();
+        assert!(s.rewind(fork).is_err());
+        assert_eq!(on_disk(&path), before, "nothing of the rewind was written");
+        assert_eq!(s.scanned_height(), Some(tip), "memory is back to what is on disk");
+        assert_eq!(s.notes[0].spent, Some((fork + 5, leaf(9))));
+
+        s.conn.execute_batch("DROP TRIGGER crash").unwrap();
+        s.rewind(fork).unwrap();
+        drop(s);
+        assert_eq!(on_disk(&path), (Some(fork), None, Some(0), Some(fork)), "all of it on disk");
+        let s = Store::open(&path).unwrap();
+        assert_eq!(s.notes[0].pending, Some((leaf(9), fork + 40)), "our un-mined send holds its input");
     }
 
     #[test]

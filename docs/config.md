@@ -151,6 +151,8 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_COMPACT_INFLIGHT` | 8 | 1 to 64 | `GetBlockRange` streams open at once to a compact block source. |
 | `ZIPHERD_DECRYPT_CHUNK` | 64 | 1 to 65536 | Outputs per batched trial decryption call. |
 | `ZIPHERD_ENHANCE_CHUNK` | 256 | 1 to 100000 | Full transactions per history chunk (each applied under the store lock). |
+| `ZIPHERD_HIST_FETCH_BATCH` | 32 | 1 to 1000 | Full transactions requested per JSON-RPC `getrawtransaction` batch while fetching history (1: one call each). |
+| `ZIPHERD_HIST_FETCH_INFLIGHT` | 8 | 1 to 256 | History fetch requests (batches) outstanding at once. |
 | `ZIPHERD_HIST_PASS_TXS` | 1000000 | 1 to 10000000 | Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between. |
 | `ZIPHERD_HIST_PASS_SECS` | 8 | 1 to 86400 | Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once. |
 | `ZIPHERD_HIST_PASS_MAX_SECS` | 60 | 1 to 86400 | Seconds after which a sync pass fetching history gives way even without a new block (for the mempool, sends and events); the next pass follows at once. |
@@ -315,6 +317,8 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_COMPACT_INFLIGHT=8  (1 to 64) `GetBlockRange` streams open at once to a compact block source.
 # ZIPHERD_DECRYPT_CHUNK=64  (1 to 65536) Outputs per batched trial decryption call.
 # ZIPHERD_ENHANCE_CHUNK=256  (1 to 100000) Full transactions per history chunk (each applied under the store lock).
+# ZIPHERD_HIST_FETCH_BATCH=32  (1 to 1000) Full transactions requested per JSON-RPC `getrawtransaction` batch while fetching history (1: one call each).
+# ZIPHERD_HIST_FETCH_INFLIGHT=8  (1 to 256) History fetch requests (batches) outstanding at once.
 # ZIPHERD_HIST_PASS_TXS=1000000  (1 to 10000000) Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, which follow at once, so new blocks are scanned in between.
 # ZIPHERD_HIST_PASS_SECS=8  (1 to 86400) Seconds after which a sync pass fetching history gives way to scan a new block, if the node has one (checked from then on at the end of each chunk); the next pass follows at once.
 # ZIPHERD_HIST_PASS_MAX_SECS=60  (1 to 86400) Seconds after which a sync pass fetching history gives way even without a new block (for the mempool, sends and events); the next pass follows at once.

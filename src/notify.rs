@@ -577,6 +577,9 @@ async fn deliver_webhooks(
                 break;
             }
             Err(e) => {
+                // reqwest names the URL in its errors, and a webhook URL can
+                // carry a token (query or credentials): never store or log it.
+                let e = e.without_url();
                 ev.delivery_failed("webhook", &e.to_string())?;
                 tracing::warn!("webhook delivery of event {id} failed: {e}");
                 break;

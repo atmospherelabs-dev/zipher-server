@@ -175,6 +175,14 @@ fn ctx_from(headers: &HeaderMap, principal: Option<crate::auth::Principal>) -> R
                     "Idempotency-Key must be 1-128 visible ASCII characters",
                 ));
             }
+            // Payout transactions' own keys: a send under one would be taken
+            // for that payout transaction.
+            if crate::payout::is_reserved_key(k) {
+                return Err(RpcError::new(
+                    code::INVALID_REQUEST,
+                    format!("Idempotency keys starting with {} are reserved", crate::payout::KEY_PREFIX),
+                ));
+            }
             Some(k.to_string())
         }
     };
@@ -265,9 +273,10 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
                 && batch
                     .iter()
                     .filter(|r| {
-                        r.get("method")
-                            .and_then(Value::as_str)
-                            .is_some_and(|m| SENDING_METHODS.contains(&m) || m == "zipherd_payout")
+                        r.get("method").and_then(Value::as_str).is_some_and(|m| {
+                            SENDING_METHODS.contains(&m)
+                                || matches!(m, "zipherd_payout" | "sendpczt" | "zipherd_pqsend")
+                        })
                     })
                     .count()
                     > 1
@@ -393,6 +402,7 @@ const METHODS: &[(&str, &str)] = &[
     ("decodepczt", "decodepczt \"pczt\""),
     ("sendpczt", "sendpczt \"signed-pczt\""),
     ("listpczts", "listpczts"),
+    ("getpczt", "getpczt \"txid\"  (an open PCZT's signer copy, as walletcreatefundedpczt returns it)"),
     ("abandonpczt", "abandonpczt \"txid\""),
     (
         "createwallet",
@@ -487,6 +497,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "decodepczt" => crate::pczt_rpc::decodepczt(state, params).await,
         "sendpczt" => crate::pczt_rpc::sendpczt(state, ctx, params).await,
         "listpczts" => crate::pczt_rpc::listpczts(state).await,
+        "getpczt" => crate::pczt_rpc::getpczt(state, params).await,
         "abandonpczt" => crate::pczt_rpc::abandonpczt(state, params).await,
         "sendmany" => send_rpc::sendmany(state, ctx, params).await,
         "z_sendmany" => send_rpc::z_sendmany(state, ctx, params).await,
@@ -609,6 +620,9 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
                 "immature": wallet::zec_amount(b.immature),
+                // Node store: Sapling notes zipherd does not spend, in
+                // neither of the above.
+                "unspendable_sapling": wallet::zec_amount(b.unspendable_sapling),
             },
             "transparent": {
                 "trusted": wallet::zec_amount(b.transparent_spendable),
@@ -652,8 +666,10 @@ fn format_money(zat: u64) -> String {
 /// `z_gettotalbalance ( minconf includeWatchonly )`, for scripts written for
 /// zcashd: `{"transparent", "private", "total"}` as decimal strings. As in
 /// zcashd: every unspent output with at least `minconf` confirmations
-/// (default 1), change and small outputs included, immature coinbase and
-/// outputs our unmined transactions spend left out; `minconf` 0 adds the
+/// (default 1), change, small outputs and Sapling notes included (zipherd
+/// does not spend Sapling; `getbalances` reports it as
+/// `mine.unspendable_sapling`), immature coinbase and outputs our unmined
+/// transactions spend left out; `minconf` 0 adds the
 /// outputs of unmined transactions to us. `transparent` includes Bonsai
 /// coins (test networks). A wallet without spending keys reports zero
 /// unless `includeWatchonly` is true. On the SDK store it falls back to
@@ -2113,6 +2129,45 @@ mod tests {
         s.store.lock().unwrap().claim("w-3", "sendtoaddress", "other").unwrap();
         let (_, v) = post_with(s, Some("w-3"), &send_body(UA, "0.001")).await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+    }
+
+    /// One idempotency key is one payment wallet-wide: a payout cannot take a
+    /// key an ordinary send used, an ordinary send cannot take a payout's, and
+    /// no client key may fall among the payout transactions' own keys.
+    #[tokio::test]
+    async fn payouts_and_sends_share_one_key_registry() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        std::fs::write(s.config.seed_path(), "{}").unwrap();
+        let payout = |key: &str| {
+            format!(
+                r#"{{"method":"zipherd_payout","params":[[{{"address":"{TADDR}","amount_zat":100000}}],{{"idempotency_key":"{key}"}}],"id":1}}"#
+            )
+        };
+        // A key an ordinary send holds is refused for a payout (before the unlock check).
+        s.store.lock().unwrap().claim("k-send", "sendtoaddress", "h").unwrap();
+        let (_, v) = post_with(s.clone(), None, &payout("k-send")).await;
+        assert!(v["error"]["message"].as_str().unwrap().contains("already used"), "{v}");
+        let (_, v) = post_with(s.clone(), None, &payout("k-free")).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        // A payout's key is refused for an ordinary send.
+        assert!(s.store.lock().unwrap().reserve_key("k-payout", crate::store::PAYOUT_METHOD, "batch").unwrap());
+        let (_, v) = post_with(s.clone(), Some("k-payout"), &send_body(TADDR, "0.001")).await;
+        assert!(v["error"]["message"].as_str().unwrap().contains("already used"), "{v}");
+        // Payout transactions' own keys are reserved, as a header or as the option.
+        let child = crate::payout::send_key("abc", 0);
+        let (_, v) = post_with(s.clone(), Some(&child), &send_body(TADDR, "0.001")).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_REQUEST), "{v}");
+        let (_, v) = post_with(s.clone(), None, &payout(&child)).await;
+        assert!(v["error"]["message"].as_str().unwrap().contains("reserved"), "{v}");
+        assert!(s.store.lock().unwrap().key_identity(&child).unwrap().is_none(), "nothing was claimed");
+        // A keyed batch holds at most one payment of any kind.
+        let batch = format!(
+            r#"[{},{{"method":"zipherd_pqsend","params":["transparent","{TADDR}",0.001],"id":2}}]"#,
+            send_body(TADDR, "0.001")
+        );
+        let (_, v) = post_with(s, Some("k-batch"), &batch).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_REQUEST), "{v}");
     }
 
     #[tokio::test]

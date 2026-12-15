@@ -14,7 +14,7 @@ use crate::payout::{self, Created, Kind, Payee};
 use crate::rpc::{AppState, RpcError, code};
 use crate::send::Recipient;
 use crate::send_rpc::{Ctx, Work, param_err, poisoned};
-use crate::store::KeyState;
+use crate::store::{KeyState, PAYOUT_METHOD};
 
 type RpcResult = Result<Value, RpcError>;
 
@@ -330,6 +330,9 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
             ));
         }
     };
+    if payout::is_reserved_key(&key) {
+        return Err(param_err(format!("Idempotency keys starting with {} are reserved", payout::KEY_PREFIX)));
+    }
     let hash = payout::request_hash(&payees, opts.max_fee_zat, max_per_tx);
     if let Some(b) = db(state, |d| d.batch(&key))? {
         if b.idempotency_key != key || b.request_hash != hash {
@@ -337,6 +340,13 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         }
         kick(state, &b.id);
         return batch_status(state, &b.id).await;
+    }
+    // One key names one payment wallet-wide: a key an ordinary send (or
+    // another payout) used is refused here, before anything else.
+    if let Some((method, h)) = state.store.lock().map_err(poisoned)?.key_identity(&key).map_err(RpcError::from)?
+        && (method != PAYOUT_METHOD || h != hash)
+    {
+        return Err(param_err("Idempotency-Key was already used for a different request"));
     }
     if !state.keystore.is_unlocked().await {
         return Err(RpcError::new(
@@ -363,6 +373,12 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         )));
     }
     let with_fees: Vec<(Range<usize>, u64)> = txs.iter().cloned().zip(plans.iter().map(|p| p.fee_zat)).collect();
+    // Reserve the key in the send log first (a crash before the batch is
+    // stored leaves it reserved for this same request only), so no ordinary
+    // send can take it once the batch exists.
+    if !state.store.lock().map_err(poisoned)?.reserve_key(&key, PAYOUT_METHOD, &hash).map_err(RpcError::from)? {
+        return Err(param_err("Idempotency-Key was already used for a different request"));
+    }
     let created = db(state, |d| d.create(&key, &hash, opts.max_fee_zat, &payees, &with_fees))?;
     let id = match created {
         Created::New(id) => {
@@ -477,14 +493,27 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
     // Sent transactions a reorg made invalid: rebuilt under their own key,
     // with the same recipients (send_rpc::execute builds the replacement and
     // refuses one that could be mined next to any transaction of the key).
-    let invalid = {
-        let store = state.store.lock().map_err(poisoned)?;
-        db(state, |d| payout::to_replace(d, &store, id))?
-    };
-    for next in invalid {
+    // One at a time, each capped by the batch as it is after the last one
+    // (with its actual fee), never by one snapshot taken before them all.
+    let mut tried = HashSet::new();
+    loop {
+        reconcile(state, id).await?;
+        let next = {
+            let store = state.store.lock().map_err(poisoned)?;
+            db(state, |d| payout::next_to_replace(d, &store, id, &tried))
+        };
+        let next = match next {
+            Ok(Some(n)) => n,
+            Ok(None) => break,
+            Err(e) => {
+                tracing::warn!("payout {id}: not replacing an invalid transaction yet: {}", e.message);
+                break;
+            }
+        };
+        tried.insert(next.seq);
         let work = Work::Payout { recipients: recipients_of(&payees_of(&next))?, max_fee_zat: next.max_fee_zat };
         let ctx = Ctx { idempotency_key: Some(next.send_key.clone()), principal: None };
-        match crate::send_rpc::execute(state, &ctx, "zipherd_payout", &[], work).await {
+        match crate::send_rpc::execute(state, &ctx, PAYOUT_METHOD, &[], work).await {
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_txid(id, next.seq, &txid, fee))?;
@@ -494,6 +523,18 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
         }
     }
     loop {
+        // Take up what the send log already decided, then learn the actual
+        // fees of what was sent from the wallet (a crash may have come before
+        // the batch recorded them), before the budget is computed.
+        let settled = {
+            let store = state.store.lock().map_err(poisoned)?;
+            db(state, |d| payout::settle_pending(d, &store, id))
+        };
+        if let Err(e) = settled {
+            db(state, |d| d.attempt_failed(id, &e.message))?;
+            return Err(e);
+        }
+        reconcile(state, id).await?;
         let next = {
             let store = state.store.lock().map_err(poisoned)?;
             db(state, |d| payout::next_to_build(d, &store, id))
@@ -508,7 +549,7 @@ pub async fn run_batch(state: &Arc<AppState>, id: &str) -> Result<(), RpcError> 
         };
         let work = Work::Payout { recipients: recipients_of(&payees_of(&next))?, max_fee_zat: next.max_fee_zat };
         let ctx = Ctx { idempotency_key: Some(next.send_key.clone()), principal: None };
-        match crate::send_rpc::execute(state, &ctx, "zipherd_payout", &[], work).await {
+        match crate::send_rpc::execute(state, &ctx, PAYOUT_METHOD, &[], work).await {
             Ok(txid) => {
                 let fee = sent_fee(state, &txid).await;
                 db(state, |d| d.set_sent(id, next.seq, &txid, fee))?;
@@ -589,59 +630,39 @@ pub async fn zipherd_cancelpayout(state: &Arc<AppState>, params: &[Value]) -> Rp
     batch_status(state, &b.id).await
 }
 
+/// Make batch `id` follow its keys (see `payout::follow_keys`), and fill in
+/// the fees of its transactions from the wallet's records of them. Returns
+/// its transactions as they are then. Payout status, building and the mining
+/// report all read a batch through this.
+async fn reconcile(state: &Arc<AppState>, id: &str) -> Result<Vec<payout::TxRow>, RpcError> {
+    {
+        let store = state.store.lock().map_err(poisoned)?;
+        db(state, |d| payout::follow_keys(d, &store, id))?;
+    }
+    let txs = db(state, |d| d.txs(id))?;
+    let mut learned = false;
+    for t in txs.iter().filter(|t| t.fee_zat.is_none()) {
+        if let Some(txid) = &t.txid
+            && let Some(f) = sent_fee(state, txid).await
+        {
+            db(state, |d| d.set_fee(id, t.seq, txid, f))?;
+            learned = true;
+        }
+    }
+    if learned { db(state, |d| d.txs(id)) } else { Ok(txs) }
+}
+
 /// The status of batch `id`, read from its tables and the send log.
 pub async fn batch_status(state: &Arc<AppState>, id: &str) -> RpcResult {
     let b =
         db(state, |d| d.batch(id))?.ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "No payout with that id"))?;
-    let txs = db(state, |d| d.txs(id))?;
+    // The transactions their keys resolve to now, with their fees.
+    let txs = reconcile(state, id).await?;
     let rows = db(state, |d| d.recipients(id))?;
     // Confirmations as `zipherd_sendstatus` counts them: from the wallet's
     // scanned height, not the node's tip.
     let tip = crate::rpc::confirmation_tip(state).await?;
-    // Fill in fees learned since.
-    let mut fees: HashMap<usize, u64> = HashMap::new();
-    for t in &txs {
-        match (t.fee_zat, &t.txid) {
-            (Some(f), _) => {
-                fees.insert(t.seq, f);
-            }
-            (None, Some(txid)) => {
-                if let Some(f) = sent_fee(state, txid).await {
-                    db(state, |d| d.set_fee(id, t.seq, f))?;
-                    fees.insert(t.seq, f);
-                }
-            }
-            _ => {}
-        }
-    }
-    // A sent transaction's key may resolve to another transaction now: its
-    // replacement after a reorg, or the original mined after all. The batch
-    // follows the key.
-    let mut moved: Vec<(usize, String)> = Vec::new();
-    {
-        let store = state.store.lock().map_err(poisoned)?;
-        for t in txs.iter().filter(|t| t.state == "sent") {
-            if let Some(KeyState::Done { txid } | KeyState::InFlight { txid, .. }) =
-                store.key_state(&t.send_key).map_err(RpcError::from)?
-                && !txid.is_empty()
-                && t.txid.as_deref() != Some(txid.as_str())
-            {
-                moved.push((t.seq, txid));
-            }
-        }
-    }
-    if !moved.is_empty() {
-        for (seq, txid) in &moved {
-            let fee = sent_fee(state, txid).await;
-            db(state, |d| d.set_txid(id, *seq, txid, fee))?;
-            if let Some(f) = fee {
-                fees.insert(*seq, f);
-            } else {
-                fees.remove(seq);
-            }
-        }
-    }
-    let txs = if moved.is_empty() { txs } else { db(state, |d| d.txs(id))? };
+    let fees: HashMap<usize, u64> = txs.iter().filter_map(|t| Some((t.seq, t.fee_zat?))).collect();
     let mut send_states: HashMap<usize, (String, Option<u32>)> = HashMap::new();
     {
         let store = state.store.lock().map_err(poisoned)?;
@@ -949,18 +970,17 @@ pub async fn zipherd_miningreport(state: &Arc<AppState>, params: &[Value]) -> Rp
     // Payouts: every recipient of every payout transaction mined in range.
     let mut payouts = vec![];
     for id in db(state, |d| d.batch_ids())? {
-        let txs = db(state, |d| d.txs(&id))?;
+        // Each transaction as its key resolves now (a replaced one may have
+        // been mined after all), with its fee.
+        reconcile(state, &id).await?;
+        let mined = {
+            let store = state.store.lock().map_err(poisoned)?;
+            db(state, |d| payout::mined_txs(d, &store, &id))?
+        };
         let rows = db(state, |d| d.recipients(&id))?;
-        for t in txs.iter().filter(|t| t.state == "sent") {
+        for (t, h) in &mined {
+            let (t, h) = (t, *h);
             let Some(txid) = &t.txid else { continue };
-            let mined = state
-                .store
-                .lock()
-                .map_err(poisoned)?
-                .status(txid)
-                .map_err(RpcError::from)?
-                .and_then(|s| s.mined_height);
-            let Some(h) = mined else { continue };
             let time = times.get(txid).and_then(|(_, t)| *t);
             if !in_range(from, to, h, time) {
                 continue;

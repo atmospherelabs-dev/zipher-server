@@ -6,6 +6,100 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-15
+
+Fixes from a review of 0.2.0. Upgrading needs no action; the first sync
+after the upgrade asks the node once more about the history of every
+transparent address (see the H5 fix below), which on a wallet with a large
+transparent history takes one extra pass.
+
+### Fixed
+
+- A wallet joining a shared node store is added together with the notes
+  its catch-up scan found, in one write: a crash in between no longer leaves
+  it joined without its past notes (which the scanner, going forward only,
+  never finds).
+- Joining a shared node store holds the store's lock only for local work
+  (merge, new addresses, history classified again, off the async runtime);
+  the new account's transparent coins and history are fetched by the
+  scanner's next pass, so RPCs no longer wait on the node meanwhile.
+- A chain reorg rewind is saved in one write with its history and the sends
+  it un-mines: a crash midway no longer leaves history rewound and blocks
+  not. A failed rewind reloads the store from disk.
+- After a `zipherd rescan`, carried-over holds on notes are deleted in the
+  same write that puts them on the notes, so a crash cannot free a note an
+  unsent transaction still spends.
+- The end of a scan pass (save, witness trees) runs off the async runtime.
+- Seed restores find transparent deposits behind a gap that only spent
+  deposits bridge: addresses derived after a pass have their history asked
+  for from the birthday, so each spent deposit extends the gap to the next.
+- Transparent change of a payment the wallet funds is recorded as change,
+  not as a receive, so it raises no `deposit.*` event.
+- Transparent change stays within what a restore from the seed scans: a
+  `walletcreatefundedpczt` dry run reserves no change address, and past the
+  internal gap the last restorable change address is used again (logged).
+- `sendpczt` retried after its transaction was sent reports that txid at any
+  height, instead of calling the PCZT expired and asking for a new one; a
+  PCZT whose send was found never committed is open again, so a retry sends
+  it instead of reporting a txid that was never broadcast. The expiry check
+  matches the wallet's own (one block later than before).
+- A named wallet cannot be loaded again while it is still being unloaded
+  (its running send's idempotency key could be freed), and a send whose key
+  claim is gone records nothing and sends nothing.
+- An Idempotency-Key batch with `sendpczt` and another sending method is
+  refused like other batches with several withdrawals.
+- Webhook delivery errors no longer include the webhook URL (which can carry
+  a token) in logs or `zipherd_listevents`.
+- A transaction the node no longer has (dropped from the mempool, or on a
+  replaced chain) leaves history waiting for it instead of failing the
+  sync pass, which backed the scanner off for up to five minutes.
+- After a crash in the middle of a reorg rewind, the inputs of our own
+  unmined sends are held again.
+- One Idempotency-Key names one payment across ordinary sends and
+  `zipherd_payout`: a payout refuses a key a send used and the other way
+  round (existing batches' keys are reserved at startup). Keys starting with
+  `zipherd-payout/` are refused, and a payout transaction whose key another
+  request used is never counted paid (the batch is blocked instead). An
+  Idempotency-Key batch with `zipherd_pqsend` and another payment is refused.
+- A payout's `max_fee_zat` holds across a crash and across several
+  replacements: no further transaction is built until the actual fees of
+  the ones sent are known, and each replacement is capped after the last.
+- `zipherd_miningreport` lists a payout transaction replaced after a reorg
+  and then mined after all, with its fee, as `zipherd_getpayout` does.
+- While the wallet catches up to the node (after a restart or a failed
+  pass), balances judge holds and confirmations at the scanned height, so
+  the input of a send that may already be mined is not shown as available.
+- Mature Sapling notes are no longer counted as spendable (zipherd does not
+  spend them): `getbalances` reports them as `mine.unspendable_sapling`, and
+  `getbalance` leaves them out (`z_gettotalbalance` still counts them, as
+  zcashd does).
+- A TEX payment's one-time hop no longer reports a `withdrawal.final_*` of
+  its own (a mined hop with an expired payment reported `final_paid`); only
+  the payment's outcome is reported. Before it is mined, the hop's output
+  is shown as held by the payment, not as pending transparent funds.
+- A send whose history write fails after the wallet stored it (a full
+  disk) stays committed and is broadcast, instead of being abandoned with its
+  inputs held; a commit error is checked against the wallet before a send is
+  abandoned.
+- PCZT holds are settled at start: inputs held for a PCZT that was never
+  saved (an interruption while creating it) are released, and an open PCZT's
+  unheld inputs are held again. A conflicting mempool transaction no longer
+  takes over an open PCZT's hold (which freed the input when it left).
+- A watch-only coinbase sweep's PCZT can be fetched for signing: new
+  `getpczt "txid"` returns an open PCZT's signer copy, as
+  `walletcreatefundedpczt` does.
+- `zipherd signpczt` shows memo text on one line with control characters
+  escaped, signs only after the allowlist and the operator accept, and
+  writes the signed file owner-only.
+
+### Changed
+
+- History is fetched in JSON-RPC batches of `getrawtransaction`
+  (`ZIPHERD_HIST_FETCH_BATCH`, default 32; `ZIPHERD_HIST_FETCH_INFLIGHT`,
+  default 8, 4 with `sync_memory = "low"`); a transaction whose batch fails
+  is fetched again on its own. Hex is decoded with the faster table decoder.
+- The sync debug line reports the time spent bringing witness trees up to date.
+
 ## [0.2.0] - 2026-12-14
 
 First tagged release. Mainnet NU8 activates at height 3,685,000: run this

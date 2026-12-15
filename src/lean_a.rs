@@ -111,7 +111,42 @@ impl Store {
 
     /// Take `other`'s notes (scanned for account `account` only, to the same
     /// height and chain) into this store.
+    #[cfg(test)]
     pub(crate) fn merge_account(&mut self, other: &Store, account: u32) -> Result<usize> {
+        let added = self.merge_notes(other, account)?;
+        self.persist()?;
+        Ok(added)
+    }
+
+    /// Add account `row` with its notes from `other` (scanned for it alone, as
+    /// [`Self::merge_account`]) in one SQLite transaction. Added on its own
+    /// first, a crash before the notes were saved would leave the account
+    /// without the notes of its past, and the scanner only goes forward:
+    /// they would never be found. On failure nothing is added, on disk or in
+    /// memory.
+    pub(crate) fn add_merged_account(&mut self, row: AccountRow, other: &Store) -> Result<usize> {
+        self.check_new_account(&row)?;
+        let r = self.merge_notes(other, row.id).and_then(|added| {
+            self.persist_with(|tx| crate::lean::insert_account(tx, &row))?;
+            Ok(added)
+        });
+        match r {
+            Ok(added) => {
+                self.accounts.push(row);
+                Ok(added)
+            }
+            Err(e) => {
+                // The merge may have changed memory halfway.
+                if let Err(re) = self.reload() {
+                    tracing::error!("reloading the store after a failed merge failed: {re:#}");
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// The in-memory part of [`Self::merge_account`] (not saved).
+    fn merge_notes(&mut self, other: &Store, account: u32) -> Result<usize> {
         // Its notes sit at old positions the cached trees did not mark.
         self.invalidate_trees();
         let (mine, theirs) = (self.blocks.back(), other.blocks.back());
@@ -139,7 +174,6 @@ impl Store {
             self.notes.push(n.clone());
             added += 1;
         }
-        self.persist()?;
         Ok(added)
     }
 
@@ -318,19 +352,12 @@ pub async fn add_account(
         let (temp, s) = crate::lean::scan(client, network, row.birthday.max(1), to, temp).await?;
         stats.catchup_ms = t.elapsed().as_millis();
         stats.blocks = s.blocks;
-        store.add_account(row.clone())?;
-        let merged = store.merge_account(&temp, row.id);
+        let merged = store.add_merged_account(row.clone(), &temp);
         drop(temp);
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{tmp}{suffix}"));
         }
-        match merged {
-            Ok(n) => stats.notes = n,
-            Err(e) => {
-                store.remove_account(row.id)?;
-                return Err(e);
-            }
-        }
+        stats.notes = merged?;
     } else {
         store.add_account(row.clone())?;
     }
@@ -351,7 +378,8 @@ static ADDING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// runs without the store's lock; the lock is taken only to scan the few
 /// blocks the store gained meanwhile and to merge. The scanner then picks up
 /// the new key on its next pass (`scan_shared` stops a pass whose keys
-/// changed). Returns the new account's id.
+/// changed), and with it the new account's transparent coins and history.
+/// Returns the new account's id.
 pub async fn add_account_shared(
     client: &NodeClient,
     network: Network,
@@ -397,7 +425,7 @@ pub async fn add_account_shared(
         let (temp, s) = crate::lean::scan(client, network, row.birthday.max(1), to, temp).await?;
         stats.blocks = s.blocks;
         // The blocks the store scanned meanwhile, under the lock.
-        let mut store = shared.lock().await;
+        let store = shared.clone().lock_owned().await;
         let now = store.scanned_height().unwrap_or(to);
         let temp = if now > to {
             let (temp, s) = crate::lean::scan(client, network, to + 1, now, temp).await?;
@@ -407,21 +435,23 @@ pub async fn add_account_shared(
             temp
         };
         stats.catchup_ms = t.elapsed().as_millis();
-        store.add_account(row.clone())?;
-        match store.merge_account(&temp, id) {
-            Ok(n) => stats.notes = n,
-            Err(e) => {
-                store.remove_account(id)?;
-                return Err(e);
-            }
-        }
-        drop(temp);
-        store.ensure_gap(&network)?;
-        stats.reapplied = store.reapply_history(&network, row.birthday)?;
-        // UTXOs and transparent history of the new addresses now; the
-        // scanner's next pass refreshes the mempool.
-        crate::lean_t::refresh(client, network, &mut store).await?;
-        crate::lean_h::enhance(client, network, &mut store).await?;
+        // Under the lock only local work, off the async workers: the merge,
+        // the new transparent addresses, and the stored history classified
+        // again (which lowers the history height to the birthday). The node
+        // is asked for the new addresses' coins and history by the scanner's
+        // next pass, which does not hold the lock while it waits for it.
+        let birthday = row.birthday;
+        let (notes, reapplied) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let mut store = store;
+            let notes = store.add_merged_account(row, &temp)?;
+            drop(temp);
+            store.ensure_gap(&network)?;
+            let reapplied = store.reapply_history(&network, birthday)?;
+            Ok((notes, reapplied))
+        })
+        .await??;
+        stats.notes = notes;
+        stats.reapplied = reapplied;
         Ok(())
     }
     .await;

@@ -592,3 +592,64 @@ fn a_fork_only_payment_does_not_block_new_addresses_after_a_rescan() {
     let r = s.next_taddr(&NET, 0, crate::lean_t::EXTERNAL);
     assert!(r.is_ok(), "gap {gap}: {:#}", r.unwrap_err());
 }
+
+/// A carried-over hold leaves `held_nullifiers` only in the write that puts
+/// it on its note: a crash after the rescan found the note but before that
+/// write keeps the hold for the next try, so the note is never spendable
+/// while its spender (here an unsent PCZT) may still be broadcast.
+#[test]
+fn a_carried_over_hold_is_not_lost_to_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("lean.sqlite");
+    let (nf, pczt) = ([3u8; 32], [0x9c; 32]);
+    let mut s = Store::open(&path).unwrap();
+    s.notes = vec![crate::lean::Note {
+        pool: Pool::Orchard,
+        txid: [1; 32],
+        index: 0,
+        height: 900,
+        position: 1,
+        value_zat: 100_000,
+        nf,
+        cm: [0; 32],
+        is_change: false,
+        coinbase: false,
+        spent: None,
+        path: None,
+        account: 0,
+        scope: 0,
+        recipient: vec![],
+        rseed: [0; 32],
+        rho: [0; 32],
+        version: 3,
+        pending: None,
+    }];
+    s.by_nf = s.notes.iter().enumerate().map(|(i, n)| ((n.pool, n.nf), i)).collect();
+    s.persist().unwrap();
+    s.conn
+        .execute_batch(&format!(
+            "INSERT INTO pczt_holds(txid, expiry_height) VALUES (x'{p}', 2000);
+             INSERT INTO held_nullifiers(pool, nf, spender, expiry) VALUES ({pool}, x'{n}', x'{p}', 2000);",
+            p = hex::encode(pczt),
+            n = hex::encode(nf),
+            pool = Pool::Orchard as u8,
+        ))
+        .unwrap();
+    let rows =
+        |s: &Store| s.conn.query_row("SELECT count(*) FROM held_nullifiers", [], |r| r.get::<_, i64>(0)).unwrap();
+
+    assert_eq!(s.rehold_notes().unwrap(), 1);
+    assert_eq!(s.notes[0].pending, Some((pczt, 2000)));
+    // The process stops before the persist that writes the hold.
+    drop(s);
+    let mut s = Store::open(&path).unwrap();
+    assert_eq!(s.notes[0].pending, None);
+    assert_eq!(rows(&s), 1, "the carried-over hold is still there");
+
+    assert_eq!(s.rehold_notes().unwrap(), 1);
+    s.persist().unwrap();
+    assert_eq!(rows(&s), 0);
+    drop(s);
+    let s = Store::open(&path).unwrap();
+    assert_eq!(s.notes[0].pending, Some((pczt, 2000)), "held on disk instead");
+}

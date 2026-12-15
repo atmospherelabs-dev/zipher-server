@@ -241,6 +241,85 @@ pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
     Ok(n)
 }
 
+/// Settle, at start, the PCZT holds of `account` against the PCZTs its wallet
+/// still keeps open (`open`: txid, the wallet's copy, expiry height). An
+/// interruption between holding a new PCZT's inputs and saving the PCZT
+/// leaves holds no PCZT claims, which nothing could ever abandon: they are
+/// released. Inputs of an open PCZT that hold nothing (a hold lost to an
+/// older build) are held for it again; an input held by anything else keeps
+/// that hold. Committed sends keep theirs. Returns (released, held again).
+pub(crate) fn reconcile_holds(
+    store: &mut Store,
+    account: u32,
+    open: &[(Bytes32, pczt::Pczt, u32)],
+) -> anyhow::Result<(usize, usize)> {
+    let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
+    let sent = store.sent_txids()?;
+    let holds: Vec<Bytes32> = store
+        .conn
+        .prepare("SELECT txid FROM pczt_holds")?
+        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
+        .map(|r| crate::lean::arr(&r?))
+        .collect::<anyhow::Result<_>>()?;
+    let mut released = 0;
+    for txid in holds {
+        if sent.contains(&txid) || open.iter().any(|(t, _, _)| *t == txid) {
+            continue;
+        }
+        // The node store may be shared: another wallet's PCZTs are not ours to settle.
+        let ours = store.notes.iter().any(|n| n.account == account && n.pending.is_some_and(|(t, _)| t == txid))
+            || store
+                .utxos
+                .iter()
+                .any(|u| store.taddrs[u.addr].account == account && u.pending.is_some_and(|(t, _)| t == txid));
+        if ours {
+            let n = release(store, txid)?;
+            tracing::warn!(
+                "unsigned PCZT {}: its {n} input(s) were held but the PCZT was never kept (interrupted); released",
+                crate::history::display_hex(&txid)
+            );
+            released += n;
+        }
+    }
+    let free = |p: Option<(Bytes32, u32)>| p.is_none_or(|(_, exp)| exp != 0 && exp < target);
+    let mut reheld = 0;
+    for (txid, pczt, expiry) in open {
+        if *expiry < target || sent.contains(txid) {
+            continue;
+        }
+        let (nfs, prevouts) = spends(pczt)?;
+        for key in nfs {
+            if let Some(&i) = store.by_nf.get(&key)
+                && store.notes[i].spent.is_none()
+                && store.notes[i].pending != Some((*txid, *expiry))
+                && free(store.notes[i].pending)
+            {
+                store.set_note_pending(i, Some((*txid, *expiry)));
+                reheld += 1;
+            }
+        }
+        let prevouts: Vec<(Bytes32, u32)> = prevouts
+            .into_iter()
+            .filter(|p| {
+                store.utxos.iter().any(|u| {
+                    (u.txid, u.index) == *p && u.pending.is_none_or(|h| h != (*txid, *expiry)) && free(u.pending)
+                })
+            })
+            .collect();
+        reheld += prevouts.len();
+        store.mark_utxos_pending(*txid, *expiry, &prevouts)?;
+        store.conn.execute(
+            "INSERT OR IGNORE INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
+            rusqlite::params![&txid[..], expiry],
+        )?;
+    }
+    if reheld > 0 {
+        tracing::warn!("{reheld} input(s) of open PCZTs were not held; held again");
+    }
+    store.persist()?;
+    Ok((released, reheld))
+}
+
 /// Combine a signer's PCZT into the wallet's copy `ours`. The signed one must
 /// be the same transaction (same txid).
 pub fn combine(ours: pczt::Pczt, signed: pczt::Pczt) -> Result<pczt::Pczt, SendError> {
@@ -659,6 +738,141 @@ mod tests {
         let combined = combine(u.pczt.clone(), signed).unwrap();
         let tx = crate::send::finish_presigned(combined, params).unwrap();
         assert_eq!(tx.txid, u.txid);
+    }
+
+    /// The notes `txid` holds (positions).
+    fn held_by(store: &Store, txid: &zcash_protocol::TxId) -> Vec<u64> {
+        store.notes.iter().filter(|n| n.pending.is_some_and(|(t, _)| t == *txid.as_ref())).map(|n| n.position).collect()
+    }
+
+    /// Another transaction spending an input of an open PCZT (a copy of the
+    /// wallet elsewhere) shows up in the mempool, then leaves it: the PCZT
+    /// keeps its hold throughout, so the input is never free while the PCZT
+    /// can still be signed and sent.
+    #[test]
+    fn a_conflicting_mempool_transaction_never_takes_an_open_pczts_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let mut db = LeanDb::new(&mut store, NET);
+        // The conflicting transaction: built, signed and finalized while
+        // nothing is held, then its inputs released again.
+        let other = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        release(db.store, *other.txid.as_ref()).unwrap();
+        let (signed, _) = offline::sign(signer_view(&other.pczt), &NET, &seed(PHRASE), zip32::AccountId::ZERO).unwrap();
+        let raw = crate::send::finish_presigned(combine(other.pczt.clone(), signed).unwrap(), params).unwrap().raw;
+        // The open PCZT spends the same note.
+        let u = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        let held = held_by(&store, &u.txid);
+        assert!(!held.is_empty());
+        let branch =
+            zcash_protocol::consensus::BranchId::for_height(&NET, BlockHeight::from_u32(store.chain_tip.unwrap() + 1));
+        let tx = zcash_primitives::transaction::Transaction::read(&raw[..], branch).unwrap();
+        let mut conflicting = held_by(&store, &u.txid);
+        conflicting.retain(|p| {
+            let n = store.notes.iter().find(|n| n.position == *p).unwrap();
+            tx.ironwood_bundle().is_some_and(|b| b.actions().iter().any(|a| a.nullifier().to_bytes() == n.nf))
+                || tx.orchard_bundle().is_some_and(|b| b.actions().iter().any(|a| a.nullifier().to_bytes() == n.nf))
+        });
+        assert!(!conflicting.is_empty(), "the two spend a note in common");
+
+        store.hold_spent_by(&tx).unwrap();
+        assert_eq!(held_by(&store, &u.txid), held, "the PCZT keeps its hold");
+        let empty = std::collections::HashSet::new();
+        store.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(held_by(&store, &u.txid), held, "still held once the other transaction is gone");
+    }
+
+    /// At start, holds no kept PCZT claims (the process stopped between
+    /// holding a new PCZT's inputs and saving it) are released, and an open
+    /// PCZT whose inputs hold nothing has them held again.
+    #[test]
+    fn pczt_holds_are_reconciled_with_the_open_pczts_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let mut db = LeanDb::new(&mut store, NET);
+        let orphan = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        let kept = build_unsigned(&mut db, 0, params, pay(&keys, 60_000), 100).unwrap();
+        let kept_held = held_by(&store, &kept.txid);
+        assert!(!held_by(&store, &orphan.txid).is_empty() && !kept_held.is_empty());
+        let open = vec![(*kept.txid.as_ref(), kept.pczt.clone(), kept.expiry)];
+
+        let (released, reheld) = reconcile_holds(&mut store, 0, &open).unwrap();
+        assert!(released > 0 && reheld == 0, "{released} {reheld}");
+        assert!(held_by(&store, &orphan.txid).is_empty(), "the orphan's inputs are free");
+        assert_eq!(held_by(&store, &kept.txid), kept_held, "the open PCZT keeps its own");
+        let rows = |s: &Store, t: &zcash_protocol::TxId| -> i64 {
+            s.conn
+                .query_row("SELECT count(*) FROM pczt_holds WHERE txid = ?1", [&t.as_ref()[..]], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!((rows(&store, &orphan.txid), rows(&store, &kept.txid)), (0, 1));
+
+        // The open PCZT lost its holds (an older build let them go).
+        release(&mut store, *kept.txid.as_ref()).unwrap();
+        assert!(held_by(&store, &kept.txid).is_empty());
+        let (released, reheld) = reconcile_holds(&mut store, 0, &open).unwrap();
+        assert_eq!((released, reheld), (0, kept_held.len()));
+        assert_eq!(held_by(&store, &kept.txid), kept_held);
+        assert_eq!(rows(&store, &kept.txid), 1);
+        // Another account's holds are not this wallet's to settle.
+        let (released, _) = reconcile_holds(&mut store, 1, &[]).unwrap();
+        assert_eq!(released, 0);
+        assert_eq!(held_by(&store, &kept.txid), kept_held);
+    }
+
+    /// The offline signer signs only after the review (summary, allowlist,
+    /// the operator's answer) accepts: a refused review leaves the backend
+    /// untouched, so no signature ever exists for it.
+    #[test]
+    fn nothing_is_signed_before_the_review_accepts() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let mut db = LeanDb::new(&mut store, NET);
+        let u = build_unsigned(&mut db, 0, std::path::Path::new("/nonexistent"), pay(&keys, 50_000), 100).unwrap();
+        let mut backend = Recording::new(PHRASE);
+        let mut seen = None;
+        let e = offline::sign_after_review(signer_view(&u.pczt), &NET, &mut backend, |s| {
+            seen = Some(s.clone());
+            offline::check_allowlist(s, &offline::parse_allowlist("# nobody\n"))
+        })
+        .unwrap_err();
+        assert!(e.contains("not on the allowlist"), "{e}");
+        assert_eq!(seen.unwrap().txid, u.txid.to_string(), "the review saw the summary");
+        assert_eq!(backend.calls(), 0, "nothing signed before the review accepted");
+        let (_, summary) = offline::sign_after_review(signer_view(&u.pczt), &NET, &mut backend, |_| Ok(())).unwrap();
+        assert_eq!(summary.txid, u.txid.to_string());
+        assert!(backend.calls() > 0);
+    }
+
+    /// A memo is the PCZT creator's text: shown on one line with its control
+    /// characters escaped, it cannot rewrite or add lines to the summary.
+    #[test]
+    fn a_memo_cannot_forge_lines_of_the_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let mut db = LeanDb::new(&mut store, NET);
+        let to = keys[1].default_address(UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&NET);
+        let memo = "thanks\n\nFee: 0.00000000 ZEC\u{1b}[2K\r\u{202e}evil\\n";
+        let request = crate::send::build_request(
+            NET,
+            &[Recipient {
+                address: to,
+                amount: Zatoshis::const_from_u64(50_000),
+                memo: Some(memo.as_bytes().to_vec()),
+            }],
+        )
+        .unwrap();
+        let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+        let u = build_unsigned(&mut db, 0, std::path::Path::new("/nonexistent"), job, 100).unwrap();
+        let mut backend = Recording::new(PHRASE);
+        let (_, summary) = offline::sign_after_review(signer_view(&u.pczt), &NET, &mut backend, |_| Ok(())).unwrap();
+        let text = summary.render();
+        let line = text.lines().find(|l| l.contains("memo:")).unwrap();
+        assert!(line.ends_with(r"memo: thanks\n\nFee: 0.00000000 ZEC\u{1b}[2K\r\u{202e}evil\\n"), "{line}");
+        assert_eq!(text.lines().filter(|l| l.starts_with("Fee:")).count(), 1, "{text}");
+        assert!(!text.contains('\u{1b}') && !text.contains('\r') && !text.contains('\u{202e}'), "{text}");
     }
 
     #[test]

@@ -29,6 +29,7 @@ fn default_for(name: &str, default: usize) -> usize {
         "ZIPHERD_NODE_INFLIGHT" => 4,
         "ZIPHERD_COMPACT_INFLIGHT" => 4,
         "ZIPHERD_ENHANCE_CHUNK" => 128,
+        "ZIPHERD_HIST_FETCH_INFLIGHT" => 4,
         _ => default,
     }
 }
@@ -79,6 +80,10 @@ knobs! {
         "Outputs per batched trial decryption call.";
     enhance_chunk, "ZIPHERD_ENHANCE_CHUNK", 256, 100_000,
         "Full transactions per history chunk (each applied under the store lock).";
+    hist_fetch_batch, "ZIPHERD_HIST_FETCH_BATCH", 32, 1000,
+        "Full transactions requested per JSON-RPC `getrawtransaction` batch while fetching history (1: one call each).";
+    hist_fetch_inflight, "ZIPHERD_HIST_FETCH_INFLIGHT", 8, 256,
+        "History fetch requests (batches) outstanding at once.";
     hist_pass_txs, "ZIPHERD_HIST_PASS_TXS", 1_000_000, 10_000_000,
         "Most full transactions one sync pass fetches for history; a larger backlog continues in the next passes, \
          which follow at once, so new blocks are scanned in between.";
