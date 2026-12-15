@@ -112,7 +112,7 @@ impl Summary {
             };
             s += &format!("  {:>20} ZEC  {}{role}\n", zec(o.value_zat), o.address);
             if let Some(m) = &o.memo {
-                s += &format!("  {:>20}      memo: {m}\n", "");
+                s += &format!("  {:>20}      memo: {}\n", "", display_text(m));
             }
         }
         s += &format!("\nFee: {} ZEC\n", zec(self.fee_zat));
@@ -121,6 +121,25 @@ impl Summary {
         }
         s
     }
+}
+
+/// Untrusted text (a memo the PCZT's creator wrote) made safe to print on one
+/// line of the operator's terminal: control characters (line breaks, escape
+/// sequences that move the cursor or rewrite earlier lines) and the invisible
+/// characters that reorder or hide text are shown escaped, as is the
+/// backslash, so the escaped form cannot be mistaken for the real text.
+pub fn display_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let hidden =
+            matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}');
+        if c == '\\' || c.is_control() || hidden {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn err(m: impl Into<String>) -> String {
@@ -521,7 +540,7 @@ pub struct ShieldedSignRequest {
 
 /// Who holds the keys. Everything that decides *whether* to sign (the strict
 /// [`analyze`], the "only listed shielded actions" guard, checking every
-/// returned signature) is shared code in [`sign_with`]; a backend only turns
+/// returned signature) is shared code in [`sign_after_review`]; a backend only turns
 /// digests into signatures. A backend is never asked to sign anything the
 /// checks did not accept, and a wrong signature is rejected, never stored.
 pub trait PcztSigner {
@@ -581,7 +600,9 @@ impl PcztSigner for SeedSigner {
 }
 
 /// Check `pczt` strictly against the seed's `account`, then sign every input
-/// that is ours. Returns the signed PCZT and what it pays.
+/// that is ours. Returns the signed PCZT and what it pays. (Tests: the CLI
+/// signs with [`sign_after_review`].)
+#[cfg(test)]
 pub fn sign(
     pczt: pczt::Pczt,
     network: &Network,
@@ -593,14 +614,59 @@ pub fn sign(
 
 /// Check `pczt` strictly against `signer`'s account, then have `signer` sign
 /// every input that is ours. Returns the signed PCZT and what it pays.
+#[cfg(test)]
 pub fn sign_with(
     pczt: pczt::Pczt,
     network: &Network,
     signer: &mut dyn PcztSigner,
 ) -> Result<(pczt::Pczt, Summary), String> {
-    let Analysis { summary, paths, ours } = analyze(&pczt, network, Some(signer.owner()), true)?;
-    let pczt = sign_listed(pczt, signer, paths, &ours)?;
-    Ok((pczt, summary))
+    let checked = Checked::new(pczt, network, signer.owner())?;
+    checked.sign(signer)
+}
+
+/// Check `pczt` strictly against `signer`'s account, let `review` see what
+/// it pays (show it, check an allowlist, ask the operator; its error is
+/// returned as is), and only then have `signer` sign it. Nothing is signed for
+/// a transaction the review refused.
+pub fn sign_after_review(
+    pczt: pczt::Pczt,
+    network: &Network,
+    signer: &mut dyn PcztSigner,
+    review: impl FnOnce(&Summary) -> Result<(), String>,
+) -> Result<(pczt::Pczt, Summary), String> {
+    let refuse = |e: String| format!("refusing to sign: {e}");
+    let checked = Checked::new(pczt, network, signer.owner()).map_err(refuse)?;
+    review(checked.summary())?;
+    checked.sign(signer).map_err(refuse)
+}
+
+/// A PCZT strictly checked against an owner, not signed yet: the operator
+/// (and an allowlist) reviews [`Checked::summary`] before anything is signed.
+pub struct Checked {
+    pczt: pczt::Pczt,
+    analysis: Analysis,
+}
+
+impl Checked {
+    /// Check `pczt` strictly against `owner` (see [`summarize`]).
+    pub fn new(pczt: pczt::Pczt, network: &Network, owner: &Owner) -> Result<Self, String> {
+        let analysis = analyze(&pczt, network, Some(owner), true)?;
+        Ok(Self { pczt, analysis })
+    }
+
+    /// What it pays.
+    pub fn summary(&self) -> &Summary {
+        &self.analysis.summary
+    }
+
+    /// Have `signer` sign every input that is ours. `signer` must hold the
+    /// keys of the owner it was checked against: its keys are checked again
+    /// against every input before it is asked to sign.
+    pub fn sign(self, signer: &mut dyn PcztSigner) -> Result<(pczt::Pczt, Summary), String> {
+        let Analysis { summary, paths, ours } = self.analysis;
+        let pczt = sign_listed(self.pczt, signer, paths, &ours)?;
+        Ok((pczt, summary))
+    }
 }
 
 /// Sign the transparent inputs at `paths` and exactly the shielded spends in

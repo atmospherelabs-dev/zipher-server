@@ -1127,13 +1127,22 @@ pub(crate) fn record_and_commit(
         }
     }
     if let (Some(p), Some((ptxid, _, _))) = (parent, &parent_ids) {
+        let ptxid_id = p.txid;
         if let Err(e) = w.commit(p) {
-            // Neither is in the wallet or sent: nothing was paid.
-            if let Ok(mut s) = store.lock() {
-                let _ = s.abandon(ptxid);
-                let _ = s.abandon(&txid);
+            match after_failed_commit(w, &ptxid_id, &e) {
+                // The wallet kept it: committed after all, so it is broadcast.
+                Some(true) => {}
+                // Neither is in the wallet or sent: nothing was paid.
+                Some(false) => {
+                    if let Ok(mut s) = store.lock() {
+                        let _ = s.abandon(ptxid);
+                        let _ = s.abandon(&txid);
+                    }
+                    return Err(e);
+                }
+                // Unknown: both stay prepared, settled at the next start.
+                None => return Err(e),
             }
-            return Err(e);
         }
         if let Ok(s) = store.lock()
             && let Err(e) = s.mark_committed(ptxid)
@@ -1141,7 +1150,16 @@ pub(crate) fn record_and_commit(
             tracing::error!("send {ptxid} is committed but marking it failed ({e:#}); broadcasting anyway");
         }
     }
-    match w.commit(signed) {
+    let txid_id = signed.txid;
+    let committed = match w.commit(signed) {
+        Ok(()) => Ok(()),
+        Err(e) => match after_failed_commit(w, &txid_id, &e) {
+            Some(true) => Ok(()),
+            Some(false) => Err((e, true)),
+            None => Err((e, false)),
+        },
+    };
+    match committed {
         Ok(()) => {
             // Committed: from here the send is real and must be broadcast and
             // reported by txid. A failed bookkeeping write is reconciled at the
@@ -1158,14 +1176,42 @@ pub(crate) fn record_and_commit(
             }
             Ok(Built { txid, raw, expiry, parent: parent_ids.map(|(t, r, _)| (t, r)), timing: String::new() })
         }
-        Err(e) => {
+        Err((e, abandon)) => {
             // Not in the wallet and never broadcast: nothing was paid. A
             // committed hop stays ours: it is broadcast and its output is
-            // the wallet's transparent funds.
-            if let Ok(mut s) = store.lock() {
+            // the wallet's transparent funds. When the wallet could not say
+            // whether it kept the transaction, the send stays prepared and
+            // the next start settles it against the wallet.
+            if abandon && let Ok(mut s) = store.lock() {
                 let _ = s.abandon(&txid);
             }
             Err(e)
+        }
+    }
+}
+
+/// After `commit` returned `e`: whether the wallet holds `txid` anyway (the
+/// error came after the transaction and the holds on its inputs were
+/// written). A send the wallet holds is committed: abandoning it would leave
+/// its inputs held by a transaction nothing broadcasts. `None` when the
+/// wallet cannot tell.
+fn after_failed_commit(w: &dyn crate::wstore::WalletOps, txid: &zcash_protocol::TxId, e: &SendError) -> Option<bool> {
+    match w.has_tx(txid) {
+        Ok(true) => {
+            tracing::error!(
+                "send {txid}: the wallet reported an error ({}) but holds the transaction; treating it as committed",
+                e.message
+            );
+            Some(true)
+        }
+        Ok(false) => Some(false),
+        Err(err) => {
+            tracing::error!(
+                "send {txid}: committing failed ({}) and the wallet cannot say whether it holds the transaction \
+                 ({err:#}); it is settled at the next start",
+                e.message
+            );
+            None
         }
     }
 }

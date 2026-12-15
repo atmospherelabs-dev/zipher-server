@@ -302,6 +302,9 @@ pub async fn run_forever(
     if let Err(e) = reconcile_prepared(&config, &backend, &store).await {
         tracing::error!("reconciling prepared sends failed: {e:#}");
     }
+    if let Err(e) = crate::pczt_rpc::reconcile_holds(&backend, &store).await {
+        tracing::error!("reconciling PCZT holds failed: {e:#}");
+    }
     let mut backoff = Duration::from_secs(config.sync_interval_secs);
     // Wallets sharing a node store follow its scanner: they wake when it
     // finishes a pass and only look for their own sends and events.

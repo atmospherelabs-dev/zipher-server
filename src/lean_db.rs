@@ -1514,7 +1514,20 @@ impl WalletWrite for LeanDb<'_> {
                 &nfs,
                 &prevouts,
             )?;
-            self.store.apply_tx(&self.network, tx, &raw, &lean_h::Mined::default(), &sent_rows)?;
+            // The send and the holds on its inputs are on disk: from here it is
+            // committed and must be broadcast. Its history rows are a second
+            // write; if that one fails, failing the commit would make the
+            // caller abandon a send the wallet keeps (inputs held, never
+            // broadcast). The history pass records it from the transaction
+            // once it is mined (the exact requested addresses of transparent
+            // recipients may then be missing from its rows).
+            if let Err(e) = self.store.apply_tx(&self.network, tx, &raw, &lean_h::Mined::default(), &sent_rows) {
+                tracing::error!(
+                    "send {} is committed but recording its history failed ({e:#}); \
+                     its history is recorded once it is mined",
+                    tx.txid()
+                );
+            }
         }
         Ok(())
     }
