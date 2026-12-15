@@ -653,6 +653,15 @@ fn gap_needed(keys: &[PqKey], account: u32, index: u32) -> u32 {
     last_funded(keys, account).map_or(index + 1, |u| index.saturating_sub(u))
 }
 
+/// Whether `account` needs a discovery before a Bonsai address is handed
+/// out: a restore (no keys, profile not fixed) for which none has run since
+/// startup.
+pub(crate) fn discovery_due(store: &Store, account: u32) -> Result<bool> {
+    Ok(!store.pq_discovery.contains_key(&account)
+        && !store.pq_keys.iter().any(|k| k.account == account)
+        && !store.pq_profile_fixed(account)?)
+}
+
 /// Hand out the next Bonsai address of `account`: a key found by discovery and
 /// not handed out yet, or a new one issued from the seed.
 pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, account: u32) -> Result<String> {
@@ -1552,6 +1561,37 @@ mod tests {
         assert!(k.address.starts_with("tu1"), "{}", k.address);
         let issued = new_address(&mut s, main, &seed, 0).unwrap();
         assert_eq!(issued, k.address, "the account's first key");
+        // Custody (the default profile) on Mainnet: its first key, pinned, so
+        // a change to its derivation fails here (there are no published
+        // custody vectors; Testnet's custody key is pinned below).
+        let custody = derive_key(&ctx, main, &seed, 0, 0, PqProfile::HighVolume).unwrap();
+        assert!(custody.address.starts_with("tu1"), "{}", custody.address);
+        assert_eq!(hex::encode(custody.commitment), MAIN_CUSTODY_0, "Mainnet custody key 0");
+        assert_ne!(custody.commitment, k.commitment, "custody and regular keys differ");
+    }
+
+    /// Commitment of the fixture seed's Mainnet custody key 0 (account 0),
+    /// recorded from Common 7.0.0 / wallet libraries 0.2.0-rc.3.
+    const MAIN_CUSTODY_0: &str = "4bebd14de98601d7e86610490c426ef72790fe696a7a8e05c3d7b7958ba4b404";
+
+    /// A restore (no keys, profile not fixed) needs a discovery before its
+    /// first Bonsai address unless one ran since startup; a wallet whose
+    /// profile was fixed at creation, or that has keys, does not.
+    #[test]
+    fn a_restore_needs_a_discovery_before_its_first_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        assert!(!discovery_due(&s, 0).unwrap(), "seeded_store fixes the profile");
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut r = store(&dir2);
+        assert!(discovery_due(&r, 0).unwrap(), "a restore before any discovery");
+        r.pq_discovery.insert(0, Discovery::Done);
+        assert!(!discovery_due(&r, 0).unwrap(), "after a discovery this run");
+        r.pq_discovery.clear();
+        r.insert_pq_key(key(0, false, true)).unwrap();
+        assert!(!discovery_due(&r, 0).unwrap(), "an account with keys");
+        s.pq_discovery.insert(0, Discovery::Failed("x".into()));
+        assert!(!discovery_due(&s, 0).unwrap());
     }
 
     #[test]

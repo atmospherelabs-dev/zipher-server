@@ -67,21 +67,34 @@ pub async fn walletpassphrase(state: &Arc<AppState>, params: &[Value]) -> Result
     tracing::info!(target: "zipherd::timing", "walletpassphrase: seed decrypted in {:.0} ms", t_unlock.elapsed().as_secs_f64() * 1e3);
     // With the seed at hand, find post-quantum keys a restore does not know
     // yet, in the background: custody keys take seconds to derive.
-    if let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await)
-        && let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config)
-    {
-        // Before NU8 there is nothing to find: discovery starts at activation.
-        let (account, next) = {
-            let s = h.store.lock().await;
-            (s.account_of(&h.owner), s.pq_next_height())
-        };
-        if let Some(account) = account
-            && crate::lean_pq::active(&state.config.chain.network(), next).is_ok()
-        {
-            crate::lean_pq::spawn_discovery(client, state.config.chain.network(), h.store.clone(), seed, account).await;
-        }
-    }
+    start_pq_discovery(state).await;
     Ok(Value::Null)
+}
+
+/// Start the unlocked wallet's post-quantum key discovery (unless one is
+/// running). Before NU8 there is nothing to find: it is logged and left to
+/// the next unlock, or to the first Bonsai address asked for after
+/// activation (`getnewaddress`, which starts it for a restore that never ran
+/// one). Returns whether a discovery is now running.
+pub(crate) async fn start_pq_discovery(state: &Arc<AppState>) -> bool {
+    let (Some(h), Some(seed)) = (state.backend.handle(), state.keystore.seed().await) else {
+        return false;
+    };
+    let Ok(crate::chain::Backend::Node(client)) = crate::chain::Backend::from_config(&state.config) else {
+        return false;
+    };
+    let network = state.config.chain.network();
+    let (account, next) = {
+        let s = h.store.lock().await;
+        (s.account_of(&h.owner), s.pq_next_height())
+    };
+    let Some(account) = account else { return false };
+    if let Err(e) = crate::lean_pq::active(&network, next) {
+        tracing::info!("post-quantum discovery not started: {e:#}");
+        return false;
+    }
+    crate::lean_pq::spawn_discovery(client, network, h.store.clone(), seed, account).await;
+    true
 }
 
 /// `walletpassphrasechange "oldpassphrase" "newpassphrase"`.

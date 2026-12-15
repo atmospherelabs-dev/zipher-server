@@ -24,7 +24,15 @@ activation.
   must be issued again; coins received stay spendable.
 - `pq_profile` and `pq_gap_limit` apply on Mainnet too. New accounts keep
   "custody" keys, so a seed gives different Bonsai addresses than wallets on
-  the libraries' "regular" profile unless `pq_profile = "regular"`.
+  the libraries' "regular" profile unless `pq_profile = "regular"` is set
+  before the wallet is created (the profile is recorded then).
+
+### Fixed
+
+- A restored wallet unlocked before NU8 no longer skips its post-quantum
+  discovery for good: the first `getnewaddress "" "bonsai"` after activation
+  starts it and asks to retry, instead of handing out the seed's first key
+  again as new.
 
 ## [0.2.2] - 2026-12-15
 

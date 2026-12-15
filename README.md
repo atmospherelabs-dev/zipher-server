@@ -284,9 +284,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     example Vizor's vault) issue the same 0x04 addresses.
   - Key profile: new accounts use "custody" keys (`pq_profile`), so one seed
     gives different Bonsai addresses in zipherd than in a wallet on the
-    libraries' "regular" profile; set `pq_profile = "regular"` before the
-    account's first Bonsai key to share them. Keys and addresses issued on
-    test networks by earlier builds are unchanged.
+    libraries' "regular" profile. The profile is recorded when a wallet is
+    created (`init`, `createwallet`), so `pq_profile = "regular"` must be set
+    before then; a restore adopts the profile its funds are under. Keys and
+    addresses issued on test networks by earlier builds are unchanged.
+  - A restore runs its discovery after `walletpassphrase` once NU8 is
+    active. Unlocked earlier, it waits (logged): the first `getnewaddress ""
+    "bonsai"` after activation starts it and asks to retry, so funded keys
+    are never handed out again as new.
   - A v7 coinbase (NU8) has no coinbase input; zipherd recognizes it by its
     coinbase bundle (or Zakura's `coinbase` object), so its transparent and
     Bonsai outputs wait 100 blocks like any coinbase output.
