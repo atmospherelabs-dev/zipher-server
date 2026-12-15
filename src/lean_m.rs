@@ -45,6 +45,9 @@ pub struct LeanBalances {
     pub pending: u64,
     /// Shielded coinbase outputs not yet 100 blocks deep.
     pub immature: u64,
+    /// Mature Sapling notes: the wallet's, but zipherd only spends Orchard
+    /// and Ironwood notes, so they are in neither `spendable` nor `pending`.
+    pub unspendable_sapling: u64,
     /// Shielded payments to us still in the mempool.
     pub incoming: u64,
     pub transparent_spendable: u64,
@@ -130,6 +133,7 @@ impl LeanBalances {
         self.spendable
             + self.pending
             + self.immature
+            + self.unspendable_sapling
             + self.incoming
             + self.transparent_spendable
             + self.transparent_pending
@@ -138,7 +142,30 @@ impl LeanBalances {
     }
 }
 
+/// SQL for the live transaction of ours that spends the unmined transparent
+/// output `o` (of transaction `t`) before it is mined, if any: a TEX
+/// payment spends its hop's output while the hop is still unmined
+/// (`held_outpoints`). `?1` is the target height; a spender that expired or
+/// was dropped as invalid no longer holds it.
+const HOP_SPENDER: &str = "(SELECT h.spender FROM held_outpoints h
+        WHERE o.pool = 0 AND h.txid = o.txid AND h.idx = o.idx AND (h.expiry = 0 OR h.expiry >= ?1)
+          AND h.spender NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))";
+
 impl Store {
+    /// The height balances and holds are judged at (the next block is one
+    /// above): the node's tip, but never above what the wallet has scanned.
+    /// While the scanner catches up (a restart behind the node, a failed
+    /// pass) a send of ours may already be mined in a block not scanned yet:
+    /// judged at the node's tip its hold would look expired and the note it
+    /// spent spendable again. Sends select at the scanned height too
+    /// (`LeanDb::get_target_and_anchor_heights`).
+    pub(crate) fn verified_tip(&self) -> u32 {
+        match (self.chain_tip, self.scanned_height()) {
+            (Some(t), Some(s)) => t.min(s),
+            (t, s) => s.or(t).unwrap_or(0),
+        }
+    }
+
     /// Our sends, without those dropped as invalid (`Store::drop_dead_send`)
     /// unless `with_dropped`.
     fn sent_txids_with(&self, with_dropped: bool) -> Result<HashSet<Bytes32>> {
@@ -160,7 +187,7 @@ impl Store {
     /// Unsigned PCZTs of ours, not expired, whose inputs stay held although
     /// the transaction is in no mempool yet.
     fn pczt_holds(&self) -> Result<HashSet<Bytes32>> {
-        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let tip = self.verified_tip();
         // Expired: it can no longer be mined (the next block is past its
         // expiry height), so what it held is released (`drop_gone`).
         let expired: Vec<(Vec<u8>, u32)> = self
@@ -186,7 +213,7 @@ impl Store {
 
     /// Balances of `account` for a transaction landing at the next block.
     pub fn balances(&self, account: u32, policy: ConfirmationsPolicy) -> Result<LeanBalances> {
-        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let tip = self.verified_tip();
         let target_h = tip + 1;
         let target = TargetHeight::from(BlockHeight::from_u32(target_h));
         let mut b = LeanBalances::default();
@@ -227,6 +254,8 @@ impl Store {
             );
             if !n.mature_at(target_h) {
                 b.immature += n.value_zat;
+            } else if n.pool == Pool::Sapling {
+                b.unspendable_sapling += n.value_zat;
             } else if wait == 0 && n.height <= anchor {
                 b.spendable += n.value_zat;
             } else {
@@ -250,13 +279,16 @@ impl Store {
             }
         }
         // Unmined transactions that have not expired: our own sends' outputs
-        // back to us are pending; others' payments to us are incoming.
-        let mut q = self.conn.prepare_cached(
-            "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
+        // back to us are pending; others' payments to us are incoming. An
+        // output a live transaction of ours already spends (the one-time hop
+        // of a TEX payment, spent by the payment) is held by that spender,
+        // as it is once mined: it is not ours to spend again.
+        let mut q = self.conn.prepare_cached(&format!(
+            "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid, {HOP_SPENDER}
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
              WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)
-               AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)",
-        )?;
+               AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)"
+        ))?;
         let rows = q
             .query_map(rusqlite::params![target_h, account, RECEIVE, CHANGE], |r| {
                 Ok((
@@ -265,6 +297,7 @@ impl Store {
                     r.get::<_, i64>(2)?,
                     r.get::<_, bool>(3)?,
                     r.get::<_, Vec<u8>>(4)?,
+                    r.get::<_, Option<Vec<u8>>>(5)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -290,12 +323,16 @@ impl Store {
                     .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
             )
             .collect();
-        for (pool, _kind, value, ours, txid) in rows {
+        for (pool, _kind, value, ours, txid, spender) in rows {
             if mined.contains(&txid[..]) {
                 continue;
             }
-            let ours = ours || funded.contains(&txid[..]);
             let v = u64::try_from(value)?;
+            if let Some(spender) = spender {
+                b.held.add(reason(&arr(&spender)?), v);
+                continue;
+            }
+            let ours = ours || funded.contains(&txid[..]);
             match (pool == P_TRANSPARENT, ours) {
                 (false, true) => b.pending += v,
                 (false, false) => b.incoming += v,
@@ -314,7 +351,7 @@ impl Store {
     /// transactions to us count too (our sends' change and payments seen in
     /// the mempool).
     pub fn total_balance(&self, account: u32, minconf: u32) -> Result<(u64, u64)> {
-        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        let tip = self.verified_tip();
         let target = tip + 1;
         let deep = |height: u32| minconf == 0 || (height > 0 && target.saturating_sub(height) >= minconf);
         let held = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= target);
@@ -322,6 +359,9 @@ impl Store {
             .notes
             .iter()
             .filter(|n| n.account == account && n.spent.is_none() && !held(n.pending))
+            // zipherd cannot spend Sapling notes (`getbalances` reports them
+            // as `unspendable_sapling`).
+            .filter(|n| n.pool != Pool::Sapling)
             .filter(|n| n.mature_at(target) && deep(n.height))
             .map(|n| n.value_zat)
             .sum();
@@ -337,13 +377,17 @@ impl Store {
         if minconf == 0 {
             let mined: HashSet<&[u8]> =
                 self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+            // As in `balances`: an output a live send of ours spends (a TEX
+            // hop) is not the wallet's any more. Sapling outputs (code 2)
+            // are left out as above.
             let rows: Vec<(u8, i64, Vec<u8>)> = self
                 .conn
-                .prepare_cached(
+                .prepare_cached(&format!(
                     "SELECT o.pool, o.value_zat, t.txid FROM tx_outputs o JOIN txs t ON t.txid = o.txid
                      WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2
-                       AND o.kind IN (?3, ?4) AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)",
-                )?
+                       AND o.kind IN (?3, ?4) AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)
+                       AND {HOP_SPENDER} IS NULL AND o.pool != 2"
+                ))?
                 .query_map(rusqlite::params![target, account, RECEIVE, CHANGE], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
@@ -692,6 +736,7 @@ mod tests {
                 spendable: 100_000 + 3_000 + 60_000,
                 pending: 20_000 + 7_000 + 44_000,
                 immature: 0,
+                unspendable_sapling: 0,
                 incoming: 11_000,
                 transparent_spendable: 0,
                 transparent_pending: 0,
@@ -748,6 +793,147 @@ mod tests {
         assert_eq!(b.pending, before.pending + 85_000);
         assert_eq!(b.incoming, before.incoming);
         assert_eq!(b.total(), before.total() - 15_000, "only the fee leaves the wallet");
+    }
+
+    fn store_with_account() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        s.add_account(AccountRow {
+            id: 0,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork).unwrap(),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        (dir, s)
+    }
+
+    fn plain_note(i: u8, pool: Pool, height: u32, value: u64, pending: Option<(Bytes32, u32)>) -> crate::lean::Note {
+        crate::lean::Note {
+            pool,
+            txid: [i; 32],
+            index: 0,
+            height,
+            position: u64::from(i),
+            value_zat: value,
+            nf: [i; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending,
+        }
+    }
+
+    /// Regression (review M4): after a restart the node's tip is known
+    /// before the scanner has caught up to it. A send of ours expiring at
+    /// 1,005 may already be mined in a block the wallet has not scanned:
+    /// its input stays held until the scan passes its expiry, not until the
+    /// node's tip does, and is not selectable meanwhile.
+    #[test]
+    fn holds_and_depth_follow_the_scanned_height_while_catching_up() {
+        let (_d, mut s) = store_with_account();
+        let send = [0xa1; 32];
+        s.notes = vec![
+            plain_note(1, Pool::Ironwood, 900, 100_000, None),
+            plain_note(2, Pool::Ironwood, 900, 40_000, Some((send, 1_005))),
+        ];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1005, 10000, 0, 0)",
+                [&send[..]],
+            )
+            .unwrap();
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        s.set_chain_tip(1_020);
+        assert_eq!(s.verified_tip(), 1_000);
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.spendable, b.held.unmined_sends), (100_000, 40_000), "still held while catching up");
+        assert_eq!(s.total_balance(0, 1).unwrap().1, 100_000);
+        let target = s.verified_tip() + 1;
+        assert!(!s.spendable(target).any(|n| n.position == 2), "a send does not select it");
+        // The scan passes the send's expiry without finding it mined: released.
+        s.blocks.push_back((1_010, vec![0; 32], [0; 3]));
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.spendable, b.held.unmined_sends), (140_000, 0));
+        assert_eq!(s.total_balance(0, 1).unwrap().1, 140_000);
+    }
+
+    /// Regression (review M5): zipherd spends only Orchard and Ironwood
+    /// notes, so a mature Sapling note is reported apart, never as
+    /// spendable, pending or in `z_gettotalbalance`'s `private`.
+    #[test]
+    fn sapling_notes_are_not_spendable_balance() {
+        let (_d, mut s) = store_with_account();
+        s.chain_tip = Some(1_000);
+        s.notes = vec![
+            plain_note(1, Pool::Orchard, 900, 100_000, None),
+            plain_note(2, Pool::Sapling, 900, 70_000, None),
+            plain_note(3, Pool::Sapling, 998, 5_000, None),
+        ];
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.spendable, b.pending, b.unspendable_sapling), (100_000, 0, 75_000));
+        assert_eq!(b.total(), 175_000, "still the wallet's");
+        assert_eq!(s.total_balance(0, 1).unwrap().1, 100_000);
+        assert_eq!(s.total_balance(0, 0).unwrap().1, 100_000);
+    }
+
+    /// Regression (review M6): a TEX payment's hop pays the wallet's
+    /// one-time transparent address, and the payment spends that output
+    /// while the hop is still unmined. The output is held by the payment,
+    /// not pending funds of the wallet's.
+    #[test]
+    fn an_unmined_tex_hop_output_is_held_by_its_payment() {
+        let (_d, mut s) = store_with_account();
+        s.chain_tip = Some(1_000);
+        let (hop, pay) = ([0xb1u8; 32], [0xb2u8; 32]);
+        s.notes = vec![plain_note(1, Pool::Ironwood, 900, 200_000, None)];
+        for t in [hop, pay] {
+            s.conn
+                .execute(
+                    "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                    [&t[..]],
+                )
+                .unwrap();
+            s.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                    [&t[..]],
+                )
+                .unwrap();
+        }
+        s.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, 0, 0, 0, ?2, 50000)",
+                rusqlite::params![&hop[..], CHANGE],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, 0, ?2, 1040)",
+                rusqlite::params![&hop[..], &pay[..]],
+            )
+            .unwrap();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.transparent_pending, b.held.unmined_sends), (0, 50_000));
+        assert_eq!(s.total_balance(0, 0).unwrap().0, 0);
+        // The payment expired: the hop's output is the wallet's again.
+        s.conn.execute("UPDATE held_outpoints SET expiry = 990", []).unwrap();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.transparent_pending, b.held.unmined_sends), (50_000, 0));
+        assert_eq!(s.total_balance(0, 0).unwrap().0, 50_000);
     }
 
     /// What unmined transactions hold is reported by reason, outside every

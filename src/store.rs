@@ -288,6 +288,13 @@ impl Store {
         if !has_refused {
             conn.execute_batch("ALTER TABLE sends ADD COLUMN refused INTEGER NOT NULL DEFAULT 0")?;
         }
+        // The one-time hop of a TEX payment: the payment's txid. The hop is an
+        // internal step, not a payment: its outcome is the payment's.
+        let has_hop_for: bool =
+            conn.prepare("SELECT 1 FROM pragma_table_info('sends') WHERE name = 'hop_for'")?.exists([])?;
+        if !has_hop_for {
+            conn.execute_batch("ALTER TABLE sends ADD COLUMN hop_for TEXT")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS sends_by_key ON sends(idempotency_key);
              CREATE INDEX IF NOT EXISTS sends_by_replaces ON sends(replaces);
@@ -537,9 +544,25 @@ impl Store {
         Ok(())
     }
 
-    /// A signed transaction about to be committed to the wallet.
+    /// A signed transaction about to be committed to the wallet (tests; sends
+    /// record with [`Self::record_send`] and [`Self::record_hop`]).
+    #[cfg(test)]
     pub fn record_prepared(&mut self, key: Option<&str>, txid: &str, raw: &[u8], expiry_height: u32) -> Result<()> {
         self.record_send(key, txid, raw, expiry_height, None, None)
+    }
+
+    /// [`Self::record_prepared`] for the hop of a TEX payment (`payment`, the
+    /// payment's txid, recorded next). The hop is reported by its payment
+    /// alone: if the hop is mined and the payment expires, nothing was paid
+    /// (the hop's output stays in the wallet), so the hop never produces a
+    /// `withdrawal.final_*` of its own (see [`Self::settled`]).
+    pub fn record_hop(&mut self, txid: &str, raw: &[u8], expiry_height: u32, payment: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO sends (txid, raw, expiry_height, state, hop_for, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'prepared', ?4, unixepoch(), unixepoch())",
+            params![txid, raw, expiry_height, payment],
+        )?;
+        Ok(())
     }
 
     /// [`Self::record_prepared`] with the block the transaction is anchored on
@@ -966,6 +989,8 @@ impl Store {
     /// that did not. Once the caller has recorded it, [`Self::mark_reported`]
     /// [`Self::mark_reported_all`] takes the payment out of later passes, so a pass only looks at
     /// payments still open (indexed: `sends_to_report`, `sends_by_key`).
+    /// The hop of a TEX payment ([`Self::record_hop`]) is no payment: only
+    /// its payment is reported, and reporting it marks the hop too.
     pub fn settled(&self, tip: u32, margin: u32) -> Result<Vec<Settled>> {
         let row = |r: &rusqlite::Row<'_>| {
             let state: String = r.get(1)?;
@@ -984,7 +1009,7 @@ impl Store {
             .conn
             .prepare(&format!(
                 "SELECT txid, state, mined_height, expiry_height, idempotency_key FROM sends
-                 WHERE idempotency_key IS NULL AND {finished}"
+                 WHERE idempotency_key IS NULL AND hop_for IS NULL AND {finished}"
             ))?
             .query_map(params![margin, tip], row)?
             .collect::<rusqlite::Result<_>>()?;
@@ -1018,11 +1043,15 @@ impl Store {
         for s in settled {
             match &s.idempotency_key {
                 Some(k) => tx.execute(
-                    "UPDATE sends SET reported_at = unixepoch() WHERE idempotency_key = ?1 AND reported_at IS NULL",
+                    "UPDATE sends SET reported_at = unixepoch()
+                     WHERE (idempotency_key = ?1
+                            OR hop_for IN (SELECT txid FROM sends WHERE idempotency_key = ?1))
+                       AND reported_at IS NULL",
                     params![k],
                 )?,
                 None => tx.execute(
-                    "UPDATE sends SET reported_at = unixepoch() WHERE txid = ?1 AND reported_at IS NULL",
+                    "UPDATE sends SET reported_at = unixepoch()
+                     WHERE (txid = ?1 OR hop_for = ?1) AND reported_at IS NULL",
                     params![s.txid],
                 )?,
             };
@@ -1039,11 +1068,12 @@ impl Store {
     /// would un-mine them. Only sends at or below `tip`, the height the wallet
     /// has scanned: a wallet still catching up (a rescan from its birthday, or
     /// the move to the node store) has not seen the blocks above it, so a send
-    /// missing from it there is not a reorg.
+    /// missing from it there is not a reorg. A TEX hop is left out: its
+    /// payment is watched, and a reorg undoing the hop undoes the payment.
     pub fn recently_paid(&self, tip: u32) -> Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
             "SELECT txid FROM sends WHERE state = 'mined' AND reported_at IS NOT NULL AND mined_height + ?1 > ?2
-               AND mined_height <= ?2",
+               AND mined_height <= ?2 AND hop_for IS NULL",
         )?;
         let rows = stmt.query_map(params![REORG_WATCH, tip], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -1716,6 +1746,36 @@ mod tests {
         // A reorg the history does cover (at 110) un-mines it: reopened.
         s.observe("tx", None, 110).unwrap();
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { .. }));
+    }
+
+    /// Regression (review M6): a TEX payment's hop is mined and the payment
+    /// itself expires. Nothing reached the recipient: the payment reports
+    /// `final_not_paid` and the hop (an internal transfer) reports nothing,
+    /// not a `final_paid` of its own; reporting the payment closes the hop,
+    /// and the hop is not watched for reorgs on its own.
+    #[test]
+    fn a_tex_hop_is_reported_only_through_its_payment() {
+        for key in [Some("k"), None] {
+            let (_d, mut s) = store();
+            if let Some(k) = key {
+                s.claim(k, "m", "h").unwrap();
+            }
+            s.record_hop("hop", b"h", 110, "pay").unwrap();
+            s.record_prepared(key, "pay", b"p", 110).unwrap();
+            s.mark_committed("hop").unwrap();
+            s.mark_committed("pay").unwrap();
+            s.observe("hop", Some(100), 130).unwrap();
+            s.observe("pay", None, 130).unwrap();
+            let settled = s.settled(130, FINALITY_MARGIN).unwrap();
+            let outcomes: Vec<(&str, bool)> = settled.iter().map(|x| (x.txid.as_str(), x.paid)).collect();
+            assert_eq!(outcomes, vec![("pay", false)], "key {key:?}");
+            s.mark_reported_all(&settled, &[]).unwrap();
+            let open: i64 =
+                s.conn.query_row("SELECT count(*) FROM sends WHERE reported_at IS NULL", [], |r| r.get(0)).unwrap();
+            assert_eq!(open, 0, "the hop is closed with its payment");
+            assert!(s.settled(140, FINALITY_MARGIN).unwrap().is_empty());
+            assert!(s.recently_paid(130).unwrap().is_empty(), "the hop is no paid withdrawal");
+        }
     }
 
     /// A send reported paid and then un-mined by a reorg deeper than the

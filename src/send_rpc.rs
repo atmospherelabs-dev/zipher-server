@@ -1114,7 +1114,7 @@ pub(crate) fn record_and_commit(
     {
         let mut s = store.lock().map_err(|_| werr("internal state lock poisoned".into()))?;
         if let Some((ptxid, praw, pexp)) = &parent_ids {
-            s.record_prepared(None, ptxid, praw, *pexp)
+            s.record_hop(ptxid, praw, *pexp, &txid)
                 .map_err(|e| werr(format!("recording transaction {ptxid} failed, nothing was sent: {e}")))?;
         }
         let replaces = r.replacing.map(|(old, _)| old.as_str());

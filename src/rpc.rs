@@ -618,6 +618,9 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                 "trusted": wallet::zec_amount(b.spendable),
                 "untrusted_pending": wallet::zec_amount(b.pending),
                 "immature": wallet::zec_amount(b.immature),
+                // Node store: Sapling notes zipherd does not spend, in
+                // neither of the above.
+                "unspendable_sapling": wallet::zec_amount(b.unspendable_sapling),
             },
             "transparent": {
                 "trusted": wallet::zec_amount(b.transparent_spendable),
@@ -661,8 +664,10 @@ fn format_money(zat: u64) -> String {
 /// `z_gettotalbalance ( minconf includeWatchonly )`, for scripts written for
 /// zcashd: `{"transparent", "private", "total"}` as decimal strings. As in
 /// zcashd: every unspent output with at least `minconf` confirmations
-/// (default 1), change and small outputs included, immature coinbase and
-/// outputs our unmined transactions spend left out; `minconf` 0 adds the
+/// (default 1), change and small outputs included, immature coinbase,
+/// Sapling notes (zipherd does not spend them; `getbalances` reports them as
+/// `mine.unspendable_sapling`) and outputs our unmined transactions spend
+/// left out; `minconf` 0 adds the
 /// outputs of unmined transactions to us. `transparent` includes Bonsai
 /// coins (test networks). A wallet without spending keys reports zero
 /// unless `includeWatchonly` is true. On the SDK store it falls back to
