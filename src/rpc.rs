@@ -2432,6 +2432,17 @@ mod tests {
         assert_eq!(v["result"]["transparent"]["trusted"], json!(0.0));
         let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(v["result"], json!([]));
+        // Overlong address text is refused before the (quadratic) parser sees it.
+        let long = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{long}"],"id":1}}"#)).await;
+        assert_eq!(v["result"], json!({"isvalid": false}));
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"listunspent","params":[1,9,["{long}"]],"id":1}}"#))
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         // minconf 0 is accepted and answers as 1 (unmined outputs are never listed).
         let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","params":[0, 9999999],"id":1}"#).await;
         assert_eq!((&v["error"], &v["result"]), (&Value::Null, &json!([])));
