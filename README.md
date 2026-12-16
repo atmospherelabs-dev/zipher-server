@@ -823,11 +823,17 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
 - The write-ahead log stays under about 64 MiB during a history backfill:
   it is copied into the database by a checkpointer of its own while
   history is written, and truncated whenever it passes that size.
-- Memory (`sync_memory`, default `"default"`): `"low"` uses smaller batches
-  (1,000 blocks per scan batch instead of 5,000, fewer requests in flight,
-  history chunks of 128 and 16 MiB of transactions kept from height
-  lookups instead of 64 MiB), at some speed. The `ZIPHERD_*` variables
-  still override each.
+- Memory (`sync_memory`, default `"auto"`): `"auto"` runs `"low"` when the
+  machine, or the container's memory limit, has less than 8 GiB, and
+  `"fast"` otherwise; the startup log says which. `"low"` uses smaller
+  batches (1,000 blocks per scan batch instead of 5,000, 64 MiB of compact
+  blocks per batch instead of 256 MiB, fewer requests in flight, history
+  chunks of 128 and 16 MiB of transactions kept from height lookups instead
+  of 64 MiB), at some speed. Either way a batch of busy blocks shrinks to
+  its byte budget (`ZIPHERD_SCAN_BATCH_MIB`), so a first sync's memory does
+  not grow with the chain's traffic. The `ZIPHERD_*` variables still
+  override each. On Linux the binary uses jemalloc as its allocator, which
+  keeps the peak well below glibc's per-thread arenas.
 
 ## Security notes
 

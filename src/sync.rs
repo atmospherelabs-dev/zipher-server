@@ -590,9 +590,10 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             record_scanned(status, shared).await;
             if stats.blocks > 0 {
                 tracing::debug!(
-                    "lean: scanned {} blocks to {tip} (waiting for blocks {} ms, decrypting {} ms, saving {} ms, \
-                     witness trees {} ms; utxos {} ms, history {} ms, mempool {} ms)",
+                    "lean: scanned {} blocks to {tip} (largest batch {} KiB; waiting for blocks {} ms, decrypting {} ms, \
+                     saving {} ms, witness trees {} ms; utxos {} ms, history {} ms, mempool {} ms)",
                     stats.blocks,
+                    stats.max_batch_bytes >> 10,
                     stats.fetch_wait_ms,
                     stats.scan_ms,
                     stats.store_ms,

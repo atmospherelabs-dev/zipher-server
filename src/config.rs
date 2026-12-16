@@ -189,7 +189,8 @@ pub struct FileConfig {
     pub store_raw_txs: Option<String>,
     /// Delete delivered events older than this many days (off when unset).
     pub events_retention_days: Option<u32>,
-    /// "default" or "low": smaller sync batches, for less memory.
+    /// "auto" (the default: "low" below 8 GiB of memory), "fast" (also
+    /// "default") or "low": smaller sync batches, for less memory.
     pub sync_memory: Option<String>,
     /// Port of the unauthenticated `/healthz`, `/readyz` and `/status`
     /// endpoints (off when unset). They report sync state only.
@@ -260,8 +261,9 @@ pub struct Config {
     pub store_raw_all: bool,
     /// `events_retention_days`.
     pub events_retention_days: Option<u32>,
-    /// `sync_memory = "low"`.
-    pub sync_memory_low: bool,
+    /// `sync_memory`: Some(true) "low", Some(false) "fast", None "auto"
+    /// (decided at startup from the memory available).
+    pub sync_memory_low: Option<bool>,
     /// Opt-in consolidation and coinbase sweep (default wallet only).
     pub mining: crate::mining::MiningConfig,
 }
@@ -585,9 +587,10 @@ impl Config {
                 d => d,
             },
             sync_memory_low: match file.sync_memory.as_deref() {
-                None | Some("default") => false,
-                Some("low") => true,
-                Some(other) => bail!("sync_memory must be \"default\" or \"low\", not {other:?}"),
+                None | Some("auto") => None,
+                Some("fast" | "default") => Some(false),
+                Some("low") => Some(true),
+                Some(other) => bail!("sync_memory must be \"auto\", \"fast\" or \"low\", not {other:?}"),
             },
             auth,
             health,
@@ -825,10 +828,13 @@ mod tests {
     fn store_size_and_memory_settings() {
         let load = |extra: &str| Config::load_from(Path::new("/d"), file(extra), None, None);
         let c = load("").unwrap();
-        assert!(!c.store_raw_all && c.events_retention_days.is_none() && !c.sync_memory_low, "defaults");
+        assert!(!c.store_raw_all && c.events_retention_days.is_none() && c.sync_memory_low.is_none(), "defaults");
         let c = load("store_raw_txs = \"all\"\nevents_retention_days = 90\nsync_memory = \"low\"").unwrap();
-        assert!(c.store_raw_all && c.events_retention_days == Some(90) && c.sync_memory_low);
+        assert!(c.store_raw_all && c.events_retention_days == Some(90) && c.sync_memory_low == Some(true));
         assert!(!load("store_raw_txs = \"own\"\nsync_memory = \"default\"").unwrap().store_raw_all);
+        for (v, want) in [("auto", None), ("fast", Some(false)), ("default", Some(false)), ("low", Some(true))] {
+            assert_eq!(load(&format!("sync_memory = \"{v}\"")).unwrap().sync_memory_low, want, "{v}");
+        }
         for bad in ["store_raw_txs = \"some\"", "events_retention_days = 0", "sync_memory = \"tiny\""] {
             assert!(load(bad).is_err(), "{bad}");
         }
