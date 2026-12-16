@@ -334,9 +334,15 @@ pub async fn abandonpczt(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
             return Err(RpcError::new(code::WALLET_ERROR, format!("PCZT {txid} is being sent or was sent")));
         }
     }
-    let released = crate::wstore::with_once(&state.config, &state.backend, move |w| w.release_unsigned(&id))
-        .await
-        .map_err(RpcError::from)?;
+    let released = match crate::wstore::with_once(&state.config, &state.backend, move |w| w.release_unsigned(&id)).await
+    {
+        Ok(n) => n,
+        Err(e) => {
+            // Nothing was released: leave the PCZT open, not claimed until restart.
+            let _ = state.store.lock().map_err(poisoned)?.set_pczt_state(&txid, "open");
+            return Err(RpcError::from(e));
+        }
+    };
     state.store.lock().map_err(poisoned)?.set_pczt_state(&txid, "abandoned").map_err(RpcError::from)?;
     Ok(json!({"txid": txid, "released": released}))
 }

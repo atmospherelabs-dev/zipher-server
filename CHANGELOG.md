@@ -36,8 +36,6 @@ minor version, not a patch. A caller that credits transparent deposits from
     listed entry is `safe`, so it changes nothing.
   - To keep the old answer (transparent outputs only, no `pool`), set
     `listunspent_shielded = false`. `z_listunspent` keeps its fields.
-- `listunspent` with `minconf` 0, which Bitcoin Core clients send, answers as
-  `minconf` 1 instead of being refused. Unmined funds are still never listed.
 - `listunspent` and `z_listunspent` (node store) list a note at an address
   this wallet did not hand out at the unified address with every receiver
   the key has at that diversifier index (Orchard, Sapling where the index
@@ -60,6 +58,60 @@ minor version, not a patch. A caller that credits transparent deposits from
   Other kinds of address are skipped, addresses that are not this wallet's
   are named in the answer, and an address this wallet handed out itself
   keeps its own string. Imported indices are never handed out again.
+
+## [0.3.2] - 2026-12-16
+
+Security and reliability fixes from an audit of 0.3.0. Upgrading needs no
+action.
+
+### Fixed
+
+- **The RPC and health listeners now bound their connections.** At most 512
+  RPC and 64 health connections are open at once; a peer that sends no request
+  is closed after 30 s (10 s on the health port), and shutdown no longer waits
+  for idle keep-alive peers. Before, idle connections were never closed and
+  could use up the daemon's file descriptors.
+- **A JSON-RPC batch is capped at 1,000 requests.**
+- **Address text over 4,096 characters is refused before parsing.** Parsing
+  time grew with the square of the length.
+- **`waitfor*` timeouts are capped at one hour.**
+- **A mempool transaction the wallet cannot parse is skipped with a warning**
+  instead of failing every sync pass while it stays in the mempool.
+- **A node reply that names no chain or genesis block fails that pass and is
+  retried.** It used to be read as another network, which stops sync until
+  restart; a node that positively reports another network still does.
+- **`/readyz` is not ready when sync has made no pass for 10 minutes, or when
+  the node is far behind the wallet.** `/status` gains `last_pass_age_secs`
+  and the reason `sync_stalled`. A block stream from the indexer that goes
+  silent for 120 s is abandoned and retried.
+- **One failed batch call to the node no longer turns batching off for good**;
+  only a node that answers a batch with a non-batch reply does.
+- **A slow webhook or `walletnotify` receiver holds a sync pass for at most
+  10 s per batch.**
+- `abandonpczt` puts the PCZT back to `open` if releasing its notes fails.
+- A wrong RPC credential is logged and answered after a short delay; the
+  denied-method log line quotes and truncates the method name.
+- The directory holding a new seed file is synced to disk.
+
+### Changed
+
+- `listunspent` accepts `minconf` 0 and answers as 1 (unmined outputs are
+  never listed). It used to be refused.
+
+## [0.3.1] - 2026-12-16
+
+Refuses payments to Sapling-only addresses from NU8 with a clear error.
+Upgrading needs no action.
+
+### Fixed
+
+- From NU8 the Sapling pool takes no new funds (ZIP 219), and zipherd does
+  not spend Sapling notes, so it can no longer pay a Sapling-only address.
+  `sendtoaddress`, `sendmany`, `z_sendmany` and `z_mergetoaddress` now
+  refuse one with a clear error (-8, naming ZIP 219) once the next block is
+  NU8's or later, whatever the privacy policy. Until now they advised
+  `AllowRevealedAmounts`, and the send then failed in the transaction
+  builder. Unified Addresses with an Orchard receiver are paid as before.
 
 ## [0.3.0] - 2026-12-15
 

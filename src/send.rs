@@ -13,8 +13,10 @@
 //! Inputs come from Orchard and Ironwood notes, or (when the caller opts in
 //! with a revealing privacy policy) from the wallet's transparent UTXOs.
 //! A fully transparent send returns its change to a transparent change
-//! address, as zcashd does. Sapling recipients get Sapling outputs, proved with
-//! the Sapling parameters (`zipherd fetch-params`); Sapling notes are not spent.
+//! address, as zcashd does. Before NU8, Sapling recipients get Sapling outputs,
+//! proved with the Sapling parameters (`zipherd fetch-params`); from NU8 the
+//! Sapling pool takes no new funds (ZIP 219) and the send RPCs refuse them.
+//! Sapling notes are not spent.
 
 use std::convert::Infallible;
 
@@ -74,7 +76,7 @@ pub fn build_request(network: Network, recipients: &[Recipient]) -> Result<Trans
     }
     let mut payments = Vec::with_capacity(recipients.len());
     for r in recipients {
-        let addr = Address::decode(&network, &r.address)
+        let addr = crate::wallet::decode_address(&network, &r.address)
             .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("Invalid Zcash address: {}", r.address)))?;
         if matches!(addr, Address::Tex(_)) {
             return Err(SendError::new(code::INVALID_ADDRESS, "TEX addresses are not supported yet"));

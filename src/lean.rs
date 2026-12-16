@@ -761,6 +761,10 @@ impl Store {
         if !has_dropped {
             conn.execute_batch("ALTER TABLE sent_txs ADD COLUMN dropped INTEGER NOT NULL DEFAULT 0")?;
         }
+        // Balances, the mempool pass and history all ask "is this txid one of
+        // our live sends": without this they read every send's row, raw
+        // transaction included, on each call.
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS sent_txs_live ON sent_txs(dropped, txid)")?;
         conn.execute_batch(crate::lean_n::INDEX)?;
         conn.execute_batch(crate::lean_t::TABLES)?;
         crate::lean_t::migrate(&conn)?;
@@ -1562,6 +1566,7 @@ impl Store {
         fresh.post_scan = self.post_scan;
         fresh.rebroadcast = self.rebroadcast;
         fresh.allow_beyond_restore = self.allow_beyond_restore;
+        fresh.raw_all = self.raw_all;
         fresh.tree_gen = self.tree_gen.wrapping_add(1);
         fresh.pq_discovery = std::mem::take(&mut self.pq_discovery);
         fresh.pq_discovery_tasks = std::mem::take(&mut self.pq_discovery_tasks);

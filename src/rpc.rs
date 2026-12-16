@@ -97,6 +97,9 @@ pub struct AppState {
 
 /// Largest accepted request body; Bitcoin Core-style requests are tiny.
 const MAX_BODY_BYTES: usize = 1 << 20;
+/// Requests in one JSON-RPC batch. They run one after another on one
+/// connection, and their results are held until the last is done.
+const MAX_BATCH: usize = 1000;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -113,14 +116,22 @@ async fn require_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    match state.auth.check(header) {
+    let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    match state.auth.check(header.as_deref()) {
         Some(p) => {
             let mut req = req;
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        None => unauthorized(),
+        None => {
+            // A wrong credential (not a missing one) is logged and slowed, as
+            // Bitcoin Core does: guessing costs time and shows in the log.
+            if header.is_some() {
+                tracing::warn!("RPC login failed (wrong user or password)");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -268,6 +279,16 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
     };
     match parsed {
         Value::Array(batch) => {
+            if batch.len() > MAX_BATCH {
+                return envelope_error(
+                    Value::Null,
+                    RpcError::new(
+                        code::INVALID_REQUEST,
+                        format!("A batch may contain at most {MAX_BATCH} requests (got {})", batch.len()),
+                    ),
+                    false,
+                );
+            }
             // One key cannot cover several withdrawals.
             if ctx.idempotency_key.is_some()
                 && batch
@@ -479,7 +500,9 @@ const METHODS: &[(&str, &str)] = &[
 async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) -> RpcResult {
     let _active = crate::parity_rpc::Active::enter(method);
     if let Some(p) = ctx.principal.as_ref().filter(|p| !p.may_call(method)) {
-        tracing::warn!("RPC user {} may not call {method}", p.user);
+        // The name is the caller's text: quoted and cut, so it cannot forge log lines.
+        let shown: String = method.chars().take(64).collect();
+        tracing::warn!("RPC user {} may not call {shown:?}", p.user);
         return Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("Method not found: {method} (not allowed for this credential)"),
@@ -2694,9 +2717,22 @@ mod tests {
         assert_eq!(v["result"]["transparent"]["trusted"], json!(0.0));
         let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(v["result"], json!([]));
-        // Bitcoin Core callers pass minconf 0: answered as 1, not refused.
-        let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[0],"id":1}"#).await;
-        assert_eq!(v["result"], json!([]), "{v}");
+        // Overlong address text is refused before the (quadratic) parser sees it.
+        let long = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{long}"],"id":1}}"#)).await;
+        assert_eq!(v["result"], json!({"isvalid": false}));
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"listunspent","params":[1,9,["{long}"]],"id":1}}"#))
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        // minconf 0 is accepted and answers as 1 (unmined outputs are never listed).
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","params":[0, 9999999],"id":1}"#).await;
+        assert_eq!((&v["error"], &v["result"]), (&Value::Null, &json!([])));
+        let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[-1],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR));
     }
 
     #[tokio::test]
@@ -2775,6 +2811,64 @@ mod tests {
         )
         .await;
         assert!(v["result"]["opid"].is_string(), "{v}");
+    }
+
+    /// ZIP 219: once the node's tip puts the next block at or past NU8, every
+    /// send RPC refuses a Sapling-only recipient with one clear error, whatever
+    /// the privacy policy; an Orchard receiver is still paid.
+    #[tokio::test]
+    async fn sapling_recipients_are_refused_from_nu8() {
+        use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let call = |s: Arc<AppState>, method: &str, params: String| {
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let network = s.config.chain.network();
+        let nu8 = u32::from(network.activation_height(NetworkUpgrade::Nu8).unwrap());
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(PHRASE).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &mnemonic.to_seed(""), zip32::AccountId::ZERO)
+                .unwrap();
+        let (_, pa) = usk.to_unified_full_viewing_key().sapling().unwrap().default_address();
+        let zs = zcash_keys::address::Address::Sapling(Box::new(pa)).encode(&network);
+        let ua = call(s.clone(), "getnewaddress", "[]".into()).await["result"].as_str().unwrap().to_string();
+        let zip219 = |v: &Value| {
+            v["error"]["code"] == json!(code::INVALID_PARAMETER)
+                && v["error"]["message"].as_str().unwrap_or("").contains("ZIP 219")
+        };
+        let pay = |to: &str| format!(r#"["ANY_ORCHARD",[{{"address":"{to}","amount":0.1}}],1,null,"NoPrivacy"]"#);
+
+        // The block before NU8 is the last that can still take a Sapling output.
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(nu8 - 2));
+        let v = call(s.clone(), "z_sendmany", pay(&zs)).await;
+        assert!(v["result"].is_string(), "{v}");
+
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(nu8 - 1));
+        let v = call(s.clone(), "z_sendmany", pay(&zs)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(
+            s.clone(),
+            "z_sendmany",
+            format!(r#"["ANY_TADDR",[{{"address":"{zs}","amount":0.1}}],1,null,"NoPrivacy"]"#),
+        )
+        .await;
+        assert!(zip219(&v), "transparent source: {v}");
+        let v = call(s.clone(), "sendtoaddress", format!(r#"["{zs}",0.1]"#)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(s.clone(), "sendmany", format!(r#"["",{{"{ua}":0.1,"{zs}":0.1}}]"#)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(
+            s.clone(),
+            "z_mergetoaddress",
+            format!(r#"[["ANY_ORCHARD"],"{zs}",null,null,null,null,"AllowRevealedAmounts"]"#),
+        )
+        .await;
+        assert!(zip219(&v), "{v}");
+        // A Unified Address with an Orchard receiver is paid in Orchard.
+        let v = call(s.clone(), "z_sendmany", pay(&ua)).await;
+        assert!(v["result"].is_string(), "{v}");
     }
 
     #[tokio::test]

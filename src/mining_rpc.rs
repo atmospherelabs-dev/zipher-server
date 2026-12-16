@@ -94,7 +94,7 @@ pub fn parse_payees(network: crate::net::Network, entries: &[Value]) -> Result<V
             .and_then(Value::as_str)
             .ok_or_else(|| param_err(format!("recipient {i}: missing address")))?
             .to_string();
-        let kind = match Address::decode(&network, &address) {
+        let kind = match crate::wallet::decode_address(&network, &address) {
             Some(Address::Unified(ua)) if ua.orchard().is_some() => Kind::Shielded,
             Some(Address::Unified(_)) => {
                 return Err(param_err(format!("recipient {i}: a Unified Address without an Orchard receiver")));

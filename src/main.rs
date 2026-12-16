@@ -62,6 +62,7 @@ mod send_rpc;
 mod send_scale;
 #[cfg(test)]
 mod sendprof;
+mod serve;
 mod spend_guard;
 mod store;
 mod sync;
@@ -189,7 +190,7 @@ enum Command {
         #[arg(long)]
         from_height: Option<u32>,
     },
-    /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
+    /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses before NU8
     FetchParams,
     /// Print the shielded address to set as the node's miner address (asks
     /// the running daemon)
@@ -974,7 +975,7 @@ async fn lean_act(
                             .as_ref()
                             .filter(|_| {
                                 !matches!(
-                                    zcash_keys::address::Address::decode(&network, a),
+                                    crate::wallet::decode_address(&network, a),
                                     Some(zcash_keys::address::Address::Transparent(_))
                                 )
                             })
@@ -994,7 +995,7 @@ async fn lean_act(
         let source = match act.from_transparent.as_deref() {
             None => send::Source::Shielded,
             Some("ANY") => send::Source::Transparent(None),
-            Some(a) => match zcash_keys::address::Address::decode(&network, a) {
+            Some(a) => match crate::wallet::decode_address(&network, a) {
                 Some(zcash_keys::address::Address::Transparent(t)) => send::Source::Transparent(Some(vec![t])),
                 _ => bail!("--from-transparent wants ANY or a t-address"),
             },
@@ -1412,11 +1413,10 @@ async fn run(config: Config) -> Result<()> {
         stop_signal.await;
         let _ = signal_tx.send(true);
     });
-    axum::serve(listener, rpc::router(state))
-        .with_graceful_shutdown(async move {
-            let _ = stop.wait_for(|s| *s).await;
-        })
-        .await?;
+    serve::serve(listener, rpc::router(state), serve::Limits::RPC, async move {
+        let _ = stop.wait_for(|s| *s).await;
+    })
+    .await?;
 
     let _ = shutdown_tx.send(true);
     registry.shutdown().await;

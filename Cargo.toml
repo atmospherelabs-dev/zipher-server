@@ -1,6 +1,6 @@
 [package]
 name = "zipherd"
-version = "0.3.0"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -73,7 +73,7 @@ subtle = "2.6"
 rpassword = "7"
 zcash_proofs = { version = "=7.0.0", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
 tokio-socks = "0.5"
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "http1", "http2"] }
 http = "1"
 tower = { version = "0.5", features = ["util"] }
 

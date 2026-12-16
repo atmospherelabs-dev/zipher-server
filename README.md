@@ -296,7 +296,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     coinbase bundle (or Zakura's `coinbase` object), so its transparent and
     Bonsai outputs wait 100 blocks like any coinbase output.
   - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
-    for one is refused.
+    for one is refused. Payments to a Sapling-only address are refused too:
+    the Sapling pool takes no new funds, and zipherd does not spend Sapling
+    notes. A Unified Address with an Orchard receiver is paid in Orchard.
   - Versions: wallet-libraries 0.2.0-rc.3 (`364a7f8`) and Common 7.0.0
     (`910a126`) for every Common crate, all from crates.io, with Bonsai
     `zpq-blake2-160` 0.4.0 (the same code as the 0.4.0-rc.3 that 0.2.1 and
@@ -391,7 +393,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
-  lists confirmed transparent outputs with depth and coinbase flag;
+  lists confirmed transparent outputs with depth and coinbase flag (`minconf`
+  0 is accepted and answers as 1: unmined outputs are never listed);
   `getbalances` reports a `transparent` section; `validateaddress` reports type
   and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
   array; an empty array means every address, as in Bitcoin Core and zcashd.

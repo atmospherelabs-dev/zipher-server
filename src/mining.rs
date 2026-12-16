@@ -113,7 +113,7 @@ impl MiningConfig {
 /// transparent address.
 pub fn check_sweep_address(to: &str, network: crate::net::Network) -> Result<()> {
     use zcash_keys::address::Address;
-    match Address::decode(&network, to) {
+    match crate::wallet::decode_address(&network, to) {
         Some(Address::Unified(ua)) if ua.orchard().is_some() => Ok(()),
         Some(Address::Unified(_)) => bail!("sweep_to must have an Orchard receiver (or be a transparent address)"),
         Some(Address::Transparent(_)) => Ok(()),
@@ -129,7 +129,9 @@ pub fn check_sweep_address(to: &str, network: crate::net::Network) -> Result<()>
                 (Network::Regtest(crate::net::all_at_1()), "regtest"),
             ];
             for (other, name) in others {
-                if other.bitcoind_name() != network.bitcoind_name() && Address::decode(&other, to).is_some() {
+                if other.bitcoind_name() != network.bitcoind_name()
+                    && crate::wallet::decode_address(&other, to).is_some()
+                {
                     bail!("sweep_to {to} is a {name} address, but this wallet is on another network");
                 }
             }
@@ -557,7 +559,9 @@ mod tests {
     fn sweep_and_miner_addresses_on_regtest() {
         use zcash_keys::address::Address;
         let reg = Network::regtest_default();
-        let Some(Address::Unified(ua)) = Address::decode(&Network::TestNetwork, UA_TEST) else { panic!() };
+        let Some(Address::Unified(ua)) = crate::wallet::decode_address(&Network::TestNetwork, UA_TEST) else {
+            panic!()
+        };
         let ua_reg = ua.encode(&reg);
         assert!(ua_reg.starts_with("uregtest1"), "{ua_reg}");
         assert!(MiningConfig::from_keys(keys(Some(&ua_reg), None), reg, true).is_ok());
@@ -660,7 +664,7 @@ mod tests {
             .map(|n| LeanNoteRef { pool: n.pool as u8, position: n.position })
             .collect();
         assert!(small.len() >= 3, "the fixture's account 0 holds small notes");
-        let to = zcash_keys::address::Address::decode(
+        let to = crate::wallet::decode_address(
             &NET,
             &keys[0].default_address(zcash_keys::keys::UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&NET),
         )
@@ -808,7 +812,7 @@ mod tests {
             .map(|n| LeanNoteRef { pool: n.pool as u8, position: n.position })
             .collect();
         let before = store.history(0, crate::history::Filter::All).unwrap();
-        let to = zcash_keys::address::Address::decode(&NET, &consolidation_ua(&keys[0], NET).unwrap()).unwrap();
+        let to = crate::wallet::decode_address(&NET, &consolidation_ua(&keys[0], NET).unwrap()).unwrap();
         let phrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon \
                       abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon art";
         let seed = secrecy::SecretVec::new(

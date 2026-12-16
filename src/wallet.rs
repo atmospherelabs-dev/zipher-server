@@ -451,3 +451,34 @@ mod busy_tests {
         assert!(is_busy("SQLITE_BUSY: Database is busy"));
     }
 }
+
+/// Longest address text the RPC parses. A Unified Address with every receiver
+/// is a few hundred characters; Base58 decoding costs time quadratic in the
+/// length (200,000 characters took 8.5 s of one core), and addresses often
+/// come straight from an exchange's customers.
+pub const MAX_ADDRESS_CHARS: usize = 4096;
+
+/// `Address::decode`, refusing text too long to be an address.
+pub fn decode_address<P: zcash_protocol::consensus::Parameters>(
+    network: &P,
+    text: &str,
+) -> Option<zcash_keys::address::Address> {
+    if text.len() > MAX_ADDRESS_CHARS {
+        return None;
+    }
+    zcash_keys::address::Address::decode(network, text)
+}
+
+#[cfg(test)]
+mod address_len_tests {
+    #[test]
+    fn overlong_address_text_is_refused_quickly() {
+        let net = crate::net::Network::TestNetwork;
+        let t0 = std::time::Instant::now();
+        for c in ["a", "t", "1", "u"] {
+            assert!(super::decode_address(&net, &c.repeat(1 << 20)).is_none());
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(1));
+        assert!(super::decode_address(&net, "tmBsTi2xWTjUdEXnuTceL7fecEQKeWaPDJd").is_some());
+    }
+}

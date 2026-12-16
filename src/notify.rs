@@ -546,7 +546,13 @@ async fn deliver_webhooks(
         ev.list(cursor, DELIVERY_BATCH)?
     };
     let mut sent = 0;
+    let started = std::time::Instant::now();
     for (id, payload) in pending {
+        // A receiver that answers slowly must not hold up the sync task (this
+        // runs inside its pass): the rest of the batch waits for the next round.
+        if started.elapsed() >= DELIVERY_TIME {
+            break;
+        }
         let mut payload = with_network(payload, network);
         if let (Some(w), Some(o)) = (wallet, payload.as_object_mut()) {
             o.insert("wallet".into(), json!(w));
@@ -597,7 +603,12 @@ async fn deliver_walletnotify(template: &str, wallet: &str, events: &Arc<Mutex<E
         ev.list(cursor, DELIVERY_BATCH)?
     };
     let mut ran = 0;
+    let started = std::time::Instant::now();
     for (id, payload) in pending {
+        // As for webhooks: slow commands leave the rest for the next round.
+        if started.elapsed() >= DELIVERY_TIME {
+            break;
+        }
         if let Some(mut argv) = payload["txid"].as_str().and_then(|t| walletnotify_argv(template, t)) {
             // Wallet names are letters, digits, '-' and '_' only (see `wallets::check_name`).
             for a in &mut argv {
