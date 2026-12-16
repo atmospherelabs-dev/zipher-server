@@ -160,6 +160,12 @@ pub fn write_new_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
         let _ = std::fs::remove_file(path);
         return Err(e).with_context(|| format!("writing {}", path.display()));
     }
+    // The new name must survive a power loss too: a wallet whose seed file
+    // vanished would load as watch-only and keep handing out addresses.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::File::open(dir).and_then(|d| d.sync_all()).with_context(|| format!("syncing {}", dir.display()))?;
+    }
     Ok(())
 }
 

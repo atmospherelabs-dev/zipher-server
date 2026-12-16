@@ -149,6 +149,17 @@ pub enum TxPresence {
     SideChain,
 }
 
+/// Longest wait for the next block of a `GetBlockRange` stream. A stream that
+/// stays open but stops sending would otherwise hold the sync pass for ever
+/// (the connection's keep-alive still answers).
+const STREAM_IDLE: std::time::Duration = std::time::Duration::from_secs(120);
+
+async fn stream_next<T>(next: impl std::future::Future<Output = T>, a: u32, b: u32) -> Result<T> {
+    tokio::time::timeout(STREAM_IDLE, next)
+        .await
+        .map_err(|_| anyhow!("GetBlockRange {a}..{b}: no block for {} s", STREAM_IDLE.as_secs()))
+}
+
 impl NodeClient {
     /// `auth` is `user:password`, or `None`. Credentials are only sent over
     /// HTTPS or to a loopback/private host.
@@ -231,7 +242,7 @@ impl NodeClient {
         let failed = |status: tonic::Status| anyhow!("indexer GetBlockRange {a}..{b}: {}", describe_status(&status));
         let mut stream = indexer_stream(channel, a, b).await.map_err(failed)?;
         let mut raws = Vec::with_capacity((b - a) as usize);
-        while let Some(block) = stream.message().await.map_err(failed)? {
+        while let Some(block) = stream_next(stream.message(), a, b).await?.map_err(failed)? {
             let want = a + raws.len() as u32;
             if block.height != want || want >= b {
                 bail!("node indexer sent block {} where {want} was due", block.height);
@@ -445,6 +456,12 @@ impl NodeClient {
                     out.extend(self.call_many(b).await?);
                     return Ok(out);
                 }
+                // A transport failure (timeout, reset) says nothing about
+                // batches: these calls go one by one, later ones batch again.
+                Err(e) if e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some()) => {
+                    tracing::debug!("node batch request failed ({e:#}); using single calls this time");
+                }
+                // A reply that is not a batch reply: the node does not do batches.
                 Ok(_) | Err(_) => {
                     tracing::info!("node does not accept JSON-RPC batches; using single calls");
                     self.batching.store(false, Ordering::Relaxed);
@@ -491,11 +508,15 @@ impl NodeClient {
         let info = self.call("getblockchaininfo", json!([])).await?;
         let genesis = self.call("getblockhash", json!([0])).await?;
         let upgrades = parse_upgrades(&info["upgrades"], matches!(self.network, Network::Regtest(_)))?;
-        Ok(crate::net::NodeChain {
-            chain: info["chain"].as_str().unwrap_or_default().to_string(),
-            genesis: genesis.as_str().unwrap_or_default().to_string(),
-            upgrades,
-        })
+        // A reply without these is a broken reply, not another network: it
+        // fails this pass only. Read as empty text it looked like a foreign
+        // node, which stops sync until restart.
+        let chain = info["chain"].as_str().filter(|c| !c.is_empty());
+        let genesis = genesis.as_str().filter(|g| g.len() == 64 && g.bytes().all(|b| b.is_ascii_hexdigit()));
+        let (Some(chain), Some(genesis)) = (chain, genesis) else {
+            bail!("the node's getblockchaininfo/getblockhash reply names no chain or genesis block");
+        };
+        Ok(crate::net::NodeChain { chain: chain.to_string(), genesis: genesis.to_string(), upgrades })
     }
 
     pub async fn tree_state(&self, height: u32) -> Result<TreeState> {
@@ -598,7 +619,9 @@ impl NodeClient {
                         .with_context(|| format!("GetBlockRange {a}..{b} from the compact block source"))?
                         .into_inner();
                     let mut blocks = Vec::with_capacity((b - a) as usize);
-                    while let Some(block) = stream.message().await.with_context(|| format!("GetBlockRange {a}..{b}"))? {
+                    while let Some(block) =
+                        stream_next(stream.message(), a, b).await?.with_context(|| format!("GetBlockRange {a}..{b}"))?
+                    {
                         blocks.push(block);
                     }
                     anyhow::Ok(blocks)

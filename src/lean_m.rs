@@ -567,6 +567,16 @@ pub struct MempoolStats {
     pub ours: usize,
     pub held: usize,
     pub dropped: usize,
+    /// Transactions skipped because this build could not read them.
+    pub unreadable: usize,
+}
+
+/// A mempool transaction from the node's hex, or None when it does not
+/// decode or parse.
+fn read_mempool_tx(network: &Network, target: BlockHeight, hex: &str) -> Option<(Vec<u8>, Transaction)> {
+    let raw = hex::decode(hex).ok()?;
+    let tx = Transaction::read(&raw[..], BranchId::for_height(network, target)).ok()?;
+    Some((raw, tx))
 }
 
 /// Bring the store's view of the mempool up to date.
@@ -618,8 +628,18 @@ pub async fn refresh_mempool(
         for (txid, r) in fetched {
             // A transaction mined or evicted between the two calls is skipped.
             let Ok(Some(hex)) = r else { continue };
-            let raw = hex::decode(hex)?;
-            let tx = Transaction::read(&raw[..], BranchId::for_height(&network, target))?;
+            // One transaction this build cannot read (a format newer than its
+            // libraries, or a bad reply) must not fail the pass: it is logged,
+            // counted as seen and skipped. If it is mined, the block scan
+            // decides what it means.
+            let Some((raw, tx)) = read_mempool_tx(&network, target, &hex) else {
+                stats.unreadable += 1;
+                tracing::warn!(
+                    txid = %crate::history::display_hex(&txid),
+                    "skipping a mempool transaction this build cannot read"
+                );
+                continue;
+            };
             if *tx.txid().as_ref() != txid {
                 continue;
             }
@@ -660,6 +680,45 @@ pub async fn refresh_mempool(
 mod tests {
     use super::*;
     use crate::lean::AccountRow;
+
+    /// `cargo test --release sent_txids_cost -- --ignored --nocapture`:
+    /// what every `getbalances` pays for a wallet that has made many sends.
+    #[test]
+    #[ignore = "measurement"]
+    fn sent_txids_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        let raw = vec![7u8; 9_000];
+        for n in [10_000u32, 50_000] {
+            let t = s.conn.unchecked_transaction().unwrap();
+            let have: u32 = t.query_row("SELECT COUNT(*) FROM sent_txs", [], |r| r.get(0)).unwrap();
+            for i in have..n {
+                let mut id = [0u8; 32];
+                id[..4].copy_from_slice(&i.to_be_bytes());
+                id[4..8].copy_from_slice(&i.wrapping_mul(2654435761).to_le_bytes());
+                t.execute(
+                    "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix, mined_height)
+                     VALUES (?1, ?2, 1, 1040, 10000, 0, 0, 5)",
+                    rusqlite::params![&id[..], &raw],
+                )
+                .unwrap();
+            }
+            t.commit().unwrap();
+            let t0 = std::time::Instant::now();
+            for _ in 0..5 {
+                assert_eq!(s.sent_txids().unwrap().len(), n as usize);
+            }
+            eprintln!("{n} sends: sent_txids {:?} per call", t0.elapsed() / 5);
+        }
+    }
+
+    #[test]
+    fn an_unreadable_mempool_transaction_is_skipped_not_fatal() {
+        let target = BlockHeight::from_u32(4_700_000);
+        for bad in ["", "zz", "00", "0500008085202f89", &"ff".repeat(4096)] {
+            assert!(read_mempool_tx(&Network::TestNetwork, target, bad).is_none(), "{bad:.16}");
+        }
+    }
 
     #[test]
     fn balances_split_by_depth_pending_and_mempool() {

@@ -76,7 +76,7 @@ pub fn build_request(network: Network, recipients: &[Recipient]) -> Result<Trans
     }
     let mut payments = Vec::with_capacity(recipients.len());
     for r in recipients {
-        let addr = Address::decode(&network, &r.address)
+        let addr = crate::wallet::decode_address(&network, &r.address)
             .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("Invalid Zcash address: {}", r.address)))?;
         if matches!(addr, Address::Tex(_)) {
             return Err(SendError::new(code::INVALID_ADDRESS, "TEX addresses are not supported yet"));
