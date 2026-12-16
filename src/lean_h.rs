@@ -94,7 +94,7 @@ pub const P_TRANSPARENT: u8 = 0;
 /// Post-quantum (Bonsai) transparent outputs of v7 transactions.
 pub const P_PQ: u8 = 5;
 
-fn pool_code(p: Pool) -> u8 {
+pub(crate) fn pool_code(p: Pool) -> u8 {
     match p {
         Pool::Sapling => 2,
         Pool::Orchard => 3,
@@ -311,7 +311,7 @@ impl Store {
         Ok((encoded, crate::parity_rpc::div_u128(&j)))
     }
 
-    fn handed_out_ua(&self, account: u32, j: &zip32::DiversifierIndex) -> Result<Option<String>> {
+    pub(crate) fn handed_out_ua(&self, account: u32, j: &zip32::DiversifierIndex) -> Result<Option<String>> {
         let mut q = self.conn.prepare_cached("SELECT address FROM ua_addrs WHERE account = ?1 AND div_index = ?2")?;
         let mut rows = q.query(rusqlite::params![account, &j.as_bytes()[..]])?;
         Ok(match rows.next()? {
@@ -863,6 +863,8 @@ pub struct TxKeys {
     of: Vec<(u32, String)>,
     sapling: Vec<SaplingKeys>,
     orchard: Vec<OrchardKeys>,
+    /// Each account's viewing key, to derive and recognise its addresses.
+    addr: Vec<crate::lean_addr::AddrKeys>,
 }
 
 struct SaplingKeys {
@@ -910,8 +912,12 @@ pub(crate) struct Decrypted {
 impl TxKeys {
     pub fn new(network: &Network, accounts: &[crate::lean::AccountRow]) -> Result<Self> {
         use zip32::Scope;
-        let mut keys =
-            TxKeys { of: accounts.iter().map(|a| (a.id, a.ufvk.clone())).collect(), sapling: vec![], orchard: vec![] };
+        let mut keys = TxKeys {
+            of: accounts.iter().map(|a| (a.id, a.ufvk.clone())).collect(),
+            sapling: vec![],
+            orchard: vec![],
+            addr: vec![],
+        };
         for a in accounts {
             let ufvk = UnifiedFullViewingKey::decode(network, &a.ufvk).map_err(|e| anyhow!("account {}: {e}", a.id))?;
             if let Some(d) = ufvk.sapling() {
@@ -932,8 +938,14 @@ impl TxKeys {
                     ivk,
                 });
             }
+            keys.addr.push(crate::lean_addr::AddrKeys::new(a.id, ufvk));
         }
         Ok(keys)
+    }
+
+    /// The viewing key of `account`, for its addresses.
+    pub(crate) fn addr(&self, account: u32) -> Option<&crate::lean_addr::AddrKeys> {
+        self.addr.iter().find(|k| k.account == account)
     }
 
     /// Whether these keys are still those of `accounts`.

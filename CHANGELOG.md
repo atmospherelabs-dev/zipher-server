@@ -32,13 +32,24 @@ action.
     for shielded coinbase that is not mature yet, and for everything on a
     wallet without spending keys.
   - A note's `address` is the unified address this wallet handed out, or,
-    for a receiver it did not issue itself, a unified address holding only
-    that receiver.
+    for an address it did not hand out itself, the unified address with
+    every receiver the key has there (see below).
   - The address filter takes shielded addresses too; a duplicate address is
     refused (-8). A fourth argument `include_unsafe` is accepted; every
     listed entry is `safe`, so it changes nothing.
   - To keep the old answer (transparent outputs only, no `pool`), set
-    `listunspent_shielded = false`. `z_listunspent` is unchanged.
+    `listunspent_shielded = false`. `z_listunspent` keeps its fields.
+- `listunspent` and `z_listunspent` (node store) list a note at an address
+  this wallet did not hand out at the unified address with every receiver
+  the key has at that diversifier index (Orchard, Sapling where the index
+  has one, P2PKH below index 2^31), as zecd's `listunspent` writes it.
+  `z_listunspent` gave an Orchard-only unified address there until now, or a
+  bare Sapling address for a Sapling note. A note at an address this wallet
+  handed out is listed exactly as handed out, now also when its Sapling
+  receiver is the one paid. History methods and `deposit` events are
+  unchanged: like zecd's, they name the receiver that was paid.
+- The address filter of `listunspent` and `z_listunspent` takes one of this
+  wallet's addresses written with any set of its receivers.
 - `sync_memory` defaults to `"auto"`: the low-memory profile when the
   machine or its container has less than 8 GiB of memory, the fast one
   otherwise. `"fast"` (also `"default"`) and `"low"` still choose.
@@ -47,6 +58,17 @@ action.
   busy blocks shrinks, down to 100 blocks.
 - Linux builds use jemalloc (`tikv-jemallocator` 0.7.0, pinned) as the
   allocator, for C code too.
+
+### Added
+
+- `zipherd_importaddresses ["address", ...]` (node store): record the
+  unified addresses another wallet handed out for this wallet's key as
+  handed out by this one. For a wallet moved from zecd, whose `listunspent`
+  lists an address zecd handed out as handed out (Orchard only, by default):
+  which addresses those were cannot be worked out from the viewing key.
+  Other kinds of address are skipped, addresses that are not this wallet's
+  are named in the answer, and an address this wallet handed out itself
+  keeps its own string. Imported indices are never handed out again.
 
 ## [0.3.2] - 2026-12-16
 

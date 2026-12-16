@@ -64,12 +64,16 @@ jobs:
           # non-root user can write to it. (zipherd keeps each chain's
           # directory under it at mode 700 itself.)
           docker run --rm -v zipherd-ci:/data zipherd:ci
-          busybox=busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
+          busybox=mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec
           owner=$(docker run --rm -v zipherd-ci:/data "$busybox" stat -c '%u' /data)
           echo "/data in a new volume: owner $owner"
           test "$owner" = 65532
           docker volume rm zipherd-ci
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # BuildKit from Google's Docker Hub mirror: Docker Hub rate-limits
+          # and at times refuses shared CI runners.
+          driver-opts: image=mirror.gcr.io/moby/buildkit:buildx-stable-1
       - name: Container image builds reproducibly (release re-runs rely on it)
         run: |
           set -euo pipefail

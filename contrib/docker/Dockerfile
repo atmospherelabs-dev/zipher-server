@@ -18,7 +18,9 @@
 
 # An empty /data owned by the runtime user, prepared on the build host so no
 # command runs on the target platform.
-FROM --platform=$BUILDPLATFORM busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS prep
+# The same image as Docker Hub's busybox (the digest pins its content), read
+# from Google's mirror: Docker Hub rate-limits shared CI runners.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/busybox:1.37@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec AS prep
 RUN mkdir -p /out/data && chmod 0700 /out/data
 
 # glibc and libgcc only, no shell, no package manager.

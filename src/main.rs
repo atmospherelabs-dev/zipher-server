@@ -23,6 +23,7 @@ mod history;
 mod history_rpc;
 mod lean;
 mod lean_a;
+mod lean_addr;
 mod lean_cb;
 mod lean_db;
 mod lean_h;
