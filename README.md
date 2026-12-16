@@ -423,7 +423,11 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   PCZT or a mempool spend are left out, as in `z_listunspent`, which still
   has the per-note detail (memo, change flag, held state). The address filter
   takes shielded addresses as well and matches a note by the address it was
-  paid to; change matches none; a duplicate address is refused.
+  paid to; change matches none; a duplicate address is refused. A note's
+  `address` is the unified address this wallet handed out; for a note paid to
+  a receiver this wallet did not issue itself (a wallet restored from a
+  viewing key or a seed, say), it is a unified address holding only that
+  receiver, which other software may write with more receivers.
 
 - Shielding: `zipherd_shield` (extension) shields all transparent funds into
   the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async

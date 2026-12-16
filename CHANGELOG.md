@@ -28,6 +28,9 @@ minor version, not a patch. A caller that credits transparent deposits from
   - `spendable` is false for Sapling notes (zipherd does not spend Sapling),
     for shielded coinbase that is not mature yet, and for everything on a
     wallet without spending keys.
+  - A note's `address` is the unified address this wallet handed out, or,
+    for a receiver it did not issue itself, a unified address holding only
+    that receiver.
   - The address filter takes shielded addresses too; a duplicate address is
     refused (-8). A fourth argument `include_unsafe` is accepted; every
     listed entry is `safe`, so it changes nothing.
