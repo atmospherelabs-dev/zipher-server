@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-16
+
 **Breaking: `listunspent` now also lists shielded notes.** This needs a
 minor version, not a patch. A caller that credits transparent deposits from
 `listunspent` must filter on `pool == "transparent"` before upgrading, or set
