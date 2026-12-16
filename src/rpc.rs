@@ -2488,6 +2488,64 @@ mod tests {
         assert!(v["result"]["opid"].is_string(), "{v}");
     }
 
+    /// ZIP 219: once the node's tip puts the next block at or past NU8, every
+    /// send RPC refuses a Sapling-only recipient with one clear error, whatever
+    /// the privacy policy; an Orchard receiver is still paid.
+    #[tokio::test]
+    async fn sapling_recipients_are_refused_from_nu8() {
+        use zcash_protocol::consensus::{NetworkUpgrade, Parameters};
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let call = |s: Arc<AppState>, method: &str, params: String| {
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let network = s.config.chain.network();
+        let nu8 = u32::from(network.activation_height(NetworkUpgrade::Nu8).unwrap());
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(PHRASE).unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &mnemonic.to_seed(""), zip32::AccountId::ZERO)
+                .unwrap();
+        let (_, pa) = usk.to_unified_full_viewing_key().sapling().unwrap().default_address();
+        let zs = zcash_keys::address::Address::Sapling(Box::new(pa)).encode(&network);
+        let ua = call(s.clone(), "getnewaddress", "[]".into()).await["result"].as_str().unwrap().to_string();
+        let zip219 = |v: &Value| {
+            v["error"]["code"] == json!(code::INVALID_PARAMETER)
+                && v["error"]["message"].as_str().unwrap_or("").contains("ZIP 219")
+        };
+        let pay = |to: &str| format!(r#"["ANY_ORCHARD",[{{"address":"{to}","amount":0.1}}],1,null,"NoPrivacy"]"#);
+
+        // The block before NU8 is the last that can still take a Sapling output.
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(nu8 - 2));
+        let v = call(s.clone(), "z_sendmany", pay(&zs)).await;
+        assert!(v["result"].is_string(), "{v}");
+
+        s.status.write().await.node_tip = Some(BlockHeight::from_u32(nu8 - 1));
+        let v = call(s.clone(), "z_sendmany", pay(&zs)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(
+            s.clone(),
+            "z_sendmany",
+            format!(r#"["ANY_TADDR",[{{"address":"{zs}","amount":0.1}}],1,null,"NoPrivacy"]"#),
+        )
+        .await;
+        assert!(zip219(&v), "transparent source: {v}");
+        let v = call(s.clone(), "sendtoaddress", format!(r#"["{zs}",0.1]"#)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(s.clone(), "sendmany", format!(r#"["",{{"{ua}":0.1,"{zs}":0.1}}]"#)).await;
+        assert!(zip219(&v), "{v}");
+        let v = call(
+            s.clone(),
+            "z_mergetoaddress",
+            format!(r#"[["ANY_ORCHARD"],"{zs}",null,null,null,null,"AllowRevealedAmounts"]"#),
+        )
+        .await;
+        assert!(zip219(&v), "{v}");
+        // A Unified Address with an Orchard receiver is paid in Orchard.
+        let v = call(s.clone(), "z_sendmany", pay(&ua)).await;
+        assert!(v["result"].is_string(), "{v}");
+    }
+
     #[tokio::test]
     async fn transparent_sources_follow_privacy_policies() {
         let dir = tempfile::tempdir().unwrap();
