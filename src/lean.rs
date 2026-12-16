@@ -1704,7 +1704,9 @@ pub async fn scan_shared(
         };
         stats.fetch_wait_ms += t.elapsed().as_millis();
         let bytes: usize = blocks.iter().map(prost::Message::encoded_len).sum();
-        let resized = crate::tune::next_scan_batch(max_batch, b - a, bytes, budget);
+        // Only a full batch says how large the next should be: the last one
+        // of a pass (and every pass at the tip) holds only what is left.
+        let resized = if b <= to { crate::tune::next_scan_batch(max_batch, b - a, bytes, budget) } else { batch };
         if resized != batch {
             tracing::debug!(
                 "scan batch {a}..{b}: {} MiB of compact blocks; next batches {resized} blocks",
