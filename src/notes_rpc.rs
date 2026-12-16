@@ -206,6 +206,28 @@ pub async fn zipherd_notesummary(state: &Arc<AppState>, params: &[Value]) -> Rpc
     Ok(summary_json(&summary))
 }
 
+/// `zipherd_importaddresses ["address",...]`: record Unified Addresses
+/// another wallet (zecd) handed out for this wallet's key, so deposits to
+/// them are listed under those exact strings. Anything that is not a Unified
+/// Address is skipped, so the other wallet's whole address list can be given.
+pub async fn zipherd_importaddresses(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+    let list = match params {
+        [Value::Array(list)] => list,
+        _ => {
+            return Err(RpcError::new(code::INVALID_PARAMETER, "zipherd_importaddresses takes one array of addresses"));
+        }
+    };
+    let addresses: Vec<String> = list
+        .iter()
+        .map(|v| v.as_str().map(str::to_string))
+        .collect::<Option<_>>()
+        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
+    // As when issuing: the indices are remembered in the service database,
+    // so a rebuilt store does not hand them out again.
+    let done = crate::rpc::issue_address(state, move |w| w.import_addresses(&addresses)).await?;
+    serde_json::to_value(done).map_err(|e| RpcError::from(anyhow::Error::from(e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -54,7 +54,7 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
     let ismine = crate::rpc::with_w(state, move |w| {
         Ok(match &parsed {
             Address::Transparent(t) => w.transparent_receivers()?.contains_key(t),
-            _ => w.handed_out_addresses()?.contains(&owned),
+            _ => w.handed_out_addresses()?.contains(&w.reported_address(&owned)?),
         })
     })
     .await?;

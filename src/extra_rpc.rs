@@ -87,7 +87,7 @@ async fn ownership(state: &Arc<AppState>, parsed: Address, encoded: String) -> R
                 Some((scope, _)) => (true, Some(*scope == zcash_transparent::keys::TransparentKeyScope::INTERNAL)),
                 None => (false, None),
             },
-            _ => (w.handed_out_addresses()?.contains(&encoded), Some(false)),
+            _ => (w.handed_out_addresses()?.contains(&w.reported_address(&encoded)?), Some(false)),
         })
     })
     .await

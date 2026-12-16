@@ -379,6 +379,10 @@ const METHODS: &[(&str, &str)] = &[
         "zipherd_notesummary",
         "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held, and held_by reason; node store)",
     ),
+    (
+        "zipherd_importaddresses",
+        "zipherd_importaddresses [\"address\",...]  (record Unified Addresses another wallet, such as zecd, handed out for this wallet's key, so deposits to them are listed under those exact strings; other kinds of address are skipped; node store)",
+    ),
     ("validateaddress", "validateaddress \"address\""),
     (
         "z_mergetoaddress",
@@ -511,6 +515,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "listunspent" => transparent_rpc::listunspent(state, params).await,
         "z_listunspent" => crate::notes_rpc::z_listunspent(state, params).await,
         "zipherd_notesummary" => crate::notes_rpc::zipherd_notesummary(state, params).await,
+        "zipherd_importaddresses" => crate::notes_rpc::zipherd_importaddresses(state, params).await,
         "z_shieldcoinbase" => transparent_rpc::z_shieldcoinbase(state, ctx, params).await,
         "z_mergetoaddress" => send_rpc::z_mergetoaddress(state, ctx, params).await,
         "createwallet" => wallet_rpc::createwallet(state, params).await,
@@ -1843,7 +1848,29 @@ mod tests {
             async move { post(s, Some("__cookie__:secret"), &body).await.1 }
         };
         let list = |params: String| call(format!(r#"{{"method":"listunspent","params":{params},"id":1}}"#));
-        let ua = call(r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        // An Orchard-only address, handed out at a diversifier index where
+        // the key has a Sapling receiver too; and that index's other forms.
+        let (j, full, sapling) = {
+            use zcash_keys::address::Address;
+            let network = s.config.chain.network();
+            let lean = s.backend.lean().unwrap().lock().await;
+            let keys = lean.tx_keys(&network).unwrap();
+            let k = keys.addr(crate::wstore::LEAN_ACCOUNT).unwrap();
+            (crate::parity_rpc::SHIELDED_FLOOR..)
+                .find_map(|j| {
+                    let full = k.full_address(&network, &zip32::DiversifierIndex::try_from(j).unwrap())?;
+                    let Some(Address::Unified(u)) = Address::decode(&network, &full) else { return None };
+                    let sapling = Address::Sapling(Box::new(*u.sapling()?)).encode(&network);
+                    Some((j, full, sapling))
+                })
+                .unwrap()
+        };
+        let ua = call(format!(r#"{{"method":"z_getaddressforaccount","params":[0,["orchard"],{j}],"id":1}}"#)).await
+            ["result"]["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(ua, full);
         let deposit = {
             let lean = s.backend.lean().unwrap().lock().await;
             lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap().encoded.clone()
@@ -1921,6 +1948,17 @@ mod tests {
         let at = list(format!(r#"[1,9999999,["{ua}"]]"#)).await["result"].clone();
         assert_eq!(at.as_array().unwrap().iter().map(id).map(|(p, _)| p).collect::<Vec<_>>(), ["sapling", "orchard"]);
         assert_eq!(list(format!(r#"[1,9999999,"{ua}"]"#)).await["result"], at);
+        // The same address written with other receivers (every receiver
+        // the key has there, the bare Sapling address) is the same address.
+        for form in [full, sapling] {
+            assert_eq!(list(format!(r#"[1,9999999,["{form}"]]"#)).await["result"], at, "{form}");
+            let z = call(format!(r#"{{"method":"z_listunspent","params":[1,9999999,true,["{form}"]],"id":1}}"#)).await;
+            let same = call(format!(r#"{{"method":"z_listunspent","params":[1,9999999,true,["{ua}"]],"id":1}}"#)).await;
+            assert_eq!(z["result"], same["result"], "{form}");
+            assert!(z["result"].as_array().unwrap().iter().any(|n| n["address"] == json!(ua)), "{z}");
+            let v = call(format!(r#"{{"method":"z_validateaddress","params":["{form}"],"id":1}}"#)).await;
+            assert_eq!(v["result"]["ismine"], json!(true), "{v}");
+        }
         let t_only = list(format!(r#"[1,9999999,["{deposit}"]]"#)).await["result"].clone();
         assert_eq!(t_only, json!([rows[0]]));
         assert_eq!(list(format!(r#"[1,9999999,["{deposit}","{ua}"]]"#)).await["result"].as_array().unwrap().len(), 3);
@@ -1941,6 +1979,19 @@ mod tests {
         let all = list("[]".into()).await["result"].clone();
         let spendable: Vec<bool> = all.as_array().unwrap().iter().map(|r| r["spendable"].as_bool().unwrap()).collect();
         assert_eq!(spendable, [true, false, false, true, true], "{all}");
+
+        // Importing another wallet's address list: the address we handed out
+        // stays ours, a transparent one is skipped, nothing is rewritten.
+        let import =
+            |params: String| call(format!(r#"{{"method":"zipherd_importaddresses","params":{params},"id":1}}"#));
+        let done = import(format!(r#"[["{deposit}","{ua}"]]"#)).await;
+        assert_eq!(
+            done["result"],
+            json!({"imported": 0, "already_reported": 1, "kept": [], "skipped": 1, "not_ours": [], "rows_rewritten": 0}),
+            "{done}"
+        );
+        assert_eq!(import("[]".into()).await["error"]["code"], json!(code::INVALID_PARAMETER));
+        assert_eq!(import("[[1]]".into()).await["error"]["code"], json!(code::TYPE_ERROR));
     }
 
     /// `listunspent_shielded = false`: transparent outputs only, in the shape

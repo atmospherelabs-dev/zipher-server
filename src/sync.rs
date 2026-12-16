@@ -577,6 +577,13 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             replaced_tip(&client, shared, tip).await?;
             // Once per store: v7 coinbase flags an earlier build stored wrong.
             crate::lean_cb::recheck_logged(&client, config.chain.network(), shared).await;
+            // Once per store: receive addresses an earlier build wrote with
+            // only the paid receiver.
+            match shared.lock().await.rewrite_received_addresses(&config.chain.network()) {
+                Ok(Some(n)) if n > 0 => tracing::info!("received-address form: {n} history rows rewritten"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("rewriting stored receive addresses failed (retried next pass): {e:#}"),
+            }
             let from = {
                 let s = shared.lock().await;
                 match s.scanned_height() {

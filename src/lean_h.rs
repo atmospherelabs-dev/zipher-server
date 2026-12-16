@@ -311,7 +311,7 @@ impl Store {
         Ok((encoded, crate::parity_rpc::div_u128(&j)))
     }
 
-    fn handed_out_ua(&self, account: u32, j: &zip32::DiversifierIndex) -> Result<Option<String>> {
+    pub(crate) fn handed_out_ua(&self, account: u32, j: &zip32::DiversifierIndex) -> Result<Option<String>> {
         let mut q = self.conn.prepare_cached("SELECT address FROM ua_addrs WHERE account = ?1 AND div_index = ?2")?;
         let mut rows = q.query(rusqlite::params![account, &j.as_bytes()[..]])?;
         Ok(match rows.next()? {
@@ -431,33 +431,34 @@ impl Store {
 
         let mut rows: Vec<OutRow> = vec![];
         for Decrypted { pool, index, account, tt, value_zat, memo, address } in outs {
-            let address = match address {
-                OutAddress::Sapling(s) => Some(s),
-                // A receive to one of our addresses: the UA we handed out at
-                // that diversifier index, else a UA with just this receiver.
-                OutAddress::Orchard { index: j, alone } => match j {
-                    Some(j) => match self.handed_out_ua(account, &j)? {
-                        Some(ua) => Some(ua),
-                        None => {
-                            // Paid at an address this store did not hand out
-                            // (a restore, or a store rebuilt from the
-                            // birthday): reserve its index, so the address
-                            // sequence continues after it instead of handing
-                            // it out again to someone else. Only the index:
-                            // the string handed out there (which may have
-                            // had a Sapling receiver too) is not known, and
-                            // a later request for that index records it.
-                            if tt == TransferType::Incoming
-                                && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
-                                    .contains(&crate::parity_rpc::div_u128(&j))
-                            {
-                                self.reserve_paid_index(account, &j)?;
-                            }
-                            alone
-                        }
-                    },
-                    None => alone,
-                },
+            // A receive at one of our addresses: the address reported at that
+            // diversifier index (the one we handed out there, else the one
+            // with every receiver the key has: see `lean_addr`). Any other
+            // output: an address with just the receiver it paid.
+            let (j, alone) = match address {
+                OutAddress::Sapling { index, alone } => (index, Some(alone)),
+                OutAddress::Orchard { index, alone } => (index, alone),
+            };
+            let address = match j {
+                Some(j) => {
+                    let (at, handed_out) = self.address_at(network, account, &j)?;
+                    // Paid at an address this store did not hand out (a
+                    // restore, or a store rebuilt from the birthday): reserve
+                    // its index, so the address sequence continues after it
+                    // instead of handing it out again to someone else. Only
+                    // the index: the string handed out there (which may have
+                    // had fewer receivers) is not known, and a later request
+                    // for that index records it.
+                    if !handed_out
+                        && tt == TransferType::Incoming
+                        && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
+                            .contains(&crate::parity_rpc::div_u128(&j))
+                    {
+                        self.reserve_paid_index(account, &j)?;
+                    }
+                    at.or(alone)
+                }
+                None => alone,
             };
             // Back to the account that funded it: change. To our internal key
             // in a transaction we did not fund (someone else spending with the
@@ -863,6 +864,8 @@ pub struct TxKeys {
     of: Vec<(u32, String)>,
     sapling: Vec<SaplingKeys>,
     orchard: Vec<OrchardKeys>,
+    /// Each account's viewing key, for the addresses its notes are reported at.
+    addr: Vec<crate::lean_addr::AddrKeys>,
 }
 
 struct SaplingKeys {
@@ -885,13 +888,12 @@ struct OrchardKeys {
 /// The recipient of a decrypted output, as far as it can be worked out without the store.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OutAddress {
-    Sapling(String),
+    /// Its diversifier index under the account's external key (if it is one
+    /// of ours), and the bare Sapling address.
+    Sapling { index: Option<zip32::DiversifierIndex>, alone: String },
     /// Its diversifier index under the account's external key (if it is one
     /// of ours), and a Unified Address with just this receiver.
-    Orchard {
-        index: Option<zip32::DiversifierIndex>,
-        alone: Option<String>,
-    },
+    Orchard { index: Option<zip32::DiversifierIndex>, alone: Option<String> },
 }
 
 /// A shielded output one of our keys decrypted.
@@ -910,8 +912,12 @@ pub(crate) struct Decrypted {
 impl TxKeys {
     pub fn new(network: &Network, accounts: &[crate::lean::AccountRow]) -> Result<Self> {
         use zip32::Scope;
-        let mut keys =
-            TxKeys { of: accounts.iter().map(|a| (a.id, a.ufvk.clone())).collect(), sapling: vec![], orchard: vec![] };
+        let mut keys = TxKeys {
+            of: accounts.iter().map(|a| (a.id, a.ufvk.clone())).collect(),
+            sapling: vec![],
+            orchard: vec![],
+            addr: vec![],
+        };
         for a in accounts {
             let ufvk = UnifiedFullViewingKey::decode(network, &a.ufvk).map_err(|e| anyhow!("account {}: {e}", a.id))?;
             if let Some(d) = ufvk.sapling() {
@@ -932,8 +938,14 @@ impl TxKeys {
                     ivk,
                 });
             }
+            keys.addr.push(crate::lean_addr::AddrKeys::new(a.id, ufvk));
         }
         Ok(keys)
+    }
+
+    /// The viewing key of `account`, for its addresses.
+    pub(crate) fn addr(&self, account: u32) -> Option<&crate::lean_addr::AddrKeys> {
+        self.addr.iter().find(|k| k.account == account)
     }
 
     /// Whether these keys are still those of `accounts`.
@@ -977,6 +989,7 @@ impl TxKeys {
                                 .map(|r| (r, TransferType::Outgoing))
                         });
                     if let Some(((note, _, memo), tt)) = found {
+                        let a = note.recipient();
                         out.push(Decrypted {
                             pool: Pool::Sapling,
                             index: index as u32,
@@ -984,7 +997,10 @@ impl TxKeys {
                             tt,
                             value_zat: note.value().inner(),
                             memo: meaningful_memo(&memo),
-                            address: OutAddress::Sapling(Address::Sapling(Box::new(note.recipient())).encode(network)),
+                            address: OutAddress::Sapling {
+                                index: self.addr(k.account).and_then(|keys| keys.sapling_index(&a)),
+                                alone: Address::Sapling(Box::new(a)).encode(network),
+                            },
                         });
                     }
                 }

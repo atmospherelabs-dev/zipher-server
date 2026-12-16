@@ -423,11 +423,39 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   PCZT or a mempool spend are left out, as in `z_listunspent`, which still
   has the per-note detail (memo, change flag, held state). The address filter
   takes shielded addresses as well and matches a note by the address it was
-  paid to; change matches none; a duplicate address is refused. A note's
-  `address` is the unified address this wallet handed out; for a note paid to
-  a receiver this wallet did not issue itself (a wallet restored from a
-  viewing key or a seed, say), it is a unified address holding only that
-  receiver, which other software may write with more receivers.
+  paid to; change matches none; a duplicate address is refused.
+
+- **The address a shielded payment is listed at** (node store; `listunspent`,
+  `z_listunspent`, `listtransactions`, `listreceivedbyaddress` and the other
+  history methods agree). One diversifier index has several unified
+  addresses, one per set of receivers, all paying the same wallet:
+  - An address this wallet handed out is listed exactly as handed out,
+    whichever of its receivers was paid.
+  - A payment at an address this wallet did not hand out (a wallet restored
+    from a seed or a viewing key, say) is listed at the unified address with
+    every receiver the key has at that index: Orchard, Sapling where the
+    index has one, and P2PKH below index 2^31 when the key has a transparent
+    part. zecd writes the same string for an address it did not hand out
+    itself, so the two agree on these.
+  - zecd lists an address it handed out itself as handed out (Orchard only,
+    by default), and which addresses those were is in its database, not in
+    the viewing key. When moving a zecd wallet here, give zipherd that list
+    once: `zipherd_importaddresses ["address", ...]` (extension) records
+    each unified address made of this wallet's receivers, and payments to
+    them, already stored or still to come, are listed under those strings.
+    zecd's `listreceivedbyaddress 0 true` lists them; the whole list can be
+    passed, other kinds of address are skipped. The answer counts what was
+    `imported`, `already_reported` (zipherd writes that string anyway) and
+    `skipped`, and names the addresses that are `not_ours` or `kept` (this
+    wallet had handed out another string at that index, which stays).
+    Imported indices are never handed out again.
+  - An address named in a request (an address filter, `getreceivedbyaddress`,
+    `z_validateaddress`) may be written with any set of this wallet's
+    receivers at that index; the answer names the address as listed.
+  - A Sapling note is listed at the unified address of its index, not at a
+    bare Sapling address. Stores written by earlier versions are rewritten
+    once at the next sync; `deposit` events already sent keep the address
+    they were sent with.
 
 - Shielding: `zipherd_shield` (extension) shields all transparent funds into
   the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
