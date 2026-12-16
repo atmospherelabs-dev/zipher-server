@@ -164,6 +164,7 @@ pub async fn sendtoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "subtractfeefromamount must be a boolean")),
     }
     no_fee_override(params.get(9))?;
+    refuse_sapling_now(state, [address]).await?;
     let recipients = vec![Recipient { address: address.to_string(), amount, memo: None }];
     let txid = execute(
         state,
@@ -204,6 +205,7 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
             })
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
+    refuse_sapling_now(state, recipients.iter().map(|r| r.address.as_str())).await?;
     fits_one_transaction(state, &recipients)?;
     let txid =
         execute(state, ctx, "sendmany", params, Work::Pay { recipients, minconf, source: send::Source::Shielded })
@@ -410,6 +412,45 @@ pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool
     }
 }
 
+/// ZIP 219: from NU8 the Sapling pool takes no new funds, and zipherd does
+/// not spend Sapling notes, so a payment to a Sapling-only address is
+/// refused with one clear error before any note is selected or proved. The
+/// transaction builder and every NU8 node would reject it too. `next_height`
+/// is the block the transaction would go into; `None` (the node cannot say)
+/// leaves the decision to the builder.
+pub(crate) fn refuse_sapling_after_nu8<'a>(
+    network: crate::net::Network,
+    next_height: Option<u32>,
+    addresses: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RpcError> {
+    use zcash_protocol::consensus::{BlockHeight, NetworkUpgrade, Parameters};
+    let Some(h) = next_height else { return Ok(()) };
+    if !network.is_nu_active(NetworkUpgrade::Nu8, BlockHeight::from_u32(h)) {
+        return Ok(());
+    }
+    if let Some(a) = addresses.into_iter().find(|a| needs_sapling(network, a)) {
+        return Err(param_err(format!(
+            "NU8 is active: the Sapling pool takes no new funds (ZIP 219), so the Sapling address {a} cannot be paid; \
+             ask the recipient for a unified address with an Orchard receiver"
+        )));
+    }
+    Ok(())
+}
+
+/// [`refuse_sapling_after_nu8`] at the node's current tip.
+async fn refuse_sapling_now<'a>(
+    state: &Arc<AppState>,
+    addresses: impl IntoIterator<Item = &'a str>,
+) -> Result<(), RpcError> {
+    let addresses: Vec<&str> = addresses.into_iter().collect();
+    let network = state.config.chain.network();
+    if !addresses.iter().any(|a| needs_sapling(network, a)) {
+        return Ok(());
+    }
+    let next = crate::rpc::node_tip(state).await.map(|t| t + 1);
+    refuse_sapling_after_nu8(network, next, addresses)
+}
+
 /// A unified address whose only payable receiver is post-quantum transparent.
 pub(crate) fn is_pq_only(network: crate::net::Network, address: &str) -> bool {
     matches!(
@@ -455,6 +496,7 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
         };
         recipients.push(Recipient { address: address.to_string(), amount, memo });
     }
+    refuse_sapling_now(state, recipients.iter().map(|r| r.address.as_str())).await?;
     let transparent = recipients.iter().filter(|r| is_transparent(network, &r.address)).count();
     policy.check(source != send::Source::Shielded, transparent, recipients.len())?;
     if source == send::Source::Shielded {
@@ -569,6 +611,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
     }
 
     policy.check(false, usize::from(to_transparent), 1)?;
+    refuse_sapling_now(state, [to.as_str()]).await?;
     policy.check_sapling(usize::from(needs_sapling(network, &to)))?;
     if to_transparent && memo.is_some() {
         return Err(param_err("A memo cannot be sent to a transparent address"));
@@ -2010,6 +2053,34 @@ pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// ZIP 219 on Mainnet: a Sapling-only recipient can be paid into the last
+    /// block before NU8, not into NU8's first; an unknown height leaves the
+    /// decision to the builder, and other recipients are never affected.
+    #[test]
+    fn sapling_recipients_are_refused_from_the_first_nu8_block() {
+        let network = crate::net::Network::MainNetwork;
+        let mnemonic = bip0039::Mnemonic::<bip0039::English>::from_phrase(
+            "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
+        )
+        .unwrap();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &mnemonic.to_seed(""), zip32::AccountId::ZERO)
+                .unwrap();
+        let ufvk = usk.to_unified_full_viewing_key();
+        let (_, pa) = ufvk.sapling().unwrap().default_address();
+        let zs = zcash_keys::address::Address::Sapling(Box::new(pa)).encode(&network);
+        let (ua, _) = ufvk.default_address(zcash_keys::keys::UnifiedAddressRequest::SHIELDED).unwrap();
+        let ua = ua.encode(&network);
+        let nu8 = crate::net::MAIN_NU8_HEIGHT;
+
+        assert!(refuse_sapling_after_nu8(network, Some(nu8 - 1), [zs.as_str()]).is_ok());
+        let e = refuse_sapling_after_nu8(network, Some(nu8), [ua.as_str(), zs.as_str()]).unwrap_err();
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        assert!(e.message.contains("ZIP 219") && e.message.contains(&zs), "{}", e.message);
+        assert!(refuse_sapling_after_nu8(network, Some(nu8 + 1_000), [ua.as_str()]).is_ok());
+        assert!(refuse_sapling_after_nu8(network, None, [zs.as_str()]).is_ok());
+    }
 
     use crate::store::{FINALITY_MARGIN, Store};
 

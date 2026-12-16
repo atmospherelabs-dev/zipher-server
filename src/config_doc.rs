@@ -361,7 +361,7 @@ pub const KEYS: &[Key] = &[
         Expert,
         None,
         "\"/path/to/.zcash-params\"",
-        "Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses).",
+        "Set when the Sapling parameters are not in ~/.zcash-params (needed only to pay Sapling addresses, before NU8).",
     ),
     key(
         "deposit_confirmations",

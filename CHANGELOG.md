@@ -6,6 +6,21 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
+Refuses payments to Sapling-only addresses from NU8 with a clear error.
+Upgrading needs no action.
+
+### Fixed
+
+- From NU8 the Sapling pool takes no new funds (ZIP 219), and zipherd does
+  not spend Sapling notes, so it can no longer pay a Sapling-only address.
+  `sendtoaddress`, `sendmany`, `z_sendmany` and `z_mergetoaddress` now
+  refuse one with a clear error (-8, naming ZIP 219) once the next block is
+  NU8's or later, whatever the privacy policy. Until now they advised
+  `AllowRevealedAmounts`, and the send then failed in the transaction
+  builder. Unified Addresses with an Orchard receiver are paid as before.
+
 ## [0.3.0] - 2026-12-15
 
 Post-quantum transparent (Bonsai) addresses and payments on Mainnet, from
