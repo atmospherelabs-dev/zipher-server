@@ -1,6 +1,7 @@
-//! Transparent deposits: `validateaddress`, `listunspent`, `z_shieldcoinbase`
-//! and `zipherd_shield` (zipherd extension that shields every transparent
-//! deposit into the wallet's shielded pool).
+//! Transparent deposits: `validateaddress`, `listunspent` (which also lists
+//! the unspent shielded notes, as zecd does), `z_shieldcoinbase` and
+//! `zipherd_shield` (zipherd extension that shields every transparent deposit
+//! into the wallet's shielded pool).
 
 use std::sync::Arc;
 
@@ -8,8 +9,12 @@ use crate::net::Network;
 use serde_json::{Value, json};
 use zcash_client_backend::data_api::CoinbaseFilter;
 use zcash_keys::address::Address;
+use zcash_primitives::transaction::TxId;
+use zcash_protocol::value::Zatoshis;
 use zcash_transparent::address::TransparentAddress;
 
+use crate::lean::{COINBASE_MATURITY, Pool};
+use crate::lean_n::{NoteFilter, NoteRow};
 use crate::rpc::{AppState, RpcError, code};
 use crate::send_rpc::{self, Ctx, Work};
 use crate::wallet;
@@ -98,44 +103,149 @@ fn opt_u32(v: Option<&Value>, default: u32, name: &str) -> Result<u32, RpcError>
     }
 }
 
-/// `listunspent ( minconf maxconf ["address",...] )` over the wallet's
-/// transparent outputs: the deposit view exchanges poll. Shielded notes are
-/// not listed (they have no address-level outpoints).
-pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
-    let minconf = opt_u32(params.first(), 1, "minconf")?;
-    let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
-    if minconf == 0 {
-        return Err(param_err("minconf must be at least 1; unconfirmed transparent outputs are not tracked"));
+/// The transparent addresses and the (encoded) shielded addresses of a
+/// `listunspent` address filter.
+type AddrFilter = (Vec<TransparentAddress>, Vec<String>);
+
+/// `listunspent`'s address filter when shielded notes are listed too: any
+/// address of this network, split into transparent ones and (encoded)
+/// shielded ones. `None` for every address, as [`parse_taddrs`]. A duplicate
+/// is refused, as in Bitcoin Core and zecd.
+fn parse_any_addrs(network: Network, v: Option<&Value>) -> Result<Option<AddrFilter>, RpcError> {
+    let one;
+    let list: &[Value] = match v {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s == "*" => return Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => return Ok(None),
+        Some(s @ Value::String(_)) => {
+            one = [s.clone()];
+            &one
+        }
+        Some(Value::Array(a)) => a,
+        _ => return Err(RpcError::new(code::TYPE_ERROR, "addresses must be \"*\", an address or an array")),
+    };
+    let (mut taddrs, mut shielded) = (Vec::new(), Vec::<String>::new());
+    let mut seen = std::collections::HashSet::new();
+    for v in list {
+        let s = v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
+        let Some(parsed) = Address::decode(&network, s) else {
+            return Err(RpcError::new(code::INVALID_ADDRESS, format!("Not an address of this network: {s}")));
+        };
+        if !seen.insert(s) {
+            return Err(param_err(format!("Invalid parameter, duplicated address: {s}")));
+        }
+        match parsed {
+            Address::Transparent(t) => taddrs.push(t),
+            Address::Sapling(_) | Address::Unified(_) => shielded.push(s.to_string()),
+            // A TEX address never receives into this wallet: it matches nothing.
+            Address::Tex(_) => {}
+        }
     }
+    Ok(Some((taddrs, shielded)))
+}
+
+/// A shielded note as a `listunspent` entry, in Bitcoin Core's UTXO shape as
+/// zecd lists it: `txid` and `vout` name the output (Sapling) or action
+/// (Orchard, Ironwood) that created the note, `address` is the address it was
+/// paid to (empty for change, and until history names one) and `pool` says
+/// which pool. There is no `scriptPubKey` and no `generated`.
+fn note_entry(n: &NoteRow, tip: u32, can_spend: bool) -> Value {
+    let confirmations = tip.saturating_sub(n.height) + 1;
+    // Sapling funds cannot be spent by this wallet, and shielded coinbase
+    // only once it is mature.
+    let spendable = can_spend && n.pool != Pool::Sapling && !(n.coinbase && confirmations < COINBASE_MATURITY);
+    let address = if n.is_change { "" } else { n.address.as_deref().unwrap_or("") };
+    json!({
+        "txid": TxId::from_bytes(n.txid).to_string(),
+        "vout": n.index,
+        "address": address,
+        "amount": wallet::zec_amount(Zatoshis::const_from_u64(n.value_zat)),
+        "confirmations": confirmations,
+        "spendable": spendable,
+        "solvable": true,
+        "safe": true,
+        "pool": n.pool.name(),
+    })
+}
+
+fn utxo_entry(o: &crate::wstore::UtxoRow, network: Network, spendable: bool, pool: bool) -> Value {
+    let mut entry = json!({
+        "txid": o.txid,
+        "vout": o.vout,
+        "address": Address::Transparent(o.address).encode(&network),
+        "scriptPubKey": hex::encode(wallet::script_bytes(&o.address)),
+        "amount": wallet::zec_amount(o.value),
+        "confirmations": o.confirmations,
+        "generated": o.coinbase,
+        "spendable": spendable,
+        "solvable": true,
+        "safe": true,
+    });
+    if pool {
+        entry["pool"] = json!("transparent");
+    }
+    entry
+}
+
+/// `listunspent ( minconf maxconf ["address",...] include_unsafe )`: the
+/// wallet's unspent funds in Bitcoin Core's UTXO shape, as zecd answers it.
+/// Transparent outputs come first, then one entry per unspent shielded note
+/// (oldest first; see [`note_entry`]); every entry names its `pool`
+/// (`"transparent"`, `"sapling"`, `"orchard"` or `"ironwood"`).
+///
+/// Only mined funds are listed, so every entry is `safe` and `include_unsafe`
+/// changes nothing. Notes held by an unmined send, an open PCZT or a mempool
+/// spend are left out, as in `z_listunspent`. An address filter matches a
+/// note by the address it was paid to; change matches no address.
+///
+/// With `listunspent_shielded = false` (and on the SDK store, which does not
+/// list notes) only transparent outputs are listed, without `pool`: the
+/// answer before shielded notes were added, as zcashd gives it.
+pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
+    // Bitcoin Core, zcashd and zecd callers pass 0. Unmined funds are never
+    // listed (a deposit view must not show what may not confirm), so 0 answers
+    // as 1, like `getreceivedbyaddress`.
+    let minconf = opt_u32(params.first(), 1, "minconf")?.max(1);
+    let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
     let network = state.config.chain.network();
-    let filter = parse_taddrs(network, params.get(2))?;
+    let shielded = state.config.listunspent_shielded;
+    // `None`: every address. Otherwise the transparent addresses asked for
+    // and, when notes are listed, the shielded ones.
+    let filter: Option<AddrFilter> = if shielded {
+        match params.get(3) {
+            None | Some(Value::Null | Value::Bool(_)) => {}
+            Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "include_unsafe must be a boolean")),
+        }
+        parse_any_addrs(network, params.get(2))?
+    } else {
+        parse_taddrs(network, params.get(2))?.map(|t| (t, Vec::new()))
+    };
     // A wallet without spending keys cannot spend them (zcashd and Bitcoin
     // Core report watch-only outputs so); they stay solvable.
     let spendable = !state.config.is_watch_only();
     crate::rpc::with_w(state, move |w| {
         let ours: Vec<TransparentAddress> = w.transparent_receivers()?.into_keys().collect();
-        let addrs: Vec<TransparentAddress> = match filter.clone() {
-            Some(f) => f.into_iter().filter(|a| ours.contains(a)).collect(),
+        let addrs: Vec<TransparentAddress> = match &filter {
+            Some((f, _)) => f.iter().filter(|a| ours.contains(a)).copied().collect(),
             None => ours,
         };
+        let shielded = shielded && w.lists_notes();
         let mut rows = Vec::new();
         for o in w.spendable_utxos(&addrs, minconf)? {
             // Belt and braces: never report an output below the requested depth.
             if o.confirmations < minconf || o.confirmations > maxconf {
                 continue;
             }
-            rows.push(json!({
-                "txid": o.txid,
-                "vout": o.vout,
-                "address": Address::Transparent(o.address).encode(&network),
-                "scriptPubKey": hex::encode(wallet::script_bytes(&o.address)),
-                "amount": wallet::zec_amount(o.value),
-                "confirmations": o.confirmations,
-                "generated": o.coinbase,
-                "spendable": spendable,
-                "solvable": true,
-                "safe": true,
-            }));
+            rows.push(utxo_entry(&o, network, spendable, shielded));
+        }
+        let addresses = filter.as_ref().map(|(_, s)| s.clone());
+        // An address filter naming no shielded address matches no note.
+        if shielded && maxconf >= minconf && addresses.as_ref().is_none_or(|a| !a.is_empty()) {
+            let by_address = addresses.is_some();
+            let (tip, notes) = w.unspent_notes(&NoteFilter { minconf, maxconf, addresses, include_held: false })?;
+            rows.reserve(notes.len());
+            // Change is listed without an address, so no address matches it.
+            rows.extend(notes.iter().filter(|n| !(by_address && n.is_change)).map(|n| note_entry(n, tip, spendable)));
         }
         Ok(Value::Array(rows))
     })

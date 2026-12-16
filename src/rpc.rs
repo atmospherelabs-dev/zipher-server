@@ -367,7 +367,10 @@ const METHODS: &[(&str, &str)] = &[
     ("listsinceblock", "listsinceblock ( \"blockhash\" target_confirmations )"),
     ("listtransactions", "listtransactions ( \"*\" count skip )"),
     ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
-    ("listunspent", "listunspent ( minconf maxconf [\"address\",...] )  (transparent outputs)"),
+    (
+        "listunspent",
+        "listunspent ( minconf maxconf [\"address\",...] include_unsafe )  (transparent outputs, then unspent shielded notes as txid/vout entries with address \"\" for change; each entry names its pool; only mined funds, minconf 0 answers as 1; held notes left out; transparent only with listunspent_shielded = false)",
+    ),
     (
         "z_listunspent",
         "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] null includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; no asOfHeight)",
@@ -1114,7 +1117,10 @@ mod tests {
     }
 
     fn lean_state_at(dir: &std::path::Path, auth: Arc<crate::auth::Auth>, node: &str) -> Arc<AppState> {
-        let file = FileConfig { node_rpc: Some(node.into()), ..Default::default() };
+        lean_state_file(dir, auth, FileConfig { node_rpc: Some(node.into()), ..Default::default() })
+    }
+
+    fn lean_state_file(dir: &std::path::Path, auth: Arc<crate::auth::Auth>, file: FileConfig) -> Arc<AppState> {
         let config = Config::load_from(dir, file, Some(Chain::Test), None).unwrap();
         assert!(crate::wstore::uses_lean(&config));
         std::fs::create_dir_all(&config.datadir).unwrap();
@@ -1747,6 +1753,239 @@ mod tests {
         assert_eq!(t["result"]["private"], json!("1.50507"), "{t}");
         let t = call(r#"{"method":"z_gettotalbalance","id":1}"#).await;
         assert_eq!(t["result"]["private"], json!("1.505"), "{t}");
+    }
+
+    /// Shielded notes for the `listunspent` tests, on top of `lean_state`'s
+    /// transparent deposit (tip 1,000): immature Orchard coinbase, a held
+    /// Orchard note, a Sapling and an Orchard note paid to `ua`, Ironwood
+    /// change, a spent note and a payment still in the mempool.
+    async fn listunspent_notes(s: &Arc<AppState>, ua: &str) {
+        let mut lean = s.backend.lean().unwrap().lock().await;
+        let note = |i: u8, pool: crate::lean::Pool, height: u32, value: u64, scope: u8| crate::lean::Note {
+            pool,
+            txid: [i; 32],
+            index: u32::from(i) + 10,
+            height,
+            position: u64::from(i),
+            value_zat: value,
+            nf: [i; 32],
+            cm: [0; 32],
+            is_change: scope == 1,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 2,
+            pending: None,
+        };
+        use crate::lean::Pool::{Ironwood, Orchard, Sapling};
+        let mut coinbase = note(4, Orchard, 950, 26_000_000, 0);
+        coinbase.coinbase = true;
+        let mut held = note(5, Orchard, 980, 9_000_000, 0);
+        held.pending = Some(([0xb5; 32], 1_010));
+        let mut spent = note(6, Orchard, 800, 7, 0);
+        spent.spent = Some((900, [9; 32]));
+        lean.notes = vec![
+            coinbase,
+            held,
+            note(1, Sapling, 990, 30_000_000, 0),
+            note(2, Orchard, 990, 150_000_000, 0),
+            note(3, Ironwood, 999, 500_000, 1),
+            spent,
+        ];
+        // History: who each note was paid to (pool codes 2, 3, 4). The change
+        // row names an address too; it must not surface or match a filter.
+        for (i, pool, kind) in
+            [(1u8, 2, crate::lean_h::RECEIVE), (2, 3, crate::lean_h::RECEIVE), (3, 4, crate::lean_h::CHANGE)]
+        {
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                     VALUES (?1, ?2, ?3, 0, ?4, ?5, 1, NULL)",
+                    rusqlite::params![vec![i; 32], pool, u32::from(i) + 10, kind, ua],
+                )
+                .unwrap();
+        }
+        // A payment to us that is not mined: history knows it, the notes do not.
+        lean.conn
+            .execute(
+                "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                 VALUES (?1, NULL, NULL, NULL, 0, NULL, 0, x'00')",
+                [vec![0x77u8; 32]],
+            )
+            .unwrap();
+        lean.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                 VALUES (?1, 3, 0, 0, 0, ?2, 7000, NULL)",
+                rusqlite::params![vec![0x77u8; 32], ua],
+            )
+            .unwrap();
+    }
+
+    fn keys(v: &Value) -> Vec<&str> {
+        v.as_object().unwrap().keys().map(String::as_str).collect()
+    }
+
+    /// `listunspent` in zecd's shape (the default): transparent outputs, then
+    /// one entry per unspent shielded note, each naming its pool.
+    #[tokio::test]
+    async fn listunspent_lists_shielded_notes_by_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        assert!(s.config.listunspent_shielded);
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let list = |params: String| call(format!(r#"{{"method":"listunspent","params":{params},"id":1}}"#));
+        let ua = call(r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        let deposit = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap().encoded.clone()
+        };
+        listunspent_notes(&s, &ua).await;
+
+        // No spending key here (watch-only): everything is listed, nothing is spendable.
+        let all = list("[]".into()).await["result"].clone();
+        let rows = all.as_array().unwrap();
+        let id = |r: &Value| (r["pool"].as_str().unwrap().to_string(), r["txid"].as_str().unwrap()[..2].to_string());
+        assert_eq!(
+            rows.iter().map(id).collect::<Vec<_>>(),
+            [("transparent", "05"), ("orchard", "04"), ("sapling", "01"), ("orchard", "02"), ("ironwood", "03")]
+                .map(|(p, t)| (p.to_string(), t.to_string())),
+            "transparent first, then notes oldest first; held, spent and unmined ones left out: {all}"
+        );
+        assert!(rows.iter().all(|r| r["spendable"] == json!(false) && r["solvable"] == json!(true)), "{all}");
+        assert!(rows.iter().all(|r| r["safe"] == json!(true)));
+
+        // The transparent entry is what it was, plus its pool.
+        let t = &rows[0];
+        assert_eq!(
+            keys(t),
+            [
+                "address",
+                "amount",
+                "confirmations",
+                "generated",
+                "pool",
+                "safe",
+                "scriptPubKey",
+                "solvable",
+                "spendable",
+                "txid",
+                "vout"
+            ]
+        );
+        assert_eq!(t["address"], json!(deposit));
+        assert_eq!((&t["amount"], &t["confirmations"], &t["generated"]), (&json!(0.0005), &json!(51), &json!(false)));
+
+        // A note: the creating output or action as (txid, vout), no script, no `generated`.
+        for r in &rows[1..] {
+            assert_eq!(
+                keys(r),
+                ["address", "amount", "confirmations", "pool", "safe", "solvable", "spendable", "txid", "vout"],
+                "{r}"
+            );
+        }
+        assert_eq!(
+            rows[3],
+            json!({
+                "txid": "02".repeat(32), "vout": 12, "address": ua, "amount": 1.5, "confirmations": 11,
+                "spendable": false, "solvable": true, "safe": true, "pool": "orchard",
+            })
+        );
+        assert_eq!((&rows[2]["vout"], &rows[2]["address"], &rows[2]["amount"]), (&json!(11), &json!(ua), &json!(0.3)));
+        assert_eq!(rows[1]["address"], json!(""), "no history row yet: {all}");
+        // Change has no address, whatever history recorded.
+        assert_eq!((&rows[4]["address"], &rows[4]["confirmations"]), (&json!(""), &json!(2)));
+
+        // Depth. Unmined funds are never listed: minconf 0 answers as 1.
+        assert_eq!(list("[0]".into()).await["result"], all);
+        assert_eq!(list("[1,9999999,[],true]".into()).await["result"], all);
+        assert_eq!(list("[1,9999999,[],false]".into()).await["result"], all, "every entry is safe");
+        assert_eq!(list("[11]".into()).await["result"].as_array().unwrap().len(), 4);
+        assert_eq!(list("[12]".into()).await["result"].as_array().unwrap().len(), 2);
+        let shallow = list("[1,11]".into()).await["result"].clone();
+        assert_eq!(
+            shallow.as_array().unwrap().iter().map(id).map(|(p, _)| p).collect::<Vec<_>>(),
+            ["sapling", "orchard", "ironwood"]
+        );
+        assert_eq!(list("[5,2]".into()).await["result"], json!([]));
+
+        // Addresses: a note matches the address it was paid to, change matches none.
+        let at = list(format!(r#"[1,9999999,["{ua}"]]"#)).await["result"].clone();
+        assert_eq!(at.as_array().unwrap().iter().map(id).map(|(p, _)| p).collect::<Vec<_>>(), ["sapling", "orchard"]);
+        assert_eq!(list(format!(r#"[1,9999999,"{ua}"]"#)).await["result"], at);
+        let t_only = list(format!(r#"[1,9999999,["{deposit}"]]"#)).await["result"].clone();
+        assert_eq!(t_only, json!([rows[0]]));
+        assert_eq!(list(format!(r#"[1,9999999,["{deposit}","{ua}"]]"#)).await["result"].as_array().unwrap().len(), 3);
+        assert_eq!(list(r#"[1,9999999,"*"]"#.into()).await["result"], all);
+        assert_eq!(list(r#"[1,9999999,["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]]"#.into()).await["result"], json!([]));
+        let dup = list(format!(r#"[1,9999999,["{ua}","{ua}"]]"#)).await;
+        assert_eq!(dup["error"]["code"], json!(code::INVALID_PARAMETER), "{dup}");
+        assert_eq!(list(r#"[1,9999999,["nonsense"]]"#.into()).await["error"]["code"], json!(code::INVALID_ADDRESS));
+        assert_eq!(list(r#"[1,9999999,[],"yes"]"#.into()).await["error"]["code"], json!(code::TYPE_ERROR));
+
+        // `z_listunspent` is what it was (held notes still only on request).
+        let z = call(r#"{"method":"z_listunspent","params":[1,9999999,true],"id":1}"#.into()).await;
+        assert_eq!(z["result"].as_array().unwrap().len(), 4, "{z}");
+        assert!(z["result"][1].get("vout").is_none() && z["result"][1]["outindex"] == json!(11), "{z}");
+
+        // With a spending key: spendable, except Sapling and immature coinbase.
+        std::fs::write(s.config.seed_path(), b"{}").unwrap();
+        let all = list("[]".into()).await["result"].clone();
+        let spendable: Vec<bool> = all.as_array().unwrap().iter().map(|r| r["spendable"].as_bool().unwrap()).collect();
+        assert_eq!(spendable, [true, false, false, true, true], "{all}");
+    }
+
+    /// `listunspent_shielded = false`: transparent outputs only, in the shape
+    /// `listunspent` had before it listed notes.
+    #[tokio::test]
+    async fn listunspent_transparent_only_when_opted_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = FileConfig {
+            node_rpc: Some("http://127.0.0.1:1".into()),
+            listunspent_shielded: Some(false),
+            ..Default::default()
+        };
+        let s = lean_state_file(dir.path(), crate::auth::Auth::single("__cookie__:secret"), file);
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let ua = call(r#"{"method":"getnewaddress","id":1}"#.into()).await["result"].as_str().unwrap().to_string();
+        let (deposit, script) = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            let a = lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap();
+            (a.encoded.clone(), hex::encode(&a.script))
+        };
+        listunspent_notes(&s, &ua).await;
+        let want = json!([{
+            "txid": "05".repeat(32),
+            "vout": 0,
+            "address": deposit,
+            "scriptPubKey": script,
+            "amount": 0.0005,
+            "confirmations": 51,
+            "generated": false,
+            "spendable": false,
+            "solvable": true,
+            "safe": true,
+        }]);
+        let u = call(r#"{"method":"listunspent","id":1}"#.into()).await;
+        assert_eq!(u["result"], want, "no notes and no pool label: {u}");
+        assert_eq!(call(r#"{"method":"listunspent","params":[0],"id":1}"#.into()).await["result"], want);
+        // Its address filter is transparent-only, as before.
+        let z = call(format!(r#"{{"method":"listunspent","params":[1,9999999,["{ua}"]],"id":1}}"#)).await;
+        assert_eq!(z["error"]["code"], json!(code::INVALID_ADDRESS), "{z}");
+        // The notes are still there for `z_listunspent`.
+        let z = call(r#"{"method":"z_listunspent","params":[1,9999999,true],"id":1}"#.into()).await;
+        assert_eq!(z["result"].as_array().unwrap().len(), 4, "{z}");
     }
 
     /// A named wallet in the default wallet's node store: its own account
@@ -2406,8 +2645,9 @@ mod tests {
         assert_eq!(v["result"]["transparent"]["trusted"], json!(0.0));
         let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(v["result"], json!([]));
+        // Bitcoin Core callers pass minconf 0: answered as 1, not refused.
         let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[0],"id":1}"#).await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        assert_eq!(v["result"], json!([]), "{v}");
     }
 
     #[tokio::test]

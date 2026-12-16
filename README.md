@@ -396,7 +396,36 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
   array; an empty array means every address, as in Bitcoin Core and zcashd.
   On a wallet without spending keys (watch-only, offline signing) its outputs
-  are `spendable: false` and `solvable: true`. `zipherd_shield` (extension) shields all transparent funds into
+  are `spendable: false` and `solvable: true`.
+
+- **`listunspent` lists shielded notes too** (node store), in the shape zecd
+  uses: `listunspent ( minconf maxconf ["address",...] include_unsafe )`
+  returns the transparent outputs, then one entry per unspent shielded note,
+  oldest first. Every entry has a `pool`: `"transparent"`, `"sapling"`,
+  `"orchard"` or `"ironwood"`.
+
+  | Field | Transparent output | Shielded note |
+  |---|---|---|
+  | `txid`, `vout` | the outpoint | the transaction and the index of the Sapling output or Orchard/Ironwood action that created the note |
+  | `address` | the t-address | the address the note was paid to; `""` for change |
+  | `scriptPubKey`, `generated` | present | absent |
+  | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same; `safe` is always true |
+  | `spendable` | false without spending keys | also false for Sapling notes and immature shielded coinbase |
+  | `pool` | `"transparent"` | `"sapling"`, `"orchard"` or `"ironwood"` |
+
+  **If you credit transparent deposits from `listunspent`, keep only entries
+  with `pool == "transparent"`**: a shielded note's `(txid, vout)` is not an
+  outpoint and its entry is not a deposit to a t-address. To get transparent
+  outputs only, without `pool`, as zcashd answers and as zipherd answered
+  before it listed notes, set `listunspent_shielded = false` in
+  `zipherd.toml`. Only mined funds are listed (`minconf` 0 answers as 1), so
+  `include_unsafe` changes nothing. Notes held by an unmined send, an open
+  PCZT or a mempool spend are left out, as in `z_listunspent`, which still
+  has the per-note detail (memo, change flag, held state). The address filter
+  takes shielded addresses as well and matches a note by the address it was
+  paid to; change matches none; a duplicate address is refused.
+
+- Shielding: `zipherd_shield` (extension) shields all transparent funds into
   the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
   operation). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation

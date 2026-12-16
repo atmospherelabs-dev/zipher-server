@@ -99,6 +99,7 @@ must be readable by its owner only (`chmod 600`).
 | `webhook_url` | unset | common | Set to receive signed deposit events by HTTPS POST (needs webhook_secret). |
 | `webhook_secret` | unset | common | HMAC-SHA256 key for webhook signatures, 32 characters or more. |
 | `webhook_include_memos` | `false` | expert | Set true to include shielded memos in webhook events. |
+| `listunspent_shielded` | `true` | common | listunspent lists the wallet's unspent shielded notes after its transparent outputs, each entry naming its pool, as zecd does. Set false for transparent outputs only, without pool, as zcashd answers and as zipherd answered before it listed notes. A caller that credits transparent deposits from listunspent must either filter on pool = "transparent" or set this false. |
 | `events_retention_days` | unset | expert | Set to delete events older than this many days once every configured webhook/walletnotify has delivered them (a mining wallet records one per block). Event ids, delivery cursors and zipherd_listevents paging are unchanged; deleted events are no longer listed. Off when unset: every event is kept. |
 | `notify_mempool` | `false` | expert | Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool. |
 | `notify_networks` | `[]` | common | Testnet and regtest send no webhooks or walletnotify unless listed here, e.g. ["test"], so a test wallet sharing this file never notifies a production endpoint; Mainnet always delivers. |
@@ -266,6 +267,8 @@ node_rpc = "http://127.0.0.1:8232"
 # webhook_secret = "at-least-32-characters-of-random-text"
 # [expert] Set true to include shielded memos in webhook events.
 # webhook_include_memos = false
+# [common] listunspent lists the wallet's unspent shielded notes after its transparent outputs, each entry naming its pool, as zecd does. Set false for transparent outputs only, without pool, as zcashd answers and as zipherd answered before it listed notes. A caller that credits transparent deposits from listunspent must either filter on pool = "transparent" or set this false.
+# listunspent_shielded = true
 # [expert] Set to delete events older than this many days once every configured webhook/walletnotify has delivered them (a mining wallet records one per block). Event ids, delivery cursors and zipherd_listevents paging are unchanged; deleted events are no longer listed. Off when unset: every event is kept. (Unset by default.)
 # events_retention_days = 90
 # [expert] Set true to also get deposit.pending and deposit.dropped events for deposits in the mempool.
