@@ -187,6 +187,9 @@ pub struct FileConfig {
     /// default: our sends and unmined transactions; the node gives the rest
     /// back when needed) or "all".
     pub store_raw_txs: Option<String>,
+    /// `listunspent` also lists the unspent shielded notes, as zecd does
+    /// (default true). False lists transparent outputs only, as zcashd does.
+    pub listunspent_shielded: Option<bool>,
     /// Delete delivered events older than this many days (off when unset).
     pub events_retention_days: Option<u32>,
     /// "auto" (the default: "low" below 8 GiB of memory), "fast" (also
@@ -259,6 +262,8 @@ pub struct Config {
     pub shared_node_store: bool,
     /// Keep every mined transaction's raw bytes (`store_raw_txs = "all"`).
     pub store_raw_all: bool,
+    /// `listunspent_shielded`: `listunspent` lists shielded notes too.
+    pub listunspent_shielded: bool,
     /// `events_retention_days`.
     pub events_retention_days: Option<u32>,
     /// `sync_memory`: Some(true) "low", Some(false) "fast", None "auto"
@@ -582,6 +587,7 @@ impl Config {
                 Some("all") => true,
                 Some(other) => bail!("store_raw_txs must be \"own\" or \"all\", not {other:?}"),
             },
+            listunspent_shielded: file.listunspent_shielded.unwrap_or(true),
             events_retention_days: match file.events_retention_days {
                 Some(0) => bail!("events_retention_days must be at least 1 (remove it to keep every event)"),
                 d => d,
@@ -829,6 +835,8 @@ mod tests {
         let load = |extra: &str| Config::load_from(Path::new("/d"), file(extra), None, None);
         let c = load("").unwrap();
         assert!(!c.store_raw_all && c.events_retention_days.is_none() && c.sync_memory_low.is_none(), "defaults");
+        assert!(c.listunspent_shielded, "listunspent lists shielded notes unless turned off");
+        assert!(!load("listunspent_shielded = false").unwrap().listunspent_shielded);
         let c = load("store_raw_txs = \"all\"\nevents_retention_days = 90\nsync_memory = \"low\"").unwrap();
         assert!(c.store_raw_all && c.events_retention_days == Some(90) && c.sync_memory_low == Some(true));
         assert!(!load("store_raw_txs = \"own\"\nsync_memory = \"default\"").unwrap().store_raw_all);

@@ -396,6 +396,17 @@ pub const KEYS: &[Key] = &[
         "Set true to include shielded memos in webhook events.",
     ),
     key(
+        "listunspent_shielded",
+        DepositsEvents,
+        Common,
+        Some("true"),
+        "",
+        "listunspent lists the wallet's unspent shielded notes after its transparent outputs, each entry naming \
+         its pool, as zecd does. Set false for transparent outputs only, without pool, as zcashd answers and \
+         as zipherd answered before it listed notes. A caller that credits transparent deposits from listunspent must either \
+         filter on pool = \"transparent\" or set this false.",
+    ),
+    key(
         "events_retention_days",
         DepositsEvents,
         Expert,

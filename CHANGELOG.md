@@ -6,9 +6,39 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-Lower memory during a first sync or restore. Upgrading needs no action.
+**Breaking: `listunspent` now also lists shielded notes.** This needs a
+minor version, not a patch. A caller that credits transparent deposits from
+`listunspent` must filter on `pool == "transparent"` before upgrading, or set
+`listunspent_shielded = false`.
+
+Also lowers memory during a first sync or restore; that part needs no
+action.
 
 ### Changed
+
+- **Breaking:** `listunspent` answers in zecd's shape. After the transparent
+  outputs it lists every unspent shielded note as an entry of its own:
+  `txid` and `vout` name the Sapling output or the Orchard/Ironwood action
+  that created the note, `address` is the address it was paid to (an empty
+  string for change), and there is no `scriptPubKey` and no `generated`.
+  Every entry, transparent ones included, has a new `pool` field
+  (`"transparent"`, `"sapling"`, `"orchard"` or `"ironwood"`). Until now
+  `listunspent` listed transparent outputs only, so code that treats every
+  entry as a transparent deposit would now count shielded funds as deposits:
+  filter on `pool`. Transparent entries are otherwise unchanged.
+  - Only mined notes are listed, and notes held by an unmined send, an open
+    PCZT or a mempool spend are left out, as in `z_listunspent`.
+  - `spendable` is false for Sapling notes (zipherd does not spend Sapling),
+    for shielded coinbase that is not mature yet, and for everything on a
+    wallet without spending keys.
+  - A note's `address` is the unified address this wallet handed out, or,
+    for a receiver it did not issue itself, a unified address holding only
+    that receiver.
+  - The address filter takes shielded addresses too; a duplicate address is
+    refused (-8). A fourth argument `include_unsafe` is accepted; every
+    listed entry is `safe`, so it changes nothing.
+  - To keep the old answer (transparent outputs only, no `pool`), set
+    `listunspent_shielded = false`. `z_listunspent` is unchanged.
 - `sync_memory` defaults to `"auto"`: the low-memory profile when the
   machine or its container has less than 8 GiB of memory, the fast one
   otherwise. `"fast"` (also `"default"`) and `"low"` still choose.

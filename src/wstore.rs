@@ -227,8 +227,12 @@ pub trait WalletOps {
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         Err(anyhow!("offline signing needs the node store"))
     }
-    /// Unspent shielded notes (`z_listunspent`) and the height their
-    /// confirmations count from (node store).
+    /// Whether [`WalletOps::unspent_notes`] answers (the node store).
+    fn lists_notes(&self) -> bool {
+        false
+    }
+    /// Unspent shielded notes (`z_listunspent`, `listunspent`) and the height
+    /// their confirmations count from (node store).
     fn unspent_notes(&mut self, _filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
         Err(anyhow!("listing shielded notes needs the node store (wallet_store = \"sdk\" does not list them)"))
     }
@@ -1196,6 +1200,9 @@ impl WalletOps for LeanOps<'_> {
         let prepared = self.prepare(seed, sapling_params, job);
         self.store.prefer_spends.clear();
         prepared
+    }
+    fn lists_notes(&self) -> bool {
+        true
     }
     fn unspent_notes(&mut self, filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
         self.ready()?;
