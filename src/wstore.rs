@@ -125,12 +125,6 @@ pub trait WalletOps {
     ) -> Result<(String, u128, Vec<&'static str>)>;
     /// Shielded/Unified Addresses handed out (encoded).
     fn handed_out_addresses(&self) -> Result<Vec<String>>;
-    /// The string this wallet reports for `address`: one of its shielded
-    /// addresses may be named with any set of receivers at its diversifier
-    /// index (node store: see `lean_addr`). Any other address is unchanged.
-    fn reported_address(&self, address: &str) -> Result<String> {
-        Ok(address.to_string())
-    }
     /// Record Unified Addresses another wallet handed out for this wallet's
     /// key (`zipherd_importaddresses`, node store).
     fn import_addresses(&mut self, _addresses: &[String]) -> Result<crate::lean_addr::ImportedAddresses> {
@@ -1058,9 +1052,6 @@ impl WalletOps for LeanOps<'_> {
         out.dedup();
         Ok(out)
     }
-    fn reported_address(&self, address: &str) -> Result<String> {
-        self.store.reported_form(&self.network, self.id()?, address)
-    }
     fn import_addresses(&mut self, addresses: &[String]) -> Result<crate::lean_addr::ImportedAddresses> {
         self.ready()?;
         let id = self.id()?;
@@ -1226,14 +1217,27 @@ impl WalletOps for LeanOps<'_> {
     fn unspent_notes(&mut self, filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
         self.ready()?;
         let id = self.id()?;
-        // An address filter may name our addresses in any form.
+        // An address filter may name our addresses in any form; history
+        // holds one of a few (see `lean_addr`).
         let mut filter = filter.clone();
         if let Some(addresses) = &mut filter.addresses {
-            for a in addresses.iter_mut() {
-                *a = self.store.reported_form(&self.network, id, a)?;
+            let mut stored = vec![];
+            for a in addresses.iter() {
+                stored.extend(self.store.stored_forms(&self.network, id, a)?);
+            }
+            *addresses = stored;
+        }
+        let mut rows = self.store.unspent_notes(id, &filter)?;
+        // Listed at the address zecd's `listunspent` gives the note.
+        let mut listed: std::collections::HashMap<String, String> = Default::default();
+        for row in &mut rows {
+            if let Some(a) = &mut row.address {
+                if !listed.contains_key(a.as_str()) {
+                    listed.insert(a.clone(), self.store.listed_form(&self.network, id, a)?);
+                }
+                a.clone_from(&listed[a.as_str()]);
             }
         }
-        let rows = self.store.unspent_notes(id, &filter)?;
         Ok((self.store.census_tip(), rows))
     }
     fn note_summary(&mut self, policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {

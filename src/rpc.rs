@@ -381,7 +381,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "zipherd_importaddresses",
-        "zipherd_importaddresses [\"address\",...]  (record Unified Addresses another wallet, such as zecd, handed out for this wallet's key, so deposits to them are listed under those exact strings; other kinds of address are skipped; node store)",
+        "zipherd_importaddresses [\"address\",...]  (record Unified Addresses another wallet, such as zecd, handed out for this wallet's key as handed out by this one, so listunspent lists notes there under those exact strings; other kinds of address are skipped; node store)",
     ),
     ("validateaddress", "validateaddress \"address\""),
     (
@@ -1956,8 +1956,6 @@ mod tests {
             let same = call(format!(r#"{{"method":"z_listunspent","params":[1,9999999,true,["{ua}"]],"id":1}}"#)).await;
             assert_eq!(z["result"], same["result"], "{form}");
             assert!(z["result"].as_array().unwrap().iter().any(|n| n["address"] == json!(ua)), "{z}");
-            let v = call(format!(r#"{{"method":"z_validateaddress","params":["{form}"],"id":1}}"#)).await;
-            assert_eq!(v["result"]["ismine"], json!(true), "{v}");
         }
         let t_only = list(format!(r#"[1,9999999,["{deposit}"]]"#)).await["result"].clone();
         assert_eq!(t_only, json!([rows[0]]));
@@ -1987,7 +1985,7 @@ mod tests {
         let done = import(format!(r#"[["{deposit}","{ua}"]]"#)).await;
         assert_eq!(
             done["result"],
-            json!({"imported": 0, "already_reported": 1, "kept": [], "skipped": 1, "not_ours": [], "rows_rewritten": 0}),
+            json!({"imported": 0, "already_known": 1, "kept": [], "skipped": 1, "not_ours": [], "rows_rewritten": 0}),
             "{done}"
         );
         assert_eq!(import("[]".into()).await["error"]["code"], json!(code::INVALID_PARAMETER));

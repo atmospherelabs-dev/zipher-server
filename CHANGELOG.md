@@ -29,43 +29,37 @@ minor version, not a patch. A caller that credits transparent deposits from
     for shielded coinbase that is not mature yet, and for everything on a
     wallet without spending keys.
   - A note's `address` is the unified address this wallet handed out, or,
-    for an address it did not hand out itself, the one described under
-    "the address of a shielded payment" below.
+    for an address it did not hand out itself, the unified address with
+    every receiver the key has there (see below).
   - The address filter takes shielded addresses too; a duplicate address is
     refused (-8). A fourth argument `include_unsafe` is accepted; every
     listed entry is `safe`, so it changes nothing.
   - To keep the old answer (transparent outputs only, no `pool`), set
-    `listunspent_shielded = false`. `z_listunspent` is unchanged.
+    `listunspent_shielded = false`. `z_listunspent` keeps its fields.
 - `listunspent` with `minconf` 0, which Bitcoin Core clients send, answers as
   `minconf` 1 instead of being refused. Unmined funds are still never listed.
-- The address of a shielded payment at an address this wallet did not hand
-  out (node store) is now the unified address with every receiver the key
-  has at that diversifier index (Orchard, Sapling where the index has one,
-  P2PKH below index 2^31), as zecd writes it for an address it did not hand
-  out. Until now it was a unified address with only the Orchard receiver, or
-  a bare Sapling address for a Sapling note. This changes the `address`
-  string in `listunspent`, `z_listunspent`, `listtransactions`,
-  `listreceivedbyaddress` and the other history methods, and in new
-  `deposit` events, for wallets restored from a seed or a viewing key;
-  stored history is rewritten once at the next sync. Addresses this wallet
-  handed out are listed as before, exactly as handed out, now also when
-  their Sapling receiver is the one paid.
-- An address named in a request (the address filters of `listunspent` and
-  `z_listunspent`, `getreceivedbyaddress`, the `listreceivedbyaddress`
-  filter, `z_validateaddress`, `getaddressinfo`, a `fromaddress`) may be
-  written with any set of this wallet's receivers at its diversifier index.
+- `listunspent` and `z_listunspent` (node store) list a note at an address
+  this wallet did not hand out at the unified address with every receiver
+  the key has at that diversifier index (Orchard, Sapling where the index
+  has one, P2PKH below index 2^31), as zecd's `listunspent` writes it.
+  `z_listunspent` gave an Orchard-only unified address there until now, or a
+  bare Sapling address for a Sapling note. A note at an address this wallet
+  handed out is listed exactly as handed out, now also when its Sapling
+  receiver is the one paid. History methods and `deposit` events are
+  unchanged: like zecd's, they name the receiver that was paid.
+- The address filter of `listunspent` and `z_listunspent` takes one of this
+  wallet's addresses written with any set of its receivers.
 
 ### Added
 
 - `zipherd_importaddresses ["address", ...]` (node store): record the
-  unified addresses another wallet handed out for this wallet's key, so
-  payments to them are listed under those exact strings. For a wallet moved
-  from zecd, which lists an address it handed out as handed out (Orchard
-  only, by default): which addresses those were cannot be worked out from
-  the viewing key. Pass the addresses of zecd's `listreceivedbyaddress 0
-  true`; other kinds of address are skipped, addresses that are not this
-  wallet's are named in the answer, and an address this wallet handed out
-  itself keeps its own string. Imported indices are never handed out again.
+  unified addresses another wallet handed out for this wallet's key as
+  handed out by this one. For a wallet moved from zecd, whose `listunspent`
+  lists an address zecd handed out as handed out (Orchard only, by default):
+  which addresses those were cannot be worked out from the viewing key.
+  Other kinds of address are skipped, addresses that are not this wallet's
+  are named in the answer, and an address this wallet handed out itself
+  keeps its own string. Imported indices are never handed out again.
 
 ## [0.3.0] - 2026-12-15
 

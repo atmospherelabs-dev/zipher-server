@@ -266,11 +266,6 @@ pub async fn getreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Re
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid Zcash address"));
     }
     let addrs = wallet_addresses(state).await?;
-    // One of our shielded addresses may be named with any set of receivers.
-    let address = {
-        let given = address;
-        crate::rpc::with_w(state, move |w| w.reported_address(&given)).await?
-    };
     if !addrs.contains(&address) {
         return Err(RpcError::new(code::WALLET_ERROR, "Address not found in wallet"));
     }
@@ -296,7 +291,6 @@ pub async fn listreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> R
     with_history(state, move |w, tip| {
         let all = customer_receives(w, network)?;
         let received = received_by_address(&all, tip, minconf);
-        let filter = filter.map(|f| w.reported_address(&f)).transpose()?;
         // The miner address is the wallet's own, not a customer's.
         let miner = w.miner_address(network)?;
         let addrs: Vec<String> = addrs.iter().filter(|a| Some(*a) != miner.as_ref()).cloned().collect();

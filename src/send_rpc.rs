@@ -584,7 +584,7 @@ pub async fn owns_address(state: &Arc<AppState>, address: &str) -> Result<bool, 
         return Ok(false);
     }
     let address = address.to_string();
-    crate::rpc::with_w(state, move |w| Ok(w.handed_out_addresses()?.contains(&w.reported_address(&address)?))).await
+    crate::rpc::with_w(state, move |w| Ok(w.handed_out_addresses()?.contains(&address))).await
 }
 
 /// What a spending RPC asks for, validated into a [`send::Job`] before anything is claimed.

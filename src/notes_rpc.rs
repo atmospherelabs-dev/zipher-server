@@ -207,9 +207,9 @@ pub async fn zipherd_notesummary(state: &Arc<AppState>, params: &[Value]) -> Rpc
 }
 
 /// `zipherd_importaddresses ["address",...]`: record Unified Addresses
-/// another wallet (zecd) handed out for this wallet's key, so deposits to
-/// them are listed under those exact strings. Anything that is not a Unified
-/// Address is skipped, so the other wallet's whole address list can be given.
+/// another wallet (zecd) handed out for this wallet's key as handed out by
+/// this one, so `listunspent` lists notes there under those exact strings.
+/// Anything that is not a Unified Address is skipped.
 pub async fn zipherd_importaddresses(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let list = match params {
         [Value::Array(list)] => list,

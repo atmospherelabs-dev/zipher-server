@@ -94,7 +94,7 @@ pub const P_TRANSPARENT: u8 = 0;
 /// Post-quantum (Bonsai) transparent outputs of v7 transactions.
 pub const P_PQ: u8 = 5;
 
-fn pool_code(p: Pool) -> u8 {
+pub(crate) fn pool_code(p: Pool) -> u8 {
     match p {
         Pool::Sapling => 2,
         Pool::Orchard => 3,
@@ -431,34 +431,33 @@ impl Store {
 
         let mut rows: Vec<OutRow> = vec![];
         for Decrypted { pool, index, account, tt, value_zat, memo, address } in outs {
-            // A receive at one of our addresses: the address reported at that
-            // diversifier index (the one we handed out there, else the one
-            // with every receiver the key has: see `lean_addr`). Any other
-            // output: an address with just the receiver it paid.
-            let (j, alone) = match address {
-                OutAddress::Sapling { index, alone } => (index, Some(alone)),
-                OutAddress::Orchard { index, alone } => (index, alone),
-            };
-            let address = match j {
-                Some(j) => {
-                    let (at, handed_out) = self.address_at(network, account, &j)?;
-                    // Paid at an address this store did not hand out (a
-                    // restore, or a store rebuilt from the birthday): reserve
-                    // its index, so the address sequence continues after it
-                    // instead of handing it out again to someone else. Only
-                    // the index: the string handed out there (which may have
-                    // had fewer receivers) is not known, and a later request
-                    // for that index records it.
-                    if !handed_out
-                        && tt == TransferType::Incoming
-                        && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
-                            .contains(&crate::parity_rpc::div_u128(&j))
-                    {
-                        self.reserve_paid_index(account, &j)?;
-                    }
-                    at.or(alone)
-                }
-                None => alone,
+            let address = match address {
+                OutAddress::Sapling(s) => Some(s),
+                // A receive to one of our addresses: the UA we handed out at
+                // that diversifier index, else a UA with just this receiver.
+                OutAddress::Orchard { index: j, alone } => match j {
+                    Some(j) => match self.handed_out_ua(account, &j)? {
+                        Some(ua) => Some(ua),
+                        None => {
+                            // Paid at an address this store did not hand out
+                            // (a restore, or a store rebuilt from the
+                            // birthday): reserve its index, so the address
+                            // sequence continues after it instead of handing
+                            // it out again to someone else. Only the index:
+                            // the string handed out there (which may have
+                            // had a Sapling receiver too) is not known, and
+                            // a later request for that index records it.
+                            if tt == TransferType::Incoming
+                                && (crate::parity_rpc::SHIELDED_FLOOR..crate::parity_rpc::MINER_INDEX)
+                                    .contains(&crate::parity_rpc::div_u128(&j))
+                            {
+                                self.reserve_paid_index(account, &j)?;
+                            }
+                            alone
+                        }
+                    },
+                    None => alone,
+                },
             };
             // Back to the account that funded it: change. To our internal key
             // in a transaction we did not fund (someone else spending with the
@@ -864,7 +863,7 @@ pub struct TxKeys {
     of: Vec<(u32, String)>,
     sapling: Vec<SaplingKeys>,
     orchard: Vec<OrchardKeys>,
-    /// Each account's viewing key, for the addresses its notes are reported at.
+    /// Each account's viewing key, to derive and recognise its addresses.
     addr: Vec<crate::lean_addr::AddrKeys>,
 }
 
@@ -888,12 +887,13 @@ struct OrchardKeys {
 /// The recipient of a decrypted output, as far as it can be worked out without the store.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum OutAddress {
-    /// Its diversifier index under the account's external key (if it is one
-    /// of ours), and the bare Sapling address.
-    Sapling { index: Option<zip32::DiversifierIndex>, alone: String },
+    Sapling(String),
     /// Its diversifier index under the account's external key (if it is one
     /// of ours), and a Unified Address with just this receiver.
-    Orchard { index: Option<zip32::DiversifierIndex>, alone: Option<String> },
+    Orchard {
+        index: Option<zip32::DiversifierIndex>,
+        alone: Option<String>,
+    },
 }
 
 /// A shielded output one of our keys decrypted.
@@ -989,7 +989,6 @@ impl TxKeys {
                                 .map(|r| (r, TransferType::Outgoing))
                         });
                     if let Some(((note, _, memo), tt)) = found {
-                        let a = note.recipient();
                         out.push(Decrypted {
                             pool: Pool::Sapling,
                             index: index as u32,
@@ -997,10 +996,7 @@ impl TxKeys {
                             tt,
                             value_zat: note.value().inner(),
                             memo: meaningful_memo(&memo),
-                            address: OutAddress::Sapling {
-                                index: self.addr(k.account).and_then(|keys| keys.sapling_index(&a)),
-                                alone: Address::Sapling(Box::new(a)).encode(network),
-                            },
+                            address: OutAddress::Sapling(Address::Sapling(Box::new(note.recipient())).encode(network)),
                         });
                     }
                 }

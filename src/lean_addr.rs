@@ -1,44 +1,48 @@
-//! The address a received shielded note is reported at.
+//! The address `listunspent` and `z_listunspent` list a shielded note at.
 //!
 //! A note pays one receiver (Sapling, or Orchard for Orchard and Ironwood
-//! notes). The address shown for it is a Unified Address at that receiver's
-//! diversifier index, and several strings name the same index: one per set of
-//! receivers. The store picks, in this order:
+//! notes) at one diversifier index, and several strings name that index: one
+//! Unified Address per set of receivers, and the bare Sapling address.
+//!
+//! History (`tx_outputs.address`, `apply_decrypted`) keeps the address this
+//! wallet handed out at that index, else the receiver that was paid on its
+//! own: an Orchard-only Unified Address or a bare Sapling address. zecd's
+//! history methods write the paid receiver the same way.
+//!
+//! zecd's `listunspent` does not: it prints the address its database holds
+//! for the note, and that is whichever was written first, the address zecd
+//! handed out at that index or, when the note arrived at an index it had not
+//! handed out, the address with every receiver the viewing key has there
+//! (`UnifiedAddressRequest::ALLOW_ALL`). A service that matches unspent
+//! notes by address string needs the same string here, so the note listings
+//! use, in this order:
 //!
 //! 1. the string this wallet handed out at that index (`ua_addrs`), exactly;
-//! 2. otherwise the address with every receiver the viewing key has at that
-//!    index: Orchard, Sapling when the index is a valid Sapling diversifier,
-//!    and P2PKH when the key has a transparent part and the index is a valid
+//! 2. otherwise the address with every receiver the key has at that index:
+//!    Orchard, Sapling when the index is a valid Sapling diversifier, and
+//!    P2PKH when the key has a transparent part and the index is a valid
 //!    transparent child index (below 2^31).
 //!
-//! Rule 2 is what the SDK store writes when it first sees a payment at an
-//! index it has no address for (`UnifiedAddressRequest::ALLOW_ALL`), so it is
-//! also what zecd reports for an address it did not issue itself. An address
-//! another wallet issued with fewer receivers (zecd issues Orchard-only ones
-//! by default) cannot be told apart from the viewing key alone: that wallet
-//! reports the string it issued, this store reports rule 2. The receivers are
-//! the same; only the string differs. [`Store::import_handed_out`] takes that
-//! wallet's list of addresses and records them under rule 1.
+//! Which addresses another wallet handed out cannot be told from the viewing
+//! key. [`Store::import_handed_out`] takes that list and records it under
+//! rule 1, as if this wallet had handed those addresses out.
 //!
-//! A request naming an address (a filter, an ownership check) is matched by
-//! diversifier index, not by string: [`Store::reported_form`] turns any
-//! address made of this account's receivers at one index into the string the
-//! store reports there.
+//! An address filter is matched by diversifier index, not by string:
+//! [`Store::stored_forms`] turns any address made of this account's
+//! receivers at one index into the strings history may hold there.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use anyhow::Result;
-use zcash_keys::address::Address;
+use zcash_keys::address::{Address, UnifiedAddress};
 use zcash_keys::keys::{UnifiedAddressRequest, UnifiedFullViewingKey};
 use zip32::{DiversifierIndex, Scope};
 
+use crate::lean::Pool;
 use crate::lean::Store;
-use crate::lean_h::{P_PQ, P_TRANSPARENT, RECEIVE};
+use crate::lean_h::{RECEIVE, pool_code};
 use crate::net::Network;
-
-/// `meta` key recording that the rows written before rule 2 were rewritten.
-const DONE: &str = "received_address_form";
 
 /// One account's viewing key, to derive and recognise its addresses.
 pub(crate) struct AddrKeys {
@@ -62,6 +66,20 @@ impl AddrKeys {
                 self.ufvk.address(*j, UnifiedAddressRequest::ALLOW_ALL).ok().map(|ua| ua.encode(network))
             })
             .clone()
+    }
+
+    /// The receivers at `j` each on their own, as history writes a payment
+    /// at an address this wallet did not hand out: the Orchard-only Unified
+    /// Address and the bare Sapling address.
+    pub fn paid_forms(&self, network: &Network, j: &DiversifierIndex) -> Vec<String> {
+        let Some(Some(Address::Unified(ua))) = self.full_address(network, j).map(|a| Address::decode(network, &a))
+        else {
+            return vec![];
+        };
+        let orchard =
+            UnifiedAddress::from_receivers(ua.orchard().copied(), None, None, None, None).map(|o| o.encode(network));
+        let sapling = ua.sapling().map(|s| Address::Sapling(Box::new(*s)).encode(network));
+        orchard.into_iter().chain(sapling).collect()
     }
 
     /// The diversifier index of one of this account's external Sapling receivers.
@@ -100,43 +118,53 @@ impl AddrKeys {
 }
 
 impl Store {
-    /// The address a note received by `account` at diversifier index `j` is
-    /// reported at (see the module documentation), and whether this wallet
-    /// handed it out.
-    pub(crate) fn address_at(
-        &self,
-        network: &Network,
-        account: u32,
-        j: &DiversifierIndex,
-    ) -> Result<(Option<String>, bool)> {
+    /// The address the note listings give a note `account` received at
+    /// diversifier index `j` (see the module documentation).
+    fn listed_at(&self, network: &Network, account: u32, j: &DiversifierIndex) -> Result<Option<String>> {
         if let Some(ua) = self.handed_out_ua(account, j)? {
-            return Ok((Some(ua), true));
+            return Ok(Some(ua));
         }
         let keys = self.tx_keys(network)?;
-        Ok((keys.addr(account).and_then(|k| k.full_address(network, j)), false))
+        Ok(keys.addr(account).and_then(|k| k.full_address(network, j)))
     }
 
-    /// The string this store reports for `address`, when it is made of
+    /// The string the note listings give for `address`, when it is made of
     /// `account`'s receivers at one diversifier index; any other address
     /// (transparent, Bonsai, someone else's, malformed) comes back unchanged.
-    /// So a caller may name one of our addresses with any set of receivers.
-    pub fn reported_form(&self, network: &Network, account: u32, address: &str) -> Result<String> {
+    pub fn listed_form(&self, network: &Network, account: u32, address: &str) -> Result<String> {
         let keys = self.tx_keys(network)?;
         let Some(j) = keys.addr(account).and_then(|k| k.index_of(network, address)) else {
             return Ok(address.to_string());
         };
-        Ok(self.address_at(network, account, &j)?.0.unwrap_or_else(|| address.to_string()))
+        Ok(self.listed_at(network, account, &j)?.unwrap_or_else(|| address.to_string()))
     }
 
-    /// Record addresses another wallet handed out for `account`'s key (a
-    /// zecd wallet being moved here), so payments to them are listed under
-    /// those exact strings, and the receives already stored are rewritten.
+    /// Every string history may hold for a payment at `address`: the address
+    /// as given and, when it is made of `account`'s receivers at one
+    /// diversifier index, the address handed out there and each receiver on
+    /// its own. So a filter may name one of our addresses in any form.
+    pub fn stored_forms(&self, network: &Network, account: u32, address: &str) -> Result<Vec<String>> {
+        let mut forms = vec![address.to_string()];
+        let keys = self.tx_keys(network)?;
+        if let Some((k, j)) = keys.addr(account).and_then(|k| Some((k, k.index_of(network, address)?))) {
+            forms.extend(self.handed_out_ua(account, &j)?);
+            forms.extend(k.paid_forms(network, &j));
+        }
+        forms.sort();
+        forms.dedup();
+        Ok(forms)
+    }
+
+    /// Record Unified Addresses another wallet handed out for `account`'s
+    /// key (a zecd wallet being moved here) as handed out by this one: the
+    /// note listings then give those exact strings, history lists payments
+    /// to them as to any address handed out, and their indices are not
+    /// handed out again.
     ///
-    /// Each must be a Unified Address made of this account's receivers at
-    /// one diversifier index. One the store already reports that way changes
-    /// nothing; where this wallet handed out a different string itself, its
-    /// own stays. Anything that is not a Unified Address is skipped, so the
-    /// other wallet's whole address list can be given.
+    /// Each must be made of this account's receivers at one diversifier
+    /// index. Where this wallet handed out a string itself, its own stays.
+    /// Anything that is not a Unified Address is skipped, so a whole address
+    /// list can be given.
     pub fn import_handed_out(
         &mut self,
         network: &Network,
@@ -160,78 +188,70 @@ impl Store {
                     out.not_ours.push(a.clone());
                     continue;
                 };
-                match s.address_at(network, account, &j)? {
-                    (Some(now), _) if now == *a => out.already_reported += 1,
-                    (_, true) => out.kept.push(a.clone()),
-                    _ => {
+                match s.handed_out_ua(account, &j)? {
+                    Some(known) if known == *a => out.already_known += 1,
+                    Some(_) => out.kept.push(a.clone()),
+                    None => {
                         s.remember_ua(account, &j, a)?;
                         out.imported += 1;
                     }
                 }
             }
-            out.rows_rewritten = s.reattribute_received(network)?;
+            if out.imported > 0 {
+                out.rows_rewritten = s.relist_received(network, account)?;
+            }
             Ok(out)
         })
     }
 
-    /// Rewrite every stored receive address that is no longer the string the
-    /// store reports for it (inside the caller's transaction). Sends keep
-    /// the address that was asked for. Returns the number of rows changed.
-    fn reattribute_received(&self, network: &Network) -> Result<usize> {
-        let stored: Vec<(u32, String)> = self
+    /// After an import (inside its transaction): history rows of Orchard and
+    /// Ironwood receives written before it name the receiver on its own;
+    /// give them the address now handed out at their index, as a rescan
+    /// would. Returns the number of rows changed.
+    fn relist_received(&self, network: &Network, account: u32) -> Result<usize> {
+        let keys = self.tx_keys(network)?;
+        let Some(mine) = keys.addr(account) else { return Ok(0) };
+        let (orchard, ironwood) = (pool_code(Pool::Orchard), pool_code(Pool::Ironwood));
+        let stored: Vec<String> = self
             .conn
             .prepare(
-                "SELECT DISTINCT account, address FROM tx_outputs
-                 WHERE pool NOT IN (?1, ?2) AND kind = ?3 AND address IS NOT NULL",
+                "SELECT DISTINCT address FROM tx_outputs
+                 WHERE account = ?1 AND pool IN (?2, ?3) AND kind = ?4 AND address IS NOT NULL",
             )?
-            .query_map(rusqlite::params![P_TRANSPARENT, P_PQ, RECEIVE], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map(rusqlite::params![account, orchard, ironwood, RECEIVE], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         let mut rows = 0;
-        for (account, old) in stored {
-            let new = self.reported_form(network, account, &old)?;
-            if new != old {
-                rows += self.conn.execute(
-                    "UPDATE tx_outputs SET address = ?3
-                     WHERE account = ?1 AND address = ?2 AND pool NOT IN (?4, ?5) AND kind = ?6",
-                    rusqlite::params![account, old, new, P_TRANSPARENT, P_PQ, RECEIVE],
-                )?;
+        for old in stored {
+            let Some(j) = mine.index_of(network, &old) else { continue };
+            match self.handed_out_ua(account, &j)? {
+                Some(new) if new != old => {
+                    rows += self.conn.execute(
+                        "UPDATE tx_outputs SET address = ?3
+                         WHERE account = ?1 AND address = ?2 AND pool IN (?4, ?5) AND kind = ?6",
+                        rusqlite::params![account, old, new, orchard, ironwood, RECEIVE],
+                    )?;
+                }
+                _ => {}
             }
         }
         Ok(rows)
-    }
-
-    /// Once per store: rewrite the receive addresses written before rule 2
-    /// (an Orchard-only address, or a bare Sapling one) to the string the
-    /// store reports now. Returns the number of rows changed, `None` when
-    /// the store was already done.
-    pub(crate) fn rewrite_received_addresses(&mut self, network: &Network) -> Result<Option<usize>> {
-        use rusqlite::OptionalExtension;
-        let done = self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [DONE], |r| r.get::<_, i64>(0));
-        if done.optional()? == Some(1) {
-            return Ok(None);
-        }
-        self.in_transaction(|s| {
-            let rows = s.reattribute_received(network)?;
-            s.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [DONE])?;
-            Ok(Some(rows))
-        })
     }
 }
 
 /// What [`Store::import_handed_out`] did with the addresses it was given.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 pub struct ImportedAddresses {
-    /// Recorded: payments to them are listed under these strings.
+    /// Recorded as handed out.
     pub imported: usize,
-    /// Already the string the store reports at that index: nothing to do.
-    pub already_reported: usize,
+    /// Already recorded as handed out, with the same string.
+    pub already_known: usize,
     /// Not recorded: this wallet handed out another string at that index.
     pub kept: Vec<String>,
     /// Not Unified Addresses (transparent, bare Sapling, ...): not looked at.
     pub skipped: usize,
     /// Unified Addresses that are not this wallet's receivers at one index.
     pub not_ours: Vec<String>,
-    /// Stored receives now listed under an imported address.
+    /// History rows now listed under an imported address.
     pub rows_rewritten: usize,
 }
 
@@ -239,7 +259,7 @@ pub struct ImportedAddresses {
 mod tests {
     use super::*;
     use crate::lean::big::{self, FIRST, NET};
-    use crate::lean_h::{Decrypted, Mined, OutAddress, SEND};
+    use crate::lean_h::{Decrypted, Mined, OutAddress};
     use crate::parity_rpc::SHIELDED_FLOOR;
     use zcash_client_backend::TransferType;
     use zcash_keys::address::UnifiedAddress;
@@ -297,8 +317,6 @@ mod tests {
     /// A Sapling note of `value` received at our Sapling receiver at index
     /// `j`, as `TxKeys::decrypt` hands it over.
     fn pay_sapling(s: &mut Store, j: u128, value: u64) {
-        let keys = s.tx_keys(&NET).unwrap();
-        let pa = sapling_at(j).unwrap();
         let out = Decrypted {
             pool: crate::lean::Pool::Sapling,
             index: 0,
@@ -306,14 +324,14 @@ mod tests {
             tt: TransferType::Incoming,
             value_zat: value,
             memo: None,
-            address: OutAddress::Sapling { index: keys.addr(0).unwrap().sapling_index(&pa), alone: zs(j) },
+            address: OutAddress::Sapling(zs(j)),
         };
         let (tx, raw) = big::transparent_tx(u32::try_from(value).unwrap(), &[], &[]);
         s.apply_decrypted(&NET, &tx, &raw, &Mined { height: Some(FIRST + 1), ..Default::default() }, &[], vec![out])
             .unwrap();
     }
 
-    /// The address the receive of `value` is listed at.
+    /// The address history holds for the receive of `value`.
     fn received(s: &Store, value: u64) -> Option<String> {
         s.conn
             .query_row(
@@ -324,6 +342,21 @@ mod tests {
             .unwrap()
     }
 
+    /// The address the note listings give the receive of `value`.
+    fn listed(s: &Store, value: u64) -> String {
+        s.listed_form(&NET, 0, &received(s, value).unwrap()).unwrap()
+    }
+
+    fn orchard_only(j: u128) -> String {
+        unified(Some(orchard_at(j)), None)
+    }
+
+    /// Another wallet's address at index `j`.
+    fn stranger(j: u128) -> String {
+        let usk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
+        usk.to_unified_full_viewing_key().address(at(j), UnifiedAddressRequest::ALLOW_ALL).unwrap().encode(&NET)
+    }
+
     fn receivers(address: &str) -> (bool, bool, bool) {
         match Address::decode(&NET, address) {
             Some(Address::Unified(ua)) => (ua.orchard().is_some(), ua.sapling().is_some(), ua.transparent().is_some()),
@@ -331,11 +364,10 @@ mod tests {
         }
     }
 
-    /// An address this wallet handed out is reported exactly as handed out,
-    /// whatever receivers the key has at that index, and whichever of its
-    /// receivers was paid.
+    /// An address this wallet handed out is listed exactly as handed out,
+    /// whatever receivers the key has at that index.
     #[test]
-    fn an_address_this_wallet_handed_out_is_reported_as_handed_out() {
+    fn an_address_this_wallet_handed_out_is_listed_as_handed_out() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = open(&dir);
         // After NU8 a new address is Orchard-only (ZIP 219), also where the
@@ -346,7 +378,8 @@ mod tests {
         assert_eq!(receivers(&issued), (true, false, false));
         assert_ne!(issued, full(j), "the key has more receivers at this index");
         pay(&mut s, j, 5_000);
-        assert_eq!(received(&s, 5_000), Some(issued));
+        assert_eq!(received(&s, 5_000), Some(issued.clone()));
+        assert_eq!(listed(&s, 5_000), issued);
 
         // An older address with a Sapling receiver: a payment to either
         // receiver is listed at the address handed out.
@@ -355,15 +388,16 @@ mod tests {
         s.remember_ua(0, &at(k), &both).unwrap();
         pay(&mut s, k, 6_000);
         pay_sapling(&mut s, k, 7_000);
-        assert_eq!(received(&s, 6_000), Some(both.clone()));
-        assert_eq!(received(&s, 7_000), Some(both));
+        assert_eq!(listed(&s, 6_000), both);
+        assert_eq!(received(&s, 7_000), Some(zs(k)), "history names the Sapling receiver that was paid");
+        assert_eq!(listed(&s, 7_000), both);
     }
 
-    /// A payment at an address this wallet did not hand out is listed at the
-    /// address with every receiver the key has at that index: what the SDK
-    /// store, and so zecd, writes for an address it did not issue.
+    /// A note at an address this wallet did not hand out is listed at the
+    /// address with every receiver the key has at that index, as zecd's
+    /// `listunspent` gives it; history keeps the receiver that was paid.
     #[test]
-    fn an_address_it_did_not_hand_out_carries_every_receiver() {
+    fn an_address_it_did_not_hand_out_is_listed_with_every_receiver() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = open(&dir);
         // Below 2^31 the index is a transparent child index too.
@@ -378,17 +412,17 @@ mod tests {
         {
             let value = 10_000 + i as u64;
             pay(&mut s, j, value);
-            let listed = received(&s, value).unwrap();
+            assert_eq!(received(&s, value), Some(orchard_only(j)), "history: the paid receiver, index {j}");
+            let listed = listed(&s, value);
             assert_eq!(listed, full(j), "index {j}");
             assert_eq!(receivers(&listed), expect, "index {j}");
-            assert_ne!(listed, unified(Some(orchard_at(j)), None), "not the Orchard-only address");
             // Not recorded as handed out: a request for that index still decides.
             assert_eq!(s.handed_out_ua(0, &at(j)).unwrap(), None);
         }
     }
 
     /// A Sapling note is listed at the Unified Address of its diversifier
-    /// index, not at the bare Sapling address.
+    /// index; history keeps the bare Sapling address.
     #[test]
     fn a_sapling_note_is_listed_at_its_unified_address() {
         let dir = tempfile::tempdir().unwrap();
@@ -401,7 +435,8 @@ mod tests {
         let (_, change) = ufvk().sapling().unwrap().change_address();
         assert_eq!(k.sapling_index(&change), None);
         pay_sapling(&mut s, j, 8_000);
-        let listed = received(&s, 8_000).unwrap();
+        assert_eq!(received(&s, 8_000), Some(zs(j)));
+        let listed = listed(&s, 8_000);
         assert_eq!(listed, full(j));
         assert_eq!(receivers(&listed), (true, true, true));
         assert!(
@@ -409,139 +444,116 @@ mod tests {
         );
     }
 
-    /// Any address made of our receivers at one index names the address the
-    /// store reports there; anything else is left as given.
+    /// Any address made of our receivers at one index names that index: it
+    /// is listed as one string and found under every string history may
+    /// hold. Anything else is left as given.
     #[test]
     fn an_address_is_recognised_in_every_form() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = open(&dir);
+        let s = open(&dir);
         let forms = |j: u128| {
-            [
-                unified(Some(orchard_at(j)), None),
-                unified(None, sapling_at(j)),
-                unified(Some(orchard_at(j)), sapling_at(j)),
-                zs(j),
-                full(j),
-            ]
+            [orchard_only(j), unified(None, sapling_at(j)), unified(Some(orchard_at(j)), sapling_at(j)), zs(j), full(j)]
         };
-        // Not handed out: every form is the address with every receiver.
+        // Not handed out: listed with every receiver; history holds the
+        // Orchard-only address or the bare Sapling one.
         let j = index_with_sapling(0, true);
         for form in forms(j) {
-            assert_eq!(s.reported_form(&NET, 0, &form).unwrap(), full(j), "{form}");
+            assert_eq!(s.listed_form(&NET, 0, &form).unwrap(), full(j), "{form}");
+            let stored = s.stored_forms(&NET, 0, &form).unwrap();
+            assert!(stored.contains(&form) && stored.contains(&orchard_only(j)) && stored.contains(&zs(j)), "{form}");
+            assert!(stored.len() <= 3, "{stored:?}");
         }
-        // Handed out: every form is the address handed out.
+        // Handed out (an older address with both receivers): listed as
+        // handed out, and history may hold that string too.
         let k = index_with_sapling(SHIELDED_FLOOR, true);
-        let (issued, _) = s.shielded_ua_at(&NET, 0, UnifiedAddressRequest::SHIELDED, Some(k)).unwrap();
+        let issued = unified(Some(orchard_at(k)), sapling_at(k));
+        s.remember_ua(0, &at(k), &issued).unwrap();
         for form in forms(k) {
-            assert_eq!(s.reported_form(&NET, 0, &form).unwrap(), issued, "{form}");
+            assert_eq!(s.listed_form(&NET, 0, &form).unwrap(), issued, "{form}");
+            let stored = s.stored_forms(&NET, 0, &form).unwrap();
+            for held in [&issued, &orchard_only(k), &zs(k)] {
+                assert!(stored.contains(held), "{form}: {held}");
+            }
         }
+        // An index without a Sapling receiver.
+        let n = index_with_sapling(SHIELDED_FLOOR + 50, false);
+        assert_eq!(s.listed_form(&NET, 0, &orchard_only(n)).unwrap(), full(n));
+        assert_eq!(full(n), orchard_only(n), "above 2^31 the key has only the Orchard receiver there");
+        assert_eq!(s.stored_forms(&NET, 0, &orchard_only(n)).unwrap(), [orchard_only(n)]);
         // Receivers from two indices, someone else's address, a transparent
         // one and nonsense are not ours: unchanged.
         let other = index_with_sapling(j + 1, true);
         let spliced = unified(Some(orchard_at(j)), sapling_at(other));
-        let theirs = {
-            let usk =
-                zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
-            usk.to_unified_full_viewing_key().address(at(j), UnifiedAddressRequest::ALLOW_ALL).unwrap().encode(&NET)
-        };
+        let theirs = stranger(j);
         for a in [spliced.as_str(), theirs.as_str(), "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU", "nonsense"] {
-            assert_eq!(s.reported_form(&NET, 0, a).unwrap(), a);
+            assert_eq!(s.listed_form(&NET, 0, a).unwrap(), a);
+            assert_eq!(s.stored_forms(&NET, 0, a).unwrap(), [a]);
         }
-        assert_eq!(s.reported_form(&NET, 9, &full(j)).unwrap(), full(j), "an account this store does not have");
+        assert_eq!(s.listed_form(&NET, 9, &full(j)).unwrap(), full(j), "an account this store does not have");
     }
 
-    /// Receive rows an earlier build wrote (an Orchard-only address, a bare
-    /// Sapling one) are rewritten once; sends and handed-out addresses stay.
-    #[test]
-    fn rows_written_before_are_rewritten_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut s = open(&dir);
-        let j = index_with_sapling(0, true);
-        let k = index_with_sapling(SHIELDED_FLOOR, true);
-        let (issued, _) = s.shielded_ua_at(&NET, 0, UnifiedAddressRequest::SHIELDED, Some(k)).unwrap();
-        let alone = unified(Some(orchard_at(j)), None);
-        let rows: [(u8, u8, u8, String); 6] = [
-            (1, 3, RECEIVE, alone.clone()),
-            (2, 4, RECEIVE, alone.clone()),
-            (3, 2, RECEIVE, zs(j)),
-            (4, 4, RECEIVE, issued.clone()),
-            (5, 3, SEND, alone.clone()),
-            (6, P_TRANSPARENT, RECEIVE, "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU".into()),
-        ];
-        for (i, pool, kind, address) in &rows {
-            s.conn
-                .execute(
-                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
-                     VALUES (?1, ?2, 0, 0, ?3, ?4, ?5, NULL)",
-                    rusqlite::params![vec![*i; 32], pool, kind, address, i],
-                )
-                .unwrap();
-        }
-        assert_eq!(s.rewrite_received_addresses(&NET).unwrap(), Some(3));
-        let listed = |s: &Store, i: u8| -> String {
-            s.conn.query_row("SELECT address FROM tx_outputs WHERE value_zat = ?1", [i], |r| r.get(0)).unwrap()
-        };
-        for i in 1..=3 {
-            assert_eq!(listed(&s, i), full(j), "row {i}");
-        }
-        assert_eq!(listed(&s, 4), issued);
-        assert_eq!(listed(&s, 5), alone, "a send keeps the address that was asked for");
-        assert_eq!(listed(&s, 6), "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU");
-        // Recorded: not run again.
-        assert_eq!(s.rewrite_received_addresses(&NET).unwrap(), None);
-    }
-
-    /// Addresses another wallet handed out (zecd's Orchard-only ones) are
-    /// imported: receives there, stored and later, are listed under them.
+    /// Addresses another wallet handed out (zecd's Orchard-only ones, say)
+    /// are imported as handed out: notes there are listed under them.
     #[test]
     fn addresses_another_wallet_handed_out_are_imported() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = open(&dir);
-        // zecd handed out the Orchard-only address at `j`; `k` was only ever
-        // paid (zecd lists it with every receiver); we handed out `own`.
+        // The other wallet handed out the Orchard-only address at `j` and an
+        // address with both shielded receivers at `m`; `k` was only ever
+        // paid; we handed out `own`.
         let j = index_with_sapling(SHIELDED_FLOOR + 100, true);
+        let m = index_with_sapling(j + 1, true);
         let k = index_with_sapling(0, true);
         let own = index_with_sapling(SHIELDED_FLOOR, true);
-        let theirs = unified(Some(orchard_at(j)), None);
+        let both = unified(Some(orchard_at(m)), sapling_at(m));
         let (issued, _) = s.shielded_ua_at(&NET, 0, UnifiedAddressRequest::SHIELDED, Some(own)).unwrap();
         pay(&mut s, j, 5_000);
-        assert_eq!(received(&s, 5_000), Some(full(j)), "before the import: every receiver");
-        let stranger = {
-            let usk =
-                zcash_keys::keys::UnifiedSpendingKey::from_seed(&NET, &[8u8; 32], zip32::AccountId::ZERO).unwrap();
-            usk.to_unified_full_viewing_key().address(at(j), UnifiedAddressRequest::ALLOW_ALL).unwrap().encode(&NET)
-        };
+        pay(&mut s, m, 5_500);
+        pay_sapling(&mut s, m, 5_600);
+        pay(&mut s, k, 5_700);
+        assert_eq!(listed(&s, 5_000), full(j), "before the import: every receiver");
+        assert_ne!(full(j), orchard_only(j));
         let list = [
-            theirs.clone(),
-            full(k),
+            orchard_only(j),
+            both.clone(),
             unified(Some(orchard_at(own)), sapling_at(own)),
+            issued.clone(),
             "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU".to_string(),
             zs(k),
-            stranger.clone(),
+            stranger(j),
+            unified(Some(orchard_at(j)), sapling_at(m)),
         ];
         let done = s.import_handed_out(&NET, 0, &list).unwrap();
         assert_eq!(
             done,
             ImportedAddresses {
-                imported: 1,
-                already_reported: 1,
-                kept: vec![list[2].clone()],
+                imported: 2,
+                already_known: 1,
+                kept: vec![unified(Some(orchard_at(own)), sapling_at(own))],
                 skipped: 2,
-                not_ours: vec![stranger],
+                not_ours: vec![stranger(j), unified(Some(orchard_at(j)), sapling_at(m))],
+                // The Orchard receive at `m` now names the address handed
+                // out there; the one at `j` already did (the same string).
                 rows_rewritten: 1,
             }
         );
-        assert_eq!(received(&s, 5_000), Some(theirs.clone()), "the stored receive");
+        assert_eq!(listed(&s, 5_000), orchard_only(j));
+        assert_eq!(received(&s, 5_500), Some(both.clone()));
+        assert_eq!(listed(&s, 5_500), both);
+        assert_eq!(received(&s, 5_600), Some(zs(m)), "a Sapling receive keeps the receiver that was paid");
+        assert_eq!(listed(&s, 5_600), both);
+        assert_eq!(listed(&s, 5_700), full(k), "not in the list: every receiver");
+        assert_eq!(s.handed_out_ua(0, &at(own)).unwrap(), Some(issued));
+        // Later payments too, and the imported indices are not handed out again.
         pay(&mut s, j, 6_000);
-        assert_eq!(received(&s, 6_000), Some(theirs.clone()), "a later receive");
-        assert_eq!(s.reported_form(&NET, 0, &full(j)).unwrap(), theirs);
-        assert_eq!(s.handed_out_ua(0, &at(k)).unwrap(), None, "nothing recorded where the store agrees already");
-        assert_eq!(s.handed_out_ua(0, &at(own)).unwrap(), Some(issued), "our own address stays");
-        // New addresses continue after the imported one.
+        assert_eq!(listed(&s, 6_000), orchard_only(j));
         let (_, next) = s.shielded_ua_at(&NET, 0, UnifiedAddressRequest::SHIELDED, None).unwrap();
-        assert!(next > j, "{next} {j}");
-        // Again: nothing left to do.
-        let again = s.import_handed_out(&NET, 0, &list[..1]).unwrap();
-        assert_eq!((again.imported, again.already_reported, again.rows_rewritten), (0, 1, 0));
+        assert!(next > m, "{next}");
+        // Importing the same list again changes nothing.
+        let again = s.import_handed_out(&NET, 0, &list).unwrap();
+        assert_eq!((again.imported, again.already_known, again.rows_rewritten), (0, 3, 0));
+        // An account this store does not have owns none of them.
+        let none = s.import_handed_out(&NET, 9, &list[..1]).unwrap();
+        assert_eq!(none.not_ours, [orchard_only(j)]);
     }
 }
