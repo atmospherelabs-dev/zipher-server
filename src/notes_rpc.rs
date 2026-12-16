@@ -101,7 +101,7 @@ fn parse_addresses(state: &AppState, v: Option<&Value>) -> Result<Option<Vec<Str
     let mut out: Vec<String> = Vec::with_capacity(list.len());
     for v in list {
         let s = v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
-        match Address::decode(&network, s) {
+        match crate::wallet::decode_address(&network, s) {
             Some(Address::Sapling(_) | Address::Unified(_)) => {}
             _ => {
                 return Err(RpcError::new(

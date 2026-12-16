@@ -102,11 +102,11 @@ fn opt_u32(v: Option<&Value>, default: u32, name: &str) -> Result<u32, RpcError>
 /// transparent outputs: the deposit view exchanges poll. Shielded notes are
 /// not listed (they have no address-level outpoints).
 pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
-    let minconf = opt_u32(params.first(), 1, "minconf")?;
+    // Bitcoin Core and zcashd callers pass 0. Unmined outputs are never
+    // listed (a deposit view must not show what may not confirm), so 0 answers
+    // as 1, like `getreceivedbyaddress`.
+    let minconf = opt_u32(params.first(), 1, "minconf")?.max(1);
     let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
-    if minconf == 0 {
-        return Err(param_err("minconf must be at least 1; unconfirmed transparent outputs are not tracked"));
-    }
     let network = state.config.chain.network();
     let filter = parse_taddrs(network, params.get(2))?;
     // A wallet without spending keys cannot spend them (zcashd and Bitcoin

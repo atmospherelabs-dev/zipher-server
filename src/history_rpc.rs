@@ -262,7 +262,7 @@ pub async fn getreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Re
         .to_string();
     let minconf = minconf_arg(params.get(1))?;
     let network = state.config.chain.network();
-    if zcash_keys::address::Address::decode(&network, &address).is_none() {
+    if crate::wallet::decode_address(&network, &address).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid Zcash address"));
     }
     let addrs = wallet_addresses(state).await?;

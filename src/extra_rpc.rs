@@ -96,7 +96,7 @@ async fn ownership(state: &Arc<AppState>, parsed: Address, encoded: String) -> R
 /// Whether `address` is one of this wallet's transparent addresses.
 pub async fn owns_transparent(state: &Arc<AppState>, address: &str) -> Result<bool, RpcError> {
     let network = state.config.chain.network();
-    match Address::decode(&network, address) {
+    match crate::wallet::decode_address(&network, address) {
         Some(a @ Address::Transparent(_)) => Ok(ownership(state, a, address.to_string()).await?.0),
         _ => Ok(false),
     }
@@ -109,8 +109,8 @@ pub async fn getaddressinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResul
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
     let network = state.config.chain.network();
-    let parsed =
-        Address::decode(&network, addr).ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?;
+    let parsed = crate::wallet::decode_address(&network, addr)
+        .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?;
     let script = match &parsed {
         Address::Transparent(t) => hex::encode(wallet::script_bytes(t)),
         _ => String::new(),
@@ -142,7 +142,7 @@ pub async fn z_validateaddress(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
     let network = state.config.chain.network();
-    let Some(parsed) = Address::decode(&network, addr) else {
+    let Some(parsed) = crate::wallet::decode_address(&network, addr) else {
         return Ok(json!({ "isvalid": false }));
     };
     let kind = transparent_rpc::address_type(&parsed);
@@ -158,7 +158,7 @@ pub fn z_listunifiedreceivers(state: &Arc<AppState>, params: &[Value]) -> RpcRes
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
     let network = state.config.chain.network();
-    let Some(Address::Unified(ua)) = Address::decode(&network, addr) else {
+    let Some(Address::Unified(ua)) = crate::wallet::decode_address(&network, addr) else {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Not a unified address of this network"));
     };
     let mut out = serde_json::Map::new();
@@ -188,12 +188,15 @@ pub async fn getunconfirmedbalance(state: &Arc<AppState>) -> RpcResult {
     Ok(json!(wallet::zec_amount(b.pending)))
 }
 
+/// The longest a wait call holds its connection, whatever the caller asks.
+pub(crate) const MAX_WAIT_MS: u64 = 3_600_000;
+
 pub(crate) fn timeout(v: Option<&Value>) -> Result<Option<Duration>, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_u64() {
             Some(0) => Ok(None),
-            Some(ms) => Ok(Some(Duration::from_millis(ms))),
+            Some(ms) => Ok(Some(Duration::from_millis(ms.min(MAX_WAIT_MS)))),
             None => Err(RpcError::new(code::TYPE_ERROR, "timeout must be milliseconds")),
         },
     }
