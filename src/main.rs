@@ -1,5 +1,12 @@
 //! zipherd: a shielded Zcash wallet server for exchanges and mining pools.
 
+/// jemalloc on Linux (glibc): the sync's many threads otherwise each keep a
+/// glibc arena, and the process peaks well above the memory it uses. Tests
+/// keep their own counting allocator.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(test)))]
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 mod amount;
 mod auth;
 mod chain;
@@ -373,7 +380,16 @@ fn main() -> Result<()> {
     }
     let config = Config::load(&datadir, chain, cli.lightwalletd, cli.node_rpc)?;
     crate::tune::set_note_pool(config.note_pool.0, config.note_pool.1);
-    crate::tune::set_low_memory(config.sync_memory_low);
+    let limit = crate::tune::memory_limit();
+    let low = config.sync_memory_low.unwrap_or_else(|| crate::tune::auto_low(limit));
+    crate::tune::set_low_memory(low);
+    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+    tracing::info!(
+        "sync memory: {} ({}; memory available {})",
+        if low { "low" } else { "fast" },
+        if config.sync_memory_low.is_some() { "set in the config" } else { "auto" },
+        limit.map_or("unknown".into(), gib)
+    );
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     if let Some(h) = config.nu8_height {
         net::set_nu8_height(h);
