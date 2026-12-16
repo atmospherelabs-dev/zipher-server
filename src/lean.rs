@@ -1512,6 +1512,8 @@ impl Store {
 #[derive(Debug, Default)]
 pub struct ScanStats {
     pub blocks: u64,
+    /// Largest scan batch's compact block data, in bytes.
+    pub max_batch_bytes: usize,
     pub reorgs: u32,
     pub fetch_wait_ms: u128,
     pub scan_ms: u128,
@@ -1667,7 +1669,11 @@ pub async fn scan_shared(
         let state = client.tree_state(from - 1).await?;
         shared.lock().await.start_from(from, &state)?;
     }
-    let batch = crate::tune::scan_batch() as u32;
+    // Blocks per batch: at most `scan_batch`, fewer when the last batch's
+    // compact data shows they would not fit `scan_batch_mib`.
+    let max_batch = crate::tune::scan_batch() as u32;
+    let budget = crate::tune::scan_batch_mib().saturating_mul(1 << 20);
+    let mut batch = max_batch;
     let depth = crate::tune::prefetch().max(1);
     let mut stats = ScanStats::default();
     let mut next = shared.lock().await.scanned_height().map_or(from, |h| h + 1);
@@ -1697,6 +1703,16 @@ pub async fn scan_shared(
             }
         };
         stats.fetch_wait_ms += t.elapsed().as_millis();
+        let bytes: usize = blocks.iter().map(prost::Message::encoded_len).sum();
+        let resized = crate::tune::next_scan_batch(max_batch, b - a, bytes, budget);
+        if resized != batch {
+            tracing::debug!(
+                "scan batch {a}..{b}: {} MiB of compact blocks; next batches {resized} blocks",
+                bytes >> 20
+            );
+            batch = resized;
+        }
+        stats.max_batch_bytes = stats.max_batch_bytes.max(bytes);
 
         let keys_for_check = keys.clone();
         let keys = keys.clone();

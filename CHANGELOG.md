@@ -6,6 +6,20 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-16
+
+Lower memory during a first sync or restore. Upgrading needs no action.
+
+### Changed
+- `sync_memory` defaults to `"auto"`: the low-memory profile when the
+  machine or its container has less than 8 GiB of memory, the fast one
+  otherwise. `"fast"` (also `"default"`) and `"low"` still choose.
+- Scan batches are capped by size as well as by block count
+  (`ZIPHERD_SCAN_BATCH_MIB`, 256 MiB, or 64 MiB with `"low"`): a batch of
+  busy blocks shrinks, down to 100 blocks.
+- Linux builds use jemalloc (`tikv-jemallocator` 0.7.0, pinned) as the
+  allocator, for C code too.
+
 ## [0.3.0] - 2026-12-15
 
 Post-quantum transparent (Bonsai) addresses and payments on Mainnet, from

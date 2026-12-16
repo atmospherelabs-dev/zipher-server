@@ -19,6 +19,43 @@ pub fn low_memory() -> bool {
     LOW_MEMORY.load(Ordering::Relaxed)
 }
 
+/// Below this much memory (the machine's, or the container's limit if
+/// smaller) `sync_memory = "auto"` picks the low profile: the fast one peaks
+/// near 3 GiB during a first sync, which next to a node does not fit.
+pub const AUTO_LOW_BELOW: u64 = 8 << 30;
+
+/// Memory this process may use: the smaller of the machine's total and a
+/// cgroup (v2 or v1) limit. None where neither can be read.
+pub fn memory_limit() -> Option<u64> {
+    let read = |p: &str| std::fs::read_to_string(p).ok();
+    let total = read("/proc/meminfo").and_then(|s| meminfo_total(&s));
+    let cgroup = read("/sys/fs/cgroup/memory.max")
+        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
+        .and_then(|s| cgroup_limit(&s));
+    match (total, cgroup) {
+        (Some(t), Some(c)) => Some(t.min(c)),
+        (t, c) => t.or(c),
+    }
+}
+
+/// `MemTotal` of /proc/meminfo, in bytes.
+fn meminfo_total(s: &str) -> Option<u64> {
+    let kb: u64 = s.lines().find(|l| l.starts_with("MemTotal:"))?.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb * 1024)
+}
+
+/// A cgroup memory limit in bytes: "max" (v2) and v1's near-2^63 "no limit"
+/// mean none.
+fn cgroup_limit(s: &str) -> Option<u64> {
+    let v: u64 = s.trim().parse().ok()?;
+    (v < 1 << 60).then_some(v)
+}
+
+/// Whether `sync_memory = "auto"` runs the low profile under `limit`.
+pub fn auto_low(limit: Option<u64>) -> bool {
+    limit.is_some_and(|l| l < AUTO_LOW_BELOW)
+}
+
 /// A knob's default under `sync_memory`.
 fn default_for(name: &str, default: usize) -> usize {
     if !low_memory() {
@@ -30,6 +67,7 @@ fn default_for(name: &str, default: usize) -> usize {
         "ZIPHERD_COMPACT_INFLIGHT" => 4,
         "ZIPHERD_ENHANCE_CHUNK" => 128,
         "ZIPHERD_HIST_FETCH_INFLIGHT" => 4,
+        "ZIPHERD_SCAN_BATCH_MIB" => LOW_SCAN_BATCH_MIB,
         _ => default,
     }
 }
@@ -69,7 +107,10 @@ knobs! {
     indexer_range, "ZIPHERD_INDEXER_RANGE", 1000, 100_000,
         "Blocks per `GetBlockRange` stream from the node's indexer listener.";
     scan_batch, "ZIPHERD_SCAN_BATCH", 5_000, 100_000,
-        "Blocks per scan batch.";
+        "Most blocks per scan batch.";
+    scan_batch_mib, "ZIPHERD_SCAN_BATCH_MIB", SCAN_BATCH_MIB, 65_536,
+        "Compact block data per scan batch, in MiB: batches of busy blocks shrink to it (down to 100 blocks), \
+         so a first sync's memory follows this rather than the chain's traffic.";
     prefetch, "ZIPHERD_PREFETCH", 1, 16,
         "Scan batches fetched ahead of the one being scanned.";
     compact_range, "ZIPHERD_COMPACT_RANGE", 1_000, 100_000,
@@ -111,6 +152,27 @@ pub fn prefilter() -> bool {
 pub fn defer_change() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var(DEFER_CHANGE).is_ok_and(|v| v.trim() == "1"))
+}
+
+/// `ZIPHERD_SCAN_BATCH_MIB` defaults (fast and low profiles).
+const SCAN_BATCH_MIB: usize = 256;
+const LOW_SCAN_BATCH_MIB: usize = 64;
+
+/// Fewest blocks in a scan batch the byte budget shrinks to.
+pub const MIN_SCAN_BATCH: u32 = 100;
+
+/// Blocks in the next scan batch: as many as fit `budget` bytes at the last
+/// batch's bytes per block, at most `max`, at least [`MIN_SCAN_BATCH`], and
+/// at most twice the last batch (so one quiet stretch does not jump back to a
+/// batch far too large for the busy blocks after it).
+pub fn next_scan_batch(max: u32, last_blocks: u32, last_bytes: usize, budget: usize) -> u32 {
+    let floor = MIN_SCAN_BATCH.min(max);
+    if last_blocks == 0 || last_bytes == 0 {
+        return max;
+    }
+    let per_block = (last_bytes as f64 / last_blocks as f64).max(1.0);
+    let fit = (budget as f64 / per_block).floor().min(u32::MAX as f64) as u32;
+    fit.min(last_blocks.saturating_mul(2)).clamp(floor, max)
 }
 
 const PREFILTER: &str = "ZIPHERD_PREFILTER";
@@ -182,3 +244,39 @@ pub fn note_pool() -> (usize, u64) {
 
 /// The library's own default minimum for a split note (0.005 ZEC).
 pub const DEFAULT_NOTE_POOL_MIN_ZAT: u64 = 500_000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_batches_follow_the_byte_budget() {
+        let mib = 1 << 20;
+        // Light blocks: the block cap holds.
+        assert_eq!(next_scan_batch(5_000, 5_000, 10 * mib, 256 * mib), 5_000);
+        // 4x over budget: a quarter of the blocks.
+        assert_eq!(next_scan_batch(5_000, 5_000, 1024 * mib, 256 * mib), 1_250);
+        // Never below the floor, however busy the blocks.
+        assert_eq!(next_scan_batch(5_000, 1_000, 100_000 * mib, mib), MIN_SCAN_BATCH);
+        // A floor above the cap is the cap.
+        assert_eq!(next_scan_batch(50, 50, 100_000 * mib, mib), 50);
+        // Growth after a busy stretch is at most twice the last batch.
+        assert_eq!(next_scan_batch(5_000, 500, mib, 256 * mib), 1_000);
+        // Nothing measured (empty batch): the cap.
+        assert_eq!(next_scan_batch(5_000, 0, 0, 256 * mib), 5_000);
+        assert_eq!(next_scan_batch(5_000, 10, 0, 256 * mib), 5_000);
+    }
+
+    #[test]
+    fn memory_limits_read() {
+        assert_eq!(meminfo_total("MemTotal:       16303392 kB\nMemFree: 1 kB\n"), Some(16303392 * 1024));
+        assert_eq!(meminfo_total("MemFree: 1 kB\n"), None);
+        assert_eq!(cgroup_limit("max\n"), None);
+        assert_eq!(cgroup_limit("9223372036854771712\n"), None);
+        assert_eq!(cgroup_limit("2147483648\n"), Some(2 << 30));
+        assert!(auto_low(Some(4 << 30)) && auto_low(Some((8 << 30) - 1)));
+        assert!(!auto_low(Some(8 << 30)) && !auto_low(Some(125 << 30)));
+        // Unknown memory keeps the fast profile, as before.
+        assert!(!auto_low(None));
+    }
+}

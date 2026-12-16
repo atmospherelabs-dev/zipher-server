@@ -235,10 +235,11 @@ pub const KEYS: &[Key] = &[
         "sync_memory",
         Sync,
         Expert,
-        Some("\"default\""),
+        Some("\"auto\""),
         "\"low\"",
-        "Set \"low\" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and \
-         less memory during a first sync, at some speed; ZIPHERD_* variables still override each.",
+        "\"auto\" uses \"low\" below 8 GiB of memory (the machine's, or the container's limit) and \"fast\" above. \
+         \"low\" syncs in smaller batches (about 1.6 GiB peak on a first sync instead of about 2.8 GiB, ~30 % slower); \
+         set \"fast\" or \"low\" to choose. ZIPHERD_* variables still override each knob.",
     ),
     key(
         "shared_node_store",

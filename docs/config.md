@@ -54,7 +54,7 @@ must be readable by its owner only (`chmod 600`).
 |---|---|---|---|
 | `sync_interval_secs` | `10` | expert | Seconds between sync passes; raise it to poll the node less often. |
 | `store_raw_txs` | `"own"` | expert | Raw bytes of mined transactions kept in the node store: "own" keeps our sends' and unmined ones (the node gives the rest back, e.g. for gettransaction's hex); "all" keeps every one (a busy wallet's store grows by gigabytes). |
-| `sync_memory` | `"default"` | expert | Set "low" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and less memory during a first sync, at some speed; ZIPHERD_* variables still override each. |
+| `sync_memory` | `"auto"` | expert | "auto" uses "low" below 8 GiB of memory (the machine's, or the container's limit) and "fast" above. "low" syncs in smaller batches (about 1.6 GiB peak on a first sync instead of about 2.8 GiB, ~30 % slower); set "fast" or "low" to choose. ZIPHERD_* variables still override each knob. |
 
 ## Wallets
 
@@ -145,7 +145,8 @@ on the same machine; values outside the accepted range fall back to the default.
 | `ZIPHERD_NODE_BATCH` | 50 | 1 to 1000 | Blocks requested per JSON-RPC `getblock` batch. |
 | `ZIPHERD_NODE_INFLIGHT` | 8 | 1 to 256 | JSON-RPC batch requests outstanding at once. |
 | `ZIPHERD_INDEXER_RANGE` | 1000 | 1 to 100000 | Blocks per `GetBlockRange` stream from the node's indexer listener. |
-| `ZIPHERD_SCAN_BATCH` | 5000 | 1 to 100000 | Blocks per scan batch. |
+| `ZIPHERD_SCAN_BATCH` | 5000 | 1 to 100000 | Most blocks per scan batch. |
+| `ZIPHERD_SCAN_BATCH_MIB` | 256 | 1 to 65536 | Compact block data per scan batch, in MiB: batches of busy blocks shrink to it (down to 100 blocks), so a first sync's memory follows this rather than the chain's traffic. |
 | `ZIPHERD_PREFETCH` | 1 | 1 to 16 | Scan batches fetched ahead of the one being scanned. |
 | `ZIPHERD_COMPACT_RANGE` | 1000 | 1 to 100000 | Blocks per `GetBlockRange` stream from a compact block source. |
 | `ZIPHERD_COMPACT_INFLIGHT` | 8 | 1 to 64 | `GetBlockRange` streams open at once to a compact block source. |
@@ -216,8 +217,8 @@ node_rpc = "http://127.0.0.1:8232"
 # sync_interval_secs = 10
 # [expert] Raw bytes of mined transactions kept in the node store: "own" keeps our sends' and unmined ones (the node gives the rest back, e.g. for gettransaction's hex); "all" keeps every one (a busy wallet's store grows by gigabytes).
 # store_raw_txs = "own"
-# [expert] Set "low" for smaller sync batches (blocks per scan batch, full transactions kept per history pass) and less memory during a first sync, at some speed; ZIPHERD_* variables still override each.
-# sync_memory = "default"
+# [expert] "auto" uses "low" below 8 GiB of memory (the machine's, or the container's limit) and "fast" above. "low" syncs in smaller batches (about 1.6 GiB peak on a first sync instead of about 2.8 GiB, ~30 % slower); set "fast" or "low" to choose. ZIPHERD_* variables still override each knob.
+# sync_memory = "auto"
 
 # ---- Wallets ----
 # [expert] Wallet storage next to a node: "node" or "sdk". Change it only to keep the SDK store.
@@ -311,7 +312,8 @@ node_rpc = "http://127.0.0.1:8232"
 # ZIPHERD_NODE_BATCH=50  (1 to 1000) Blocks requested per JSON-RPC `getblock` batch.
 # ZIPHERD_NODE_INFLIGHT=8  (1 to 256) JSON-RPC batch requests outstanding at once.
 # ZIPHERD_INDEXER_RANGE=1000  (1 to 100000) Blocks per `GetBlockRange` stream from the node's indexer listener.
-# ZIPHERD_SCAN_BATCH=5000  (1 to 100000) Blocks per scan batch.
+# ZIPHERD_SCAN_BATCH=5000  (1 to 100000) Most blocks per scan batch.
+# ZIPHERD_SCAN_BATCH_MIB=256  (1 to 65536) Compact block data per scan batch, in MiB: batches of busy blocks shrink to it (down to 100 blocks), so a first sync's memory follows this rather than the chain's traffic.
 # ZIPHERD_PREFETCH=1  (1 to 16) Scan batches fetched ahead of the one being scanned.
 # ZIPHERD_COMPACT_RANGE=1000  (1 to 100000) Blocks per `GetBlockRange` stream from a compact block source.
 # ZIPHERD_COMPACT_INFLIGHT=8  (1 to 64) `GetBlockRange` streams open at once to a compact block source.
