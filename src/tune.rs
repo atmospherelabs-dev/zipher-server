@@ -24,18 +24,45 @@ pub fn low_memory() -> bool {
 /// near 3 GiB during a first sync, which next to a node does not fit.
 pub const AUTO_LOW_BELOW: u64 = 8 << 30;
 
-/// Memory this process may use: the smaller of the machine's total and a
-/// cgroup (v2 or v1) limit. None where neither can be read.
+/// Memory this process may use: the smaller of the machine's total and the
+/// tightest cgroup (v2 or v1) limit on its own cgroup or a parent of it (a
+/// container's, or a systemd unit's `MemoryMax`). None where neither can be
+/// read.
 pub fn memory_limit() -> Option<u64> {
     let read = |p: &str| std::fs::read_to_string(p).ok();
     let total = read("/proc/meminfo").and_then(|s| meminfo_total(&s));
-    let cgroup = read("/sys/fs/cgroup/memory.max")
-        .or_else(|| read("/sys/fs/cgroup/memory/memory.limit_in_bytes"))
-        .and_then(|s| cgroup_limit(&s));
+    let own = read("/proc/self/cgroup").unwrap_or_default();
+    let cgroup = cgroup_files(&own).iter().filter_map(|f| read(f).and_then(|s| cgroup_limit(&s))).min();
     match (total, cgroup) {
         (Some(t), Some(c)) => Some(t.min(c)),
         (t, c) => t.or(c),
     }
+}
+
+/// The cgroup limit files that apply to this process, from /proc/self/cgroup:
+/// its own cgroup's and each parent's, v2 (`0::/path`) and v1 (`memory`).
+/// Inside a cgroup namespace the path is `/` and the root files are the
+/// container's.
+fn cgroup_files(proc_self_cgroup: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in proc_self_cgroup.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (Some(_), Some(ctrl), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        let (dir, file) = match ctrl {
+            "" => ("/sys/fs/cgroup", "memory.max"),
+            c if c.split(',').any(|c| c == "memory") => ("/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+            _ => continue,
+        };
+        let mut p = path.trim_end_matches('/').to_string();
+        loop {
+            out.push(format!("{dir}{p}/{file}"));
+            match p.rfind('/') {
+                Some(i) => p.truncate(i),
+                None => break,
+            }
+        }
+    }
+    out
 }
 
 /// `MemTotal` of /proc/meminfo, in bytes.
@@ -276,6 +303,23 @@ mod tests {
         assert_eq!(cgroup_limit("2147483648\n"), Some(2 << 30));
         assert!(auto_low(Some(4 << 30)) && auto_low(Some((8 << 30) - 1)));
         assert!(!auto_low(Some(8 << 30)) && !auto_low(Some(125 << 30)));
+        assert_eq!(
+            cgroup_files("0::/system.slice/zipherd.service\n"),
+            [
+                "/sys/fs/cgroup/system.slice/zipherd.service/memory.max",
+                "/sys/fs/cgroup/system.slice/memory.max",
+                "/sys/fs/cgroup/memory.max",
+            ]
+        );
+        assert_eq!(cgroup_files("0::/\n"), ["/sys/fs/cgroup/memory.max"]);
+        assert_eq!(
+            cgroup_files("12:cpu,cpuacct:/x\n9:memory:/docker/abc\n"),
+            [
+                "/sys/fs/cgroup/memory/docker/abc/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/docker/memory.limit_in_bytes",
+                "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+            ]
+        );
         // Unknown memory keeps the fast profile, as before.
         assert!(!auto_low(None));
     }
