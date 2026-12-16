@@ -68,13 +68,29 @@ pub struct WalletHealth {
     pub hist_stalled_passes: u32,
     pub locked: bool,
     pub last_error: Option<String>,
+    /// Time since the sync task last finished a pass without error (None
+    /// before the first).
+    pub pass_age: Option<std::time::Duration>,
+}
+
+/// A healthy sync task finishes a pass at least every `sync_interval_secs`
+/// (a pass fetching history gives way after a minute). One that has finished
+/// none for this long is stuck (a node call or stream that never returns, a
+/// receiver that never answers), whatever the heights it last recorded say.
+pub const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
+
+pub fn stalled(w: &WalletHealth) -> bool {
+    w.pass_age.is_some_and(|a| a > STALLED_AFTER)
 }
 
 pub fn ready(w: &WalletHealth, cfg: &HealthConfig) -> bool {
-    if !w.sync_alive || !w.connected {
+    if !w.sync_alive || !w.connected || stalled(w) {
         return false;
     }
-    let caught_up = matches!((w.tip, w.scanned), (Some(t), Some(s)) if t.saturating_sub(s) <= cfg.max_scan_lag);
+    // Within the allowed lag of the node, in either direction: a node well
+    // behind what the wallet has scanned (replaced, restored or stuck far
+    // back) cannot show it new deposits.
+    let caught_up = matches!((w.tip, w.scanned), (Some(t), Some(s)) if t.abs_diff(s) <= cfg.max_scan_lag);
     match cfg.readiness {
         Readiness::Synced => caught_up && !w.fetching,
         Readiness::Scanned => caught_up,
@@ -92,13 +108,14 @@ struct Snapshot {
 async fn snapshot(registry: &Registry, cfg: &HealthConfig) -> Snapshot {
     let loaded = registry.health().await;
     let mut all_ready = !loaded.is_empty();
-    let (mut stopped, mut down, mut fetching, mut locked) = (false, false, false, false);
+    let (mut stopped, mut down, mut fetching, mut locked, mut stuck) = (false, false, false, false, false);
     let mut wallets = Map::new();
     for (name, w) in loaded {
         let r = ready(&w, cfg);
         all_ready &= r;
         stopped |= !w.sync_alive;
         down |= !w.connected;
+        stuck |= stalled(&w);
         fetching |=
             w.fetching && matches!((w.tip, w.scanned), (Some(t), Some(s)) if t.saturating_sub(s) <= cfg.max_scan_lag);
         locked |= w.locked;
@@ -116,6 +133,7 @@ async fn snapshot(registry: &Registry, cfg: &HealthConfig) -> Snapshot {
                 "history_stalled_passes": w.hist_stalled_passes,
                 "locked": w.locked,
                 "last_error": w.last_error,
+                "last_pass_age_secs": w.pass_age.map(|a| a.as_secs()),
             }),
         );
     }
@@ -123,6 +141,8 @@ async fn snapshot(registry: &Registry, cfg: &HealthConfig) -> Snapshot {
         "sync_stopped"
     } else if down {
         "upstream_down"
+    } else if stuck {
+        "sync_stalled"
     } else if fetching {
         "fetching_transactions"
     } else {
@@ -164,7 +184,7 @@ pub async fn run(router: Router, addr: SocketAddr, mut shutdown: tokio::sync::wa
             let stop = async move {
                 let _ = shutdown.wait_for(|s| *s).await;
             };
-            if let Err(e) = axum::serve(listener, router).with_graceful_shutdown(stop).await {
+            if let Err(e) = crate::serve::serve(listener, router, crate::serve::Limits::HEALTH, stop).await {
                 tracing::warn!("health server error: {e}");
             }
         }
@@ -182,6 +202,18 @@ mod tests {
 
     fn w(tip: Option<u32>, scanned: Option<u32>, fetching: bool) -> WalletHealth {
         WalletHealth { sync_alive: true, connected: true, tip, scanned, fetching, ..Default::default() }
+    }
+
+    #[test]
+    fn a_stalled_sync_task_or_a_node_far_behind_is_not_ready() {
+        let synced = cfg(Readiness::Synced);
+        let mut h = w(Some(100), Some(100), false);
+        h.pass_age = Some(std::time::Duration::from_secs(30));
+        assert!(ready(&h, &synced));
+        h.pass_age = Some(STALLED_AFTER + std::time::Duration::from_secs(1));
+        assert!(!ready(&h, &synced) && !ready(&h, &cfg(Readiness::Connected)), "no pass finished for too long");
+        assert!(ready(&w(Some(99), Some(100), false), &synced), "a node one block behind is within the lag");
+        assert!(!ready(&w(Some(50), Some(100), false), &synced), "the node is far behind the wallet");
     }
 
     #[test]

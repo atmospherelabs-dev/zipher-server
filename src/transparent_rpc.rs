@@ -46,7 +46,7 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
     let network = state.config.chain.network();
-    let Some(parsed) = Address::decode(&network, addr) else {
+    let Some(parsed) = crate::wallet::decode_address(&network, addr) else {
         return Ok(json!({"isvalid": false}));
     };
     let kind = address_type(&parsed);
@@ -74,7 +74,7 @@ fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<Transp
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s == "*" => Ok(None),
         Some(Value::Array(a)) if a.is_empty() => Ok(None),
-        Some(Value::String(s)) => match Address::decode(&network, s) {
+        Some(Value::String(s)) => match crate::wallet::decode_address(&network, s) {
             Some(Address::Transparent(t)) => Ok(Some(vec![t])),
             _ => Err(RpcError::new(code::INVALID_ADDRESS, format!("Not a transparent address of this network: {s}"))),
         },
@@ -82,7 +82,7 @@ fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<Transp
             let mut out = Vec::with_capacity(a.len());
             for v in a {
                 let s = v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
-                match Address::decode(&network, s) {
+                match crate::wallet::decode_address(&network, s) {
                     Some(Address::Transparent(t)) => out.push(t),
                     _ => return Err(RpcError::new(code::INVALID_ADDRESS, format!("Not a transparent address: {s}"))),
                 }
@@ -128,7 +128,7 @@ fn parse_any_addrs(network: Network, v: Option<&Value>) -> Result<Option<AddrFil
     let mut seen = std::collections::HashSet::new();
     for v in list {
         let s = v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
-        let Some(parsed) = Address::decode(&network, s) else {
+        let Some(parsed) = crate::wallet::decode_address(&network, s) else {
             return Err(RpcError::new(code::INVALID_ADDRESS, format!("Not an address of this network: {s}")));
         };
         if !seen.insert(s) {

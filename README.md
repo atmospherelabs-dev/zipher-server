@@ -393,7 +393,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
-  lists confirmed transparent outputs with depth and coinbase flag;
+  lists confirmed transparent outputs with depth and coinbase flag (`minconf`
+  0 is accepted and answers as 1: unmined outputs are never listed);
   `getbalances` reports a `transparent` section; `validateaddress` reports type
   and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
   array; an empty array means every address, as in Bitcoin Core and zcashd.

@@ -97,6 +97,9 @@ pub struct AppState {
 
 /// Largest accepted request body; Bitcoin Core-style requests are tiny.
 const MAX_BODY_BYTES: usize = 1 << 20;
+/// Requests in one JSON-RPC batch. They run one after another on one
+/// connection, and their results are held until the last is done.
+const MAX_BATCH: usize = 1000;
 
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()
@@ -113,14 +116,22 @@ async fn require_auth(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok());
-    match state.auth.check(header) {
+    let header = req.headers().get(header::AUTHORIZATION).and_then(|v| v.to_str().ok()).map(str::to_owned);
+    match state.auth.check(header.as_deref()) {
         Some(p) => {
             let mut req = req;
             req.extensions_mut().insert(p);
             next.run(req).await
         }
-        None => unauthorized(),
+        None => {
+            // A wrong credential (not a missing one) is logged and slowed, as
+            // Bitcoin Core does: guessing costs time and shows in the log.
+            if header.is_some() {
+                tracing::warn!("RPC login failed (wrong user or password)");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            unauthorized()
+        }
     }
 }
 
@@ -268,6 +279,16 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
     };
     match parsed {
         Value::Array(batch) => {
+            if batch.len() > MAX_BATCH {
+                return envelope_error(
+                    Value::Null,
+                    RpcError::new(
+                        code::INVALID_REQUEST,
+                        format!("A batch may contain at most {MAX_BATCH} requests (got {})", batch.len()),
+                    ),
+                    false,
+                );
+            }
             // One key cannot cover several withdrawals.
             if ctx.idempotency_key.is_some()
                 && batch
@@ -475,7 +496,9 @@ const METHODS: &[(&str, &str)] = &[
 async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) -> RpcResult {
     let _active = crate::parity_rpc::Active::enter(method);
     if let Some(p) = ctx.principal.as_ref().filter(|p| !p.may_call(method)) {
-        tracing::warn!("RPC user {} may not call {method}", p.user);
+        // The name is the caller's text: quoted and cut, so it cannot forge log lines.
+        let shown: String = method.chars().take(64).collect();
+        tracing::warn!("RPC user {} may not call {shown:?}", p.user);
         return Err(RpcError::new(
             code::METHOD_NOT_FOUND,
             format!("Method not found: {method} (not allowed for this credential)"),
@@ -2645,9 +2668,22 @@ mod tests {
         assert_eq!(v["result"]["transparent"]["trusted"], json!(0.0));
         let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(v["result"], json!([]));
-        // Bitcoin Core callers pass minconf 0: answered as 1, not refused.
-        let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[0],"id":1}"#).await;
-        assert_eq!(v["result"], json!([]), "{v}");
+        // Overlong address text is refused before the (quadratic) parser sees it.
+        let long = "a".repeat(200_000);
+        let started = std::time::Instant::now();
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"validateaddress","params":["{long}"],"id":1}}"#)).await;
+        assert_eq!(v["result"], json!({"isvalid": false}));
+        let (_, v) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"listunspent","params":[1,9,["{long}"]],"id":1}}"#))
+                .await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        // minconf 0 is accepted and answers as 1 (unmined outputs are never listed).
+        let (_, v) = post_with(s.clone(), None, r#"{"method":"listunspent","params":[0, 9999999],"id":1}"#).await;
+        assert_eq!((&v["error"], &v["result"]), (&Value::Null, &json!([])));
+        let (_, v) = post_with(s, None, r#"{"method":"listunspent","params":[-1],"id":1}"#).await;
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR));
     }
 
     #[tokio::test]
