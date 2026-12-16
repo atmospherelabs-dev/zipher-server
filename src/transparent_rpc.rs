@@ -41,7 +41,7 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?;
     let network = state.config.chain.network();
-    let Some(parsed) = Address::decode(&network, addr) else {
+    let Some(parsed) = crate::wallet::decode_address(&network, addr) else {
         return Ok(json!({"isvalid": false}));
     };
     let kind = address_type(&parsed);
@@ -69,7 +69,7 @@ fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<Transp
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if s == "*" => Ok(None),
         Some(Value::Array(a)) if a.is_empty() => Ok(None),
-        Some(Value::String(s)) => match Address::decode(&network, s) {
+        Some(Value::String(s)) => match crate::wallet::decode_address(&network, s) {
             Some(Address::Transparent(t)) => Ok(Some(vec![t])),
             _ => Err(RpcError::new(code::INVALID_ADDRESS, format!("Not a transparent address of this network: {s}"))),
         },
@@ -77,7 +77,7 @@ fn parse_taddrs(network: Network, v: Option<&Value>) -> Result<Option<Vec<Transp
             let mut out = Vec::with_capacity(a.len());
             for v in a {
                 let s = v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "addresses must be strings"))?;
-                match Address::decode(&network, s) {
+                match crate::wallet::decode_address(&network, s) {
                     Some(Address::Transparent(t)) => out.push(t),
                     _ => return Err(RpcError::new(code::INVALID_ADDRESS, format!("Not a transparent address: {s}"))),
                 }
@@ -102,11 +102,11 @@ fn opt_u32(v: Option<&Value>, default: u32, name: &str) -> Result<u32, RpcError>
 /// transparent outputs: the deposit view exchanges poll. Shielded notes are
 /// not listed (they have no address-level outpoints).
 pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
-    let minconf = opt_u32(params.first(), 1, "minconf")?;
+    // Bitcoin Core and zcashd callers pass 0. Unmined outputs are never
+    // listed (a deposit view must not show what may not confirm), so 0 answers
+    // as 1, like `getreceivedbyaddress`.
+    let minconf = opt_u32(params.first(), 1, "minconf")?.max(1);
     let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
-    if minconf == 0 {
-        return Err(param_err("minconf must be at least 1; unconfirmed transparent outputs are not tracked"));
-    }
     let network = state.config.chain.network();
     let filter = parse_taddrs(network, params.get(2))?;
     // A wallet without spending keys cannot spend them (zcashd and Bitcoin

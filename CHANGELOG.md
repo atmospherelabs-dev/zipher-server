@@ -6,6 +6,45 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-16
+
+Security and reliability fixes from an audit of 0.3.0. Upgrading needs no
+action.
+
+### Fixed
+
+- **The RPC and health listeners now bound their connections.** At most 512
+  RPC and 64 health connections are open at once; a peer that sends no request
+  is closed after 30 s (10 s on the health port), and shutdown no longer waits
+  for idle keep-alive peers. Before, idle connections were never closed and
+  could use up the daemon's file descriptors.
+- **A JSON-RPC batch is capped at 1,000 requests.**
+- **Address text over 4,096 characters is refused before parsing.** Parsing
+  time grew with the square of the length.
+- **`waitfor*` timeouts are capped at one hour.**
+- **A mempool transaction the wallet cannot parse is skipped with a warning**
+  instead of failing every sync pass while it stays in the mempool.
+- **A node reply that names no chain or genesis block fails that pass and is
+  retried.** It used to be read as another network, which stops sync until
+  restart; a node that positively reports another network still does.
+- **`/readyz` is not ready when sync has made no pass for 10 minutes, or when
+  the node is far behind the wallet.** `/status` gains `last_pass_age_secs`
+  and the reason `sync_stalled`. A block stream from the indexer that goes
+  silent for 120 s is abandoned and retried.
+- **One failed batch call to the node no longer turns batching off for good**;
+  only a node that answers a batch with a non-batch reply does.
+- **A slow webhook or `walletnotify` receiver holds a sync pass for at most
+  10 s per batch.**
+- `abandonpczt` puts the PCZT back to `open` if releasing its notes fails.
+- A wrong RPC credential is logged and answered after a short delay; the
+  denied-method log line quotes and truncates the method name.
+- The directory holding a new seed file is synced to disk.
+
+### Changed
+
+- `listunspent` accepts `minconf` 0 and answers as 1 (unmined outputs are
+  never listed). It used to be refused.
+
 ## [0.3.1] - 2026-12-16
 
 Refuses payments to Sapling-only addresses from NU8 with a clear error.

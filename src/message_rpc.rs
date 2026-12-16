@@ -113,7 +113,7 @@ fn str_param<'a>(params: &'a [Value], i: usize, name: &str) -> Result<&'a str, R
 /// A transparent key (P2PKH) address; `invalid` is zcashd's error for an
 /// undecodable one, which differs between the two methods.
 fn key_address(network: &Network, addr: &str, invalid: RpcError) -> Result<TransparentAddress, RpcError> {
-    match Address::decode(network, addr) {
+    match crate::wallet::decode_address(network, addr) {
         Some(Address::Transparent(t @ TransparentAddress::PublicKeyHash(_))) => Ok(t),
         Some(Address::Transparent(_)) => Err(RpcError::new(code::TYPE_ERROR, "Address does not refer to key")),
         _ => Err(invalid),

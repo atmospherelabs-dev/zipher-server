@@ -425,7 +425,7 @@ fn analyze(pczt: &pczt::Pczt, network: &Network, owner: Option<&Owner>, strict: 
                     // The address the creator named, if it really contains this
                     // receiver; otherwise the bare receiver as a Unified Address.
                     let named = output.user_address().as_ref().filter(|a| {
-                        matches!(zcash_keys::address::Address::decode(network, a),
+                        matches!(crate::wallet::decode_address(network, a),
                             Some(zcash_keys::address::Address::Unified(ua)) if ua.orchard() == Some(recipient))
                     });
                     let address = match named {

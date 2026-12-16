@@ -152,7 +152,9 @@ pub async fn z_importviewingkey(state: &Arc<AppState>, params: &[Value]) -> Resu
     }
     let network = state.config.chain.network();
     let text = Zeroizing::new(name_arg(params.first(), "vkey")?);
-    let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&network, text.as_str()).map_err(|_| {
+    // Same length guard as addresses: the unified decoder is quadratic in its input.
+    let bounded = Some(text.as_str()).filter(|t| t.len() <= crate::wallet::MAX_ADDRESS_CHARS).unwrap_or("");
+    let ufvk = zcash_keys::keys::UnifiedFullViewingKey::decode(&network, bounded).map_err(|_| {
         RpcError::new(code::INVALID_ADDRESS, "Not a Unified Full Viewing Key of this network (uview…/uviewtest…)")
     })?;
     let rescan = match params.get(1) {

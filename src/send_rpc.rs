@@ -356,7 +356,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
     }
     let network = state.config.chain.network();
     refuse_pq_source(network, from)?;
-    if let Some(zcash_keys::address::Address::Transparent(t)) = zcash_keys::address::Address::decode(&network, from) {
+    if let Some(zcash_keys::address::Address::Transparent(t)) = crate::wallet::decode_address(&network, from) {
         let mine = crate::rpc::with_w(state, move |w| Ok(w.transparent_receivers()?.contains_key(&t))).await?;
         return if mine {
             Ok(send::Source::Transparent(Some(vec![t])))
@@ -405,7 +405,7 @@ pub(crate) fn refuse_pq_target(network: crate::net::Network, to: &str) -> Result
 /// Unified Address whose only shielded receiver is Sapling.
 pub(crate) fn needs_sapling(network: crate::net::Network, address: &str) -> bool {
     use zcash_keys::address::Address;
-    match Address::decode(&network, address) {
+    match crate::wallet::decode_address(&network, address) {
         Some(Address::Sapling(_)) => true,
         Some(Address::Unified(ua)) => ua.orchard().is_none() && ua.sapling().is_some(),
         _ => false,
@@ -454,7 +454,7 @@ async fn refuse_sapling_now<'a>(
 /// A unified address whose only payable receiver is post-quantum transparent.
 pub(crate) fn is_pq_only(network: crate::net::Network, address: &str) -> bool {
     matches!(
-        zcash_keys::address::Address::decode(&network, address),
+        crate::wallet::decode_address(&network, address),
         Some(zcash_keys::address::Address::Unified(ua))
             if ua.pq_transparent().is_some() && !ua.has_orchard() && !ua.has_sapling()
     )
@@ -464,7 +464,7 @@ pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> boo
     if is_pq_only(network, address) {
         return true;
     }
-    zcash_keys::address::Address::decode(&network, address).is_some_and(|a| {
+    crate::wallet::decode_address(&network, address).is_some_and(|a| {
         matches!(a, zcash_keys::address::Address::Transparent(_) | zcash_keys::address::Address::Tex(_))
     })
 }
@@ -541,7 +541,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
     };
     let policy = Privacy::parse(params.get(6))?;
     let network = state.config.chain.network();
-    if zcash_keys::address::Address::decode(&network, &to).is_none() {
+    if crate::wallet::decode_address(&network, &to).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"));
     }
 
@@ -580,7 +580,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         }
     }
     let to_transparent = is_transparent(network, &to);
-    if matches!(zcash_keys::address::Address::decode(&network, &to), Some(zcash_keys::address::Address::Tex(_))) {
+    if matches!(crate::wallet::decode_address(&network, &to), Some(zcash_keys::address::Address::Tex(_))) {
         return Err(param_err("z_mergetoaddress cannot pay a TEX address; use z_sendmany with an amount"));
     }
 
@@ -623,7 +623,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
 
 pub async fn owns_address(state: &Arc<AppState>, address: &str) -> Result<bool, RpcError> {
     let network = state.config.chain.network();
-    if zcash_keys::address::Address::decode(&network, address).is_none() {
+    if crate::wallet::decode_address(&network, address).is_none() {
         return Ok(false);
     }
     let address = address.to_string();
@@ -756,11 +756,10 @@ impl Work {
         Ok(match self {
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
-                let tex =
-                    recipients.iter().find_map(|r| match zcash_keys::address::Address::decode(&network, &r.address) {
-                        Some(zcash_keys::address::Address::Tex(h)) => Some(h),
-                        _ => None,
-                    });
+                let tex = recipients.iter().find_map(|r| match crate::wallet::decode_address(&network, &r.address) {
+                    Some(zcash_keys::address::Address::Tex(h)) => Some(h),
+                    _ => None,
+                });
                 if let Some(r) = recipients.iter().find(|r| is_pq_only(network, &r.address)) {
                     if recipients.len() > 1 {
                         return Err(param_err("A post-quantum address must be the only recipient of a send"));
@@ -790,7 +789,7 @@ impl Work {
                 }
             }
             Work::Merge { to, pools, memo, minconf } => send::Job::SendMax {
-                to: zcash_keys::address::Address::decode(&network, &to)
+                to: crate::wallet::decode_address(&network, &to)
                     .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
                 pools,
                 memo: memo
@@ -814,7 +813,7 @@ impl Work {
             }
             Work::SpendNotes { notes, to, max_fee_zat } => send::Job::SpendNotes {
                 notes,
-                to: zcash_keys::address::Address::decode(&network, &to)
+                to: crate::wallet::decode_address(&network, &to)
                     .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?,
                 max_fee_zat,
             },

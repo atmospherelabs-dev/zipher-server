@@ -151,6 +151,7 @@ impl Registry {
                     hist_stalled_passes: s.hist_stalled_passes,
                     locked,
                     last_error: s.last_error,
+                    pass_age: s.last_success.map(|t| t.elapsed()),
                 },
             ));
         }
