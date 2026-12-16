@@ -188,7 +188,7 @@ enum Command {
         #[arg(long)]
         from_height: Option<u32>,
     },
-    /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses
+    /// Download the Sapling parameters (~51 MB, hash-checked) needed to pay Sapling addresses before NU8
     FetchParams,
     /// Print the shielded address to set as the node's miner address (asks
     /// the running daemon)
