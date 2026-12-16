@@ -11,6 +11,9 @@ minor version, not a patch. A caller that credits transparent deposits from
 `listunspent` must filter on `pool == "transparent"` before upgrading, or set
 `listunspent_shielded = false`.
 
+Also lowers memory during a first sync or restore; that part needs no
+action.
+
 ### Changed
 
 - **Breaking:** `listunspent` answers in zecd's shape. After the transparent
@@ -36,6 +39,14 @@ minor version, not a patch. A caller that credits transparent deposits from
     listed entry is `safe`, so it changes nothing.
   - To keep the old answer (transparent outputs only, no `pool`), set
     `listunspent_shielded = false`. `z_listunspent` is unchanged.
+- `sync_memory` defaults to `"auto"`: the low-memory profile when the
+  machine or its container has less than 8 GiB of memory, the fast one
+  otherwise. `"fast"` (also `"default"`) and `"low"` still choose.
+- Scan batches are capped by size as well as by block count
+  (`ZIPHERD_SCAN_BATCH_MIB`, 256 MiB, or 64 MiB with `"low"`): a batch of
+  busy blocks shrinks, down to 100 blocks.
+- Linux builds use jemalloc (`tikv-jemallocator` 0.7.0, pinned) as the
+  allocator, for C code too.
 
 ## [0.3.2] - 2026-12-16
 
