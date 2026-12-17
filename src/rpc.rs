@@ -420,6 +420,10 @@ const METHODS: &[(&str, &str)] = &[
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
     (
+        "zipherd_pqsend",
+        "zipherd_pqsend \"transparent\"|\"bonsai\" \"toaddress\"|\"shield\" amount|\"max\" ( minconf )  (pay from legacy transparent or post-quantum Bonsai coins, from NU8; \"shield\" moves Bonsai coins into the shielded pool; returns {txid, fee})",
+    ),
+    (
         "zipherd_sweepsapling",
         "zipherd_sweepsapling ( maxnotes )  (move up to maxnotes Sapling notes, default 50, largest first, into this wallet's Ironwood pool; repeat until remaining_notes is 0; node store, needs zipherd fetch-params)",
     ),
@@ -642,11 +646,17 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                                 None => false,
                             }
                         };
-                        if due && send_rpc::start_pq_discovery(state).await {
-                            return Err(RpcError::new(
-                                code::WALLET_ERROR,
-                                "post-quantum discovery started for this restored wallet; retry shortly",
-                            ));
+                        if due {
+                            send_rpc::start_pq_discovery(state).await;
+                        }
+                        // Discovery runs after every unlock; until a wallet
+                        // has a Bonsai key it decides the key profile, so the
+                        // address waits for it rather than failing.
+                        let account = h.store.lock().await.account_of(&h.owner);
+                        if let Some(a) = account {
+                            crate::lean_pq::wait_for_hand_out(&h.store, a, crate::lean_pq::HAND_OUT_WAIT)
+                                .await
+                                .map_err(|e| RpcError::new(code::WALLET_ERROR, format!("{e:#}")))?;
                         }
                     }
                     with_w(state, move |w| w.new_pq_address(&seed)).await?
@@ -1044,6 +1054,28 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every method `dispatch` answers is in `help` and accepted by
+    /// `rpcallowedmethods` (both read METHODS): `zipherd_pqsend` was missing,
+    /// so an allowlist naming it was refused at startup.
+    #[test]
+    fn every_dispatched_method_is_listed() {
+        let src = include_str!("rpc.rs");
+        let body = &src[src.find("\nasync fn call(").expect("call")..];
+        let body = &body[..body.find("\n}\n").expect("end of call")];
+        let mut seen = 0;
+        for line in body.lines().filter(|l| l.starts_with("        \"") && l.contains("=>")) {
+            let pattern = line.split("=>").next().unwrap();
+            for name in pattern.split('|').map(|p| p.trim().trim_matches('"')) {
+                seen += 1;
+                assert!(is_known_method(name), "{name} is dispatched but not in METHODS");
+                assert!(help(&[json!(name)]).is_ok(), "help has no entry for {name}");
+            }
+        }
+        assert!(seen > 50, "found only {seen} dispatched methods");
+        let all = help(&[]).unwrap();
+        assert!(all.as_str().unwrap().contains("zipherd_pqsend \"transparent\"|\"bonsai\""), "{all}");
+    }
     use axum::body::Body;
     use axum::http::Request;
     use base64::Engine as _;

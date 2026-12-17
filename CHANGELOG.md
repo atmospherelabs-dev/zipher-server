@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-17
+
 ### Added
 
 - `zipherd_sweepsapling ( maxnotes )` (node store): moves the wallet's Sapling
@@ -13,6 +15,14 @@ Versioning](https://semver.org/).
   Ironwood pool. From NU8 the Sapling pool takes no new funds, so a wallet
   restored with Sapling notes can now move them out. Notes received before
   ZIP 212 are spent too. Needs the Sapling parameters (`zipherd fetch-params`).
+
+### Fixed
+
+- `zipherd_pqsend` is listed in `help` and accepted in `rpcallowedmethods` and
+  `rpcauth_methods`; an allowlist naming it was refused at startup.
+- `getnewaddress "" "bonsai"` waits (up to 90 s) for the post-quantum
+  discovery that an unlock starts, instead of failing with "retry shortly",
+  until the wallet has its first Bonsai key.
 
 ## [0.4.0] - 2026-12-16
 
