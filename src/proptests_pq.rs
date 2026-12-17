@@ -536,3 +536,40 @@ async fn discovery_that_panics_or_is_cancelled_does_not_stay_running() {
     assert_eq!(settled(shared.clone()).await, Discovery::Done);
     assert!(!shared.lock().await.abort_pq_discovery(ACCOUNT), "nothing left to cancel");
 }
+
+/// `getnewaddress "bonsai"` waits for the discovery an unlock starts (until a
+/// wallet has a Bonsai key it decides the key profile) instead of failing
+/// with "retry shortly", and stops waiting once the profile is known.
+#[tokio::test]
+async fn a_bonsai_address_waits_for_a_running_discovery() {
+    let (_dir, shared) = new_store();
+    let short = std::time::Duration::from_millis(300);
+    let fake = |_: &lean_pq::KeyCtx, p, i| Ok(fake_key(p, i));
+    assert!(lean_pq::wait_for_hand_out(&shared, ACCOUNT, short).await.unwrap(), "nothing running");
+
+    // A run that never ends: the wait gives up and says so.
+    lean_pq::supervise_discovery(shared.clone(), ACCOUNT, std::future::pending()).await;
+    assert!(!lean_pq::wait_for_hand_out(&shared, ACCOUNT, short).await.unwrap());
+    let e =
+        new_address_with(&mut *shared.lock().await, ACCOUNT, PqProfile::HighVolume, 3, fake).unwrap_err().to_string();
+    assert!(e.contains("still running"), "{e}");
+    assert!(shared.lock().await.abort_pq_discovery(ACCOUNT));
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+    // A run that ends while the address waits: the address follows.
+    lean_pq::supervise_discovery(shared.clone(), ACCOUNT, async {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        Ok(0)
+    })
+    .await;
+    assert!(lean_pq::wait_for_hand_out(&shared, ACCOUNT, std::time::Duration::from_secs(5)).await.unwrap());
+    assert_eq!(shared.lock().await.pq_discovery.get(&ACCOUNT), Some(&Discovery::Done));
+    new_address_with(&mut *shared.lock().await, ACCOUNT, PqProfile::HighVolume, 3, fake).unwrap();
+
+    // Once the wallet has a key its profile is fixed: a later run (every
+    // unlock starts one) no longer holds addresses back.
+    lean_pq::supervise_discovery(shared.clone(), ACCOUNT, std::future::pending()).await;
+    assert!(lean_pq::wait_for_hand_out(&shared, ACCOUNT, short).await.unwrap());
+    new_address_with(&mut *shared.lock().await, ACCOUNT, PqProfile::HighVolume, 3, fake).unwrap();
+    shared.lock().await.abort_pq_discovery(ACCOUNT);
+}

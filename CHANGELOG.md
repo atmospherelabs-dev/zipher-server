@@ -6,6 +6,14 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `zipherd_pqsend` is listed in `help` and accepted in `rpcallowedmethods` and
+  `rpcauth_methods`; an allowlist naming it was refused at startup.
+- `getnewaddress "" "bonsai"` waits (up to 90 s) for the post-quantum
+  discovery that an unlock starts, instead of failing with "retry shortly",
+  until the wallet has its first Bonsai key.
+
 ## [0.4.0] - 2026-12-16
 
 **Breaking: `listunspent` now also lists shielded notes.** This needs a
