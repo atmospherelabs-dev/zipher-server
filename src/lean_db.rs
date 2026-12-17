@@ -579,16 +579,15 @@ impl<'a> LeanDb<'a> {
 
     pub fn sapling_note(n: &lean::Note) -> R<sapling::Note> {
         let bad = || LeanError::Other(format!("stored sapling note at {} is invalid", n.position));
-        if n.version == 1 {
-            return Err(LeanError::Unsupported("spending pre-ZIP 212 Sapling notes"));
-        }
         let recipient: [u8; 43] = n.recipient.as_slice().try_into().map_err(|_| bad())?;
         let recipient = sapling::PaymentAddress::from_bytes(&recipient).ok_or_else(bad)?;
-        let note = sapling::Note::from_parts(
-            recipient,
-            sapling::value::NoteValue::from_raw(n.value_zat),
-            sapling::Rseed::AfterZip212(n.rseed),
-        );
+        // A note received before ZIP 212 (version 1) stores its rcm.
+        let rseed = if n.version == 1 {
+            sapling::Rseed::BeforeZip212(Option::from(jubjub::Fr::from_bytes(&n.rseed)).ok_or_else(bad)?)
+        } else {
+            sapling::Rseed::AfterZip212(n.rseed)
+        };
+        let note = sapling::Note::from_parts(recipient, sapling::value::NoteValue::from_raw(n.value_zat), rseed);
         if note.cmu().to_bytes() != n.cm {
             return Err(bad());
         }
@@ -1774,6 +1773,15 @@ pub(crate) fn propose_pczt(
             check_fee(proposal_fee(&p), max_fee_zat)?;
             lean_pczt(db, id, &p, expiry)?
         }
+        Job::SweepSapling { max_notes, to } => {
+            let notes = sapling_sweep_notes(db, account, max_notes)?.picked;
+            if notes.is_empty() {
+                return Err(SendError::new(code::INSUFFICIENT_FUNDS, "No spendable Sapling notes to sweep"));
+            }
+            let p = propose_notes(db, account, &notes, &to)?;
+            check_fee(proposal_fee(&p), Some(crate::mining::sweep_fee_cap(notes.len())))?;
+            lean_pczt(db, id, &p, expiry)?
+        }
         Job::Pay { request, policy, source } => {
             let (spend_policy, change) = match source {
                 Source::Shielded => {
@@ -1909,6 +1917,70 @@ pub(crate) fn propose_payout(
     .map_err(|e| proposal_err(db, e))
 }
 
+/// What a Sapling sweep would spend now, and what it leaves.
+#[derive(Debug, Default)]
+pub(crate) struct SaplingSweep {
+    /// The notes the next transaction spends, largest first.
+    pub picked: Vec<LeanNoteRef>,
+    pub picked_zat: u64,
+    /// Sweepable notes left for later transactions (over the per-transaction
+    /// cap, or not yet deep enough under the default confirmations policy).
+    pub remaining: usize,
+    pub remaining_zat: u64,
+    /// Notes worth no more than the fee their spend adds: never swept.
+    pub dust: usize,
+    pub dust_zat: u64,
+}
+
+/// The default and largest number of Sapling notes one sweep spends: a cap
+/// below the size and block-budget limits that keeps proving to about a minute.
+pub const SAPLING_SWEEP_DEFAULT: usize = 50;
+
+/// Pick the Sapling notes of `account` the next sweep spends: unspent, not
+/// held, mature and anchored under the default policy, worth more than the
+/// marginal fee, largest first, at most `max_notes` (and at most what one
+/// transaction can spend).
+pub(crate) fn sapling_sweep_notes(
+    db: &LeanDb<'_>,
+    account: u32,
+    max_notes: usize,
+) -> Result<SaplingSweep, crate::send::SendError> {
+    use crate::payout::MARGINAL_FEE;
+    let wallet_err = |e: LeanError| crate::send::wallet_err(format!("{e}"));
+    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let eligible: HashSet<LeanNoteRef> = db
+        .eligible(LeanAccountId(account), &[ShieldedPool::Sapling], target, Some(crate::wallet::default_policy()), &[])
+        .into_iter()
+        .map(|n| LeanNoteRef { pool: n.pool as u8, position: n.position })
+        .collect();
+    let mut all: Vec<&lean::Note> = db
+        .store
+        .notes
+        .iter()
+        .filter(|n| n.account == account && n.pool == Pool::Sapling && n.spent.is_none() && n.pending.is_none())
+        .collect();
+    all.sort_by_key(|n| (std::cmp::Reverse(n.value_zat), n.position));
+    let cap = max_notes.min(crate::tx_size::max_spends().unwrap_or(usize::MAX)).max(1);
+    let mut out = SaplingSweep::default();
+    for n in all {
+        let r = LeanNoteRef { pool: n.pool as u8, position: n.position };
+        if n.value_zat <= MARGINAL_FEE {
+            out.dust += 1;
+            out.dust_zat += n.value_zat;
+        } else if eligible.contains(&r) && out.picked.len() < cap {
+            // Rebuilt now, so a note that cannot be spent fails here, not at proving.
+            LeanDb::sapling_note(n).map_err(wallet_err)?;
+            out.picked.push(r);
+            out.picked_zat += n.value_zat;
+        } else {
+            out.remaining += 1;
+            out.remaining_zat += n.value_zat;
+        }
+    }
+    Ok(out)
+}
+
 /// Propose spending exactly `notes` (those of them still spendable) to `to`,
 /// less the fee. Nothing else can be selected.
 pub(crate) fn propose_notes(
@@ -1921,12 +1993,25 @@ pub(crate) fn propose_notes(
     use zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy;
     let network = db.network;
     let wanted: HashSet<LeanNoteRef> = notes.iter().copied().collect();
+    // From NU8 a transaction that spends Sapling notes spends nothing else
+    // (its padded Sapling outputs may not take new funds).
+    let sapling = wanted.iter().filter(|n| n.pool == Pool::Sapling as u8).count();
+    let pools: &[ShieldedPool] = match sapling {
+        0 => &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+        n if n == wanted.len() => &[ShieldedPool::Sapling],
+        _ => {
+            return Err(crate::send::SendError::new(
+                crate::rpc::code::INVALID_PARAMETER,
+                "Sapling notes are spent on their own, not with other notes",
+            ));
+        }
+    };
     let saved = db.only.replace(wanted.clone());
     let proposal = zcash_client_backend::data_api::wallet::propose_send_max_transfer::<_, _, _, Infallible>(
         db,
         &network,
         LeanAccountId(account),
-        &[ShieldedPool::Orchard, ShieldedPool::Ironwood],
+        pools,
         &zcash_client_backend::fees::StandardFeeRule::Zip317,
         to.to_zcash_address(&network),
         None,

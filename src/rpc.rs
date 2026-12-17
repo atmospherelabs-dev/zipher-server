@@ -200,8 +200,15 @@ fn ctx_from(headers: &HeaderMap, principal: Option<crate::auth::Principal>) -> R
     Ok(Ctx { idempotency_key: key, principal })
 }
 
-const SENDING_METHODS: &[&str] =
-    &["sendtoaddress", "sendmany", "z_sendmany", "z_shieldcoinbase", "z_mergetoaddress", "zipherd_shield"];
+const SENDING_METHODS: &[&str] = &[
+    "sendtoaddress",
+    "sendmany",
+    "z_sendmany",
+    "z_shieldcoinbase",
+    "z_mergetoaddress",
+    "zipherd_shield",
+    "zipherd_sweepsapling",
+];
 
 fn unauthorized() -> Response {
     (StatusCode::UNAUTHORIZED, [(header::WWW_AUTHENTICATE, "Basic realm=\"jsonrpc\"")], "").into_response()
@@ -417,6 +424,10 @@ const METHODS: &[(&str, &str)] = &[
         "zipherd_pqsend \"transparent\"|\"bonsai\" \"toaddress\"|\"shield\" amount|\"max\" ( minconf )  (pay from legacy transparent or post-quantum Bonsai coins, from NU8; \"shield\" moves Bonsai coins into the shielded pool; returns {txid, fee})",
     ),
     (
+        "zipherd_sweepsapling",
+        "zipherd_sweepsapling ( maxnotes )  (move up to maxnotes Sapling notes, default 50, largest first, into this wallet's Ironwood pool; repeat until remaining_notes is 0; node store, needs zipherd fetch-params)",
+    ),
+    (
         "zipherd_payout",
         "zipherd_payout [{\"address\":..,\"amount_zat\":n},..] ( {\"idempotency_key\":..,\"dry_run\":bool,\"max_fee_zat\":n,\"max_recipients_per_tx\":n} )  (batched payout across transactions)",
     ),
@@ -570,6 +581,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
         "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, ctx, params).await,
+        "zipherd_sweepsapling" => crate::sapling_rpc::zipherd_sweepsapling(state, ctx, params).await,
         "zipherd_sendstatus" => send_rpc::zipherd_sendstatus(state, params).await,
         "zipherd_payout" => crate::mining_rpc::zipherd_payout(state, ctx, params).await,
         "zipherd_getpayout" => crate::mining_rpc::zipherd_getpayout(state, params).await,

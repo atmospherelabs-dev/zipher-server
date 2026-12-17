@@ -299,8 +299,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     Bonsai outputs wait 100 blocks like any coinbase output.
   - From NU8, new addresses carry no Sapling receiver (ZIP 219), and asking
     for one is refused. Payments to a Sapling-only address are refused too:
-    the Sapling pool takes no new funds, and zipherd does not spend Sapling
-    notes. A Unified Address with an Orchard receiver is paid in Orchard.
+    the Sapling pool takes no new funds. Sapling notes are spent only by
+    `zipherd_sweepsapling`, which moves them into Ironwood. A Unified Address with an Orchard receiver is paid in Orchard.
   - Versions: wallet-libraries 0.2.0-rc.3 (`364a7f8`) and Common 7.0.0
     (`910a126`) for every Common crate, all from crates.io, with Bonsai
     `zpq-blake2-160` 0.4.0 (the same code as the 0.4.0-rc.3 that 0.2.1 and
@@ -415,7 +415,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   | `address` | the t-address | the address the note was paid to; `""` for change |
   | `scriptPubKey`, `generated` | present | absent |
   | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same; `safe` is always true |
-  | `spendable` | false without spending keys | also false for Sapling notes and immature shielded coinbase |
+  | `spendable` | false without spending keys | also false for Sapling notes (moved with `zipherd_sweepsapling`) and immature shielded coinbase |
   | `pool` | `"transparent"` | `"sapling"`, `"orchard"` or `"ironwood"` |
 
   **If you credit transparent deposits from `listunspent`, keep only entries
@@ -467,6 +467,20 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   operation). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
   outputs are never counted or shielded.
+
+- Sapling sweep (node store, extension): `zipherd_sweepsapling ( maxnotes )`
+  moves up to `maxnotes` (default 50, at most 300) of the wallet's Sapling
+  notes, largest first, into its own Ironwood pool, less the ZIP 317 fee. From
+  NU8 the Sapling pool takes no new funds, so a wallet restored with Sapling
+  notes moves them out this way. It returns `{"txid", "fee", "notes",
+  "amount", "remaining_notes", "remaining", "dust_notes", "dust"}`; call it
+  again until `remaining_notes` is 0. Notes worth no more than the 5,000
+  zatoshi fee their spend adds are dust and never swept. A transaction that
+  spends Sapling notes spends nothing else, needs the Sapling parameters
+  (`zipherd fetch-params`) and links the notes it spends on chain: sweep in
+  smaller batches at different times for more privacy. It is a send like any
+  other (`Idempotency-Key`, send log, `zipherd_sendstatus`, rebroadcast).
+  Notes received before ZIP 212 (Canopy) are spent too.
 
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
   includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape
@@ -599,8 +613,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   unmined send's change is in `untrusted_pending`, and the one-time
   transparent output of an unmined TEX hop is held by its payment. Mature
   Sapling notes (a restored wallet's) are reported under
-  `mine.unspendable_sapling`, not `trusted` or `untrusted_pending`: zipherd
-  does not spend Sapling notes. Spendability, maturity and holds are judged
+  `mine.unspendable_sapling`, not `trusted` or `untrusted_pending`: sends
+  do not spend Sapling notes; `zipherd_sweepsapling` moves them into Ironwood. Spendability, maturity and holds are judged
   at the height the wallet has scanned, not at the node's tip: while the
   wallet catches up, a send that may already be mined keeps its inputs
   held. `getwalletinfo` has

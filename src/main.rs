@@ -62,6 +62,7 @@ mod proxy;
 mod rescan;
 mod rpc;
 mod sapling_params;
+mod sapling_rpc;
 mod secrets;
 mod send;
 mod send_rpc;

@@ -863,6 +863,106 @@ mod tests {
         assert_eq!(b.total(), before.total() - 15_000, "only the fee leaves the wallet");
     }
 
+    /// A real Sapling note of the test account (so it rebuilds and checks
+    /// against its commitment), received before ZIP 212 when `pre_zip212`.
+    fn sapling_note(i: u8, height: u32, value: u64, pre_zip212: bool) -> crate::lean::Note {
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        let (_, addr) = usk.sapling().to_diversifiable_full_viewing_key().default_address();
+        let rseed = if pre_zip212 {
+            sapling::Rseed::BeforeZip212(jubjub::Fr::from(u64::from(i) + 1_000))
+        } else {
+            sapling::Rseed::AfterZip212([i; 32])
+        };
+        let note = sapling::Note::from_parts(addr, sapling::value::NoteValue::from_raw(value), rseed);
+        crate::lean::Note {
+            recipient: addr.to_bytes().to_vec(),
+            rseed: match rseed {
+                sapling::Rseed::AfterZip212(b) => b,
+                sapling::Rseed::BeforeZip212(fr) => fr.to_bytes(),
+            },
+            cm: note.cmu().to_bytes(),
+            version: if pre_zip212 { 1 } else { 0 },
+            ..plain_note(i, Pool::Sapling, height, value, None)
+        }
+    }
+
+    /// Sapling notes received before ZIP 212 (an old restored wallet's) are
+    /// rebuilt from their stored rcm, and a wrong one is refused by the
+    /// commitment check.
+    #[test]
+    fn pre_zip212_sapling_notes_are_rebuilt() {
+        for pre in [false, true] {
+            let n = sapling_note(1, 900, 70_000, pre);
+            let note = crate::lean_db::LeanDb::sapling_note(&n).unwrap();
+            assert_eq!(note.cmu().to_bytes(), n.cm);
+            assert_eq!(matches!(note.rseed(), sapling::Rseed::BeforeZip212(_)), pre);
+            let wrong = crate::lean::Note { rseed: [9; 32], ..n };
+            assert!(crate::lean_db::LeanDb::sapling_note(&wrong).is_err());
+        }
+    }
+
+    /// A Sapling sweep spends the largest spendable Sapling notes first, up
+    /// to its cap; it counts what is left (over the cap or not deep enough)
+    /// and never sweeps dust, held or spent notes, or other pools' notes.
+    #[test]
+    fn a_sapling_sweep_picks_the_largest_spendable_notes() {
+        let (_d, mut s) = store_with_account();
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        s.chain_tip = Some(1_000);
+        let held = crate::lean::Note { pending: Some(([0xa1; 32], 1_040)), ..sapling_note(6, 900, 900_000, false) };
+        let spent = crate::lean::Note { spent: Some((950, [0xa2; 32])), ..sapling_note(7, 900, 800_000, false) };
+        s.notes = vec![
+            sapling_note(1, 900, 70_000, false),
+            sapling_note(2, 900, 300_000, true),
+            sapling_note(3, 900, 5_000, false),   // dust: no more than its spend's fee
+            sapling_note(4, 999, 500_000, false), // not deep enough yet
+            sapling_note(5, 900, 120_000, false),
+            held,
+            spent,
+            plain_note(8, Pool::Ironwood, 900, 1_000_000, None),
+        ];
+        let mut db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        let w = crate::lean_db::sapling_sweep_notes(&db, 0, 2).unwrap();
+        let positions: Vec<u64> = w.picked.iter().map(|r| r.position).collect();
+        assert_eq!(positions, vec![2, 5], "largest first, up to the cap");
+        assert!(w.picked.iter().all(|r| r.pool == Pool::Sapling as u8));
+        assert_eq!((w.picked_zat, w.remaining, w.remaining_zat), (420_000, 2, 570_000));
+        assert_eq!((w.dust, w.dust_zat), (1, 5_000));
+        let all = crate::lean_db::sapling_sweep_notes(&db, 0, 50).unwrap();
+        assert_eq!((all.picked.len(), all.remaining), (3, 1), "only the unconfirmed note waits");
+
+        // From NU8 Sapling notes are spent on their own.
+        let ua =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[7u8; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key()
+                .default_address(zcash_keys::keys::UnifiedAddressRequest::ORCHARD)
+                .unwrap()
+                .0;
+        let mixed = [
+            crate::lean_db::LeanNoteRef { pool: Pool::Sapling as u8, position: 1 },
+            crate::lean_db::LeanNoteRef { pool: Pool::Ironwood as u8, position: 8 },
+        ];
+        let to = zcash_keys::address::Address::Unified(Box::new(ua));
+        let e = crate::lean_db::propose_notes(&mut db, 0, &mixed, &to).unwrap_err();
+        assert!(e.message.contains("Sapling notes are spent on their own"), "{}", e.message);
+    }
+
+    /// A retried sweep under the same Idempotency-Key is the same request,
+    /// although its notes are picked when it is built.
+    #[test]
+    fn a_sapling_sweep_request_hashes_by_cap_and_destination() {
+        use crate::send_rpc::Work;
+        let w = |max_notes, to: &str| {
+            Work::SweepSapling { max_notes, to: to.into() }.canonical_hash("zipherd_sweepsapling")
+        };
+        assert_eq!(w(50, "u1a"), w(50, "u1a"));
+        assert_ne!(w(50, "u1a"), w(10, "u1a"));
+        assert_ne!(w(50, "u1a"), w(50, "u1b"));
+    }
+
     fn store_with_account() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();

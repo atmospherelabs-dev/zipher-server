@@ -155,6 +155,12 @@ pub enum Job {
     /// the fee (node store): consolidation into the wallet's own address and
     /// coinbase sweeps. Refused before signing when the fee is over `max_fee_zat`.
     SpendNotes { notes: Vec<crate::lean_db::LeanNoteRef>, to: Address, max_fee_zat: Option<u64> },
+    /// Move up to `max_notes` of the wallet's Sapling notes, largest first,
+    /// into `to` (its own Orchard-only address, paid in Ironwood), less the
+    /// fee (node store, `zipherd_sweepsapling`). The notes are picked when the
+    /// transaction is built: from NU8 the Sapling pool takes no new funds, so
+    /// a transaction spending Sapling notes spends nothing else.
+    SweepSapling { max_notes: usize, to: Address },
 }
 
 pub(crate) fn classify(text: String) -> SendError {
@@ -256,7 +262,7 @@ pub fn build_signed(
         Job::Presigned(_) => {
             return Err(SendError::new(code::WALLET_ERROR, "Offline signing needs the node store"));
         }
-        Job::Payout { .. } | Job::SpendNotes { .. } => {
+        Job::Payout { .. } | Job::SpendNotes { .. } | Job::SweepSapling { .. } => {
             return Err(SendError::new(
                 code::WALLET_ERROR,
                 "Payout batches, consolidation and sweeps need the node store (wallet_store = \"node\")",
@@ -354,6 +360,7 @@ pub(crate) fn finish(
 ) -> Result<Signed, SendError> {
     // Before the prover runs: a transaction nodes would not relay is refused here.
     let est = crate::tx_size::check(&pczt)?;
+    let pczt = set_sapling_proof_keys(pczt, usk)?;
     let (pczt, sapling) = prove_pczt(pczt, sapling_params)?;
     let pczt = sign_pczt(pczt, usk, keys)?;
     extract_signed(pczt, sapling, Some(est))
@@ -526,6 +533,48 @@ fn transparent_signing_keys(
         .collect()
 }
 
+/// Give each of the wallet's Sapling spends its proof generation key, which
+/// the prover needs and the proposal leaves out. A spend is the external or
+/// the internal (change) key's: the one whose nullifier for the spent note is
+/// the spend's. Dummy spends already carry their own key.
+pub(crate) fn set_sapling_proof_keys(pczt: pczt::Pczt, usk: &UnifiedSpendingKey) -> Result<pczt::Pczt, SendError> {
+    if pczt.sapling().spends().is_empty() {
+        return Ok(pczt);
+    }
+    let external = usk.sapling().expsk.proof_generation_key();
+    let internal = usk.sapling().derive_internal().expsk.proof_generation_key();
+    let updater = pczt::roles::updater::Updater::new(pczt)
+        .update_sapling_with(|mut u| {
+            let todo: Vec<(usize, sapling::ProofGenerationKey)> = u
+                .bundle()
+                .spends()
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.proof_generation_key().is_none())
+                .map(|(i, s)| {
+                    let (Some(recipient), Some(value), Some(rseed), Some(witness)) =
+                        (s.recipient(), s.value(), s.rseed(), s.witness())
+                    else {
+                        return Err(sapling::pczt::UpdaterError::InvalidIndex);
+                    };
+                    let note = sapling::Note::from_parts(*recipient, *value, *rseed);
+                    let position = u64::from(witness.position());
+                    [&external, &internal]
+                        .into_iter()
+                        .find(|k| note.nf(&k.to_viewing_key().nk, position) == *s.nullifier())
+                        .map(|k| (i, k.clone()))
+                        .ok_or(sapling::pczt::UpdaterError::InvalidIndex)
+                })
+                .collect::<Result<_, _>>()?;
+            for (i, key) in todo {
+                u.update_spend_with(i, |mut s| s.set_proof_generation_key(key))?;
+            }
+            Ok(())
+        })
+        .map_err(|e| wallet_err(format!("a Sapling spend is not this wallet's: {e:?}")))?;
+    Ok(updater.finish())
+}
+
 /// Prove every bundle that needs it. Returns the Sapling prover when the
 /// transaction has Sapling parts, since extraction verifies those proofs.
 type SaplingProver = Option<std::sync::Arc<zcash_proofs::prover::LocalTxProver>>;
@@ -545,7 +594,7 @@ pub(crate) fn prove_pczt(
         let params = crate::sapling_params::prover(sapling_params).map_err(|e| {
             SendError::new(
                 code::WALLET_ERROR,
-                format!("Paying a Sapling address needs the Sapling parameters ({e:#}); run `zipherd fetch-params`"),
+                format!("Sapling spends and outputs need the Sapling parameters ({e:#}); run `zipherd fetch-params`"),
             )
         })?;
         prover = prover
@@ -589,6 +638,17 @@ pub(crate) fn sign_pczt(
             Ok(()) | Err(SignerError::OrchardSign(orchard::pczt::SignerError::WrongSpendAuthorizingKey)) => i += 1,
             Err(SignerError::InvalidIndex) => break,
             Err(e) => return Err(SendError::new(code::WALLET_ERROR, format!("Orchard signing failed: {e:?}"))),
+        }
+    }
+    // One spend authorizing key signs both scopes (ZIP 32 internal keys
+    // differ in nsk only); dummy spends are under random keys.
+    let sapling_ask = &usk.sapling().expsk.ask;
+    let mut i = 0;
+    loop {
+        match signer.sign_sapling(i, sapling_ask) {
+            Ok(()) | Err(SignerError::SaplingSign(sapling::pczt::SignerError::WrongSpendAuthorizingKey)) => i += 1,
+            Err(SignerError::InvalidIndex) => break,
+            Err(e) => return Err(SendError::new(code::WALLET_ERROR, format!("Sapling signing failed: {e:?}"))),
         }
     }
     let mut i = 0;
