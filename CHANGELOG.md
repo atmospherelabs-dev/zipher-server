@@ -6,6 +6,14 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `zipherd_sweepsapling ( maxnotes )` (node store): moves the wallet's Sapling
+  notes, largest first and up to 50 per transaction by default, into its own
+  Ironwood pool. From NU8 the Sapling pool takes no new funds, so a wallet
+  restored with Sapling notes can now move them out. Notes received before
+  ZIP 212 are spent too. Needs the Sapling parameters (`zipherd fetch-params`).
+
 ## [0.4.0] - 2026-12-16
 
 **Breaking: `listunspent` now also lists shielded notes.** This needs a

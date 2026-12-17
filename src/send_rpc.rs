@@ -675,6 +675,13 @@ pub enum Work {
         amount: Option<zcash_protocol::value::Zatoshis>,
         min_conf: u32,
     },
+    /// Up to `max_notes` Sapling notes into the wallet's own address `to`
+    /// (`zipherd_sweepsapling`). The notes are picked when it is built, so a
+    /// retry under the same key is the same request.
+    SweepSapling {
+        max_notes: usize,
+        to: String,
+    },
 }
 
 impl Work {
@@ -748,6 +755,7 @@ impl Work {
                 let amount = amount.map_or_else(|| "max".to_string(), |a| a.into_u64().to_string());
                 h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
             }
+            Work::SweepSapling { max_notes, to } => h.update(format!("sweepsapling|{to}|{max_notes}").as_bytes()),
         }
         hex::encode(h.finalize())
     }
@@ -811,6 +819,11 @@ impl Work {
             Work::PqSend { source, to, amount, min_conf } => {
                 send::Job::PqSend { source, to, amount, min_conf, coins: vec![], funding: vec![] }
             }
+            Work::SweepSapling { max_notes, to } => send::Job::SweepSapling {
+                max_notes,
+                to: crate::wallet::decode_address(&network, &to)
+                    .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid address"))?,
+            },
             Work::SpendNotes { notes, to, max_fee_zat } => send::Job::SpendNotes {
                 notes,
                 to: crate::wallet::decode_address(&network, &to)
@@ -832,7 +845,9 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
         | send::Job::PayTex { policy, .. }
         | send::Job::PayPq { policy, .. }
         | send::Job::Payout { policy, .. } => Some(policy.trusted().get()),
-        send::Job::Shield { .. } | send::Job::SpendNotes { .. } => Some(wallet::default_policy().trusted().get()),
+        send::Job::Shield { .. } | send::Job::SpendNotes { .. } | send::Job::SweepSapling { .. } => {
+            Some(wallet::default_policy().trusted().get())
+        }
         // No shielded spend, so no anchor.
         send::Job::Presigned(_) | send::Job::PqSend { .. } => None,
     }
