@@ -671,6 +671,35 @@ pub fn new_address(store: &mut Store, network: Network, seed: &SecretVec<u8>, ac
     })
 }
 
+/// Whether a Bonsai address for `account` must wait: a restore's discovery is
+/// still finding which key profile the account used.
+pub(crate) fn hand_out_waits(store: &Store, account: u32) -> Result<bool> {
+    Ok(store.pq_discovery.get(&account) == Some(&Discovery::Running) && !store.pq_profile_fixed(account)?)
+}
+
+/// How long `getnewaddress "bonsai"` waits for that discovery (custody keys
+/// take seconds each to derive; a first run is typically under half a minute).
+pub const HAND_OUT_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// Wait up to `max` until [`hand_out_waits`] is false for `account`. Returns
+/// whether it is (the store is only held to look).
+pub async fn wait_for_hand_out(
+    shared: &crate::lean::SharedStore,
+    account: u32,
+    max: std::time::Duration,
+) -> Result<bool> {
+    let until = tokio::time::Instant::now() + max;
+    loop {
+        if !hand_out_waits(&*shared.lock().await, account)? {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= until {
+            return Ok(false);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+}
+
 /// [`new_address`] with the default profile, the gap and key derivation given.
 pub(crate) fn new_address_with(
     store: &mut Store,
@@ -681,7 +710,7 @@ pub(crate) fn new_address_with(
 ) -> Result<String> {
     // A restore is still finding which profile the account used: a key
     // issued now could be of the wrong one.
-    if store.pq_discovery.get(&account) == Some(&Discovery::Running) && !store.pq_profile_fixed(account)? {
+    if hand_out_waits(store, account)? {
         bail!("post-quantum discovery is still running; retry shortly");
     }
     let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);

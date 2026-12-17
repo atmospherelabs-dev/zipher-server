@@ -230,7 +230,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     wallet's Ironwood pool. `zipherd_pqsend` is a send like any other: it
     takes an `Idempotency-Key` (a retry pays once), is recorded in the send
     log before the wallet commits it, shows in `zipherd_sendstatus` and is
-    rebroadcast until mined or expired. A single-key Bonsai input is 7,903 bytes. From NU8,
+    rebroadcast until mined or expired. It returns `{"txid", "fee"}`. A single-key Bonsai input is 7,903 bytes. From NU8,
     ZIP 317 (revision 3) counts one logical action per 800 post-quantum input
     bytes and per 160 legacy transparent input bytes, summed over the inputs
     before rounding, as Common 7.0 and Zakura v1.10.0's mempool do: one Bonsai
@@ -254,7 +254,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     costly to derive: 20 keys take ~5 s on 16 cores. A restore checks both
     profiles; if both hold funds it keeps the configured one and reports
     `post_quantum.other_profile_funded`. While a restore has not yet found the
-    account's profile, `getnewaddress "" "bonsai"` asks you to retry shortly.
+    account's profile (every unlock runs discovery again until the wallet has
+    a Bonsai key), `getnewaddress "" "bonsai"` waits for it, up to 90 s, then
+    asks you to retry shortly.
     A restored wallet cannot know which addresses were handed out but never
     paid, so it may hand them out again. Discovery here continues past unpaid
     addresses (up to the gap); wallets following the libraries' rule stop at
