@@ -404,6 +404,10 @@ const METHODS: &[(&str, &str)] = &[
         "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] null includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; no asOfHeight)",
     ),
     (
+        "zipherd_listpolls",
+        "zipherd_listpolls  (open coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot; node store)",
+    ),
+    (
         "zipherd_notesummary",
         "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held, and held_by reason; node store)",
     ),
@@ -553,6 +557,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "listunspent" => transparent_rpc::listunspent(state, params).await,
         "z_listunspent" => crate::notes_rpc::z_listunspent(state, params).await,
         "zipherd_notesummary" => crate::notes_rpc::zipherd_notesummary(state, params).await,
+        "zipherd_listpolls" => crate::vote_rpc::zipherd_listpolls(state, params).await,
         "zipherd_importaddresses" => crate::notes_rpc::zipherd_importaddresses(state, params).await,
         "z_shieldcoinbase" => transparent_rpc::z_shieldcoinbase(state, ctx, params).await,
         "z_mergetoaddress" => send_rpc::z_mergetoaddress(state, ctx, params).await,

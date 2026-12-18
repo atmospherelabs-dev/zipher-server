@@ -78,6 +78,7 @@ mod transparent_rpc;
 mod tune;
 mod tx_size;
 mod unlock;
+mod vote_rpc;
 mod wallet;
 mod wallet_rpc;
 mod wallets;

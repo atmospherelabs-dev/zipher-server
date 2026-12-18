@@ -245,6 +245,10 @@ pub trait WalletOps {
     fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
     }
+    /// Coinholder voting weight at `snapshot` as (notes, zatoshis) (node store).
+    fn voting_weight(&mut self, _snapshot: u32) -> Result<(u64, u64)> {
+        Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -1244,6 +1248,15 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         let id = self.id()?;
         self.store.note_summary(id, policy)
+    }
+    fn voting_weight(&mut self, snapshot: u32) -> Result<(u64, u64)> {
+        self.ready()?;
+        let id = self.id()?;
+        let scanned = self.store.scanned_height().unwrap_or(0);
+        if scanned < snapshot {
+            return Err(anyhow!("the wallet has scanned to {scanned}, below the snapshot height {snapshot}"));
+        }
+        self.store.voting_weight(id, snapshot)
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

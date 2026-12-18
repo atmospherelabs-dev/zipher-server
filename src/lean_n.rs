@@ -214,6 +214,21 @@ impl Store {
             .collect()
     }
 
+    /// `account`'s coinholder voting weight at `snapshot`: its Ironwood notes
+    /// mined at or below that height and not spent by then (a note spent later
+    /// still counts). Returns (notes, zatoshis).
+    pub fn voting_weight(&mut self, account: u32, snapshot: u32) -> Result<(u64, u64)> {
+        self.save_notes()?;
+        let (n, v): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(value_zat), 0) FROM notes
+             WHERE account = ?1 AND pool = 2 AND height <= ?2
+               AND (spent_height IS NULL OR spent_height > ?2)",
+            rusqlite::params![account, snapshot],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((u64::try_from(n)?, u64::try_from(v)?))
+    }
+
     /// Aggregates over `account`'s unspent notes (and the count of its
     /// unspent transparent outputs), in one query.
     pub fn note_summary(&mut self, account: u32, policy: ConfirmationsPolicy) -> Result<NoteSummary> {
@@ -424,6 +439,34 @@ mod tests {
         let mut s = store(dir.path());
         let sum = s.note_summary(0, crate::wallet::default_policy()).unwrap();
         assert_eq!(sum, NoteSummary { tip: 1_000, ..Default::default() });
+    }
+
+    #[test]
+    fn voting_weight_counts_ironwood_held_at_the_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(dir.path());
+        let snapshot = 900;
+        let mut notes = vec![
+            note(1, Pool::Ironwood, 850, 10_000_000, 0), // held at the snapshot
+            note(2, Pool::Ironwood, 900, 3_000_000, 1),  // mined at the snapshot: counts
+            note(3, Pool::Ironwood, 901, 50_000_000, 0), // mined after: does not
+            note(4, Pool::Orchard, 800, 70_000_000, 0),  // Orchard: not a voting pool
+            note(5, Pool::Sapling, 800, 80_000_000, 0),  // Sapling: not a voting pool
+        ];
+        let mut later = note(6, Pool::Ironwood, 800, 2_000_000, 0); // spent after: counts
+        later.spent = Some((950, [6; 32]));
+        notes.push(later);
+        let mut at = note(7, Pool::Ironwood, 800, 40_000_000, 0); // spent at the snapshot: does not
+        at.spent = Some((900, [7; 32]));
+        notes.push(at);
+        let mut other = note(8, Pool::Ironwood, 800, 90_000_000, 0); // another account's
+        other.account = 1;
+        notes.push(other);
+        s.notes = notes;
+        s.persist().unwrap();
+        assert_eq!(s.voting_weight(0, snapshot).unwrap(), (3, 15_000_000));
+        assert_eq!(s.voting_weight(0, 849).unwrap(), (2, 42_000_000), "before note 1, with note 7 unspent");
+        assert_eq!(s.voting_weight(1, snapshot).unwrap(), (1, 90_000_000));
     }
 
     #[test]
