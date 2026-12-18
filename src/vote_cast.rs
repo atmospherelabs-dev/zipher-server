@@ -47,11 +47,22 @@ pub struct SnapshotNote {
 /// What delegation needs from the wallet store for one round.
 pub struct SnapshotNotes {
     pub ufvk: String,
-    pub account_index: u32,
-    pub seed_fingerprint: [u8; 32],
+    /// The account's seed fingerprint and ZIP 32 index (none for an account
+    /// imported from a viewing key, which cannot vote).
+    pub seed_key: Option<([u8; 32], u32)>,
     pub notes: Vec<SnapshotNote>,
-    /// Root of the Ironwood tree at the end of the snapshot block.
+    /// Root of the Ironwood tree at the end of the snapshot block (zero when
+    /// listed without witnesses).
     pub root: [u8; 32],
+}
+
+/// Voting power under the library's bundle planning: (eligible zatoshis,
+/// whether that reaches the minimum). A ballot bundle holds at most five
+/// notes, so many small notes can weigh less than their sum.
+pub fn voting_power(held: &SnapshotNotes, network: &Network) -> anyhow::Result<(u64, bool)> {
+    let (infos, _) = note_infos(held, network)?;
+    let e = zcash_voting::prelude::minimum_voting_eligibility_for_notes(&infos, BundlePolicy::default())?;
+    Ok((e.eligible_weight, e.is_eligible()))
 }
 
 pub fn voting_network(network: &Network) -> Option<VNetwork> {

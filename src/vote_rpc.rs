@@ -118,6 +118,33 @@ fn http_client(state: &Arc<AppState>) -> Result<reqwest::Client, RpcError> {
         .map_err(RpcError::from)
 }
 
+/// A wallet's weight in a poll: what it held at the snapshot, and the
+/// voting power the library's bundle planning gives it.
+fn weight_json(held: &crate::vote_cast::SnapshotNotes, network: &crate::net::Network) -> Value {
+    let total: u64 = held.notes.iter().map(|n| n.note.value().inner()).sum();
+    let (power, eligible) = match crate::vote_cast::voting_power(held, network) {
+        Ok(p) => p,
+        Err(e) => return json!({ "error": format!("{e:#}") }),
+    };
+    let mut v = json!({
+        "notes": held.notes.len(),
+        "amount": zec(total),
+        "amount_zat": total,
+        "voting_power": zec(power),
+        "voting_power_zat": power,
+        "ballots": power / BALLOT_DIVISOR,
+        "eligible": eligible && held.seed_key.is_some(),
+    });
+    if held.seed_key.is_none() {
+        v["reason"] = json!("this account was imported from a viewing key: voting needs its seed");
+    } else if !eligible && total >= BALLOT_DIVISOR {
+        v["reason"] = json!(
+            "the notes held at the snapshot are too small: a ballot bundle holds at most 5 notes and needs 0.125 ZEC"
+        );
+    }
+    v
+}
+
 /// Exact decimal ZEC for a zatoshi amount.
 fn zec(zat: u64) -> Value {
     json!(format!("{}.{:08}", zat / 100_000_000, zat % 100_000_000))
@@ -155,15 +182,8 @@ pub async fn zipherd_listpolls(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         else {
             continue;
         };
-        let weight = with_w(state, move |w| w.voting_weight(snapshot)).await;
-        let weight = match weight {
-            Ok((notes, zat)) => json!({
-                "notes": notes,
-                "amount": zec(zat),
-                "amount_zat": zat,
-                "ballots": zat / BALLOT_DIVISOR,
-                "eligible": zat >= BALLOT_DIVISOR,
-            }),
+        let weight = match with_w(state, move |w| w.voting_notes(snapshot, None)).await {
+            Ok(held) => weight_json(&held, &network),
             Err(e) => json!({ "error": e.message }),
         };
         let proposals: Vec<Value> = r
@@ -384,20 +404,26 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     let (_, _, ironwood_size) = node.tree_sizes(round.snapshot).await.map_err(RpcError::from)?;
     let tree_state = node.tree_state(round.snapshot).await.map_err(RpcError::from)?;
     let snapshot = round.snapshot;
-    let held = with_w(state, move |w| w.voting_notes(snapshot, u64::from(ironwood_size))).await?;
+    let held = with_w(state, move |w| w.voting_notes(snapshot, Some(u64::from(ironwood_size)))).await?;
+    let Some((seed_fingerprint, account_index)) = held.seed_key else {
+        return Err(misc("this account was imported from a viewing key: voting needs its seed"));
+    };
     if held.root.as_slice() != round.nc_root.as_slice() {
         return Err(misc("this wallet's Ironwood tree at the snapshot does not match the poll's commitment root"));
     }
-    let weight: u64 = held.notes.iter().map(|n| n.note.value().inner()).sum();
-    if weight < BALLOT_DIVISOR {
-        return Err(misc(format!(
-            "this wallet held {} in Ironwood notes at the snapshot, below the {} minimum to vote",
-            zec(weight).as_str().unwrap_or_default(),
-            zec(BALLOT_DIVISOR).as_str().unwrap_or_default()
-        )));
+    let summary = weight_json(&held, &network);
+    if summary["eligible"] != json!(true) {
+        let why = summary.get("reason").and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| {
+            format!(
+                "this wallet's voting power at the snapshot is {}, below the {} minimum",
+                summary["voting_power"].as_str().unwrap_or("0"),
+                zec(BALLOT_DIVISOR).as_str().unwrap_or_default()
+            )
+        });
+        return Err(misc(why));
     }
 
-    let key = format!("{}:{round_id}", crate::vote_cast::wallet_id(&held.seed_fingerprint, held.account_index));
+    let key = format!("{}:{round_id}", crate::vote_cast::wallet_id(&seed_fingerprint, account_index));
     if jobs().lock().map_err(|_| misc("vote jobs poisoned"))?.get(&key).is_some_and(|j| j.running) {
         return Err(misc("a vote for this poll is already running (see zipherd_votestatus)"));
     }
@@ -418,7 +444,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         let seed = secrecy::SecretVec::new(secrecy::ExposeSecret::expose_secret(&seed).clone());
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let path = datadir.join("voting.sqlite");
-            let wallet_id = crate::vote_cast::wallet_id(&held.seed_fingerprint, held.account_index);
+            let wallet_id = crate::vote_cast::wallet_id(&seed_fingerprint, account_index);
             let db = Arc::new(
                 VotingDb::open(path.to_str().ok_or_else(|| anyhow::anyhow!("datadir is not UTF-8"))?)?
                     .scoped(&wallet_id)?,
@@ -438,8 +464,8 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             let keys = DelegationKeys::with_voting_hotkey(
                 orchard_fvk.to_bytes().to_vec(),
                 &hotkey,
-                held.seed_fingerprint,
-                held.account_index,
+                seed_fingerprint,
+                account_index,
                 lwd.resolved_round_name.clone(),
             )?;
             let inputs = Arc::new(crate::vote_cast::RoundInputs {
@@ -503,7 +529,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     );
     let (ends, ceremony_start) = (round.ends, round.ceremony_start);
     let helper_urls = servers.clone();
-    let reply = json!({ "round_id": round_id, "status": "started", "bundles": bundles, "weight": zec(weight) });
+    let reply = json!({ "round_id": round_id, "status": "started", "bundles": bundles, "weight": summary });
     tokio::spawn(async move {
         let host = RoundHostSourceBridge::new(move || RoundHostContext {
             configured_helper_urls: servers.clone(),

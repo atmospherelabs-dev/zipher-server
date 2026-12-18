@@ -482,6 +482,26 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   other (`Idempotency-Key`, send log, `zipherd_sendstatus`, rebroadcast).
   Notes received before ZIP 212 (Canopy) are spent too.
 
+- Coinholder voting (node store, extension): the ZIP 1244 shielded polls
+  that other Zcash wallets vote in. `zipherd_listpolls` lists the open polls
+  with their proposals and options, and this wallet's weight in each: the
+  Ironwood notes it held at the poll's snapshot, and the voting power the
+  voting library's bundle planning gives them (a ballot bundle holds at most
+  5 notes and counts in units of 0.125 ZEC, so many small notes can weigh
+  less than their sum). `zipherd_vote "round_id" {"proposal_id":
+  option_index|"skip", ...}` casts the wallet's votes: it delegates the
+  snapshot notes to a voting key for that poll (derived from the seed, so a
+  restore recovers it), then proves and submits each vote and the helper
+  shares that keep it private until the tally. Proofs take minutes, so it
+  runs in the background; `zipherd_votestatus ( "round_id" )` follows it, and
+  calling `zipherd_vote` again resumes or adds choices. Voting needs the
+  unlocked wallet and spends nothing. Polls are authenticated: the service's
+  static config is pinned by hash and every round must be signed by a key it
+  trusts. Mainnet uses the production voting service and testnet its staging
+  deployment. Voting traffic does not use `proxy` yet, so a wallet with a
+  proxy configured refuses to vote. The snapshot must be within the
+  Ironwood commitments the store still holds.
+
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
   includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape
   (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,

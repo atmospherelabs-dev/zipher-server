@@ -117,6 +117,18 @@ pub struct Note {
 pub const COINBASE_MATURITY: u32 = 100;
 
 impl Note {
+    /// A coinholder voting note of `account` at the end of block `snapshot`:
+    /// Ironwood, mined at or below it and not spent by then (a note spent
+    /// later still counts).
+    pub fn held_at(&self, account: u32, snapshot: u32) -> bool {
+        self.pool == Pool::Ironwood && self.owned_at(account, snapshot)
+    }
+
+    /// `account`'s at the end of block `snapshot`, in any pool.
+    pub fn owned_at(&self, account: u32, snapshot: u32) -> bool {
+        self.account == account && self.height <= snapshot && self.spent.is_none_or(|(h, _)| h > snapshot)
+    }
+
     /// Whether a transaction at `height` may spend it (coinbase maturity).
     pub fn mature_at(&self, height: u32) -> bool {
         !self.coinbase || height >= self.height.saturating_add(COINBASE_MATURITY)

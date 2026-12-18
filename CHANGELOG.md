@@ -6,6 +6,15 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- Coinholder voting (node store): `zipherd_listpolls` lists the open
+  ZIP 1244 polls with this wallet's weight and voting power at each
+  snapshot; `zipherd_vote "round_id" {"proposal_id": option_index|"skip"}`
+  delegates the wallet's Ironwood notes held at the snapshot and casts its
+  votes in the background; `zipherd_votestatus` follows it. Mainnet uses
+  the production voting service, testnet its staging deployment.
+
 ## [0.4.1] - 2026-12-17
 
 ### Added

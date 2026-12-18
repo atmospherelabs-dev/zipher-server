@@ -502,9 +502,7 @@ impl<'a> LeanDb<'a> {
     where
         H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug,
     {
-        let held = |n: &lean::Note| {
-            n.pool == pool && n.account == account && n.height <= snapshot && n.spent.is_none_or(|(h, _)| h > snapshot)
-        };
+        let held = |n: &lean::Note| n.pool == pool && n.owned_at(account, snapshot);
         let err = |e: ShardTreeError<Infallible>| LeanError::Other(format!("{} snapshot tree: {e}", pool.name()));
         let (mut tree, at) = self.tree_base::<H>(pool, &held)?;
         let s = &self.store;
