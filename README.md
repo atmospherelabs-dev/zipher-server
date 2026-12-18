@@ -498,7 +498,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   unlocked wallet and spends nothing. Polls are authenticated: the service's
   static config is pinned by hash and every round must be signed by a key it
   trusts. Mainnet uses the production voting service and testnet its staging
-  deployment. Voting traffic does not use `proxy` yet, so a wallet with a
+  deployment; on a test network `voting_config` (a pinned static config)
+  and `voting_ca_file` point it at a self-hosted voting service instead.
+  Voting traffic does not use `proxy` yet, so a wallet with a
   proxy configured refuses to vote. The snapshot must be within the
   Ironwood commitments the store still holds.
 

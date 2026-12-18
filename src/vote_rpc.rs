@@ -64,10 +64,18 @@ async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
 
 /// The authenticated voting config: the pinned static config from the first
 /// mirror that serves the right bytes, then the dynamic config.
-async fn resolve_config(http: &reqwest::Client, network: &crate::net::Network) -> anyhow::Result<ResolvedVotingConfig> {
+async fn resolve_config(
+    http: &reqwest::Client,
+    network: &crate::net::Network,
+    override_source: Option<&str>,
+) -> anyhow::Result<ResolvedVotingConfig> {
     let mut failures = Vec::new();
     let mut resolved_static = None;
-    for source in static_sources(network)? {
+    let sources: Vec<&str> = match override_source {
+        Some(s) => vec![s],
+        None => static_sources(network)?.to_vec(),
+    };
+    for source in sources {
         let url = PinnedConfigSource::parse(source)?.url;
         match fetch(http, &url).await {
             Ok(bytes) => {
@@ -111,11 +119,44 @@ async fn fetch_rounds(http: &reqwest::Client, config: &ResolvedVotingConfig) -> 
 }
 
 fn http_client(state: &Arc<AppState>) -> Result<reqwest::Client, RpcError> {
-    crate::proxy::http_builder(state.config.proxy.as_deref())
-        .and_then(|b| {
-            Ok(b.timeout(FETCH_TIMEOUT).user_agent(concat!("zipherd/", env!("CARGO_PKG_VERSION"))).build()?)
-        })
-        .map_err(RpcError::from)
+    let build = || -> anyhow::Result<reqwest::Client> {
+        let mut b = crate::proxy::http_builder(state.config.proxy.as_deref())?;
+        if let Some(ca) = &state.config.voting_ca {
+            for cert in crate::config::NodeCa::certificates(&ca.pem)? {
+                b = b.add_root_certificate(cert);
+            }
+        }
+        Ok(b.timeout(FETCH_TIMEOUT).user_agent(concat!("zipherd/", env!("CARGO_PKG_VERSION"))).build()?)
+    };
+    build().map_err(RpcError::from)
+}
+
+/// The voting library's HTTP transport: the public roots, plus
+/// `voting_ca_file` on a test network.
+fn voting_transport(state: &Arc<AppState>) -> anyhow::Result<zcash_voting::HyperTransport> {
+    let Some(ca) = &state.config.voting_ca else {
+        return Ok(zcash_voting::HyperTransport::new());
+    };
+    let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    for der in crate::config::NodeCa::der_certificates(&ca.pem)? {
+        roots.add(rustls::pki_types::CertificateDer::from(der))?;
+    }
+    #[allow(deprecated)] // ring, as the voting library's own transport uses
+    let provider = rustls::crypto::ring::default_provider();
+    let tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+    http.enforce_http(false);
+    http.set_connect_timeout(Some(FETCH_TIMEOUT));
+    let https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http()
+        .enable_http1()
+        .enable_http2()
+        .wrap_connector(http);
+    Ok(zcash_voting::HyperTransport::with_connector(https))
 }
 
 /// A wallet's weight in a poll: what it held at the snapshot, and the
@@ -158,8 +199,9 @@ pub async fn zipherd_listpolls(state: &Arc<AppState>, params: &[Value]) -> RpcRe
     }
     let http = http_client(state)?;
     let network = state.config.chain.network();
-    let config =
-        resolve_config(&http, &network).await.map_err(|e| RpcError::new(code::MISC_ERROR, format!("{e:#}")))?;
+    let config = resolve_config(&http, &network, state.config.voting_config.as_deref())
+        .await
+        .map_err(|e| RpcError::new(code::MISC_ERROR, format!("{e:#}")))?;
     let rounds = fetch_rounds(&http, &config).await.map_err(|e| RpcError::new(code::MISC_ERROR, format!("{e:#}")))?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
 
@@ -391,7 +433,9 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     };
 
     let http = http_client(state)?;
-    let config = resolve_config(&http, &network).await.map_err(|e| misc(format!("{e:#}")))?;
+    let config = resolve_config(&http, &network, state.config.voting_config.as_deref())
+        .await
+        .map_err(|e| misc(format!("{e:#}")))?;
     let rounds = fetch_rounds(&http, &config).await.map_err(|e| misc(format!("{e:#}")))?;
     let round = open_round(&config, &rounds, &round_id)?;
     let intents = parse_choices(choices, &round.proposals)?;
@@ -496,7 +540,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
 
     let servers: Vec<String> = config.vote_servers.iter().map(|s| s.url.clone()).collect();
     let pir_urls: Vec<String> = config.pir_endpoints.iter().map(|s| s.url.clone()).collect();
-    let transport = Arc::new(zcash_voting::HyperTransport::new());
+    let transport = Arc::new(voting_transport(state).map_err(|e| misc(format!("{e:#}")))?);
     let helper_transport = Arc::clone(&transport);
     let helper = move || {
         HelperClient::new(

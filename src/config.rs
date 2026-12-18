@@ -226,6 +226,13 @@ pub struct FileConfig {
     /// Sweep once mature coinbase reaches this many zatoshis (default
     /// 100,000,000 = 1 ZEC).
     pub sweep_min_zat: Option<u64>,
+    /// Coinholder voting on testnet or regtest only: the static voting config
+    /// to trust instead of the built-in one, as a pinned source
+    /// (`"<url>?checksum=sha256:<hex>"`), for a self-hosted voting service.
+    pub voting_config: Option<String>,
+    /// Test networks only: PEM CA certificates trusted, besides the public
+    /// roots, for that voting service's HTTPS endpoints.
+    pub voting_ca_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +278,11 @@ pub struct Config {
     pub sync_memory_low: Option<bool>,
     /// Opt-in consolidation and coinbase sweep (default wallet only).
     pub mining: crate::mining::MiningConfig,
+    /// `voting_config`: a pinned static voting config replacing the built-in
+    /// one (testnet and regtest only).
+    pub voting_config: Option<String>,
+    /// `voting_ca_file`, loaded (test networks only).
+    pub voting_ca: Option<NodeCa>,
 }
 
 /// CA certificates (PEM) trusted for the node's TLS besides the default
@@ -520,6 +532,26 @@ impl Config {
         };
         let sapling_params_dir = file.sapling_params_dir.clone();
         let proxy = file.proxy.as_deref().map(crate::proxy::parse).transpose()?;
+        let voting_config = match file.voting_config.clone() {
+            None => None,
+            Some(_) if chain == Chain::Main => {
+                bail!("voting_config is for testnet and regtest only: mainnet voting uses the built-in pinned config")
+            }
+            Some(v) => {
+                let expected = "expected \"https://...?checksum=sha256:<hex>\"";
+                let source = zcash_voting::config::PinnedConfigSource::parse(&v)
+                    .map_err(|e| anyhow::anyhow!("voting_config: {e} ({expected})"))?;
+                if source.sha256.is_none() {
+                    bail!("voting_config must pin the config's SHA-256 ({expected})");
+                }
+                Some(v)
+            }
+        };
+        let voting_ca = match &file.voting_ca_file {
+            None => None,
+            Some(_) if chain == Chain::Main => bail!("voting_ca_file is for testnet and regtest only"),
+            Some(path) => Some(NodeCa::load(path).map_err(|e| anyhow::anyhow!("voting_ca_file: {e:#}"))?),
+        };
         let compact_blocks = match (&backend, file.compact_blocks) {
             (BackendConfig::Lightwalletd(_), Some(_)) => {
                 bail!(
@@ -601,6 +633,8 @@ impl Config {
             auth,
             health,
             proxy,
+            voting_config,
+            voting_ca,
             wallet_store_sdk: match file.wallet_store.as_deref() {
                 None | Some("node" | "lean") => false,
                 Some("sdk") => true,
@@ -939,6 +973,25 @@ mod tests {
         assert!(e.contains("Testnet only"), "{e}");
         let c = load("chain = \"test\"\nnu8_height = 4720144").unwrap();
         assert_eq!(c.nu8_height, Some(4_720_144));
+    }
+
+    /// A self-hosted voting config is for test networks; mainnet keeps the
+    /// built-in pin.
+    #[test]
+    fn voting_config_is_refused_on_mainnet_and_must_be_pinned() {
+        let load = |t: &str| Config::load_from(Path::new("/d"), file(t), None, None);
+        let pinned = format!("https://127.0.0.1:8443/static.json?checksum=sha256:{}", "ab".repeat(32));
+        let e = load(&format!("voting_config = {pinned:?}")).unwrap_err().to_string();
+        assert!(e.contains("testnet and regtest only"), "{e}");
+        let c = load(&format!("chain = \"test\"\nvoting_config = {pinned:?}")).unwrap();
+        assert_eq!(c.voting_config.as_deref(), Some(pinned.as_str()));
+        assert!(load("").unwrap().voting_config.is_none());
+        assert!(load("chain = \"test\"\nvoting_config = \"https://127.0.0.1:8443/static.json\"").is_err(), "no pin");
+        let ca = Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata/tls/ca.pem");
+        assert!(
+            load(&format!("voting_ca_file = {ca:?}")).unwrap_err().to_string().contains("testnet and regtest only")
+        );
+        assert!(load(&format!("chain = \"test\"\nvoting_ca_file = {ca:?}")).unwrap().voting_ca.is_some());
     }
 
     #[test]

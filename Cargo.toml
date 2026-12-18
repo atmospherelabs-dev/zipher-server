@@ -75,9 +75,14 @@ subtle = "2.6"
 rpassword = "7"
 zcash_proofs = { version = "=7.0.0", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
 tokio-socks = "0.5"
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto", "server-graceful", "service", "http1", "http2"] }
 http = "1"
 tower = { version = "0.5", features = ["util"] }
+
+# A test network's self-hosted voting service behind a private CA (voting_ca_file).
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 # malloc_trim: hand the heap freed after a large sync back to the system.
