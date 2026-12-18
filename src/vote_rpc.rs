@@ -12,6 +12,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as B64;
 use serde_json::{Value, json};
 use zcash_voting::config::{
     DYNAMIC_MIRROR_FETCH_TIMEOUT, PinnedConfigSource, ResolveVotingConfigOptions, ResolvedVotingConfig,
@@ -104,7 +106,9 @@ pub async fn zipherd_listpolls(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         return Err(RpcError::new(code::INVALID_PARAMETER, "zipherd_listpolls takes no arguments"));
     }
     let http = crate::proxy::http_builder(state.config.proxy.as_deref())
-        .and_then(|b| Ok(b.timeout(FETCH_TIMEOUT).build()?))
+        .and_then(|b| {
+            Ok(b.timeout(FETCH_TIMEOUT).user_agent(concat!("zipherd/", env!("CARGO_PKG_VERSION"))).build()?)
+        })
         .map_err(RpcError::from)?;
     let config = resolve_config(&http).await.map_err(|e| RpcError::new(code::MISC_ERROR, format!("{e:#}")))?;
     let rounds = fetch_rounds(&http, &config).await.map_err(|e| RpcError::new(code::MISC_ERROR, format!("{e:#}")))?;
@@ -112,11 +116,17 @@ pub async fn zipherd_listpolls(state: &Arc<AppState>, params: &[Value]) -> RpcRe
 
     let mut polls = Vec::new();
     for r in rounds {
-        let id = r.get("vote_round_id").and_then(Value::as_str).unwrap_or_default().to_string();
         let ends = r.get("vote_end_time").and_then(Value::as_u64).unwrap_or(0);
         let open = r.get("status").and_then(Value::as_u64) == Some(ROUND_ACTIVE) && ends > now;
-        // Only rounds the trusted keys signed; anything else is not shown.
-        if !open || !config.authenticated_rounds.iter().any(|a| a.round_id == id) {
+        // The chain gives the round id and key in base64; the signed config
+        // names the round in hex. Only a round the trusted keys signed, with
+        // the election key they signed, is shown.
+        let b64 = |k: &str| r.get(k).and_then(Value::as_str).and_then(|v| B64.decode(v).ok());
+        let (Some(id), Some(ea_pk)) = (b64("vote_round_id"), b64("ea_pk")) else {
+            continue;
+        };
+        let id = hex::encode(id);
+        if !open || !config.authenticated_rounds.iter().any(|a| a.round_id == id && a.ea_pk == ea_pk) {
             continue;
         }
         let Some(snapshot) = r.get("snapshot_height").and_then(Value::as_u64).and_then(|h| u32::try_from(h).ok())
