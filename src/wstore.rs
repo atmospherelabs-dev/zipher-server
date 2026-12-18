@@ -249,6 +249,12 @@ pub trait WalletOps {
     fn voting_weight(&mut self, _snapshot: u32) -> Result<(u64, u64)> {
         Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
     }
+    /// The account's Ironwood notes held at `snapshot` with their witnesses
+    /// in the snapshot tree of `size` commitments, for casting a vote (node
+    /// store).
+    fn voting_notes(&mut self, _snapshot: u32, _size: u64) -> Result<crate::vote_cast::SnapshotNotes> {
+        Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -1257,6 +1263,37 @@ impl WalletOps for LeanOps<'_> {
             return Err(anyhow!("the wallet has scanned to {scanned}, below the snapshot height {snapshot}"));
         }
         self.store.voting_weight(id, snapshot)
+    }
+    fn voting_notes(&mut self, snapshot: u32, size: u64) -> Result<crate::vote_cast::SnapshotNotes> {
+        self.ready()?;
+        let id = self.id()?;
+        let scanned = self.store.scanned_height().unwrap_or(0);
+        if scanned < snapshot {
+            return Err(anyhow!("the wallet has scanned to {scanned}, below the snapshot height {snapshot}"));
+        }
+        let row = self.store.accounts.iter().find(|a| a.id == id).ok_or_else(|| anyhow!("no such account"))?;
+        let (Some(seed_fingerprint), Some(account_index)) = (row.seed_fingerprint, row.zip32_index) else {
+            return Err(anyhow!("this account was imported from a viewing key: voting needs its seed"));
+        };
+        let ufvk = row.ufvk.clone();
+        let db = LeanDb::new(self.store, self.network);
+        let (held, root) = db.snapshot_witnesses(id, snapshot, size).map_err(|e| anyhow!("{e}"))?;
+        let mut notes = Vec::with_capacity(held.len());
+        for (n, path) in held {
+            // Votes are cast with version 3 notes only (the library skips the rest).
+            if n.version != 3 {
+                continue;
+            }
+            let note = LeanDb::orchard_note(&n).map_err(|e| anyhow!("{e}"))?;
+            notes.push(crate::vote_cast::SnapshotNote {
+                note,
+                position: n.position,
+                internal: n.scope == 1,
+                cm: n.cm,
+                auth_path: path.path_elems().iter().map(|h| h.to_bytes()).collect(),
+            });
+        }
+        Ok(crate::vote_cast::SnapshotNotes { ufvk, account_index, seed_fingerprint, notes, root: root.to_bytes() })
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

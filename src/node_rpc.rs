@@ -567,7 +567,7 @@ impl NodeClient {
     }
 
     /// Commitment tree sizes at the end of `height`: (sapling, orchard, ironwood).
-    async fn tree_sizes(&self, height: u32) -> Result<(u32, u32, u32)> {
+    pub async fn tree_sizes(&self, height: u32) -> Result<(u32, u32, u32)> {
         let v = self.call("getblock", json!([height.to_string(), 1])).await?;
         Ok(sizes_of(&v))
     }

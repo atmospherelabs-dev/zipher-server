@@ -2426,6 +2426,76 @@ pub(crate) mod tests {
         check_sdk_tree(s, &notes, 70_000, None);
     }
 
+    /// Witnesses at a past snapshot verify against a reference tree of the
+    /// snapshot's size, for the notes held then (one spent later included,
+    /// one spent before, one received after and another account's left out).
+    fn check_snapshot(mut s: Store, snapshot: (u32, u64)) {
+        let (height, size) = snapshot;
+        let held: Vec<u64> = s
+            .notes
+            .iter()
+            .filter(|n| n.account == 0 && n.height <= height && n.spent.is_none_or(|(h, _)| h > height))
+            .map(|n| n.position)
+            .collect();
+        assert!(!held.is_empty());
+        let db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        let (got, root) = db.pool_snapshot_witnesses::<sapling::Node>(Pool::Sapling, 0, height, size).unwrap();
+        let anchor = frontier_of(size).root();
+        assert_eq!(root, anchor);
+        let mut positions: Vec<u64> = got.iter().map(|(n, _)| n.position).collect();
+        positions.sort_unstable();
+        assert_eq!(positions, held);
+        for (n, w) in got {
+            assert_eq!(w.root(read(&leaf(n.position)).unwrap()), anchor, "note {}", n.position);
+        }
+    }
+
+    #[test]
+    fn snapshot_witnesses_in_held_shards() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        let notes = [50_000, 65_535, 65_536, 69_000];
+        s.apply(chain(40_001, 70_000, 997, 100, &notes)).unwrap();
+        // A snapshot past note 65_536 and before note 69_000.
+        let snap = s.blocks.iter().find(|b| b.2[0] > 66_000).unwrap().clone();
+        let (height, size) = (snap.0, snap.2[0]);
+        assert!(size <= 69_000);
+        // Spent after the snapshot: still held then. Spent at it: not.
+        let i = s.notes.iter().position(|n| n.position == 50_000).unwrap();
+        s.notes[i].spent = Some((height + 1, leaf(1)));
+        let j = s.notes.iter().position(|n| n.position == 65_535).unwrap();
+        s.notes[j].spent = Some((height, leaf(2)));
+        assert!(s.notes.iter().any(|n| n.height > height), "a note after the snapshot is left out");
+        check_snapshot(s, (height, size));
+    }
+
+    #[test]
+    fn snapshot_witnesses_with_stored_paths_and_node_roots() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        let notes = [50_000, 65_535, 66_500];
+        s.apply(chain(40_001, 66_000, 997, 100, &notes)).unwrap();
+        let next = s.scanned_height().unwrap() + 1;
+        s.apply(chain(66_000, 70_000, 10, next, &notes)).unwrap();
+        assert!(s.retired[0].is_empty(), "shard 0 has aged out");
+        let shard0: Vec<sapling::Node> = (0..SHARD_SIZE).map(|i| read(&leaf(i)).unwrap()).collect();
+        s.node_roots[0] = vec![to_bytes(&Layers::build(0, shard0, vec![], 0, SHARD_HEIGHT).unwrap().root())];
+        let snap = s.blocks[s.blocks.len() - 50].clone();
+        // A note of shard 0, spent after the snapshot, keeps its stored path.
+        let i = s.notes.iter().position(|n| n.position == 50_000).unwrap();
+        s.notes[i].spent = Some((snap.0 + 1, leaf(3)));
+        check_snapshot(s, (snap.0, snap.2[0]));
+    }
+
+    #[test]
+    fn a_snapshot_below_the_held_commitments_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        s.apply(chain(40_001, 70_000, 997, 100, &[50_000])).unwrap();
+        let db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        assert!(db.pool_snapshot_witnesses::<sapling::Node>(Pool::Sapling, 0, 99, 39_000).is_err());
+    }
+
     #[test]
     fn a_block_that_does_not_connect_is_reported() {
         let dir = tempfile::tempdir().unwrap();
