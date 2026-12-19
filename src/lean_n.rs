@@ -16,6 +16,10 @@
 //! - **spendable**: deep enough under the confirmation policy (ZIP 315: 3
 //!   confirmations for the wallet's own change, 10 for received funds);
 //! - **pending**: mined but not deep enough yet.
+//!
+//! Zero-value notes (a transaction may pad its outputs with them, some paid
+//! to us) are neither listed nor counted, as in zcashd: they hold nothing and
+//! spending one only adds to the fee.
 
 use anyhow::Result;
 use zcash_client_backend::data_api::wallet::ConfirmationsPolicy;
@@ -151,7 +155,7 @@ impl Store {
              LEFT JOIN tx_outputs o
                ON o.txid = n.txid AND o.pool = n.pool + 2 AND o.idx = n.idx AND o.account = n.account
               AND o.kind IN (?6, ?7)
-             WHERE n.account = ?1 AND n.spent_height IS NULL
+             WHERE n.account = ?1 AND n.spent_height IS NULL AND n.value_zat > 0
                AND (?8 OR NOT (n.pending_expiry IS NOT NULL AND (n.pending_expiry = 0 OR n.pending_expiry >= ?2)))
                AND n.height BETWEEN ?3 AND ?4
                AND (?5 IS NULL OR o.address IN (SELECT value FROM json_each(?5)))
@@ -224,7 +228,7 @@ impl Store {
         let sql = format!(
             "WITH s AS (
                SELECT pool, value_zat AS v, {STATE} AS state
-               FROM notes WHERE account = ?1 AND spent_height IS NULL)
+               FROM notes WHERE account = ?1 AND spent_height IS NULL AND value_zat > 0)
              SELECT COUNT(*), TOTAL(v),
                SUM(pool = 0), TOTAL(CASE WHEN pool = 0 THEN v END),
                SUM(pool = 1), TOTAL(CASE WHEN pool = 1 THEN v END),
@@ -269,7 +273,7 @@ impl Store {
         let mut held_by = HeldTallies::default();
         let mut q = self.conn.prepare_cached(&format!(
             "SELECT {} AS reason, COUNT(*), TOTAL(value_zat) FROM notes
-             WHERE account = ?1 AND spent_height IS NULL
+             WHERE account = ?1 AND spent_height IS NULL AND value_zat > 0
                AND pending_expiry IS NOT NULL AND (pending_expiry = 0 OR pending_expiry >= ?2)
              GROUP BY reason",
             crate::lean_m::HeldReason::sql("pending_txid")
@@ -416,6 +420,33 @@ mod tests {
         assert_eq!(sum.sizes.iter().map(|p| p.count).sum::<u64>(), 10);
         assert_eq!((sum.largest_zat, sum.smallest_zat), (1_200_000_000, 3_000));
         assert_eq!(sum.tip, 1_000);
+    }
+
+    /// Zero-value notes (dummy-padded outputs paid to us) are not unspent
+    /// funds: not listed, not counted, never selected (zcashd lists none).
+    #[test]
+    fn zero_value_notes_are_not_listed_counted_or_selected() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(dir.path());
+        s.notes = mixed();
+        let policy = crate::wallet::default_policy();
+        let all = NoteFilter { minconf: 1, maxconf: 9_999_999, addresses: None, include_held: true };
+        let before = (s.unspent_notes(0, &all).unwrap(), s.note_summary(0, policy).unwrap());
+        let zero = [
+            note(20, Pool::Orchard, 900, 0, 0),  // deep, received: would be spendable
+            note(21, Pool::Orchard, 950, 0, 1),  // deep change
+            note(22, Pool::Ironwood, 900, 0, 0), // deep, received
+            note(23, Pool::Ironwood, 999, 0, 1), // pending change
+        ];
+        s.notes.extend(zero.iter().cloned());
+        s.rewrite_notes = true;
+        let after = (s.unspent_notes(0, &all).unwrap(), s.note_summary(0, policy).unwrap());
+        assert!(after.0.iter().all(|n| n.value_zat > 0), "{:?}", after.0);
+        assert_eq!(after, before);
+        assert_ne!(after.1.smallest_zat, 0);
+        let zero_pos: Vec<u64> = zero.iter().map(|n| n.position).collect();
+        assert!(!s.spendable(1_001).any(|n| zero_pos.contains(&n.position)), "selection never takes them");
+        assert!(s.spendable(1_001).any(|n| n.position == 1), "notes with value still are");
     }
 
     #[test]

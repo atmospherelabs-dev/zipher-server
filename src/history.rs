@@ -205,6 +205,24 @@ fn zec(z: i64) -> f64 {
 
 /// One Bitcoin Core-style transaction entry.
 pub fn entry_json(w: &dyn crate::wstore::WalletOps, e: &Entry, tip: u32, with_memo: bool) -> Result<Value> {
+    entry_json_with(e, tip, with_memo, |h| w.block_hash_hex(h))
+}
+
+/// A send the wallet has given up on: never mined and past its expiry
+/// height, so it can no longer be mined and its inputs are spendable again.
+/// This is Bitcoin Core's (and zecd's) `abandoned`; zipherd never abandons a
+/// broadcast send any other way (an `invalid` send is still watched until it
+/// expires, since a reorg can make it valid again).
+pub fn abandoned(e: &Entry) -> bool {
+    e.expired && e.mined_height.is_none()
+}
+
+fn entry_json_with(
+    e: &Entry,
+    tip: u32,
+    with_memo: bool,
+    block_hash: impl Fn(u32) -> Result<Option<String>>,
+) -> Result<Value> {
     let conf = confirmations(e, tip);
     let category = if e.category == "generate" && conf < COINBASE_MATURITY { "immature" } else { e.category };
     let mut m = Map::new();
@@ -218,12 +236,17 @@ pub fn entry_json(w: &dyn crate::wstore::WalletOps, e: &Entry, tip: u32, with_me
     if let Some(f) = e.fee_zat {
         m.insert("fee".into(), json!(zec(f)));
     }
+    // On send entries only, always present (Bitcoin Core, zecd): strict
+    // payout code reads a missing field as unknown.
+    if e.category == "send" {
+        m.insert("abandoned".into(), json!(abandoned(e)));
+    }
     m.insert("confirmations".into(), json!(conf));
     if e.coinbase {
         m.insert("generated".into(), json!(true));
     }
     if let Some(h) = e.mined_height {
-        m.insert("blockhash".into(), json!(w.block_hash_hex(h)?));
+        m.insert("blockhash".into(), json!(block_hash(h)?));
         m.insert("blockheight".into(), json!(h));
     }
     if let Some(t) = e.block_time {
@@ -310,6 +333,33 @@ mod tests {
         assert_eq!(confirmations(&e(Some(91), false), 100), 10);
         assert_eq!(confirmations(&e(None, false), 100), 0);
         assert_eq!(confirmations(&e(None, true), 100), -1);
+    }
+
+    #[test]
+    fn send_entries_carry_abandoned() {
+        let e = |category, mined: Option<u32>, expired| Entry {
+            txid: "ab".repeat(32),
+            mined_height: mined,
+            block_time: None,
+            expired,
+            coinbase: false,
+            category,
+            address: Some("tmAddr".into()),
+            amount_zat: -5,
+            fee_zat: (category == "send").then_some(-1),
+            vout: 0,
+            pool: "orchard",
+            memo: None,
+        };
+        let json = |e: &Entry| entry_json_with(e, 100, true, |_| Ok(Some("cd".repeat(32)))).unwrap();
+        assert_eq!(json(&e("send", Some(90), false))["abandoned"], json!(false));
+        assert_eq!(json(&e("send", None, false))["abandoned"], json!(false), "waiting to be mined");
+        let expired = json(&e("send", None, true));
+        assert_eq!(expired["abandoned"], json!(true), "{expired}");
+        assert_eq!(expired["expired"], json!(true));
+        // Receives do not carry it (Bitcoin Core, zecd).
+        assert!(json(&e("receive", Some(90), false)).get("abandoned").is_none());
+        assert!(json(&e("generate", Some(90), false)).get("abandoned").is_none());
     }
 
     #[test]

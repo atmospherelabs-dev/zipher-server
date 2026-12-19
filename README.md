@@ -521,7 +521,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   missing until the full transaction has been fetched after the scan;
   `address` is omitted for change; a filter address that is not the
   wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is not
-  supported. A wallet without spending keys lists notes only with
+  supported. Zero-value notes (padding outputs that happen to be paid to the
+  wallet) are not listed, as in zcashd, nor counted by `zipherd_notesummary`
+  or `listunspent`, and sends never select them. A wallet without spending keys lists notes only with
   `includeWatchonly = true`, marked `spendable: false`.
   `zipherd_notesummary` (extension) gives the census without the list: counts
   and totals per pool, per size bucket (dust is below 0.01), the largest and
@@ -543,7 +545,13 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `pool` and, for shielded deposits, the `memo` (hex) and `memoStr`. Full
   transactions are fetched from the backend after each sync so memos and raw
   bytes are available. Payments between the wallet's own addresses are treated
-  as internal and not listed.
+  as internal and not listed. Every `send` entry (in `listtransactions` and
+  `listsinceblock`, and each `send` detail of `gettransaction`) carries
+  `abandoned`, as Bitcoin Core does: `true` once the send was never mined and
+  is past its expiry height (it is also `expired: true` and can no longer be
+  mined; its inputs are spendable again), otherwise `false`. A send the
+  wallet stopped rebroadcasting (`invalid`) stays `false` until it expires,
+  since a reorg can still make it valid.
   - Large histories (node store): after scanning new blocks, a sync pass
     fetches full transactions oldest first, in whole blocks, with fetching
     from the node, decrypting and applying overlapped. After 8 seconds
