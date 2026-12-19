@@ -79,6 +79,37 @@ pub fn grpc_connector(
     })
 }
 
+/// An HTTP connector that dials through the proxy, with loopback
+/// destinations connected directly (as `http_builder` does). For clients
+/// that take a connector, such as the voting library's transport; TLS is
+/// layered on top, end to end with the server.
+pub fn http_connector(
+    proxy: String,
+    timeout: std::time::Duration,
+) -> impl tower::Service<http::Uri, Response = ProxiedIo, Error = std::io::Error, Future = ConnectFuture> + Clone {
+    tower::service_fn(move |uri: http::Uri| {
+        let proxy = proxy.clone();
+        Box::pin(async move {
+            let host = uri.host().ok_or_else(|| std::io::Error::other("URL has no host"))?.to_string();
+            let port = uri.port_u16().unwrap_or(if uri.scheme_str() == Some("https") { 443 } else { 80 });
+            let connect = async {
+                if is_loopback(&host) {
+                    let h = host.trim_start_matches('[').trim_end_matches(']');
+                    tokio::net::TcpStream::connect((h, port))
+                        .await
+                        .map_err(|e| std::io::Error::other(format!("{host}:{port}: {e}")))
+                } else {
+                    socks_connect(&proxy, &host, port).await.map_err(|e| std::io::Error::other(format!("{e:#}")))
+                }
+            };
+            tokio::time::timeout(timeout, connect)
+                .await
+                .map_err(|_| std::io::Error::other(format!("connecting to {host}:{port} timed out")))?
+                .map(hyper_util::rt::TokioIo::new)
+        }) as ConnectFuture
+    })
+}
+
 #[cfg(test)]
 pub mod tests {
     use super::*;
@@ -194,6 +225,27 @@ pub mod tests {
         assert_eq!(seen.lock().unwrap().as_slice(), ["lwd.example.onion:9067"]);
         // With no proxy that name does not even resolve.
         assert!(crate::node::connect("http://lwd.example.onion:9067", None).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn the_connector_goes_through_the_proxy_with_remote_dns() {
+        use tower::ServiceExt as _;
+        let (upstream, hits) = http_server().await;
+        let (proxy, seen) = socks_server(upstream).await;
+        let connector = http_connector(proxy.clone(), std::time::Duration::from_secs(5));
+        // This name does not resolve locally; only the proxy sees it.
+        let uri: http::Uri = "https://vote.example.onion/".parse().unwrap();
+        connector.clone().oneshot(uri).await.unwrap();
+        assert_eq!(seen.lock().unwrap().as_slice(), ["vote.example.onion:443"]);
+        // Loopback stays direct.
+        let uri: http::Uri = format!("http://{upstream}/").parse().unwrap();
+        connector.clone().oneshot(uri).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(*hits.lock().unwrap(), 2);
+        // A down proxy fails closed, without a direct fallback.
+        let dead = http_connector("127.0.0.1:1".into(), std::time::Duration::from_secs(5));
+        assert!(dead.oneshot("https://vote.example.onion/".parse().unwrap()).await.is_err());
     }
 
     #[tokio::test]

@@ -132,14 +132,25 @@ fn http_client(state: &Arc<AppState>) -> Result<reqwest::Client, RpcError> {
 }
 
 /// The voting library's HTTP transport: the public roots, plus
-/// `voting_ca_file` on a test network.
+/// `voting_ca_file` on a test network; through `proxy` when one is set, so
+/// every voting connection (vote chain, tree sync, helpers, PIR) goes
+/// through it, like the config fetch in `http_client`.
 fn voting_transport(state: &Arc<AppState>) -> anyhow::Result<zcash_voting::HyperTransport> {
-    let Some(ca) = &state.config.voting_ca else {
+    build_voting_transport(state.config.voting_ca.as_ref(), state.config.proxy.as_deref())
+}
+
+fn build_voting_transport(
+    ca: Option<&crate::config::NodeCa>,
+    proxy: Option<&str>,
+) -> anyhow::Result<zcash_voting::HyperTransport> {
+    if ca.is_none() && proxy.is_none() {
         return Ok(zcash_voting::HyperTransport::new());
-    };
+    }
     let mut roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
-    for der in crate::config::NodeCa::der_certificates(&ca.pem)? {
-        roots.add(rustls::pki_types::CertificateDer::from(der))?;
+    if let Some(ca) = ca {
+        for der in crate::config::NodeCa::der_certificates(&ca.pem)? {
+            roots.add(rustls::pki_types::CertificateDer::from(der))?;
+        }
     }
     #[allow(deprecated)] // ring, as the voting library's own transport uses
     let provider = rustls::crypto::ring::default_provider();
@@ -147,16 +158,19 @@ fn voting_transport(state: &Arc<AppState>) -> anyhow::Result<zcash_voting::Hyper
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots)
         .with_no_client_auth();
-    let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
-    http.enforce_http(false);
-    http.set_connect_timeout(Some(FETCH_TIMEOUT));
-    let https = hyper_rustls::HttpsConnectorBuilder::new()
-        .with_tls_config(tls)
-        .https_or_http()
-        .enable_http1()
-        .enable_http2()
-        .wrap_connector(http);
-    Ok(zcash_voting::HyperTransport::with_connector(https))
+    let https =
+        hyper_rustls::HttpsConnectorBuilder::new().with_tls_config(tls).https_or_http().enable_http1().enable_http2();
+    Ok(match proxy {
+        Some(p) => zcash_voting::HyperTransport::with_connector(
+            https.wrap_connector(crate::proxy::http_connector(p.to_string(), FETCH_TIMEOUT)),
+        ),
+        None => {
+            let mut http = hyper_util::client::legacy::connect::HttpConnector::new();
+            http.enforce_http(false);
+            http.set_connect_timeout(Some(FETCH_TIMEOUT));
+            zcash_voting::HyperTransport::with_connector(https.wrap_connector(http))
+        }
+    })
 }
 
 /// A wallet's weight in a poll: what it held at the snapshot, and the
@@ -446,10 +460,6 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         return Err(usage());
     };
     let round_id = round_id.to_ascii_lowercase();
-    if state.config.proxy.is_some() {
-        // The library's chain, helper and PIR clients connect directly.
-        return Err(misc("voting does not go through the configured proxy yet; it would connect directly"));
-    }
     let network = state.config.chain.network();
     let vnet =
         crate::vote_cast::voting_network(&network).ok_or_else(|| misc("coinholder voting has no regtest service"))?;
@@ -761,5 +771,45 @@ mod tests {
                 config.pir_endpoints.len()
             );
         }
+    }
+
+    /// Through a real SOCKS5 proxy (`ZIPHERD_TEST_PROXY=127.0.0.1:9050`, run
+    /// with `--ignored`): the config fetch and the voting library's own
+    /// transport (helpers, vote chain, PIR) reach the Mainnet services.
+    #[tokio::test]
+    #[ignore = "needs a SOCKS5 proxy in ZIPHERD_TEST_PROXY and network access"]
+    async fn live_voting_through_a_proxy() {
+        use zcash_voting::HelperTransport as _;
+        let proxy = crate::proxy::parse(&std::env::var("ZIPHERD_TEST_PROXY").expect("ZIPHERD_TEST_PROXY")).unwrap();
+        let http = crate::proxy::http_builder(Some(&proxy)).unwrap().timeout(FETCH_TIMEOUT).build().unwrap();
+        let network = crate::net::Network::MainNetwork;
+        let config = resolve_config(&http, &network, None).await.unwrap();
+        assert!(!fetch_rounds(&http, &config).await.unwrap().is_empty());
+        let transport = build_voting_transport(None, Some(&proxy)).unwrap();
+        let mut reached = 0;
+        for server in config.vote_servers.iter().take(3) {
+            let server = &server.url;
+            match transport.get(server, Duration::from_secs(60)).await {
+                Ok(r) => {
+                    eprintln!("vote server {server}: HTTP {}", r.status());
+                    reached += 1;
+                }
+                Err(e) => eprintln!("vote server {server}: {e:?}"),
+            }
+        }
+        let transport = Arc::new(transport);
+        let mut handshakes = 0;
+        for pir in &config.pir_endpoints {
+            // The PIR handshake: the server's parameters, checked against the
+            // config's layout.
+            match zcash_voting::pir::connect_pir(config.pir_layout, &pir.url, transport.clone()).await {
+                Ok(_) => {
+                    eprintln!("PIR {}: handshake ok", pir.url);
+                    handshakes += 1;
+                }
+                Err(e) => eprintln!("PIR {}: {e:?}", pir.url),
+            }
+        }
+        assert!(reached > 0 && handshakes > 0, "voting services not reached through the proxy");
     }
 }

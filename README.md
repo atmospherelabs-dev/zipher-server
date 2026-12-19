@@ -501,8 +501,10 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   trusts. Mainnet uses the production voting service and testnet its staging
   deployment; on a test network `voting_config` (a pinned static config)
   and `voting_ca_file` point it at a self-hosted voting service instead.
-  Voting traffic does not use `proxy` yet, so a wallet with a
-  proxy configured refuses to vote. The snapshot must be within the
+  With `proxy` set (Tor), every voting connection goes through it: the
+  config, the vote chain, the helpers and the PIR servers, with names
+  resolved by the proxy and no direct fallback, so the voting service never
+  sees the server's IP address. The snapshot must be within the
   Ironwood commitments the store still holds.
 
 - Shielded notes (node store): `z_listunspent ( minconf maxconf

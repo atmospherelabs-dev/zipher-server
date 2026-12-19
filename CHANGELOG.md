@@ -17,7 +17,8 @@ Versioning](https://semver.org/).
   network, `voting_config` (a pinned static config) and `voting_ca_file`
   point it at a self-hosted voting service. `zipherd_votestatus` reports
   `voted` as soon as the ballot is on chain, then the helpers' share
-  progress.
+  progress. With `proxy` set, all voting traffic (config, vote chain,
+  helpers, PIR) goes through the SOCKS5 proxy, with no direct fallback.
 
 ### Changed
 
