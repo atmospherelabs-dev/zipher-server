@@ -17,6 +17,7 @@ use std::num::NonZeroU32;
 
 use crate::net::Network;
 use incrementalmerkletree::{Address, Level, Position, Retention};
+use orchard::tree::MerkleHashOrchard;
 use secrecy::{ExposeSecret, SecretVec};
 use shardtree::error::ShardTreeError;
 use shardtree::store::memory::MemoryShardStore;
@@ -213,6 +214,9 @@ type WitnessTree<H> = ShardTree<MemoryShardStore<H, BlockHeight>, 32, 16>;
 
 /// The SDK's view of a lean store, borrowed for one operation (the store
 /// itself is shared by the sync task and RPCs behind a lock).
+/// Notes held at a snapshot with their witnesses, and the snapshot tree's root.
+pub type SnapshotWitnesses<H> = (Vec<(lean::Note, incrementalmerkletree::MerklePath<H, 32>)>, H);
+
 pub struct LeanDb<'a> {
     pub store: &'a mut Store,
     pub network: Network,
@@ -320,7 +324,7 @@ impl<'a> LeanDb<'a> {
     /// Everything below our first held commitment: node shard roots, our
     /// notes' stored paths and the left-side hashes. Returns the tree and the
     /// position commitments continue from.
-    fn tree_base<H>(&self, pool: Pool) -> R<(WitnessTree<H>, u64)>
+    fn tree_base<H>(&self, pool: Pool, keep: &dyn Fn(&lean::Note) -> bool) -> R<(WitnessTree<H>, u64)>
     where
         H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug,
     {
@@ -340,12 +344,8 @@ impl<'a> LeanDb<'a> {
         }
         // A shard holding one of our notes gets the note's path instead of its
         // root: a root inserted as a single hash would hide the path below it.
-        let note_shards: HashSet<u64> = s
-            .notes
-            .iter()
-            .filter(|n| n.pool == pool && n.spent.is_none())
-            .map(|n| n.position >> SHARD_HEIGHT)
-            .collect();
+        let note_shards: HashSet<u64> =
+            s.notes.iter().filter(|n| n.pool == pool && keep(n)).map(|n| n.position >> SHARD_HEIGHT).collect();
         for (i, root) in s.node_roots[p].iter().enumerate().take(first_shard as usize) {
             if !note_shards.contains(&(i as u64)) {
                 tree.insert(Address::from_parts(Level::from(SHARD_HEIGHT), i as u64), read(root)?).map_err(err)?;
@@ -356,9 +356,7 @@ impl<'a> LeanDb<'a> {
         // insert merge into (and re-hash) the paths already there, which grew
         // with the square of the notes per shard: hours for a mining wallet.
         let mut by_shard: std::collections::BTreeMap<u64, Vec<PathNote<'_>>> = Default::default();
-        for n in
-            s.notes.iter().filter(|n| n.pool == pool && n.spent.is_none() && n.position >> SHARD_HEIGHT < first_shard)
-        {
+        for n in s.notes.iter().filter(|n| n.pool == pool && keep(n) && n.position >> SHARD_HEIGHT < first_shard) {
             let path = n.path.as_ref().ok_or_else(|| {
                 LeanError::Other(format!("{} note at {} has no stored path", pool.name(), n.position))
             })?;
@@ -438,7 +436,7 @@ impl<'a> LeanDb<'a> {
                 *c
             }
             _ => {
-                let (tree, at) = self.tree_base::<H>(pool)?;
+                let (tree, at) = self.tree_base::<H>(pool, &|n| n.spent.is_none())?;
                 CachedTree { generation: s.tree_gen, at, height: None, tree }
             }
         };
@@ -474,6 +472,93 @@ impl<'a> LeanDb<'a> {
         Ok(c)
     }
 
+    /// `account`'s Ironwood notes held at the end of block `snapshot` (mined
+    /// at or below it, not spent by then: a note spent later still counts),
+    /// each with its witness in the Ironwood tree of `size` commitments, the
+    /// tree at the end of `snapshot`, and that tree's root. For coinholder
+    /// voting, whose proofs are anchored at a past snapshot.
+    ///
+    /// Built like the tip tree: completed shards before the commitments we
+    /// hold from the node's roots and our notes' stored paths, then the held
+    /// leaves up to `size`. A snapshot below the first held commitment cannot
+    /// be served (the store no longer has those leaves).
+    pub fn snapshot_witnesses(
+        &self,
+        account: u32,
+        snapshot: u32,
+        size: u64,
+    ) -> R<SnapshotWitnesses<MerkleHashOrchard>> {
+        self.pool_snapshot_witnesses::<MerkleHashOrchard>(Pool::Ironwood, account, snapshot, size)
+    }
+
+    /// [`Self::snapshot_witnesses`] for any pool (tests use Sapling's).
+    pub fn pool_snapshot_witnesses<H>(
+        &self,
+        pool: Pool,
+        account: u32,
+        snapshot: u32,
+        size: u64,
+    ) -> R<SnapshotWitnesses<H>>
+    where
+        H: incrementalmerkletree::Hashable + HashSer + Clone + PartialEq + std::fmt::Debug,
+    {
+        let held = |n: &lean::Note| n.pool == pool && n.owned_at(account, snapshot);
+        let err = |e: ShardTreeError<Infallible>| LeanError::Other(format!("{} snapshot tree: {e}", pool.name()));
+        let (mut tree, at) = self.tree_base::<H>(pool, &held)?;
+        let s = &self.store;
+        let p = pool as usize;
+        if size < at {
+            return Err(LeanError::Other(format!(
+                "the snapshot at {snapshot} is older than the {} commitments this store holds",
+                pool.name()
+            )));
+        }
+        let notes: Vec<&lean::Note> = s.notes.iter().filter(|n| held(n)).collect();
+        if let Some(n) = notes.iter().find(|n| n.position >= size) {
+            return Err(LeanError::Other(format!(
+                "{} note at {} lies beyond the snapshot tree of {size} commitments",
+                pool.name(),
+                n.position
+            )));
+        }
+        let mine: HashSet<u64> = notes.iter().map(|n| n.position).collect();
+        let segments: Vec<&lean::ShardState> = s.retired[p].iter().chain(std::iter::once(&s.shards[p])).collect();
+        let leaves: Vec<&Bytes32> = segments.iter().flat_map(|g| g.leaves.iter()).collect();
+        let want = usize::try_from(size - at).map_err(|_| LeanError::Other("snapshot tree too large".into()))?;
+        if leaves.len() < want {
+            return Err(LeanError::Other(format!(
+                "the store holds {} {} commitments after {at}, fewer than the snapshot's {size}",
+                leaves.len(),
+                pool.name()
+            )));
+        }
+        let chunk = leaves[..want]
+            .iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let pos = at + i as u64;
+                let r = if mine.contains(&pos) { Retention::Marked } else { Retention::Ephemeral };
+                Ok((H::read(&b[..])?, r))
+            })
+            .collect::<R<Vec<_>>>()?;
+        tree.batch_insert(Position::from(at), chunk.into_iter()).map_err(err)?;
+        let id = BlockHeight::from_u32(snapshot);
+        tree.checkpoint(id).map_err(err)?;
+        let root = tree
+            .root_at_checkpoint_id(&id)
+            .map_err(err)?
+            .ok_or_else(|| LeanError::Other("no root at the snapshot".into()))?;
+        let mut out = Vec::with_capacity(notes.len());
+        for n in notes {
+            let path =
+                tree.witness_at_checkpoint_id(Position::from(n.position), &id).map_err(err)?.ok_or_else(|| {
+                    LeanError::Other(format!("no witness for the {} note at {}", pool.name(), n.position))
+                })?;
+            out.push((n.clone(), path));
+        }
+        Ok((out, root))
+    }
+
     /// Check our tree roots at `height` against the node's anchors there.
     pub async fn check_anchor(&self, client: &crate::node_rpc::NodeClient, height: u32) -> anyhow::Result<()> {
         let state = client.tree_state(height).await?.to_chain_state()?;
@@ -500,7 +585,6 @@ impl<'a> LeanDb<'a> {
     /// Build or extend the cached witness trees of every pool. A failure is
     /// logged: the next send builds them itself (and checks its anchor).
     pub fn warm_trees(&self) {
-        use orchard::tree::MerkleHashOrchard;
         let r = self
             .with_tree::<sapling::Node, _>(Pool::Sapling, |_| ())
             .and_then(|_| self.with_tree::<MerkleHashOrchard, _>(Pool::Orchard, |_| ()))
@@ -519,7 +603,6 @@ impl<'a> LeanDb<'a> {
     }
 
     fn check_anchor_once(&self, height: u32, state: &ChainState) -> anyhow::Result<()> {
-        use orchard::tree::MerkleHashOrchard;
         let h = BlockHeight::from_u32(height);
         let ours = self.with_tree::<sapling::Node, _>(Pool::Sapling, |t| t.root_at_checkpoint_id(&h))??;
         anyhow::ensure!(

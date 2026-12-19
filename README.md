@@ -301,7 +301,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     for one is refused. Payments to a Sapling-only address are refused too:
     the Sapling pool takes no new funds. Sapling notes are spent only by
     `zipherd_sweepsapling`, which moves them into Ironwood. A Unified Address with an Orchard receiver is paid in Orchard.
-  - Versions: wallet-libraries 0.2.0-rc.3 (`364a7f8`) and Common 7.0.0
+  - Versions: wallet-libraries 0.2.0-rc.2 (the voting library, `zcash_voting`
+    5.5.0, pins it; rc.3 changed only discovery code zipherd does not use) and Common 7.0.0
     (`910a126`) for every Common crate, all from crates.io, with Bonsai
     `zpq-blake2-160` 0.4.0 (the same code as the 0.4.0-rc.3 that 0.2.1 and
     earlier used). Keys and signatures from 0.4.0-rc.2
@@ -481,6 +482,30 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   smaller batches at different times for more privacy. It is a send like any
   other (`Idempotency-Key`, send log, `zipherd_sendstatus`, rebroadcast).
   Notes received before ZIP 212 (Canopy) are spent too.
+
+- Coinholder voting (node store, extension): the ZIP 1244 shielded polls
+  that other Zcash wallets vote in. `zipherd_listpolls` lists the open polls
+  with their proposals and options, and this wallet's weight in each: the
+  Ironwood notes it held at the poll's snapshot, and the voting power the
+  voting library's bundle planning gives them (a ballot bundle holds at most
+  5 notes and counts in units of 0.125 ZEC, so many small notes can weigh
+  less than their sum). `zipherd_vote "round_id" {"proposal_id":
+  option_index|"skip", ...}` casts the wallet's votes: it delegates the
+  snapshot notes to a voting key for that poll (derived from the seed, so a
+  restore recovers it), then proves and submits each vote and the helper
+  shares that keep it private until the tally. Proofs take minutes, so it
+  runs in the background; `zipherd_votestatus ( "round_id" )` follows it, and
+  calling `zipherd_vote` again resumes or adds choices. Voting needs the
+  unlocked wallet and spends nothing. Polls are authenticated: the service's
+  static config is pinned by hash and every round must be signed by a key it
+  trusts. Mainnet uses the production voting service and testnet its staging
+  deployment; on a test network `voting_config` (a pinned static config)
+  and `voting_ca_file` point it at a self-hosted voting service instead.
+  With `proxy` set (Tor), every voting connection goes through it: the
+  config, the vote chain, the helpers and the PIR servers, with names
+  resolved by the proxy and no direct fallback, so the voting service never
+  sees the server's IP address. The snapshot must be within the
+  Ironwood commitments the store still holds.
 
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
   includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape

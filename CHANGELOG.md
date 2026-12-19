@@ -6,6 +6,28 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-19
+
+### Added
+
+- Coinholder voting (node store): `zipherd_listpolls` lists the open
+  ZIP 1244 polls with this wallet's weight and voting power at each
+  snapshot; `zipherd_vote "round_id" {"proposal_id": option_index|"skip"}`
+  delegates the wallet's Ironwood notes held at the snapshot and casts its
+  votes in the background; `zipherd_votestatus` follows it. Mainnet uses
+  the production voting service, testnet its staging deployment. On a test
+  network, `voting_config` (a pinned static config) and `voting_ca_file`
+  point it at a self-hosted voting service. `zipherd_votestatus` reports
+  `voted` as soon as the ballot is on chain, then the helpers' share
+  progress. With `proxy` set, all voting traffic (config, vote chain,
+  helpers, PIR) goes through the SOCKS5 proxy, with no direct fallback.
+
+### Changed
+
+- Wallet libraries 0.2.0-rc.2 instead of rc.3: `zcash_voting` 5.5.0 pins
+  rc.2. rc.3 changed only the SDK store's ZIP 333 discovery window, which
+  zipherd does not use (its Bonsai discovery is its own).
+
 ## [0.4.1] - 2026-12-17
 
 ### Added

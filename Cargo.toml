@@ -1,6 +1,6 @@
 [package]
 name = "zipherd"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 rust-version = "1.97"
 license = "MIT OR Apache-2.0"
@@ -8,18 +8,25 @@ description = "Shielded Zcash wallet server for exchanges and mining pools, spea
 publish = false
 
 [dependencies]
+# Coinholder voting (ZIP 1244). 5.5.0 is the last release on Common 7.0.0 and
+# pins the wallet libraries at 0.2.0-rc.2; later releases need Common
+# 7.0.1 prereleases.
+zcash_voting = { version = "=5.5.0" }
 # Zakura wallet stack, one Common family, all from crates.io: wallet libraries
-# 0.2.0-rc.3 (364a7f8) with Common 7.0.0 (910a126) and Bonsai zpq-blake2-160
-# 0.4.0. Common 7.0.0 carries the Mainnet NU8 height (3,685,000) and ZIP 317
+# 0.2.0-rc.2 with Common 7.0.0 (910a126) and Bonsai zpq-blake2-160 0.4.0.
+# rc.3 differs from rc.2 only in the SDK store's ZIP 333 discovery window
+# (zakura-pq-keys `external_discovery_end`, client-sqlite `pq_transparent`),
+# which zipherd does not use: its Bonsai discovery is its own (lean_pq).
+# Common 7.0.0 carries the Mainnet NU8 height (3,685,000) and ZIP 317
 # revision 3 fees. Versions are pinned exactly so a prerelease never joins.
-zcash_client_backend = { package = "zakura-client-backend", version = "=0.2.0-rc.3", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
-zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.2.0-rc.3", features = ["orchard", "transparent-inputs", "serde"] }
+zcash_client_backend = { package = "zakura-client-backend", version = "=0.2.0-rc.2", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
+zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.2.0-rc.2", features = ["orchard", "transparent-inputs", "serde"] }
 zcash_keys = { package = "zakura-keys", version = "=7.0.0", features = ["orchard", "sapling", "transparent-inputs", "unstable"] }
 zcash_protocol = { package = "zakura-protocol", version = "=7.0.0", features = ["local-consensus"] }
 zcash_address = { package = "zakura-address", version = "=7.0.0" }
 zcash_primitives = { package = "zakura-primitives", version = "=7.0.0" }
 zip321 = { package = "zakura-zip321", version = "=7.0.0" }
-pczt = { package = "zakura-pczt", version = "=0.2.0-rc.3", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
+pczt = { package = "zakura-pczt", version = "=0.2.0-rc.2", features = ["orchard", "sapling", "prover", "signer", "spend-finalizer", "tx-extractor"] }
 zcash_note_encryption = { package = "zakura-note-encryption", version = "=7.0.0" }
 orchard = { package = "zakura-orchard", version = "=7.0.0", default-features = false, features = ["circuit", "backend-halo2"] }
 zip32 = "0.2"
@@ -27,7 +34,7 @@ zcash_script = { package = "zakura-zcash-script", version = "=0.0.4", default-fe
 sapling = { package = "zakura-sapling-crypto", version = "=7.0.0" }
 jubjub = { package = "zakura-jubjub", version = "=7.0.0" }
 zcash_transparent = { package = "zakura-transparent", version = "=7.0.0", features = ["transparent-inputs"] }
-zakura-pq-keys = { version = "=0.2.0-rc.3" }
+zakura-pq-keys = { version = "=0.2.0-rc.2" }
 nonempty = { version = "0.11", default-features = false }
 secp256k1 = { version = "0.33", default-features = false, features = ["alloc", "recovery"] }
 
@@ -74,9 +81,14 @@ subtle = "2.6"
 rpassword = "7"
 zcash_proofs = { version = "=7.0.0", package = "zakura-proofs", default-features = false, features = ["local-prover", "multicore"] }
 tokio-socks = "0.5"
-hyper-util = { version = "0.1", features = ["tokio", "server-auto", "server-graceful", "service", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "server-auto", "server-graceful", "service", "http1", "http2"] }
 http = "1"
 tower = { version = "0.5", features = ["util"] }
+
+# A test network's self-hosted voting service behind a private CA (voting_ca_file).
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "ring", "webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
 # malloc_trim: hand the heap freed after a large sync back to the system.

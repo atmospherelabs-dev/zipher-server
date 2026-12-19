@@ -357,6 +357,24 @@ pub const KEYS: &[Key] = &[
         "Sweep once mature coinbase reaches this many zatoshis (100000 to 2100000000000000).",
     ),
     key(
+        "voting_config",
+        NetworkNode,
+        Expert,
+        None,
+        "\"https://127.0.0.1:8443/static.json?checksum=sha256:<hex>\"",
+        "Testnet and regtest only: set to trust a self-hosted coinholder voting service's static config (pinned by \
+         its SHA-256) instead of the built-in one. Refused on mainnet.",
+    ),
+    key(
+        "voting_ca_file",
+        NetworkNode,
+        Expert,
+        None,
+        "\"/etc/zipherd/voting-ca.pem\"",
+        "Testnet and regtest only: PEM CA certificates trusted, besides the public roots, for a self-hosted \
+         voting service's HTTPS endpoints. Refused on mainnet.",
+    ),
+    key(
         "sapling_params_dir",
         Sending,
         Expert,

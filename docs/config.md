@@ -40,6 +40,8 @@ must be readable by its owner only (`chmod 600`).
 | `lightwalletd` | unset | expert | Set only to use a lightwalletd-compatible gRPC server instead of a node (a fallback; not with node_rpc). |
 | `proxy` | unset | expert | Set to send every outbound connection to another host through a SOCKS5 proxy such as Tor. |
 | `nu8_height` | unset | expert | Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. Refused on Mainnet, where NU8 activates at 3,685,000. |
+| `voting_config` | unset | expert | Testnet and regtest only: set to trust a self-hosted coinholder voting service's static config (pinned by its SHA-256) instead of the built-in one. Refused on mainnet. |
+| `voting_ca_file` | unset | expert | Testnet and regtest only: PEM CA certificates trusted, besides the public roots, for a self-hosted voting service's HTTPS endpoints. Refused on mainnet. |
 
 ## Block source
 
@@ -206,6 +208,10 @@ node_rpc = "http://127.0.0.1:8232"
 # proxy = "127.0.0.1:9050"
 # [expert] Testnet only: pin the NU8 (post-quantum transparent) activation height instead of following the node's, which moves when a test network forks again; a node that differs is refused. Refused on Mainnet, where NU8 activates at 3,685,000. (Unset by default.)
 # nu8_height = 4720144
+# [expert] Testnet and regtest only: set to trust a self-hosted coinholder voting service's static config (pinned by its SHA-256) instead of the built-in one. Refused on mainnet. (Unset by default.)
+# voting_config = "https://127.0.0.1:8443/static.json?checksum=sha256:<hex>"
+# [expert] Testnet and regtest only: PEM CA certificates trusted, besides the public roots, for a self-hosted voting service's HTTPS endpoints. Refused on mainnet. (Unset by default.)
+# voting_ca_file = "/etc/zipherd/voting-ca.pem"
 
 # ---- Block source ----
 # [common] Zakura only: set when the Zakura node on this host serves its indexer gRPC listener, for the same blocks at far less node CPU (http on loopback only). Zebra's indexer listener lacks the GetBlockRange stream this uses; zipherd checks at startup and refuses to start if the stream is missing. (Unset by default.)

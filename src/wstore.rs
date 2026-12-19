@@ -245,6 +245,12 @@ pub trait WalletOps {
     fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
     }
+    /// The account's coinholder voting notes at `snapshot` (Ironwood, held
+    /// at the end of that block). With the snapshot tree's `size`, each with
+    /// its witness, for casting a vote (node store).
+    fn voting_notes(&mut self, _snapshot: u32, _size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
+        Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -1244,6 +1250,44 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         let id = self.id()?;
         self.store.note_summary(id, policy)
+    }
+    fn voting_notes(&mut self, snapshot: u32, size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
+        self.ready()?;
+        let id = self.id()?;
+        let scanned = self.store.scanned_height().unwrap_or(0);
+        if scanned < snapshot {
+            return Err(anyhow!("the wallet has scanned to {scanned}, below the snapshot height {snapshot}"));
+        }
+        let row = self.store.accounts.iter().find(|a| a.id == id).ok_or_else(|| anyhow!("no such account"))?;
+        let seed_key = row.seed_fingerprint.zip(row.zip32_index);
+        let ufvk = row.ufvk.clone();
+        let (held, root) = match size {
+            Some(size) => {
+                let db = LeanDb::new(self.store, self.network);
+                let (held, root) = db.snapshot_witnesses(id, snapshot, size).map_err(|e| anyhow!("{e}"))?;
+                (held.into_iter().map(|(n, p)| (n, Some(p))).collect::<Vec<_>>(), root.to_bytes())
+            }
+            None => {
+                let held = self.store.notes.iter().filter(|n| n.held_at(id, snapshot)).map(|n| (n.clone(), None));
+                (held.collect(), [0; 32])
+            }
+        };
+        let mut notes = Vec::with_capacity(held.len());
+        for (n, path) in held {
+            // Votes are cast with version 3 notes only (the library skips the rest).
+            if n.version != 3 {
+                continue;
+            }
+            let note = LeanDb::orchard_note(&n).map_err(|e| anyhow!("{e}"))?;
+            notes.push(crate::vote_cast::SnapshotNote {
+                note,
+                position: n.position,
+                internal: n.scope == 1,
+                cm: n.cm,
+                auth_path: path.map(|p| p.path_elems().iter().map(|h| h.to_bytes()).collect()).unwrap_or_default(),
+            });
+        }
+        Ok(crate::vote_cast::SnapshotNotes { ufvk, seed_key, notes, root })
     }
     fn pczt_owner(&self) -> Result<crate::offline::Owner> {
         let account = self.id()?;

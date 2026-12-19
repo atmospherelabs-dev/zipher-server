@@ -427,6 +427,34 @@ mod tests {
     }
 
     #[test]
+    fn voting_notes_are_ironwood_held_at_the_snapshot() {
+        let snapshot = 900;
+        let mut notes = vec![
+            note(1, Pool::Ironwood, 850, 10_000_000, 0), // held at the snapshot
+            note(2, Pool::Ironwood, 900, 3_000_000, 1),  // mined at the snapshot: counts
+            note(3, Pool::Ironwood, 901, 50_000_000, 0), // mined after: does not
+            note(4, Pool::Orchard, 800, 70_000_000, 0),  // Orchard: not a voting pool
+            note(5, Pool::Sapling, 800, 80_000_000, 0),  // Sapling: not a voting pool
+        ];
+        let mut later = note(6, Pool::Ironwood, 800, 2_000_000, 0); // spent after: counts
+        later.spent = Some((950, [6; 32]));
+        notes.push(later);
+        let mut at = note(7, Pool::Ironwood, 800, 40_000_000, 0); // spent at the snapshot: does not
+        at.spent = Some((900, [7; 32]));
+        notes.push(at);
+        let mut other = note(8, Pool::Ironwood, 800, 90_000_000, 0); // another account's
+        other.account = 1;
+        notes.push(other);
+        let weight = |account: u32, at: u32| {
+            let held: Vec<&Note> = notes.iter().filter(|n| n.held_at(account, at)).collect();
+            (held.len(), held.iter().map(|n| n.value_zat).sum::<u64>())
+        };
+        assert_eq!(weight(0, snapshot), (3, 15_000_000));
+        assert_eq!(weight(0, 849), (2, 42_000_000), "before note 1, with note 7 unspent");
+        assert_eq!(weight(1, snapshot), (1, 90_000_000));
+    }
+
+    #[test]
     fn list_filters_depth_spent_held_and_address() {
         let dir = tempfile::tempdir().unwrap();
         let mut s = store(dir.path());
