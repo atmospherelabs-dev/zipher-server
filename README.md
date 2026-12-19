@@ -507,6 +507,45 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   sees the server's IP address. The snapshot must be within the
   Ironwood commitments the store still holds.
 
+- zcashd wallet views (node store; the SDK store answers that it needs it):
+  `z_listreceivedbyaddress "address" ( minconf )` lists every payment received
+  at one of the wallet's addresses, spent or not (`pool`, `txid`, `amount`,
+  `amountZat`, `memo`/`memoStr` for shielded pools, `outindex`,
+  `confirmations`, `blockheight`, `blocktime`, `change`); a Unified Address
+  covers its receivers. `z_viewtransaction "txid"` returns the notes of ours a
+  wallet transaction spends (`txidPrev`, `outputPrev`/`actionPrev`, `address`
+  unless change, `value`, `valueZat`; `spend`/`action` when the store still
+  has the raw transaction) and the shielded outputs the wallet can read
+  (`output`/`action`, `outgoing`, `walletInternal`, `address` unless change,
+  `value`, `valueZat`, `memo`, `memoStr`). `z_getbalanceforaccount 0 ( minconf )`
+  returns `{"pools": {"transparent"|"sapling"|"orchard": {"valueZat"}},
+  "minimum_confirmations"}` with what can be spent now (unspent, mature, not
+  held, not locked; pools at zero left out; Bonsai coins under
+  `transparent`, as in `z_gettotalbalance`, whose total the pools add up to).
+  `z_getnotescount ( minconf )` counts notes, spent or not, per pool
+  (`sprout` is 0). Ironwood is its own `pool` (`"ironwood"`, with Orchard's
+  index fields) in the first two; the balance and note count keep zcashd's
+  keys and count Ironwood under `orchard` (`zipherd_notesummary` has the
+  split). Receipts and outputs are known once the transaction's history row
+  is written after the scan; `blockindex` is not kept and not reported;
+  `asOfHeight` is not supported. `listaddresses` lists the wallet's
+  addresses in zcashd's groups (one source, `mnemonic_seed`, or
+  `imported_watchonly` for a viewing-key wallet: transparent `addresses` and
+  `changeAddresses`, `unified` with `diversifier_index` and
+  `receiver_types`, bare `sapling` addresses paid at, and Bonsai addresses
+  under `post_quantum`). `lockunspent unlock ( [{"txid","vout"},...] )` and
+  `listlockunspent` lock transparent outputs (Bonsai coins too) out of input
+  selection, `listunspent` and `z_getbalanceforaccount`; as in zcashd the
+  locks live in memory only (a restart clears them) and any outpoint may be
+  named. A zipherd wallet has one account: `z_getnewaccount` returns
+  `{"account": 0}` the first time and refuses after that (a separate
+  account is another wallet, `createwallet`). `getinfo` returns zcashd's
+  summary: `version` (zcashd's numeric encoding of zipherd's version),
+  `build`, `subversion`, `walletversion`, `balance` (as `getbalance`),
+  `blocks` (the scanned height), `keypoolsize` (the deposit gap limit),
+  `unlocked_until`, `paytxfee` 0, `errors`, and the node's
+  `protocolversion`, `connections`, `difficulty` and `relayfee` (0, or
+  zcashd's default relay fee, when the node does not answer).
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
   includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape
   (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,

@@ -10,6 +10,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod amount;
 mod auth;
 mod chain;
+mod compat_rpc;
 mod config;
 mod config_doc;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod lean_m;
 mod lean_n;
 mod lean_pq;
 mod lean_t;
+mod lean_v;
 mod message_rpc;
 mod mining;
 mod mining_rpc;

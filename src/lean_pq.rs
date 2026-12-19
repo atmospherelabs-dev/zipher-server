@@ -1128,13 +1128,16 @@ pub fn select(
                 a.account == account
                     && a.scope != crate::lean_t::EPHEMERAL
                     && u.spendable(target, min_conf, zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly)
+                    && !store.is_locked(account, &u.txid, u.index)
             })
             .map(|u| (u.value_zat, CoinRef::Legacy { txid: u.txid, index: u.index, addr: u.addr }))
             .collect(),
         PqSource::Bonsai => store
             .pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.spendable(target, min_conf))
+            .filter(|u| {
+                u.account == account && u.spendable(target, min_conf) && !store.is_locked(account, &u.txid, u.index)
+            })
             .map(|u| (u.value_zat, CoinRef::Pq { txid: u.txid, index: u.index, key: u.key }))
             .collect(),
     };

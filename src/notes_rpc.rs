@@ -47,7 +47,7 @@ fn opt_u32(v: Option<&Value>, default: u32, name: &str) -> Result<u32, RpcError>
 
 /// zcashd's `memo`: the 512-byte memo field in hex. History keeps memos with
 /// trailing zeros trimmed and no row for an empty memo, so pad them back.
-fn memo_fields(obj: &mut serde_json::Map<String, Value>, memo: &Option<Vec<u8>>) {
+pub(crate) fn memo_fields(obj: &mut serde_json::Map<String, Value>, memo: &Option<Vec<u8>>) {
     let mut full = memo.clone().unwrap_or_else(|| vec![0xF6]);
     full.resize(512, 0);
     obj.insert("memo".into(), json!(hex::encode(&full)));

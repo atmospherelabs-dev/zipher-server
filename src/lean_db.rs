@@ -1079,7 +1079,12 @@ impl LeanDb<'_> {
             .store
             .utxos
             .iter()
-            .filter(|u| keep(&self.store.taddrs[u.addr]) && u.spendable(u32::from(target), min_conf, filter))
+            .filter(|u| {
+                let a = &self.store.taddrs[u.addr];
+                keep(a)
+                    && u.spendable(u32::from(target), min_conf, filter)
+                    && !self.store.is_locked(a.account, &u.txid, u.index)
+            })
             .collect();
         v.sort_by(|a, b| {
             self.preferred_utxo(b)

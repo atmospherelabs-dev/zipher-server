@@ -691,6 +691,10 @@ pub struct Store {
     /// encoding), each with the invalid transactions it replaces that spend
     /// it, as bits. Set and cleared within one build, under the store lock.
     pub(crate) prefer_spends: HashMap<Vec<u8>, usize>,
+    /// Transparent outputs locked with `lockunspent` (account, txid, index):
+    /// left out of input selection and `listunspent`. In memory only, as in
+    /// zcashd.
+    pub(crate) locked_utxos: std::collections::BTreeSet<(u32, Bytes32, u32)>,
     /// Current shard per pool.
     pub shards: [ShardState; 3],
     /// Shards completed within the last `REORG_DEPTH` blocks, oldest first.
@@ -805,6 +809,7 @@ impl Store {
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
             prefer_spends: Default::default(),
+            locked_utxos: Default::default(),
             allow_beyond_restore: false,
             dry_reservations: false,
             post_scan: true,

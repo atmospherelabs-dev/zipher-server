@@ -6,6 +6,18 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- zcashd wallet RPCs (node store): `z_listreceivedbyaddress` (every payment
+  received at an address, spent or not), `z_viewtransaction` (our spends and
+  the readable shielded outputs of a wallet transaction),
+  `z_getbalanceforaccount` (spendable zatoshis per pool, Ironwood under
+  `orchard`), `z_getnotescount`, `listaddresses`, and `lockunspent` /
+  `listlockunspent` (transparent outputs kept out of input selection, in
+  memory only, as in zcashd). `getinfo` (zcashd's summary, with the node's
+  protocol version, connections, difficulty and relay fee). `z_getnewaccount`
+  returns account 0 once: a zipherd wallet has a single account.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

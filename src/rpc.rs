@@ -519,6 +519,36 @@ const METHODS: &[(&str, &str)] = &[
     ("getblockcount", "getblockcount"),
     ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\"|\"bonsai\" )"),
     ("getwalletinfo", "getwalletinfo"),
+    (
+        "getinfo",
+        "getinfo  (zcashd's summary: version, balance, blocks as getblockcount; protocolversion, connections, difficulty and relayfee from the node)",
+    ),
+    (
+        "z_listreceivedbyaddress",
+        "z_listreceivedbyaddress \"address\" ( minconf )  (every payment received at one of this wallet's addresses, spent or not; node store)",
+    ),
+    (
+        "z_viewtransaction",
+        "z_viewtransaction \"txid\"  (the notes of ours a wallet transaction spends and the shielded outputs this wallet can read; node store)",
+    ),
+    (
+        "z_getbalanceforaccount",
+        "z_getbalanceforaccount account ( minconf )  (spendable zatoshis per pool, Ironwood under orchard; account 0; node store)",
+    ),
+    (
+        "z_getnotescount",
+        "z_getnotescount ( minconf )  (notes per pool, spent or not, Ironwood under orchard; node store)",
+    ),
+    (
+        "z_getnewaccount",
+        "z_getnewaccount  (returns account 0 once: a zipherd wallet has one account; createwallet for another)",
+    ),
+    ("listaddresses", "listaddresses  (this wallet's addresses, grouped as zcashd groups them; node store)"),
+    (
+        "lockunspent",
+        "lockunspent unlock ( [{\"txid\":\"txid\",\"vout\":n},...] )  (transparent outputs left out of input selection and listunspent, in memory only; node store)",
+    ),
+    ("listlockunspent", "listlockunspent  (the outputs lockunspent locked)"),
     ("help", "help ( \"command\" )"),
     ("stop", "stop"),
     ("uptime", "uptime"),
@@ -603,6 +633,15 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "zipherd_cancelpayout" => crate::mining_rpc::zipherd_cancelpayout(state, params).await,
         "zipherd_mineraddress" => crate::mining_rpc::zipherd_mineraddress(state).await,
         "zipherd_miningreport" => crate::mining_rpc::zipherd_miningreport(state, params).await,
+        "getinfo" => crate::compat_rpc::getinfo(state, params).await,
+        "z_listreceivedbyaddress" => crate::compat_rpc::z_listreceivedbyaddress(state, params).await,
+        "z_viewtransaction" => crate::compat_rpc::z_viewtransaction(state, params).await,
+        "z_getbalanceforaccount" => crate::compat_rpc::z_getbalanceforaccount(state, params).await,
+        "z_getnotescount" => crate::compat_rpc::z_getnotescount(state, params).await,
+        "z_getnewaccount" => crate::compat_rpc::z_getnewaccount(state, params).await,
+        "listaddresses" => crate::compat_rpc::listaddresses(state, params).await,
+        "lockunspent" => crate::compat_rpc::lockunspent(state, params).await,
+        "listlockunspent" => crate::compat_rpc::listlockunspent(state, params).await,
         "listtransactions" => history_rpc::listtransactions(state, params).await,
         "gettransaction" => history_rpc::gettransaction(state, params).await,
         "listsinceblock" => history_rpc::listsinceblock(state, params).await,
@@ -1067,7 +1106,7 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Every method `dispatch` answers is in `help` and accepted by
@@ -1099,7 +1138,7 @@ mod tests {
 
     use crate::config::{Chain, FileConfig};
 
-    fn state(dir: &std::path::Path) -> Arc<AppState> {
+    pub(crate) fn state(dir: &std::path::Path) -> Arc<AppState> {
         let config =
             Config::load_from(dir, FileConfig::default(), Some(Chain::Test), Some("https://x:443".into())).unwrap();
         std::fs::create_dir_all(&config.datadir).unwrap();
@@ -1127,7 +1166,7 @@ mod tests {
         })
     }
 
-    async fn post(state: Arc<AppState>, auth: Option<&str>, body: &str) -> (StatusCode, Value) {
+    pub(crate) async fn post(state: Arc<AppState>, auth: Option<&str>, body: &str) -> (StatusCode, Value) {
         let mut req = Request::post("/").header("content-type", "application/json");
         if let Some(a) = auth {
             req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(a)));
@@ -1195,7 +1234,7 @@ mod tests {
 
     /// A wallet on the lean store (next to a node), with a scanned height,
     /// deposit addresses, a mined transparent deposit and its history row.
-    fn lean_state(dir: &std::path::Path) -> Arc<AppState> {
+    pub(crate) fn lean_state(dir: &std::path::Path) -> Arc<AppState> {
         lean_state_with(dir, crate::auth::Auth::single("__cookie__:secret"))
     }
 
