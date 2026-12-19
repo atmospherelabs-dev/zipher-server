@@ -1942,7 +1942,46 @@ pub(crate) fn propose_pczt(
             })
             .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
+        Job::ShieldCoinbase { from, to, memo, limit } => {
+            let p = propose_coinbase_shield(db, account, from, &to, memo, limit)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
     })
+}
+
+/// A `z_shieldcoinbase` proposal: up to `limit` of the mature coinbase
+/// outputs of `from` (`None`: every transparent address of `account`),
+/// largest first, paid to `to` less the ZIP 317 fee, with no change.
+pub(crate) fn propose_coinbase_shield(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    from: Option<Vec<TransparentAddress>>,
+    to: &zcash_keys::address::Address,
+    memo: Option<zcash_protocol::memo::MemoBytes>,
+    limit: usize,
+) -> Result<
+    zcash_client_backend::proposal::Proposal<zcash_client_backend::fees::StandardFeeRule, Infallible>,
+    crate::send::SendError,
+> {
+    use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelector;
+    let network = db.network;
+    let from = match from {
+        Some(addrs) => addrs,
+        None => db.store.taddrs.iter().filter(|a| a.account == account).map(|a| a.address).collect(),
+    };
+    zcash_client_backend::data_api::wallet::propose_shielding_coinbase::<_, _, _, _, Infallible>(
+        db,
+        &network,
+        &GreedyInputSelector::new(),
+        &zcash_client_backend::fees::StandardFeeRule::Zip317,
+        zcash_protocol::value::Zatoshis::ZERO,
+        &from,
+        to.to_zcash_address(&network),
+        memo,
+        Some(limit),
+        None,
+    )
+    .map_err(|e| proposal_err(db, e))
 }
 
 /// A proposal over the lean store.

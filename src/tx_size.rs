@@ -149,6 +149,30 @@ pub fn max_spends() -> Option<usize> {
     Some(n)
 }
 
+/// The wallet libraries' own cap on the transparent inputs of one shielding
+/// transaction: 10% of a 2 MB block in 150-byte P2PKH inputs.
+pub const LIBRARY_SHIELD_INPUTS: usize = 1_333;
+
+/// The most transparent inputs a coinbase shield (`z_shieldcoinbase`: P2PKH
+/// inputs into one shielded payment, no change) can spend under the limit:
+/// the shielded output is counted as an Orchard-family bundle of two actions,
+/// the largest it can be, and the libraries' own cap applies too.
+pub fn max_shield_inputs() -> usize {
+    shield_inputs_under(max_tx_bytes())
+}
+
+/// [`max_shield_inputs`] under `max` bytes (0: no limit).
+fn shield_inputs_under(max: usize) -> usize {
+    let fits_n = |n: usize| {
+        max == 0 || Shape { transparent_inputs: n, ironwood_actions: 2, ..Default::default() }.bytes() <= max
+    };
+    let mut n = 0;
+    while n < LIBRARY_SHIELD_INPUTS && fits_n(n + 1) {
+        n += 1;
+    }
+    n
+}
+
 /// Whether `e` is the size refusal (from [`check_shape`]).
 pub fn is_too_large(e: &crate::send::SendError) -> bool {
     e.message.contains("-byte limit nodes relay")
@@ -221,5 +245,18 @@ mod tests {
         // About 50 Orchard-family actions fit under the default.
         assert!(Shape { ironwood_actions: 48, ..Default::default() }.bytes() < DEFAULT_MAX_TX_BYTES);
         assert!(Shape { ironwood_actions: 80, ..Default::default() }.bytes() > DEFAULT_MAX_TX_BYTES);
+    }
+
+    #[test]
+    fn coinbase_shields_stop_at_the_size_limit_and_the_library_cap() {
+        // The default limit holds more inputs than the libraries take.
+        assert_eq!(shield_inputs_under(DEFAULT_MAX_TX_BYTES), LIBRARY_SHIELD_INPUTS);
+        assert_eq!(shield_inputs_under(0), LIBRARY_SHIELD_INPUTS);
+        // A lower limit binds: the largest count that fits, and not one more.
+        let n = shield_inputs_under(100_000);
+        assert!(n > 500 && n < 700, "{n}");
+        let shape = |n| Shape { transparent_inputs: n, ironwood_actions: 2, ..Default::default() };
+        assert!(shape(n).bytes() <= 100_000 && shape(n + 1).bytes() > 100_000);
+        assert_eq!(shield_inputs_under(1_000), 0);
     }
 }

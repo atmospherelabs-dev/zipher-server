@@ -464,8 +464,21 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     this wallet's addresses written with any set of its receivers.
 
 - Shielding: `zipherd_shield` (extension) shields all transparent funds into
-  the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
-  operation). Shielding is a PCZT too: transparent inputs are signed with keys
+  the wallet. `z_shieldcoinbase "fromaddress"|"*" "toaddress" ( fee limit
+  "memo" "privacyPolicy" )` shields mature coinbase as zcashd does (async
+  operation): the `limit` largest outputs (default 50; 0 takes as many as fit
+  one transaction under `max_tx_bytes`, at most 1,333) go into one shielded
+  payment to `toaddress` of their total less the ZIP 317 fee, with the hex
+  `memo` and no change. `toaddress` is `ANY_ORCHARD` (this wallet's own
+  internal Orchard address, so the coins arrive as change), a shielded or
+  Unified Address of this wallet, or another wallet's Unified Address with an
+  Orchard receiver. A numeric `fee` is accepted and ignored (the ZIP 317 fee
+  is paid). `privacyPolicy` defaults to `AllowRevealedSenders`; a policy that
+  does not allow revealed senders is refused. `shieldingUTXOs`/`shieldingValue`
+  are the selected outputs, `remainingUTXOs`/`remainingValue` the mature
+  coinbase left for the next call. Arguments are checked first, then the
+  unlock (-13), then the funds (-6 "Could not find any coinbase funds to
+  shield."). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
   outputs are never counted or shielded.
 

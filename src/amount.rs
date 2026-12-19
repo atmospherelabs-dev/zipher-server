@@ -24,6 +24,15 @@ pub fn parse_zec(v: &Value) -> Result<Zatoshis, String> {
     Zatoshis::from_u64(z).map_err(|_| "Amount out of range".into())
 }
 
+/// Parse a non-negative ZEC amount (zero allowed) from a JSON number, in
+/// zatoshis: a fee argument, which may be `0`.
+pub fn parse_zec_number_or_zero(v: &Value) -> Result<u64, String> {
+    match v {
+        Value::Number(n) => parse_decimal(&n.to_string()),
+        _ => Err("Amount is not a number".into()),
+    }
+}
+
 fn parse_decimal(text: &str) -> Result<u64, String> {
     let invalid = || format!("Invalid amount: {text}");
     if text.starts_with('-') {
@@ -112,6 +121,15 @@ mod tests {
         }
         for bad in [json!("abc"), json!(""), json!("1.2.3"), json!(true), json!(null), json!(".")] {
             assert!(z(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn fees_may_be_zero_but_only_numbers() {
+        assert_eq!(parse_zec_number_or_zero(&num("0")), Ok(0));
+        assert_eq!(parse_zec_number_or_zero(&num("0.0001")), Ok(10_000));
+        for bad in [num("-0.0001"), num("0.123456789"), json!("0.0001"), json!(true), json!(null)] {
+            assert!(parse_zec_number_or_zero(&bad).is_err(), "{bad}");
         }
     }
 }
