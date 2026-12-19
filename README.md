@@ -175,7 +175,19 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `getblockcount`, `getbestblockhash`, `getwalletinfo`, `getnewaddress`,
   `z_getaddressforaccount` (receiver types, exact diversifier index),
   `getbalance`, `getbalances`, `waitforsync`, `waitfor*`, `ping`, `getrpcinfo`,
-  `help`, `uptime`, `stop`.
+  `help`, `uptime`, `stop`. `getblockchaininfo` has zcashd's fields
+  (`estimatedheight`, `difficulty`, `size_on_disk`, `upgrades` keyed by
+  branch id, `consensus.chaintip`/`nextblock`, `initial_block_download_complete`);
+  `initialblockdownload` stays true until the wallet has scanned to the
+  node's tip and fetched every transaction the scan found, and
+  `bestblockhash` is `""`, never `null`, before the first scan. A wallet
+  does not check proof of work, so `difficulty` is 1 and `size_on_disk` 0.
+  `waitfornewblock`, `waitforblock` and `waitforblockheight` take Bitcoin
+  Core's millisecond timeout (omitted or 0: up to an hour, then the current
+  tip, as on any timeout); `waitfornewblock` also returns on a reorg to
+  another block at the same height, and a malformed hash, height or
+  negative timeout is refused before waiting. `waitforsync` also reports
+  `imported`, `pending_enhancements` and `enhanced_through`.
 - Health endpoints for probes (`health_port`): `/healthz`, `/readyz` (`readiness`
   = `synced`, `scanned` or `connected`; `max_scan_lag`) and `/status`. They
   report sync state only and never wait on the wallet.
@@ -183,6 +195,15 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `sendtoaddress`, `sendmany`, and `z_sendmany` (hex memos, zcashd privacy
   policy for transparent recipients) with `z_getoperationstatus`,
   `z_getoperationresult` and `z_listoperationids`. Fees follow ZIP-317.
+  Operations are listed oldest first; an operation's `params` is the call's
+  named context as zcashd builds it (`z_sendmany`: `fromaddress`, `amounts`,
+  `minconf`; `z_shieldcoinbase`: `fromaddress`, `toaddress`;
+  `z_mergetoaddress`: `fromaddresses`, `toaddress`) and `execution_secs`
+  whole seconds. An omitted, `null` or empty id list means every operation;
+  a malformed id is refused (-8). `z_waitforoperation "opid" ( timeout )`
+  waits up to `timeout` **seconds** (default 120, at most 3600, 0 answers at
+  once) and returns the status object plus `finished` (`false` when the
+  timeout passed first; not an error); it does not consume the result.
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)

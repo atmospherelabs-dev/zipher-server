@@ -188,16 +188,23 @@ pub async fn getunconfirmedbalance(state: &Arc<AppState>) -> RpcResult {
     Ok(json!(wallet::zec_amount(b.pending)))
 }
 
-/// The longest a wait call holds its connection, whatever the caller asks.
+/// The longest a wait call holds its connection, whatever the caller asks:
+/// an omitted or zero timeout (Bitcoin Core: wait indefinitely) also ends
+/// here, so a forgotten waiter cannot hold one of the server's connection
+/// slots forever. Like any timeout it answers with the current tip.
 pub(crate) const MAX_WAIT_MS: u64 = 3_600_000;
 
+/// A `waitfor*` timeout in milliseconds (Bitcoin Core): omitted, `null` or
+/// `0` is `None` (no timeout of the caller's own); a non-integer is `-3` and
+/// a negative one `-1` ("Negative timeout"), refused before waiting.
 pub(crate) fn timeout(v: Option<&Value>) -> Result<Option<Duration>, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
+        Some(v) => match v.as_i64() {
+            Some(ms) if ms < 0 => Err(RpcError::new(code::MISC_ERROR, "Negative timeout")),
             Some(0) => Ok(None),
-            Some(ms) => Ok(Some(Duration::from_millis(ms.min(MAX_WAIT_MS)))),
-            None => Err(RpcError::new(code::TYPE_ERROR, "timeout must be milliseconds")),
+            Some(ms) => Ok(Some(Duration::from_millis((ms as u64).min(MAX_WAIT_MS)))),
+            None => Err(RpcError::new(code::TYPE_ERROR, "Timeout must be an integer number of milliseconds")),
         },
     }
 }
@@ -217,8 +224,7 @@ async fn wait_until(
     limit: Option<Duration>,
     done: impl Fn(u32, Option<&str>) -> bool,
 ) -> RpcResult {
-    // Without a timeout, a wait still ends eventually so a client never hangs forever.
-    let deadline = Instant::now() + limit.unwrap_or(Duration::from_secs(3600));
+    let deadline = Instant::now() + limit.unwrap_or(Duration::from_millis(MAX_WAIT_MS));
     let mut shutdown = state.shutdown.subscribe();
     loop {
         let tip = scanned(state).await?;
@@ -234,53 +240,97 @@ async fn wait_until(
     }
 }
 
-/// `waitfornewblock ( timeout )`
+/// `waitfornewblock ( timeout )`: until the scanned tip is another block,
+/// by height or, after a reorg to the same height, by hash.
 pub async fn waitfornewblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let limit = timeout(params.first())?;
-    let start = scanned(state).await?.map(|(h, _)| h);
-    wait_until(state, limit, move |h, _| Some(h) != start).await
+    let start = scanned(state).await?;
+    wait_until(state, limit, move |h, hash| match &start {
+        Some((sh, shash)) => h != *sh || hash != shash.as_deref(),
+        None => true,
+    })
+    .await
 }
 
-/// `waitforblockheight height ( timeout )`
+/// `waitforblockheight height ( timeout )`: until the wallet has scanned to
+/// at least `height`. Omitted is `-1`, a non-integer `-3`, out of range `-8`.
 pub async fn waitforblockheight(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let target = params
-        .first()
-        .and_then(Value::as_u64)
-        .and_then(|h| u32::try_from(h).ok())
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "height must be a non-negative integer"))?;
+    let target = match params.first() {
+        None | Some(Value::Null) => {
+            return Err(RpcError::new(code::MISC_ERROR, "waitforblockheight requires a height"));
+        }
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "Block height must be an integer"))?;
+            u32::try_from(n).map_err(|_| param_err("Block height out of range"))?
+        }
+    };
     let limit = timeout(params.get(1))?;
     wait_until(state, limit, move |h, _| h >= target).await
 }
 
-/// `waitforblock "blockhash" ( timeout )`: until the scanned tip is that block.
+/// `waitforblock "blockhash" ( timeout )`: until the scanned tip is that
+/// block. A hash that is not 64 hex digits is `-8` before any wait.
 pub async fn waitforblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let want = params
-        .first()
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "blockhash must be a string"))?
-        .to_lowercase();
+    let want = match params.first() {
+        None | Some(Value::Null) => return Err(RpcError::new(code::MISC_ERROR, "waitforblock requires a block hash")),
+        Some(v) => v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "blockhash must be a string"))?,
+    };
+    if want.len() != 64 {
+        return Err(param_err(format!("blockhash must be of length 64 (not {}, for '{want}')", want.len())));
+    }
+    if !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(param_err(format!("blockhash must be hexadecimal string (not '{want}')")));
+    }
+    let want = want.to_ascii_lowercase();
     let limit = timeout(params.get(1))?;
     wait_until(state, limit, move |_, hash| hash == Some(want.as_str())).await
 }
 
-/// `z_waitforoperation "opid" ( timeout )` → the finished operation, or the
-/// current status if the timeout passes first.
+/// How long `z_waitforoperation` waits when the caller does not say (zecd).
+const DEFAULT_OPERATION_WAIT_SECS: u64 = 120;
+/// The longest `z_waitforoperation` waits; longer timeouts are clamped.
+const MAX_OPERATION_WAIT_SECS: u64 = 3600;
+
+/// `z_waitforoperation "opid" ( timeout )` → the operation's status object
+/// plus `finished`: `true` once it succeeded or failed, `false` when the
+/// timeout passed (or the server began stopping) first. `timeout` is in
+/// seconds (zecd): omitted is 120, `0` returns the current status at once,
+/// longer than an hour is clamped. Timing out is not an error. A missing
+/// opid is `-1`, a non-string `-3`; a malformed or unknown opid, or a
+/// negative or non-integer timeout, is `-8`. The operation is not consumed.
 pub async fn z_waitforoperation(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let id = params
-        .first()
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operationid must be a string"))?;
-    let deadline = Instant::now() + timeout(params.get(1))?.unwrap_or(Duration::from_secs(3600));
+    let id = match params.first() {
+        None | Some(Value::Null) => {
+            return Err(RpcError::new(code::MISC_ERROR, "z_waitforoperation requires an operation id"));
+        }
+        Some(v) => v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operationid must be a string"))?,
+    };
+    if !crate::send_rpc::is_opid(id) {
+        return Err(param_err("Invalid operation ID"));
+    }
+    let secs = match params.get(1) {
+        None | Some(Value::Null) => DEFAULT_OPERATION_WAIT_SECS,
+        Some(v) => match v.as_i64() {
+            Some(n) if n < 0 => return Err(param_err("Timeout cannot be negative.")),
+            Some(n) => (n as u64).min(MAX_OPERATION_WAIT_SECS),
+            None => return Err(param_err("Invalid parameter, timeout must be an integer number of seconds")),
+        },
+    };
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut shutdown = state.shutdown.subscribe();
     loop {
-        let status = crate::send_rpc::z_getoperationstatus(state, &[json!([id])]).await?;
-        let Some(op) = status.as_array().and_then(|a| a.first()).cloned() else {
-            return Err(param_err(format!("Unknown operation {id}")));
+        let Some(mut op) = crate::send_rpc::operation_status(state, id).await else {
+            return Err(param_err(format!("No operation {id} in this wallet")));
         };
         let finished = matches!(op["status"].as_str(), Some("success" | "failed" | "cancelled"));
-        if finished || Instant::now() >= deadline {
+        if finished || Instant::now() >= deadline || *shutdown.borrow() {
+            op["finished"] = json!(finished);
             return Ok(op);
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()))) => {}
+            _ = shutdown.changed() => {}
+        }
     }
 }
 
