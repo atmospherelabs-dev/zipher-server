@@ -392,7 +392,17 @@ fn report_json(report: &zcash_voting::prelude::RoundRunReport) -> Value {
         "failures": report
             .failures
             .iter()
-            .map(|f| json!({ "step": format!("{:?}", f.step), "bundle": f.bundle_index, "failure": format!("{:?}", f.failure) }))
+            .map(|f| {
+                // The failure's plan and signed delegation are internal state
+                // (the delegation alone is ~50 KB of proof): report what failed.
+                json!({
+                    "step": format!("{:?}", f.step),
+                    "bundle": f.bundle_index,
+                    "kind": format!("{:?}", f.failure.kind),
+                    "message": f.failure.message,
+                    "chain_state": f.failure.strongest_chain_state.as_ref().map(|c| format!("{c:?}")),
+                })
+            })
             .collect::<Vec<_>>(),
         "skipped_bundles": report.skipped_bundles,
         "chain_outcomes": report.chain_outcomes.iter().map(|(s, o)| format!("{s:?}: {o:?}")).collect::<Vec<_>>(),
@@ -548,10 +558,17 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             HelperHealth::new(HELPER_FAILURE_THRESHOLD, HELPER_COOLDOWN_SECONDS),
         )
     };
-    let executor =
-        RoundExecutor::new(Arc::clone(&db), ChainSubmissionClientConfig::for_network(vnet, servers.clone()), helper())
-            .map_err(|e| misc(format!("{e:?}")))?
-            .with_binding(RoundBinding {
+    // Chain submission and vote-tree sync go over the same transport as
+    // the helper and PIR, so a `voting_ca_file` covers every request.
+    let executor = RoundExecutor::with_transport(
+        Arc::clone(&db),
+        Arc::clone(&transport),
+        ChainSubmissionClientConfig::for_network(vnet, servers.clone()),
+        helper(),
+    )
+    .map_err(|e| misc(format!("{e:?}")))?
+    .with_tree_transport(transport.clone())
+    .with_binding(RoundBinding {
                 round_id: round_id.clone(),
                 network: vnet,
                 proposals: round
