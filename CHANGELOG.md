@@ -98,6 +98,24 @@ Versioning](https://semver.org/).
   `waitfor*` calls a negative timeout (-1), instead of waiting.
 - `waitforsync` reports `imported`, `pending_enhancements` and
   `enhanced_through`, and is not synced before the wallet has an account.
+- `sendtoaddress` sends the hex memo at argument 11 (zecd's position) to its
+  shielded recipient; it was dropped, so a payment could leave without the
+  memo an exchange deposit needs. A memo for a transparent recipient, over
+  512 bytes or not hex is refused.
+- `z_sendmany` and `z_mergetoaddress` accept zcashd's explicit `fee`
+  argument when it is a non-negative number, as zecd does: the ZIP 317 fee
+  is paid, and the requested one is logged. It used to be refused with `-8`.
+- `privacyPolicy` `"LegacyCompat"` is accepted and means `FullPrivacy`.
+- `minconf` 0 in `z_sendmany` and `sendmany` is accepted and means the
+  default confirmation depths; it was refused with `-8`.
+- `z_sendmany` refuses unknown keys in an amount object and repeated
+  recipient addresses with `-8`, and accepts a zero amount for a shielded
+  recipient (zcashd's memo-only payment). An empty memo string is no memo.
+
+### Added
+
+- `verbose` for `sendtoaddress` (argument 10) and `sendmany` (argument 9):
+  the answer is `{"txid", "fee_reason": "ZIP 317"}`.
 
 ## [0.5.0] - 2026-12-19
 

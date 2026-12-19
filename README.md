@@ -235,6 +235,19 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   waits up to `timeout` **seconds** (default 120, at most 3600, 0 answers at
   once) and returns the status object plus `finished` (`false` when the
   timeout passed first; not an error); it does not consume the result.
+  zcashd's explicit `fee` argument (`z_sendmany`, `z_mergetoaddress`) may be
+  any non-negative number, as in zecd: it is logged and the ZIP 317 fee is
+  paid instead (a negative or non-numeric fee is `-3`); Bitcoin Core's
+  `fee_rate` (`sendtoaddress`, `sendmany`) is refused. `sendtoaddress` takes
+  a hex memo for a shielded recipient at argument 11 (zecd's position, at most
+  512 bytes), and with `verbose` (`sendtoaddress` argument 10, `sendmany` 9)
+  both answer `{"txid", "fee_reason": "ZIP 317"}`. `minconf` 0 (`z_sendmany`,
+  `sendmany`) means the default depths (3 confirmations for the wallet's own
+  change, 10 for received funds), never unconfirmed notes. `privacyPolicy`
+  `"LegacyCompat"` (zcashd's default name) means `FullPrivacy`, zcashd's
+  meaning without the deprecated `legacy_privacy` option. `z_sendmany`
+  refuses unknown keys in an amount object and a repeated address (`-8`), and
+  takes a zero amount for a shielded recipient (a memo-only payment).
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
