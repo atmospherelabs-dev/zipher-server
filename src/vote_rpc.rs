@@ -722,3 +722,44 @@ pub async fn zipherd_votestatus(_state: &Arc<AppState>, params: &[Value]) -> Rpc
         .collect();
     Ok(json!(out))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against the live voting services (run with `--ignored`): the pinned
+    /// static config resolves, every open round is signed by its trusted
+    /// keys, and each one parses into what `zipherd_vote` needs.
+    #[tokio::test]
+    #[ignore = "needs network access to the live voting services"]
+    async fn live_voting_services_resolve_and_open_rounds_parse() {
+        let http = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build().unwrap();
+        for network in [crate::net::Network::MainNetwork, crate::net::Network::TestNetwork] {
+            let config = resolve_config(&http, &network, None).await.unwrap();
+            assert!(!config.vote_servers.is_empty() && !config.pir_endpoints.is_empty());
+            let rounds = fetch_rounds(&http, &config).await.unwrap();
+            let open: Vec<String> = rounds
+                .iter()
+                .filter(|r| {
+                    r.get("status").and_then(Value::as_u64) == Some(ROUND_ACTIVE)
+                        && r.get("vote_end_time").and_then(Value::as_u64).unwrap_or(0) > now_secs()
+                })
+                .filter_map(|r| r.get("vote_round_id")?.as_str().and_then(|v| B64.decode(v).ok()).map(hex::encode))
+                .collect();
+            for id in &open {
+                let round =
+                    open_round(&config, &rounds, id).unwrap_or_else(|e| panic!("{network:?} {id}: {}", e.message));
+                assert!(round.snapshot > 0 && !round.proposals.is_empty(), "{id}");
+                assert_eq!((round.nc_root.len(), round.nullifier_imt_root.len()), (32, 32), "{id}");
+                assert!(round.proposals.iter().all(|&(_, n)| (2..=16).contains(&n)), "{id}");
+            }
+            eprintln!(
+                "{network:?}: {} authenticated rounds, {} open and parsed, {} vote servers, {} PIR endpoints",
+                config.authenticated_rounds.len(),
+                open.len(),
+                config.vote_servers.len(),
+                config.pir_endpoints.len()
+            );
+        }
+    }
+}
