@@ -1456,10 +1456,12 @@ impl Store {
     }
 
     /// Notes of `pool` that can be selected: unspent, not pending in an
-    /// unexpired transaction of ours.
+    /// unexpired transaction of ours, and worth something (a zero-value note,
+    /// such as a dummy-padded output paid to us, would only add to the fee).
     pub fn spendable(&self, at_height: u32) -> impl Iterator<Item = &Note> {
         self.notes
             .iter()
+            .filter(|n| n.value_zat > 0)
             .filter(move |n| n.spent.is_none() && n.pending.is_none_or(|(_, exp)| exp != 0 && exp < at_height))
             .filter(move |n| n.mature_at(at_height))
     }

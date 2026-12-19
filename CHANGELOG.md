@@ -52,6 +52,13 @@ Versioning](https://semver.org/).
 - README: how to turn on the health endpoints (`health_port`, off by
   default) and what `/status` reports (`ready`, `locked`, per-wallet
   `scan_lag`).
+- `gettransaction` send details and `listtransactions` / `listsinceblock`
+  send entries carry `abandoned` (Bitcoin Core's field): `true` for a send
+  that expired unmined, otherwise `false`. Callers that treat a missing
+  field as unknown no longer hold their payouts.
+- Zero-value shielded notes are no longer listed by `listunspent` and
+  `z_listunspent`, counted by `zipherd_notesummary`, or selected as inputs
+  (sends and note automation), as in zcashd.
 
 ## [0.5.0] - 2026-12-19
 

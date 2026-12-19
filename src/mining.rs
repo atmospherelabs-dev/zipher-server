@@ -266,7 +266,10 @@ pub(crate) async fn note_views(state: &AppState) -> Result<Vec<NoteView>> {
     Ok(store
         .notes
         .iter()
-        .filter(|n| n.account == account && n.spent.is_none() && n.pool != crate::lean::Pool::Sapling)
+        // Zero-value notes are never worth spending (each input adds to the fee).
+        .filter(|n| {
+            n.account == account && n.spent.is_none() && n.pool != crate::lean::Pool::Sapling && n.value_zat > 0
+        })
         .map(|n| {
             let held = n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target);
             // ZIP 315 (the default policy): 3 confirmations for our own change, 10 otherwise.
