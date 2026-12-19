@@ -236,6 +236,26 @@ pub fn max_note_inputs(max_tx_bytes: usize) -> usize {
     n
 }
 
+/// Transparent inputs one transaction shielding them into a single
+/// shielded output may have under the size limit.
+pub fn max_utxo_inputs(max_tx_bytes: usize) -> usize {
+    let limit = crate::payout::plan_limit(max_tx_bytes);
+    let fits = |n: usize| {
+        let shape = crate::tx_size::Shape {
+            transparent_inputs: n,
+            orchard_actions: 2,
+            ironwood_actions: 2,
+            ..Default::default()
+        };
+        shape.bytes() <= limit
+    };
+    let mut n = 1;
+    while fits(n + 1) {
+        n += 1;
+    }
+    n
+}
+
 /// This wallet's notes, as the automation sees them, at the next block.
 pub(crate) async fn note_views(state: &AppState) -> Result<Vec<NoteView>> {
     let h = state.backend.handle().ok_or_else(|| anyhow!("needs the node store"))?;

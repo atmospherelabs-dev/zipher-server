@@ -345,12 +345,13 @@ impl Privacy {
     }
 }
 
-/// Parse a `fromaddress`: `ANY_ORCHARD` or a wallet shielded/unified address
-/// spends shielded notes; `ANY_TADDR` or a wallet t-address spends
-/// transparent UTXOs.
+/// Parse a `fromaddress`: `ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_IRONWOOD`,
+/// `ANY_ZADDR` or a wallet shielded/unified address spends shielded notes
+/// (Orchard and Ironwood: from NU8 the Orchard protocol's notes are
+/// Ironwood); `ANY_TADDR` or a wallet t-address spends transparent UTXOs.
 pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source, RpcError> {
     match from {
-        "ANY_ORCHARD" | "ANY_IRONWOOD" | "ANY_ZADDR" => return Ok(send::Source::Shielded),
+        "ANY_SHIELDED" | "ANY_ORCHARD" | "ANY_IRONWOOD" | "ANY_ZADDR" => return Ok(send::Source::Shielded),
         "ANY_TADDR" => return Ok(send::Source::Transparent(None)),
         _ => {}
     }
@@ -369,7 +370,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
     } else {
         Err(RpcError::new(
             code::INVALID_ADDRESS,
-            "fromaddress must be ANY_ORCHARD, ANY_TADDR or an address of this wallet",
+            "fromaddress must be ANY_SHIELDED, ANY_ORCHARD, ANY_IRONWOOD, ANY_TADDR or an address of this wallet",
         ))
     }
 }
@@ -513,12 +514,18 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
 /// `z_mergetoaddress ["fromaddress",..] "toaddress" ( fee transparent_limit shielded_limit "memo" "privacyPolicy" )`
 /// → `{"opid": ..}` plus zcashd's merge counters where they are known.
 ///
-/// Shielded sources (`ANY_ORCHARD`, `ANY_IRONWOOD`, `ANY_ZADDR` or this
-/// wallet's addresses) send everything spendable, less the fee, to any
-/// address. Transparent sources (`ANY_TADDR` or this wallet's t-addresses)
-/// merge non-coinbase UTXOs into this wallet's shielded pool. Mixing both kinds
-/// in one call is refused; the limits are not applied (everything spendable is
-/// merged).
+/// Shielded sources (`ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_ZADDR` or this
+/// wallet's addresses: Orchard and Ironwood notes; `ANY_IRONWOOD`: Ironwood
+/// notes only) merge notes, less the fee, to any address. Transparent sources
+/// (`ANY_TADDR` or this wallet's t-addresses) merge non-coinbase UTXOs into
+/// this wallet's shielded pool. Mixing both kinds in one call is refused.
+///
+/// On the node store a call merges at most `shielded_limit` notes (default
+/// 200) or `transparent_limit` UTXOs (default 50), smallest first, and never
+/// more than one transaction under `max_tx_bytes` holds (`0`: as many as
+/// fit); the answer counts what it merges and what is left for the next call.
+/// Notes worth no more than the fee their spend adds are neither merged nor
+/// counted. The SDK store merges everything spendable and answers the opid.
 pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     use zcash_protocol::ShieldedPool;
     let Some(Value::Array(froms)) = params.first() else {
@@ -539,6 +546,8 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         Some(Value::String(h)) => Some(hex::decode(h).map_err(|_| param_err("memo must be hexadecimal"))?),
         Some(_) => return Err(param_err("memo must be a hex string")),
     };
+    let transparent_limit = merge_limit(params.get(3), MERGE_DEFAULT_TRANSPARENT_LIMIT, "transparent")?;
+    let shielded_limit = merge_limit(params.get(4), MERGE_DEFAULT_SHIELDED_LIMIT, "shielded")?;
     let policy = Privacy::parse(params.get(6))?;
     let network = state.config.chain.network();
     if crate::wallet::decode_address(&network, &to).is_none() {
@@ -556,7 +565,12 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             }
         };
         match f {
-            "ANY_ORCHARD" => add(&mut pools, ShieldedPool::Orchard),
+            // From NU8 the Orchard protocol's notes are Ironwood notes: ANY_ORCHARD
+            // names both, so it keeps finding the wallet's funds after the upgrade.
+            "ANY_SHIELDED" | "ANY_ORCHARD" => {
+                add(&mut pools, ShieldedPool::Orchard);
+                add(&mut pools, ShieldedPool::Ironwood);
+            }
             "ANY_IRONWOOD" => add(&mut pools, ShieldedPool::Ironwood),
             "ANY_SPROUT" | "ANY_SAPLING" => {
                 return Err(param_err(format!("{f} is not supported; this wallet holds Orchard and Ironwood notes")));
@@ -599,15 +613,30 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             return Err(param_err("A memo cannot be attached when merging transparent funds"));
         }
         policy.check(true, 0, 1)?;
-        let opid = spawn_operation(
-            state,
-            ctx,
-            "z_mergetoaddress",
-            params,
-            Work::Shield { from: taddrs, filter: CoinbaseFilter::NonCoinbaseOnly },
-        )
-        .await;
-        return Ok(json!({ "opid": opid }));
+        let filter = CoinbaseFilter::NonCoinbaseOnly;
+        let fit = crate::mining::max_utxo_inputs(crate::tx_size::max_tx_bytes());
+        let cap = if transparent_limit == 0 { fit } else { transparent_limit.min(fit) };
+        let counts = match state.backend.handle() {
+            None => None,
+            Some(h) => {
+                let mut store = h.store.lock().await;
+                let account = store
+                    .account_of(&h.owner)
+                    .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "This wallet has no account yet"))?;
+                let db = crate::lean_db::LeanDb::new(&mut store, network);
+                let (_, c) = crate::lean_db::merge_utxos(&db, account, taddrs.as_deref(), filter, cap)
+                    .map_err(|e| RpcError::new(e.code, e.message))?;
+                Some(c)
+            }
+        };
+        if counts.as_ref().is_some_and(|c| c.merging == 0) {
+            return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+        }
+        let max_utxos = counts.as_ref().map(|_| cap);
+        let opid =
+            spawn_operation(state, ctx, "z_mergetoaddress", params, Work::Shield { from: taddrs, filter, max_utxos })
+                .await;
+        return Ok(merge_result(opid, counts.as_ref(), None));
     }
 
     policy.check(false, usize::from(to_transparent), 1)?;
@@ -616,9 +645,79 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
     if to_transparent && memo.is_some() {
         return Err(param_err("A memo cannot be sent to a transparent address"));
     }
-    let opid =
-        spawn_operation(state, ctx, "z_mergetoaddress", params, Work::Merge { to, pools, memo, minconf: None }).await;
-    Ok(json!({ "opid": opid }))
+    let fit = crate::mining::max_note_inputs(crate::tx_size::max_tx_bytes());
+    let cap = if shielded_limit == 0 { fit } else { shielded_limit.min(fit) };
+    let counts = match state.backend.handle() {
+        None => None,
+        Some(h) => {
+            let mut store = h.store.lock().await;
+            let account = store
+                .account_of(&h.owner)
+                .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "This wallet has no account yet"))?;
+            let db = crate::lean_db::LeanDb::new(&mut store, network);
+            let (_, c) =
+                crate::lean_db::merge_notes(&db, account, &pools, cap).map_err(|e| RpcError::new(e.code, e.message))?;
+            Some(c)
+        }
+    };
+    if counts.as_ref().is_some_and(|c| c.merging == 0) {
+        return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+    }
+    let max_notes = counts.as_ref().map(|_| cap);
+    let opid = spawn_operation(
+        state,
+        ctx,
+        "z_mergetoaddress",
+        params,
+        Work::Merge { to, pools, memo, minconf: None, max_notes },
+    )
+    .await;
+    Ok(merge_result(opid, None, counts.as_ref()))
+}
+
+/// zcashd's default `transparent_limit`: UTXOs one `z_mergetoaddress` merges.
+const MERGE_DEFAULT_TRANSPARENT_LIMIT: usize = 50;
+/// zcashd's default `shielded_limit` (its Sapling default): notes one
+/// `z_mergetoaddress` merges.
+const MERGE_DEFAULT_SHIELDED_LIMIT: usize = 200;
+
+/// A `z_mergetoaddress` limit: `null` is `default`, `0` as many as fit.
+fn merge_limit(v: Option<&Value>, default: usize, what: &str) -> Result<usize, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| param_err(format!("{what}_limit must be an integer")))?;
+            if n < 0 {
+                return Err(param_err(format!("Limit on maximum number of {what} inputs cannot be negative")));
+            }
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+    }
+}
+
+/// zcashd's `z_mergetoaddress` answer. Without counts (the SDK store) only the opid.
+fn merge_result(
+    opid: String,
+    transparent: Option<&crate::lean_db::MergeCounts>,
+    shielded: Option<&crate::lean_db::MergeCounts>,
+) -> Value {
+    if transparent.is_none() && shielded.is_none() {
+        return json!({ "opid": opid });
+    }
+    let zero = crate::lean_db::MergeCounts::default();
+    let (t, z) = (transparent.unwrap_or(&zero), shielded.unwrap_or(&zero));
+    let zec = |zat: u64| wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(zat));
+    json!({
+        "remainingUTXOs": t.remaining,
+        "remainingTransparentValue": zec(t.remaining_zat),
+        "remainingNotes": z.remaining,
+        "remainingShieldedValue": zec(z.remaining_zat),
+        "mergingUTXOs": t.merging,
+        "mergingTransparentValue": zec(t.merging_zat),
+        "mergingNotes": z.merging,
+        "mergingShieldedValue": zec(z.merging_zat),
+        "opid": opid,
+    })
 }
 
 pub async fn owns_address(state: &Arc<AppState>, address: &str) -> Result<bool, RpcError> {
@@ -637,16 +736,21 @@ pub enum Work {
         minconf: Option<u32>,
         source: send::Source,
     },
-    /// Everything spendable in `pools`, to one address (`z_mergetoaddress`).
+    /// Everything spendable in `pools`, to one address (`z_mergetoaddress`);
+    /// on the node store at most `max_notes` notes, picked when it is built.
     Merge {
         to: String,
         pools: Vec<zcash_protocol::ShieldedPool>,
         memo: Option<Vec<u8>>,
         minconf: Option<u32>,
+        max_notes: Option<usize>,
     },
+    /// Transparent funds into the wallet's shielded pool; on the node store
+    /// at most `max_utxos` outputs (`z_mergetoaddress`), picked when it is built.
     Shield {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
+        max_utxos: Option<usize>,
     },
     /// A PCZT this wallet created, signed elsewhere (`sendpczt`): the wallet's
     /// copy with the signatures combined in.
@@ -714,7 +818,7 @@ impl Work {
                     h.update(format!("|from-t|{}", addrs.join(";")).as_bytes());
                 }
             }
-            Work::Merge { to, pools, memo, minconf } => {
+            Work::Merge { to, pools, memo, minconf, max_notes } => {
                 h.update(
                     format!(
                         "merge|{minconf:?}|{to}|{pools:?}|{}",
@@ -722,12 +826,18 @@ impl Work {
                     )
                     .as_bytes(),
                 );
+                if let Some(n) = max_notes {
+                    h.update(format!("|max-notes|{n}").as_bytes());
+                }
             }
-            Work::Shield { from, filter } => {
+            Work::Shield { from, filter, max_utxos } => {
                 let mut addrs: Vec<String> =
                     from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
                 addrs.sort();
                 h.update(format!("shield|{filter:?}|{}", addrs.join(";")).as_bytes());
+                if let Some(n) = max_utxos {
+                    h.update(format!("|max-utxos|{n}").as_bytes());
+                }
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
@@ -796,7 +906,7 @@ impl Work {
                     Some(tex) => send::Job::PayTex { tex, amount: recipients[0].amount, policy },
                 }
             }
-            Work::Merge { to, pools, memo, minconf } => send::Job::SendMax {
+            Work::Merge { to, pools, memo, minconf, max_notes } => send::Job::SendMax {
                 to: crate::wallet::decode_address(&network, &to)
                     .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
                 pools,
@@ -805,11 +915,15 @@ impl Work {
                     .transpose()
                     .map_err(|_| param_err("memo is longer than 512 bytes"))?,
                 policy: wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?,
+                max_notes,
             },
             // Shield anything above dust; the fee is paid from the shielded value.
-            Work::Shield { from, filter } => {
-                send::Job::Shield { from, filter, threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000) }
-            }
+            Work::Shield { from, filter, max_utxos } => send::Job::Shield {
+                from,
+                filter,
+                threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000),
+                max_utxos,
+            },
             Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
             Work::Payout { recipients, max_fee_zat } => send::Job::Payout {
                 request: send::build_request(network, &recipients)?,

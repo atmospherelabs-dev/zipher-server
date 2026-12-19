@@ -950,6 +950,59 @@ mod tests {
         assert!(e.message.contains("Sapling notes are spent on their own"), "{}", e.message);
     }
 
+    /// A merge picks the smallest spendable notes of the named pools first,
+    /// up to its cap, counts the rest, and never picks or counts dust, held,
+    /// spent or Sapling notes.
+    #[test]
+    fn a_merge_picks_the_smallest_spendable_notes() {
+        use zcash_protocol::ShieldedPool;
+        let (_d, mut s) = store_with_account();
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        s.chain_tip = Some(1_000);
+        s.notes = vec![
+            plain_note(1, Pool::Orchard, 900, 70_000, None),
+            plain_note(2, Pool::Ironwood, 900, 30_000, None),
+            plain_note(3, Pool::Ironwood, 900, 5_000, None), // dust
+            plain_note(4, Pool::Ironwood, 999, 6_000, None), // not deep enough yet
+            plain_note(5, Pool::Ironwood, 900, 50_000, None),
+            plain_note(6, Pool::Orchard, 900, 10_000, Some(([0xa1; 32], 1_040))), // held
+            crate::lean::Note { spent: Some((950, [0xa2; 32])), ..plain_note(7, Pool::Orchard, 900, 8_000, None) },
+            sapling_note(8, 900, 9_000, false),
+        ];
+        let db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        let both = [ShieldedPool::Orchard, ShieldedPool::Ironwood];
+        let (picked, c) = crate::lean_db::merge_notes(&db, 0, &both, 2).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2, 5], "smallest first");
+        assert_eq!((c.merging, c.merging_zat, c.remaining, c.remaining_zat), (2, 80_000, 1, 70_000));
+        let (picked, c) = crate::lean_db::merge_notes(&db, 0, &[ShieldedPool::Ironwood], usize::MAX).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2, 5]);
+        assert_eq!((c.merging, c.remaining), (2, 0));
+        let (picked, _) = crate::lean_db::merge_notes(&db, 0, &[ShieldedPool::Orchard], usize::MAX).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// A merge's limits are part of the request's identity.
+    #[test]
+    fn a_merge_request_hashes_by_its_limit() {
+        use crate::send_rpc::Work;
+        let merge = |max_notes| {
+            Work::Merge { to: "u1".into(), pools: vec![], memo: None, minconf: None, max_notes }
+                .canonical_hash("z_mergetoaddress")
+        };
+        assert_ne!(merge(Some(10)), merge(Some(20)));
+        assert_ne!(merge(Some(10)), merge(None));
+        let shield = |max_utxos| {
+            Work::Shield {
+                from: None,
+                filter: zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+                max_utxos,
+            }
+            .canonical_hash("z_mergetoaddress")
+        };
+        assert_ne!(shield(Some(1)), shield(Some(2)));
+        assert_ne!(shield(Some(1)), shield(None));
+    }
+
     /// A retried sweep under the same Idempotency-Key is the same request,
     /// although its notes are picked when it is built.
     #[test]

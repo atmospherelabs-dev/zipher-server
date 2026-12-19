@@ -226,6 +226,9 @@ pub struct LeanDb<'a> {
     /// When set, the only notes proposals may select (consolidation and
     /// sweeps spend exactly the notes they picked).
     pub only: Option<HashSet<LeanNoteRef>>,
+    /// When set, the only transparent outputs (txid, index) proposals may
+    /// spend (`z_mergetoaddress` with a `transparent_limit`).
+    pub only_utxos: Option<HashSet<(Bytes32, u32)>>,
     /// Set when a selection needed more notes than any transaction under the
     /// size limit can spend (the proposal then fails at once; see
     /// [`proposal_err`]).
@@ -287,7 +290,7 @@ fn proposal_err(db: &LeanDb<'_>, e: impl std::fmt::Display) -> crate::send::Send
 
 impl<'a> LeanDb<'a> {
     pub fn new(store: &'a mut Store, network: Network) -> Self {
-        LeanDb { store, network, exclude: HashSet::new(), only: None, too_many: Default::default() }
+        LeanDb { store, network, exclude: HashSet::new(), only: None, only_utxos: None, too_many: Default::default() }
     }
 
     fn account_row(&self, id: LeanAccountId) -> Option<&lean::AccountRow> {
@@ -1080,6 +1083,7 @@ impl LeanDb<'_> {
             .utxos
             .iter()
             .filter(|u| keep(&self.store.taddrs[u.addr]) && u.spendable(u32::from(target), min_conf, filter))
+            .filter(|u| self.only_utxos.as_ref().is_none_or(|o| o.contains(&(u.txid, u.index))))
             .collect();
         v.sort_by(|a, b| {
             self.preferred_utxo(b)
@@ -1897,7 +1901,15 @@ pub(crate) fn propose_pczt(
             .map_err(|e| proposal_err(db, e))
             .and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
-        Job::SendMax { to, pools, memo, policy } => propose_send_max_transfer::<_, _, _, Infallible>(
+        Job::SendMax { to, pools, memo, max_notes: Some(max_notes), .. } => {
+            let (notes, _) = merge_notes(db, account, &pools, max_notes)?;
+            if notes.is_empty() {
+                return Err(SendError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+            }
+            let p = propose_notes_memo(db, account, &notes, &to, memo)?;
+            lean_pczt(db, id, &p, expiry)?
+        }
+        Job::SendMax { to, pools, memo, policy, max_notes: None } => propose_send_max_transfer::<_, _, _, Infallible>(
             db,
             &network,
             id,
@@ -1912,12 +1924,22 @@ pub(crate) fn propose_pczt(
         )
         .map_err(|e| proposal_err(db, e))
         .and_then(|p| lean_pczt(db, id, &p, expiry))?,
-        Job::Shield { from, filter, threshold } => {
+        Job::Shield { from, filter, threshold, max_utxos } => {
+            let saved = match max_utxos {
+                None => db.only_utxos.clone(),
+                Some(max) => {
+                    let (picked, _) = merge_utxos(db, account, from.as_deref(), filter, max)?;
+                    if picked.is_empty() {
+                        return Err(SendError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+                    }
+                    db.only_utxos.replace(picked)
+                }
+            };
             let from = match from {
                 Some(addrs) => addrs,
                 None => db.store.taddrs.iter().filter(|a| a.account == account).map(|a| a.address).collect(),
             };
-            propose_shielding::<_, _, _, _, Infallible>(
+            let proposal = propose_shielding::<_, _, _, _, Infallible>(
                 db,
                 &network,
                 &GreedyInputSelector::new(),
@@ -1939,8 +1961,9 @@ pub(crate) fn propose_pczt(
                 } else {
                     classify(text)
                 }
-            })
-            .and_then(|p| lean_pczt(db, id, &p, expiry))?
+            });
+            db.only_utxos = saved;
+            proposal.and_then(|p| lean_pczt(db, id, &p, expiry))?
         }
     })
 }
@@ -2064,6 +2087,82 @@ pub(crate) fn sapling_sweep_notes(
     Ok(out)
 }
 
+/// What one `z_mergetoaddress` transaction merges and what it leaves for
+/// later calls (zcashd's `merging*` and `remaining*` counters).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct MergeCounts {
+    pub merging: usize,
+    pub merging_zat: u64,
+    pub remaining: usize,
+    pub remaining_zat: u64,
+}
+
+/// Pick the notes of `account` in `pools` one merge spends: spendable now
+/// under the default confirmations policy, unheld, worth more than the
+/// marginal fee their spend adds (dust is neither merged nor counted),
+/// smallest first so each merge removes as many notes as it can, at most
+/// `max_notes`.
+pub(crate) fn merge_notes(
+    db: &LeanDb<'_>,
+    account: u32,
+    pools: &[ShieldedPool],
+    max_notes: usize,
+) -> Result<(Vec<LeanNoteRef>, MergeCounts), crate::send::SendError> {
+    use crate::payout::MARGINAL_FEE;
+    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let mut notes: Vec<&lean::Note> = db
+        .eligible(LeanAccountId(account), pools, target, Some(crate::wallet::default_policy()), &[])
+        .into_iter()
+        .filter(|n| n.pool != Pool::Sapling && n.value_zat > MARGINAL_FEE)
+        .collect();
+    notes.sort_by_key(|n| (n.value_zat, n.pool as u8, n.position));
+    let mut counts = MergeCounts::default();
+    let mut picked = Vec::new();
+    for n in notes {
+        if picked.len() < max_notes {
+            picked.push(LeanNoteRef { pool: n.pool as u8, position: n.position });
+            counts.merging += 1;
+            counts.merging_zat += n.value_zat;
+        } else {
+            counts.remaining += 1;
+            counts.remaining_zat += n.value_zat;
+        }
+    }
+    Ok((picked, counts))
+}
+
+/// Pick the transparent outputs of `account` (of the addresses `from`, or
+/// all) one merge shields: spendable now under the default confirmations
+/// policy and `filter`, smallest first, at most `max_utxos`.
+pub(crate) fn merge_utxos(
+    db: &LeanDb<'_>,
+    account: u32,
+    from: Option<&[TransparentAddress]>,
+    filter: CoinbaseFilter,
+    max_utxos: usize,
+) -> Result<(HashSet<(Bytes32, u32)>, MergeCounts), crate::send::SendError> {
+    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let mut utxos = db.spendable_utxos(target, min_conf(crate::wallet::default_policy()), filter, |a| {
+        a.account == account && from.is_none_or(|l| l.contains(&a.address))
+    });
+    utxos.sort_by_key(|u| (u.value_zat, u.height, u.txid, u.index));
+    let mut counts = MergeCounts::default();
+    let mut picked = HashSet::new();
+    for u in utxos {
+        if picked.len() < max_utxos {
+            picked.insert((u.txid, u.index));
+            counts.merging += 1;
+            counts.merging_zat += u.value_zat;
+        } else {
+            counts.remaining += 1;
+            counts.remaining_zat += u.value_zat;
+        }
+    }
+    Ok((picked, counts))
+}
+
 /// Propose spending exactly `notes` (those of them still spendable) to `to`,
 /// less the fee. Nothing else can be selected.
 pub(crate) fn propose_notes(
@@ -2071,6 +2170,17 @@ pub(crate) fn propose_notes(
     account: u32,
     notes: &[LeanNoteRef],
     to: &zcash_keys::address::Address,
+) -> Result<LeanProposal, crate::send::SendError> {
+    propose_notes_memo(db, account, notes, to, None)
+}
+
+/// [`propose_notes`] with a memo for the output.
+pub(crate) fn propose_notes_memo(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    notes: &[LeanNoteRef],
+    to: &zcash_keys::address::Address,
+    memo: Option<zcash_protocol::memo::MemoBytes>,
 ) -> Result<LeanProposal, crate::send::SendError> {
     use zcash_client_backend::data_api::MaxSpendMode;
     use zcash_client_backend::data_api::wallet::input_selection::LockedInputPolicy;
@@ -2097,7 +2207,7 @@ pub(crate) fn propose_notes(
         pools,
         &zcash_client_backend::fees::StandardFeeRule::Zip317,
         to.to_zcash_address(&network),
-        None,
+        memo,
         MaxSpendMode::MaxSpendable,
         crate::wallet::default_policy(),
         &LockedInputPolicy::Exclude,
