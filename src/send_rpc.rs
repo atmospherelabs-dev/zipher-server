@@ -449,7 +449,7 @@ impl Privacy {
         )
     }
 
-    fn allows_revealed_senders(self) -> bool {
+    pub(crate) fn allows_revealed_senders(self) -> bool {
         matches!(
             self,
             Self::AllowRevealedSenders
@@ -585,7 +585,7 @@ pub(crate) fn refuse_sapling_after_nu8<'a>(
 }
 
 /// [`refuse_sapling_after_nu8`] at the node's current tip.
-async fn refuse_sapling_now<'a>(
+pub(crate) async fn refuse_sapling_now<'a>(
     state: &Arc<AppState>,
     addresses: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), RpcError> {
@@ -924,6 +924,15 @@ pub enum Work {
         filter: CoinbaseFilter,
         max_utxos: Option<usize>,
     },
+    /// `z_shieldcoinbase` from transparent addresses: up to `limit` mature
+    /// coinbase outputs into one shielded payment to `to` (an encoded
+    /// address: `ANY_ORCHARD` already resolved to this wallet's own).
+    ShieldCoinbase {
+        from: Option<Vec<TransparentAddress>>,
+        to: String,
+        memo: Option<Vec<u8>>,
+        limit: usize,
+    },
     /// A PCZT this wallet created, signed elsewhere (`sendpczt`): the wallet's
     /// copy with the signatures combined in.
     Presigned {
@@ -1014,6 +1023,19 @@ impl Work {
                     h.update(format!("|max-utxos|{n}").as_bytes());
                 }
             }
+            Work::ShieldCoinbase { from, to, memo, limit } => {
+                let mut addrs: Vec<String> =
+                    from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
+                addrs.sort();
+                h.update(
+                    format!(
+                        "shieldcoinbase|{to}|{limit}|{}|{}",
+                        memo.as_deref().map(hex::encode).unwrap_or_default(),
+                        addrs.join(";")
+                    )
+                    .as_bytes(),
+                );
+            }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
             // In order: a batch's transactions are fixed when it is created.
@@ -1102,6 +1124,16 @@ impl Work {
                 threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000),
                 max_utxos,
             },
+            Work::ShieldCoinbase { from, to, memo, limit } => send::Job::ShieldCoinbase {
+                from,
+                to: crate::wallet::decode_address(&network, &to)
+                    .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
+                memo: memo
+                    .map(|m| zcash_protocol::memo::MemoBytes::from_bytes(&m))
+                    .transpose()
+                    .map_err(|_| param_err("memo is longer than 512 bytes"))?,
+                limit,
+            },
             Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
             Work::Payout { recipients, max_fee_zat } => send::Job::Payout {
                 request: send::build_request(network, &recipients)?,
@@ -1137,9 +1169,10 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
         | send::Job::PayTex { policy, .. }
         | send::Job::PayPq { policy, .. }
         | send::Job::Payout { policy, .. } => Some(policy.trusted().get()),
-        send::Job::Shield { .. } | send::Job::SpendNotes { .. } | send::Job::SweepSapling { .. } => {
-            Some(wallet::default_policy().trusted().get())
-        }
+        send::Job::Shield { .. }
+        | send::Job::ShieldCoinbase { .. }
+        | send::Job::SpendNotes { .. }
+        | send::Job::SweepSapling { .. } => Some(wallet::default_policy().trusted().get()),
         // No shielded spend, so no anchor.
         send::Job::Presigned(_) | send::Job::PqSend { .. } => None,
     }
@@ -1152,7 +1185,11 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
 fn rebuildable(job: &send::Job) -> bool {
     matches!(
         job,
-        send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. } | send::Job::Payout { .. }
+        send::Job::Pay { .. }
+            | send::Job::SendMax { .. }
+            | send::Job::Shield { .. }
+            | send::Job::ShieldCoinbase { .. }
+            | send::Job::Payout { .. }
     )
 }
 

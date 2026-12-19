@@ -433,7 +433,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "z_shieldcoinbase",
-        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit )  (a post-quantum mining address as fromaddress: its mature coinbase into Ironwood, this wallet's or another wallet's Unified Address; \"*\" spans legacy transparent addresses only)",
+        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )  (mature coinbase, the limit largest outputs (default 50, 0 = as many as fit), into one shielded payment to toaddress: ANY_ORCHARD, a shielded address of this wallet or another wallet's Unified Address with an Orchard receiver; the fee is ZIP 317; a post-quantum mining address as fromaddress: its mature coinbase into Ironwood; \"*\" spans legacy transparent addresses only)",
     ),
     (
         "z_getbalance",
@@ -3683,13 +3683,63 @@ mod tests {
     async fn shielding_requires_funds_and_unlock() {
         let dir = tempfile::tempdir().unwrap();
         let s = wallet_state(dir.path());
-        let (_, v) =
-            post_with(s.clone(), None, r#"{"method":"z_shieldcoinbase","params":["*","ANY_ORCHARD"],"id":1}"#).await;
-        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
-        let (_, v) =
-            post_with(s.clone(), None, &format!(r#"{{"method":"z_shieldcoinbase","params":["*","{TADDR}"],"id":1}}"#))
-                .await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        let shield = |params: String| {
+            let s = s.clone();
+            async move {
+                post_with(s, None, &format!(r#"{{"method":"z_shieldcoinbase","params":{params},"id":1}}"#)).await.1
+            }
+        };
+        // Locked: the unlock is checked before the funds (zecd), -13 not -6.
+        let v = shield(r#"["*","ANY_ORCHARD"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        // A transparent destination has no shielded receiver: -8, as zecd.
+        let v = shield(format!(r#"["*","{TADDR}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        let v = shield(r#"["*","nonsense"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("unknown address format"), "{v}");
+        // Arguments are checked before the unlock.
+        for (params, code) in [
+            (r#"["*","ANY_ORCHARD","0.0001"]"#, code::TYPE_ERROR),
+            (r#"["*","ANY_ORCHARD",null,-1]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,"zz"]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,5]"#, code::TYPE_ERROR),
+            (r#"["*","ANY_ORCHARD",null,null,null,"FullPrivacy"]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,null,"AllowRevealedRecipients"]"#, code::INVALID_PARAMETER),
+        ] {
+            assert_eq!(shield(params.into()).await["error"]["code"], json!(code), "{params}");
+        }
+        // Accepted arguments, and another wallet's Unified Address, get as
+        // far as the unlock.
+        let network = s.config.chain.network();
+        let other = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[9u8; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let external =
+            other.default_address(zcash_keys::keys::UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&network);
+        let sapling_only =
+            zcash_keys::address::Address::Sapling(Box::new(other.sapling().unwrap().default_address().1))
+                .encode(&network);
+        for params in [
+            r#"["*","ANY_ORCHARD",0,0,"","AllowRevealedSenders"]"#.to_string(),
+            r#"["*","ANY_ORCHARD",0.0001,10,"cafe","NoPrivacy"]"#.to_string(),
+            format!(r#"["*","{external}"]"#),
+        ] {
+            assert_eq!(shield(params.clone()).await["error"]["code"], json!(code::UNLOCK_NEEDED), "{params}");
+        }
+        // Another wallet's address needs an Orchard receiver.
+        let v = shield(format!(r#"["*","{sapling_only}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        // Unlocked, with no coinbase: zecd's -6.
+        post_with(s.clone(), None, r#"{"method":"walletpassphrase","params":["correct horse battery",60],"id":1}"#)
+            .await;
+        let v = shield(r#"["*","ANY_ORCHARD"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{v}");
+        assert_eq!(v["error"]["message"], json!("Could not find any coinbase funds to shield."));
+        // A source address that is not this wallet's.
+        let v = shield(format!(r#"["{TADDR}","ANY_ORCHARD"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+        post_with(s.clone(), None, r#"{"method":"walletlock","id":1}"#).await;
         // A post-quantum (Bonsai) address is neither a shielding target nor a
         // z_sendmany source: refused, not served from the shielded pool.
         let vectors: Value = serde_json::from_str(include_str!("../testdata/pq_receiver_vectors.json")).unwrap();
@@ -3708,6 +3758,57 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
         let (_, v) = post_with(s, None, r#"{"method":"zipherd_shield","params":["nonsense"],"id":1}"#).await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+    }
+
+    /// The summary comes from the selection: the `limit` largest mature
+    /// coinbase outputs shield, the other mature ones remain; immature
+    /// coinbase and other deposits count in neither.
+    #[tokio::test]
+    async fn shieldcoinbase_reports_what_it_takes_and_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut store = s.backend.handle().unwrap().store.lock().await;
+            let a0 = store.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
+            let utxo = |n: u8, zat: u64, height: u32| crate::node_rpc::Utxo {
+                address: a0.encoded.clone(),
+                txid: [n; 32],
+                index: 0,
+                script: a0.script.clone(),
+                value_zat: zat,
+                height,
+            };
+            // Five mature coinbase outputs (tip 1,000), one immature, one deposit.
+            let mut reported: Vec<_> = (1..=5u8).map(|n| utxo(n + 10, u64::from(n) * 100_000, 850)).collect();
+            reported.push(utxo(8, 800_000, 950));
+            reported.push(utxo(9, 900_000, 850));
+            let coinbase = reported.iter().map(|u| ((u.txid, u.index), u.txid[0] != 9)).collect();
+            store.replace_utxos(&reported, &coinbase).unwrap();
+        }
+        std::fs::write(s.config.seed_path(), "{}").unwrap();
+        let phrase = PHRASE;
+        let seed = bip0039::Mnemonic::<bip0039::English>::from_phrase(phrase).unwrap().to_seed("").to_vec();
+        s.keystore.unlock_with_seed(secrecy::SecretVec::new(seed)).await;
+        let shield = |params: &str| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_shieldcoinbase","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let summary = |v: &Value| {
+            assert!(v["result"]["opid"].as_str().is_some_and(|o| o.starts_with("opid-")), "{v}");
+            (
+                v["result"]["shieldingUTXOs"].clone(),
+                v["result"]["shieldingValue"].clone(),
+                v["result"]["remainingUTXOs"].clone(),
+                v["result"]["remainingValue"].clone(),
+            )
+        };
+        let v = shield(r#"["*","ANY_ORCHARD",null,2]"#).await;
+        assert_eq!(summary(&v), (json!(2), json!(0.009), json!(3), json!(0.006)));
+        let v = shield(r#"["*","ANY_ORCHARD"]"#).await;
+        assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
+        let v = shield(r#"["*","ANY_ORCHARD",0.0001,0]"#).await;
+        assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
     }
 
     #[tokio::test]

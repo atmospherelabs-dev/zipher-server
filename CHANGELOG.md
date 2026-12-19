@@ -157,6 +157,19 @@ Versioning](https://semver.org/).
 
 - `getbalance`'s fourth argument `inZat` (zcashd): the balance in zatoshis.
 - `listreceivedbyaddress` entries carry `amountZat`.
+- `z_shieldcoinbase` from transparent addresses pays the requested
+  `toaddress`: this wallet's shielded or Unified Address, another wallet's
+  Unified Address with an Orchard receiver, or `ANY_ORCHARD` (the wallet's
+  own internal address). The destination was accepted but the coins always
+  went into the wallet's own pool, and other wallets' addresses were refused.
+- `z_shieldcoinbase` honours `limit` (default 50, 0 for as many as fit one
+  transaction, never more than fit `max_tx_bytes`), `memo` and
+  `privacyPolicy`, accepts and ignores a numeric `fee` (the ZIP 317 fee is
+  paid), and reports `shieldingUTXOs`, `shieldingValue`, `remainingUTXOs` and
+  `remainingValue` from the actual selection; `remaining*` was always 0.
+- `z_shieldcoinbase` errors in zcashd's order: arguments (a destination
+  without a shielded receiver is -8), then a locked wallet (-13), then no
+  mature coinbase (-6 "Could not find any coinbase funds to shield.", was -4).
 
 ## [0.5.0] - 2026-12-19
 

@@ -28,7 +28,7 @@ use zcash_client_backend::data_api::wallet::input_selection::{
 };
 use zcash_client_backend::data_api::wallet::{
     ConfirmationsPolicy, create_pczt_from_proposal, extract_and_store_transaction_from_pczt, propose_send_max_transfer,
-    propose_shielding, propose_transfer,
+    propose_shielding, propose_shielding_coinbase, propose_transfer,
 };
 use zcash_client_backend::data_api::{Account, MaxSpendMode, WalletRead};
 use zcash_client_backend::fees::zip317::MultiOutputChangeStrategy;
@@ -159,6 +159,11 @@ pub enum Job {
         threshold: Zatoshis,
         max_utxos: Option<usize>,
     },
+    /// `z_shieldcoinbase`: up to `limit` mature coinbase outputs of `from`
+    /// (`None`: every transparent address of the account), largest first,
+    /// into one shielded payment to `to` (this wallet's or another's) of
+    /// their total less the ZIP 317 fee, with `memo`; no change in any pool.
+    ShieldCoinbase { from: Option<Vec<TransparentAddress>>, to: Address, memo: Option<MemoBytes>, limit: usize },
     /// A transaction this wallet created unsigned (`walletcreatefundedpczt`)
     /// and an external signer signed: finalize, store and broadcast it. The
     /// PCZT is the wallet's own copy with the signatures combined in.
@@ -321,6 +326,26 @@ pub fn build_signed(
                     classify(text)
                 }
             })?;
+            to_pczt(db, network, account_id, &proposal)?
+        }
+        Job::ShieldCoinbase { from, to, memo, limit } => {
+            let from = match from {
+                Some(addrs) => addrs,
+                None => wallet::transparent_receivers(db, account_id).map_err(wallet_err)?.into_keys().collect(),
+            };
+            let proposal = propose_shielding_coinbase::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                &GreedyInputSelector::new(),
+                &StandardFeeRule::Zip317,
+                Zatoshis::ZERO,
+                &from,
+                to.to_zcash_address(&network),
+                memo,
+                Some(limit),
+                None,
+            )
+            .map_err(|e| classify(e.to_string()))?;
             to_pczt(db, network, account_id, &proposal)?
         }
     };
