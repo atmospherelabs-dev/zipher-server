@@ -500,12 +500,19 @@ const METHODS: &[(&str, &str)] = &[
     ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )  (forwarded to the node)"),
     ("getrawmempool", "getrawmempool ( verbose )  (forwarded to the node)"),
     ("getmempoolinfo", "getmempoolinfo  (forwarded to the node)"),
-    ("getnetworkinfo", "getnetworkinfo  (forwarded to the node)"),
+    (
+        "getnetworkinfo",
+        "getnetworkinfo  (zipherd's version and subversion; the node's other fields, its own as node_version and node_subversion)",
+    ),
+    (
+        "zipherd_version",
+        "zipherd_version  (returns {version, rev, network}: rev is the source commit, null if the build has none)",
+    ),
     ("getpeerinfo", "getpeerinfo  (forwarded to the node)"),
     ("getconnectioncount", "getconnectioncount  (forwarded to the node)"),
     ("getdifficulty", "getdifficulty  (forwarded to the node)"),
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
-    ("getbalance", "getbalance ( \"*\" minconf )"),
+    ("getbalance", "getbalance ( \"*\" minconf )  (spendable shielded funds; minconf 0 answers as 1)"),
     (
         "getbalances",
         "getbalances  (node store: \"held\" is what unmined sends, open PCZTs and mempool spends hold, in no other bucket)",
@@ -593,6 +600,8 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "waitforblockheight" => extra_rpc::waitforblockheight(state, params).await,
         "waitforblock" => extra_rpc::waitforblock(state, params).await,
         "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
+        "getnetworkinfo" => extra_rpc::getnetworkinfo(state).await,
+        "zipherd_version" => extra_rpc::zipherd_version(state),
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
         "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, ctx, params).await,
@@ -694,7 +703,9 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     "dummy first argument must be excluded or set to \"*\"",
                 ));
             }
-            let minconf = opt_u32(params, 1, "minconf")?;
+            // minconf 0 answers as 1, as listunspent does: only mined funds
+            // are spendable, so there is no unconfirmed amount to add.
+            let minconf = opt_u32(params, 1, "minconf")?.map(|m| m.max(1));
             let policy = wallet::confirmations_policy(minconf)
                 .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
             let b = with_w(state, move |w| w.balances(policy)).await?;
@@ -1023,25 +1034,34 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
     }))
 }
 
+/// Bitcoin Core's `walletversion` for a current wallet (FEATURE_LATEST), as
+/// zcashd-compatible servers report it.
+const WALLET_VERSION: u32 = 169_900;
+
+/// `getwalletinfo`: Bitcoin Core's and zcashd's fields, with `scanning` as
+/// `{duration, progress}` while the wallet catches up and `false` when synced.
 async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
-    let (balances, scanned, complete) = with_w(state, |w| {
+    let (balances, scanned, complete, txcount) = with_w(state, |w| {
         Ok((
             w.balances(wallet::confirmations_policy(None)?)?,
             w.scanned_height()?.map(BlockHeight::from_u32),
             w.history_height()?,
+            w.tx_count()?,
         ))
     })
     .await?;
-    let (tip, fetching, remaining, stalled) = {
+    let (tip, fetching, remaining, stalled, duration) = {
         let s = state.status.read().await;
-        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes)
+        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes, s.scan_duration())
     };
     let scanning = match (scanned, tip) {
-        (Some(s), Some(t)) if s < t => json!({"progress": u32::from(s) as f64 / u32::from(t) as f64}),
+        (Some(s), Some(t)) if s < t => {
+            json!({"duration": duration, "progress": u32::from(s) as f64 / u32::from(t) as f64})
+        }
         // Blocks are scanned; full transactions found in them are still being
         // fetched (on the node store, a backlog fetched over several passes).
         _ if fetching => {
-            let mut v = json!({"progress": 1.0, "fetching_transactions": true});
+            let mut v = json!({"duration": duration, "progress": 1.0, "fetching_transactions": true});
             if remaining > 0 {
                 v["remaining_transactions"] = json!(remaining);
                 // History (listtransactions, z_listtransactions ranges) is
@@ -1057,12 +1077,28 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
     };
     Ok(json!({
         "walletname": state.wallet_name,
+        "walletversion": WALLET_VERSION,
+        "format": "sqlite",
         "balance": wallet::zec_amount(balances.spendable),
         "unconfirmed_balance": wallet::zec_amount(balances.pending),
         "immature_balance": wallet::zec_amount(balances.immature),
+        "txcount": txcount,
+        // Addresses are derived on demand: there is no pool of pregenerated
+        // keys to run out of (zcashd-compatible servers report 1 and 0).
+        "keypoolsize": 1,
+        "keypoolsize_hd_internal": 0,
+        "paytxfee": 0.0,
         "private_keys_enabled": !state.config.is_watch_only(),
+        "avoid_reuse": false,
         "unlocked_until": state.keystore.unlocked_until().await,
         "scanning": scanning,
+        // History, memos included, is complete through this height (the
+        // scanned height once every transaction is fetched); null before the
+        // first scan.
+        "enhanced_through": complete,
+        // zipherd always fetches full transactions, memos included.
+        "fetch_memos": true,
+        "descriptors": false,
     }))
 }
 
@@ -1187,7 +1223,8 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
         let (_, v) =
             post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        // minconf 0 is accepted (answered as 1); the wallet has no account yet.
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "{v}");
         let (_, v) = post(s, Some("__cookie__:secret"), r#"{"method":"getblockchaininfo","id":1}"#).await;
         assert_eq!(v["result"]["chain"], json!("test"));
         assert_eq!(v["result"]["blocks"], json!(0));
@@ -1704,6 +1741,61 @@ mod tests {
         let w = call(r#"{"method":"getwalletinfo","id":1}"#.into()).await;
         assert_eq!(w["result"]["balance"], json!(0.0));
         assert_eq!(w["result"]["immature_balance"], json!(0.0));
+    }
+
+    /// Field report: getbalance "*" 0 was refused; getwalletinfo lacked
+    /// zcashd's walletversion, format, txcount, keypoolsize,
+    /// enhanced_through and fetch_memos, and `scanning` had no duration; no
+    /// RPC named zipherd's own version.
+    #[tokio::test]
+    async fn wallet_info_balance_minconf_zero_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: &str| {
+            let s = s.clone();
+            let body = body.to_string();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let zero = call(r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
+        let one = call(r#"{"method":"getbalance","params":["*",1],"id":1}"#).await;
+        assert!(zero["error"].is_null(), "{zero}");
+        assert_eq!(zero["result"], one["result"], "minconf 0 answers as 1");
+
+        let w = call(r#"{"method":"getwalletinfo","id":1}"#).await["result"].clone();
+        assert_eq!(w["walletversion"], json!(169_900));
+        assert_eq!(w["format"], json!("sqlite"));
+        assert_eq!(w["txcount"], json!(1), "{w}");
+        assert_eq!((w["keypoolsize"].clone(), w["keypoolsize_hd_internal"].clone()), (json!(1), json!(0)));
+        assert_eq!(w["enhanced_through"], json!(1_000));
+        assert_eq!(w["fetch_memos"], json!(true));
+        assert_eq!(w["scanning"], json!(false), "synced");
+
+        // Behind the node: Core's {duration, progress}.
+        s.status.write().await.set_tip(BlockHeight::from_u32(2_000));
+        s.status.write().await.scan_started = Some(Instant::now() - std::time::Duration::from_secs(42));
+        let w = call(r#"{"method":"getwalletinfo","id":1}"#).await["result"].clone();
+        assert_eq!(w["scanning"]["progress"], json!(0.5), "{w}");
+        assert!((42..50).contains(&w["scanning"]["duration"].as_u64().unwrap()), "{w}");
+        // Caught up again: the scan clock stops.
+        let mut st = s.status.write().await;
+        st.scanned = Some(2_000);
+        st.track_scan();
+        assert!(st.scan_started.is_none());
+        drop(st);
+
+        let v = call(r#"{"method":"zipherd_version","id":1}"#).await["result"].clone();
+        assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(v["network"], json!("test"));
+        assert!(v["rev"].is_null() || v["rev"].is_string(), "{v}");
+    }
+
+    /// `getwalletinfo.txcount` on the SDK store reads its transactions table.
+    #[tokio::test]
+    async fn wallet_info_txcount_on_the_sdk_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(s, None, r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["result"]["txcount"], json!(0), "{v}");
     }
 
     /// `z_listunspent` and `zipherd_notesummary` on the node store.

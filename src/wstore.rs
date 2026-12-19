@@ -89,6 +89,11 @@ pub trait WalletOps {
     fn total_balance(&self, _minconf: u32) -> Result<Option<(u64, u64)>> {
         Ok(None)
     }
+    /// Transactions recorded for this wallet (`getwalletinfo.txcount`): one
+    /// indexed count, never a walk of the history.
+    fn tx_count(&self) -> Result<u64> {
+        Ok(0)
+    }
     /// The node's chain tip, for ZIP 219's decision on Sapling receivers in
     /// the addresses this call hands out while the store has no tip yet.
     fn set_node_tip(&mut self, tip: u32);
@@ -614,6 +619,10 @@ impl WalletOps for SdkOps {
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(wallet::fully_scanned_height(&self.db)?.map(u32::from))
     }
+    /// The SDK store holds one wallet: every transaction it recorded.
+    fn tx_count(&self) -> Result<u64> {
+        Ok(self.history_conn()?.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?)
+    }
     /// The chain tip the SDK store was last told about.
     fn node_tip(&self) -> Result<Option<u32>> {
         Ok(self.db.chain_height()?.map(u32::from))
@@ -850,6 +859,10 @@ impl WalletOps for LeanOps<'_> {
     }
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
+    }
+    fn tx_count(&self) -> Result<u64> {
+        let Some(id) = self.account else { return Ok(0) };
+        self.store.tx_count(id, self.store.accounts.len() <= 1)
     }
     /// A random id kept in the store (made on first use), with the account.
     fn scan_token(&self) -> Result<i64> {

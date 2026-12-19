@@ -6,6 +6,30 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `zipherd_version` returns `{version, rev, network}`: zipherd's version,
+  its source commit (from `zipherd.rev` next to a release binary or
+  `ZIPHERD_REV` at build time; null otherwise) and its network.
+- `getwalletinfo` has zcashd's `walletversion`, `format`, `txcount`,
+  `keypoolsize`, `keypoolsize_hd_internal`, `paytxfee`, `avoid_reuse`,
+  `descriptors`, `enhanced_through` and `fetch_memos`.
+
+### Fixed
+
+- `getnetworkinfo` described the node, not zipherd: `subversion` is now
+  `/zipherd:<version>/` and `version` zipherd's version in zcashd's
+  encoding; the node's own are kept as `node_version` and
+  `node_subversion`, its other fields (connections, ...) unchanged.
+- `getbalance "*" 0` was refused ("minconf must be at least 1"); minconf 0
+  now answers as 1 (only mined funds are spendable), as `listunspent` does.
+- `getwalletinfo.scanning` is Bitcoin Core's `{duration, progress}` while
+  the wallet catches up (`duration`: seconds since it fell behind); it was
+  `{progress}` only.
+- README: how to turn on the health endpoints (`health_port`, off by
+  default) and what `/status` reports (`ready`, `locked`, per-wallet
+  `scan_lag`).
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

@@ -125,6 +125,38 @@ pub struct SyncStatus {
     /// Passes in a row in which that backlog did not shrink (a failed pass
     /// counts); zero while history makes progress.
     pub hist_stalled_passes: u32,
+    /// When the wallet last fell behind the node's tip or started fetching a
+    /// history backlog (`getwalletinfo.scanning.duration`); `None` while it
+    /// is caught up.
+    pub scan_started: Option<Instant>,
+}
+
+impl SyncStatus {
+    /// Record the node's tip and whether the wallet is now catching up.
+    pub fn set_tip(&mut self, tip: BlockHeight) {
+        self.node_tip = Some(tip);
+        self.track_scan();
+    }
+
+    /// Start or clear [`Self::scan_started`] from the heights and history
+    /// state recorded so far.
+    pub fn track_scan(&mut self) {
+        let behind = match (self.scanned, self.node_tip) {
+            (Some(s), Some(t)) => s < u32::from(t),
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if behind || self.fetching_transactions {
+            self.scan_started.get_or_insert_with(Instant::now);
+        } else {
+            self.scan_started = None;
+        }
+    }
+
+    /// Whole seconds since the current catch-up started (0 when not known).
+    pub fn scan_duration(&self) -> u64 {
+        self.scan_started.map_or(0, |t| t.elapsed().as_secs())
+    }
 }
 
 /// What a sync pass left to do.
@@ -384,6 +416,7 @@ pub async fn run_forever(
                     backoff = (backoff * 2).min(Duration::from_secs(300));
                 }
             }
+            status.write().await.track_scan();
             if let Some(h) = backend.handle() {
                 h.passes.send_modify(|n| *n += 1);
             }
@@ -552,7 +585,9 @@ async fn changed(passes: &mut Option<watch::Receiver<u64>>) {
 /// endpoints (`/readyz` compares it with the node's tip).
 async fn record_scanned(status: &SharedStatus, store: &crate::lean::SharedStore) {
     let h = store.lock().await.scanned_height();
-    status.write().await.scanned = h;
+    let mut st = status.write().await;
+    st.scanned = h;
+    st.track_scan();
 }
 
 async fn mark_synced(status: &SharedStatus) {
@@ -570,7 +605,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             let shared = backend.lean().expect("checked");
             crate::net::follow_node_client(config.chain.network(), &client).await?;
             let tip = client.tip().await?;
-            status.write().await.node_tip = Some(BlockHeight::from_u32(tip));
+            status.write().await.set_tip(BlockHeight::from_u32(tip));
             // Before scanning: an event scan or settlement during this pass
             // (or after it fails midway) sees the wallet as catching up.
             shared.lock().await.set_chain_tip(tip);
@@ -617,7 +652,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
         crate::chain::Backend::Node(client) => {
             let stats =
                 crate::node_sync::pass(&config.wallet_db_path(), config.chain.network(), &client, batch_size()).await?;
-            status.write().await.node_tip = Some(BlockHeight::from_u32(stats.tip));
+            status.write().await.set_tip(BlockHeight::from_u32(stats.tip));
             if stats.blocks_scanned > 0 {
                 use std::sync::atomic::Ordering::Relaxed;
                 let st = &crate::node_rpc::STAGE;
@@ -642,7 +677,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
 async fn lwd_pass(config: &Config, status: &SharedStatus, url: &str) -> Result<()> {
     let mut client = node::connect(url, config.proxy.as_deref()).await?;
     let tip = node::tip_height(&mut client).await?;
-    status.write().await.node_tip = Some(tip);
+    status.write().await.set_tip(tip);
 
     let network = config.chain.network();
     let mut db = wallet::open(&config.wallet_db_path(), network)?;

@@ -184,6 +184,20 @@ impl Store {
         }
     }
 
+    /// Transactions recorded for `account` (`getwalletinfo.txcount`). A store
+    /// with one account (`only`) counts its transactions table through the
+    /// height index; a shared store counts the account's distinct
+    /// transactions in its outputs. Grows as history is fetched.
+    pub fn tx_count(&self, account: u32, only: bool) -> Result<u64> {
+        let n: i64 = if only {
+            self.conn.query_row("SELECT COUNT(*) FROM txs", [], |r| r.get(0))?
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT txid) FROM tx_outputs WHERE account = ?1", [account], |r| r.get(0))?
+        };
+        Ok(n.max(0) as u64)
+    }
+
     /// Remember a Unified Address handed out at a diversifier index, so
     /// receives to it are attributed to that exact string.
     pub fn remember_ua(&self, account: u32, j: &zip32::DiversifierIndex, address: &str) -> Result<()> {
