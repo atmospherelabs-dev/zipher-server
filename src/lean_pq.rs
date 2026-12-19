@@ -755,7 +755,8 @@ impl Store {
     }
 
     fn enroll_pq_mining(&self, account: u32) -> Result<()> {
-        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [format!("pq_mining_{account}")])?;
+        self.conn
+            .execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [format!("pq_mining_{account}")])?;
         Ok(())
     }
 
@@ -785,7 +786,8 @@ pub fn mining_address(
 ) -> Result<String> {
     active(&network, store.pq_next_height())?;
     mining_address_with(store, account, profile, allow_reuse, default_profile(), |ctx, p| {
-        let seed = seed.ok_or_else(|| anyhow!("Error: Please enter the wallet passphrase with walletpassphrase first."))?;
+        let seed =
+            seed.ok_or_else(|| anyhow!("Error: Please enter the wallet passphrase with walletpassphrase first."))?;
         derive_key(ctx, network, seed, account, 0, p)
     })
 }
@@ -1823,17 +1825,28 @@ mod tests {
             .collect();
         s.replace_pq_utxos(&reported).unwrap();
         // Largest first, and only as many as the amount plus the fee estimate needs.
-        let one = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(10_000_000)).unwrap();
+        let one = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(10_000_000), PqPick::default()).unwrap();
         assert_eq!(one.len(), 1, "the 0.40 coin covers 0.10 and its fee");
-        let two = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(40_000_000)).unwrap();
+        let two = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(40_000_000), PqPick::default()).unwrap();
         assert_eq!(two.len(), 2, "0.40 alone does not cover 0.40 plus the fee");
         // "max": never more inputs than one transaction holds (7,903 bytes each).
         let fits = max_inputs(PqSource::Bonsai);
         assert_eq!(fits, (crate::tx_size::max_tx_bytes() - 12_000) / 7_903);
-        assert_eq!(select(&s, &NET, 0, PqSource::Bonsai, 1, None).unwrap().len(), fits.min(40));
+        assert_eq!(select(&s, &NET, 0, PqSource::Bonsai, 1, None, PqPick::default()).unwrap().len(), fits.min(40));
+        // z_shieldcoinbase from one Bonsai address: that key's coins only, coinbase only, at most `limit`.
+        let pick = |key, limit| PqPick { key: Some(key), coinbase_only: false, limit };
+        let k5 = select(&s, &NET, 0, PqSource::Bonsai, 1, None, pick(5, None)).unwrap();
+        assert!(matches!(k5.as_slice(), [CoinRef::Pq { key: 5, .. }]), "{k5:?}");
+        let cb = PqPick { key: None, coinbase_only: true, limit: None };
+        let e = select(&s, &NET, 0, PqSource::Bonsai, 1, None, cb).unwrap_err().to_string();
+        assert!(e.contains("coinbase"), "no coin here is a coinbase: {e}");
+        let limited = PqPick { key: None, coinbase_only: false, limit: Some(3) };
+        let three = select(&s, &NET, 0, PqSource::Bonsai, 1, None, limited).unwrap();
+        assert_eq!(three.len(), 3);
+        assert!(matches!(three[0], CoinRef::Pq { key: 39, .. }), "largest first");
         // A payment needing more than fits is refused with a way out.
         let all: u64 = (1..=40).map(|v| v * 1_000_000).sum();
-        let e = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(all - 1)).unwrap_err().to_string();
+        let e = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(all - 1), PqPick::default()).unwrap_err().to_string();
         assert!(e.contains("more than one transaction holds"), "{e}");
     }
 
@@ -2120,7 +2133,7 @@ mod tests {
             zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
         };
 
-        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY), PqPick::default()).unwrap();
         let (paid, fee_zat) =
             pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, Zatoshis::from_u64(PAY).ok())
                 .unwrap();
@@ -2220,7 +2233,7 @@ mod tests {
             zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
         };
         const PAY: u64 = 150_000_000;
-        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY)).unwrap();
+        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(PAY), PqPick::default()).unwrap();
         assert_eq!(coins.len(), 2);
         let (paid, fee_zat) =
             pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &raws, &to, Zatoshis::from_u64(PAY).ok())

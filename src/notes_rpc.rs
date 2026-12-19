@@ -130,6 +130,19 @@ pub async fn z_listunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResult
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeWatchonly must be a boolean")),
     };
+    let network = state.config.chain.network();
+    if let Some(Value::Array(list)) = params.get(3)
+        && list.iter().any(|v| v.as_str().is_some_and(|s| crate::pq_mining_rpc::is_bonsai(&network, s)))
+    {
+        let [Value::String(address)] = list.as_slice() else {
+            return Err(RpcError::new(
+                code::INVALID_PARAMETER,
+                "a post-quantum address must be the only address of z_listunspent",
+            ));
+        };
+        let include_held = matches!(params.get(5), Some(Value::Bool(true)));
+        return crate::pq_mining_rpc::listunspent(state, address, minconf, maxconf, include_held).await;
+    }
     let addresses = parse_addresses(state, params.get(3))?;
     if params.get(4).is_some_and(|v| !v.is_null()) {
         return Err(RpcError::new(code::INVALID_PARAMETER, "asOfHeight is not supported"));

@@ -85,7 +85,6 @@ pub async fn mining_address(state: &Arc<AppState>, params: &[Value]) -> RpcResul
             crate::lean_pq::wait_for_hand_out(&h.store, a, crate::lean_pq::HAND_OUT_WAIT).await.map_err(wallet_err)?;
         }
     }
-    let network = state.config.chain.network();
     let address = crate::rpc::with_w(state, move |w| w.pq_mining_address(seed.as_ref(), profile, allow_reuse))
         .await
         .map_err(|e| {
@@ -97,7 +96,6 @@ pub async fn mining_address(state: &Arc<AppState>, params: &[Value]) -> RpcResul
                 e
             }
         })?;
-    let _ = network;
     Ok(json!({ "account": 0, "diversifier_index": 0, "receiver_types": ["pq"], "address": address }))
 }
 
@@ -107,7 +105,7 @@ fn confirmations(u: &PqUtxo, target: u32) -> u32 {
 }
 
 /// A coin's entry, in zecd's shape.
-fn entry(network: &crate::net::Network, address: &str, u: &PqUtxo, target: u32, include_held: bool) -> Value {
+fn entry(address: &str, u: &PqUtxo, target: u32, include_held: bool) -> Value {
     let confs = confirmations(u, target);
     let mature = !u.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
     let category = match (u.coinbase, mature) {
@@ -132,7 +130,6 @@ fn entry(network: &crate::net::Network, address: &str, u: &PqUtxo, target: u32, 
     if include_held && let Some((txid, _)) = u.pending {
         v["heldBy"] = json!({ "reason": "unmined_send", "txid": crate::history::display_hex(&txid) });
     }
-    let _ = network;
     v
 }
 
@@ -142,7 +139,9 @@ async fn own_key(h: &crate::wstore::LeanHandle, address: &str) -> Result<(u32, u
     let account = s.account_of(&h.owner).ok_or_else(|| wallet_err("this wallet has no account in the store"))?;
     match s.pq_key_by_address(address) {
         Some(k) if k.account == account => Ok((account, k.index)),
-        _ => Err(RpcError::new(code::INVALID_ADDRESS, format!("{address} is not a post-quantum address of this wallet"))),
+        _ => {
+            Err(RpcError::new(code::INVALID_ADDRESS, format!("{address} is not a post-quantum address of this wallet")))
+        }
     }
 }
 
@@ -155,7 +154,6 @@ pub async fn listunspent(
     maxconf: u32,
     include_held: bool,
 ) -> RpcResult {
-    let network = state.config.chain.network();
     let Some(h) = state.backend.handle() else {
         return Err(wallet_err("post-quantum coins need the node store"));
     };
@@ -168,7 +166,7 @@ pub async fn listunspent(
         .filter(|u| u.account == account && u.key == key && u.height > 0)
         .filter(|u| include_held || u.pending.is_none_or(|(_, exp)| exp != 0 && exp < target))
         .filter(|u| (minconf..=maxconf).contains(&confirmations(u, target)))
-        .map(|u| entry(&network, address, u, target, include_held))
+        .map(|u| entry(address, u, target, include_held))
         .collect();
     Ok(Value::Array(rows))
 }
@@ -281,7 +279,7 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     };
     let zec = |v: u64| crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(v));
     let decoded = crate::wallet::decode_address(&network, &address)
-        .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS_OR_KEY, "Invalid from address, should be a taddr or zaddr."))?;
+        .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid from address, should be a taddr or zaddr."))?;
     if is_bonsai(&network, &address) || matches!(decoded, Address::Transparent(_)) {
         let Some(h) = state.backend.handle() else {
             return Err(wallet_err("z_getbalance of a transparent address needs the node store"));
@@ -289,11 +287,10 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| wallet_err("this wallet has no account in the store"))?;
         let target = s.pq_next_height();
-        let not_ours = || {
-            RpcError::new(code::INVALID_ADDRESS_OR_KEY, "From address does not belong to this wallet")
-        };
+        let not_ours = || RpcError::new(code::INVALID_ADDRESS, "From address does not belong to this wallet");
         let total: u64 = if matches!(decoded, Address::Transparent(_)) {
-            let idx = s.taddrs.iter().position(|a| a.address == address && a.account == account).ok_or_else(not_ours)?;
+            let idx =
+                s.taddrs.iter().position(|a| a.encoded == address && a.account == account).ok_or_else(not_ours)?;
             s.utxos
                 .iter()
                 .filter(|u| {
@@ -308,12 +305,16 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
                 .sum()
         } else {
             let key = s.pq_key_by_address(&address).filter(|k| k.account == account).ok_or_else(not_ours)?.index;
-            s.pq_utxos.iter().filter(|u| u.account == account && u.key == key && u.spendable(target, minconf.max(1))).map(|u| u.value_zat).sum()
+            s.pq_utxos
+                .iter()
+                .filter(|u| u.account == account && u.key == key && u.spendable(target, minconf.max(1)))
+                .map(|u| u.value_zat)
+                .sum()
         };
         return Ok(json!(zec(total)));
     }
     if !crate::send_rpc::owns_address(state, &address).await? {
-        return Err(RpcError::new(code::INVALID_ADDRESS_OR_KEY, "From address does not belong to this wallet"));
+        return Err(RpcError::new(code::INVALID_ADDRESS, "From address does not belong to this wallet"));
     }
     let policy = crate::wallet::confirmations_policy(Some(minconf.max(1)))
         .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
