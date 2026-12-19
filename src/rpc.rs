@@ -2633,10 +2633,10 @@ mod tests {
         let (_, v) = post_with(
             s.clone(),
             None,
-            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":1}}],1,0.0001],"id":1}}"#),
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":1}}],1,"0.0001"],"id":1}}"#),
         )
         .await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR), "a fee is a number: {v}");
         // Post-quantum (Bonsai) recipients: alone, without a memo, from shielded funds.
         let pq = zcash_keys::address::UnifiedAddress::from_pq_transparent_receiver(
             zcash_address::unified::PqScheme::Bonsai,
@@ -2707,6 +2707,49 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
         let (_, v) = post_with(s, Some("k"), &format!(r#"[{},{}]"#, send_body(UA, "1"), send_body(UA, "2"))).await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_REQUEST));
+    }
+
+    /// What zcashd clients pass (a fixed fee, minconf 0, "LegacyCompat", a
+    /// memo-only zero-value output) is accepted: the call is queued (and then
+    /// fails on the locked wallet), where it used to be refused with -8.
+    #[tokio::test]
+    async fn zcashd_style_send_arguments_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":0,"memo":"00"}}],0,0.0001,"LegacyCompat"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert!(v["result"].as_str().is_some_and(|o| o.starts_with("opid-")), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"sendmany","params":["",{{"{UA}":0.001}},0,"",[],null,null,null,null,true],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"sendtoaddress","params":["{UA}",0.001,"","",false,null,null,null,null,null,true,"68656c6c6f"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        let (_, v) = post_with(
+            s,
+            None,
+            &format!(r#"{{"method":"z_mergetoaddress","params":[["ANY_ORCHARD"],"{UA}",0],"id":1}}"#),
+        )
+        .await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
     }
 
     #[tokio::test]
