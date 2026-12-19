@@ -280,6 +280,15 @@ struct VoteJob {
     report: Value,
 }
 
+/// Edit a running vote job's report in place (progress from the drivers).
+fn update_job(key: &str, edit: impl FnOnce(&mut Value)) {
+    if let Ok(mut j) = jobs().lock()
+        && let Some(job) = j.get_mut(key)
+    {
+        edit(&mut job.report);
+    }
+}
+
 fn jobs() -> &'static std::sync::Mutex<std::collections::HashMap<String, VoteJob>> {
     static JOBS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, VoteJob>>> =
         std::sync::OnceLock::new();
@@ -385,9 +394,18 @@ fn parse_choices(v: &Value, proposals: &[(u32, u32)]) -> Result<Vec<zcash_voting
     Ok(out)
 }
 
+/// The round's resting state, by name, with the shares still owed instead
+/// of every share key (64 per bundle for a four-proposal poll).
+fn quiescence_json(q: &impl std::fmt::Debug) -> Value {
+    let text = format!("{q:?}");
+    let name: String = text.chars().take_while(|c| c.is_alphanumeric()).collect();
+    let shares = text.matches("ShareKey {").count();
+    if shares == 0 { json!(name) } else { json!({ "state": name, "shares": shares }) }
+}
+
 fn report_json(report: &zcash_voting::prelude::RoundRunReport) -> Value {
     json!({
-        "quiescence": format!("{:?}", report.quiescence),
+        "quiescence": quiescence_json(&report.quiescence),
         "tally": format!("{:?}", report.tally),
         "failures": report
             .failures
@@ -569,16 +587,16 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     .map_err(|e| misc(format!("{e:?}")))?
     .with_tree_transport(transport.clone())
     .with_binding(RoundBinding {
-                round_id: round_id.clone(),
-                network: vnet,
-                proposals: round
-                    .proposals
-                    .iter()
-                    .map(|&(proposal_id, num_options)| ProposalRosterEntry { proposal_id, num_options })
-                    .collect(),
-                hotkey_secret: Some(secret),
-            })
-            .map_err(misc)?;
+        round_id: round_id.clone(),
+        network: vnet,
+        proposals: round
+            .proposals
+            .iter()
+            .map(|&(proposal_id, num_options)| ProposalRosterEntry { proposal_id, num_options })
+            .collect(),
+        hotkey_secret: Some(secret),
+    })
+    .map_err(misc)?;
     executor.set_ballot_intents(&intents).map_err(misc)?;
     let pir = Arc::new(PirFleet::new(&pir_urls, config.pir_layout, transport.clone()).map_err(misc)?);
     let signer: Arc<dyn SpendAuthSigner> = Arc::new(crate::vote_cast::SeedSigner { seed, network });
@@ -607,14 +625,43 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             max_proof_concurrency: 1,
         });
         let control = ChainSubmissionControl::new(now_secs());
-        let report = RoundDriver::new(&executor).run(&host, &control, &NoopRoundDriveReporter {}).await;
+        // Live progress: the step being worked on, so a caller polling
+        // zipherd_votestatus sees delegation, each vote, and shares move.
+        let step_key = key.clone();
+        let steps = RoundDriveReporterBridge::new(move |event| {
+            if let RoundDriveEvent::StepSelected { step } = event {
+                update_job(&step_key, |r| r["stage"] = json!(format!("{step:?}")));
+            }
+        });
+        let report = RoundDriver::new(&executor).run(&host, &control, &steps).await;
         let mut summary = report_json(&report);
-        tracing::info!("zipherd_vote {}: {}", &key, summary["quiescence"]);
+        // Once the delegation and every vote are on chain the ballot is cast:
+        // what remains is the helpers revealing shares at staggered times (for
+        // privacy), which the caller does not need to wait for.
+        let shares = match &report.quiescence {
+            RoundQuiescence::BackgroundShareWorkOnly { shares } => Some(shares.len()),
+            RoundQuiescence::NoWorkLeft => Some(0),
+            _ => None,
+        };
+        let voted = shares.is_some() && report.failures.is_empty();
+        let started = jobs().lock().ok().and_then(|j| j.get(&key).map(|v| v.started)).unwrap_or_else(now_secs);
+        summary["voted"] = json!(voted);
+        if voted {
+            summary["stage"] = json!(if shares == Some(0) { "done" } else { "tracking_shares" });
+            summary["cast_secs"] = json!(now_secs().saturating_sub(started));
+            summary["shares_total"] = json!(shares);
+            summary["shares_confirmed"] = json!(0);
+        } else {
+            summary["stage"] = json!("stopped");
+        }
+        tracing::info!(
+            "zipherd_vote {}: voted {voted} in {}s, {}",
+            &key,
+            now_secs().saturating_sub(started),
+            summary["quiescence"]
+        );
         if let Ok(mut j) = jobs().lock() {
-            j.insert(
-                key.clone(),
-                VoteJob { running: true, started: now_secs(), finished: None, report: summary.clone() },
-            );
+            j.insert(key.clone(), VoteJob { running: true, started, finished: None, report: summary.clone() });
         }
         // Helper shares are confirmed (and resent if lost) until the poll ends.
         if matches!(report.quiescence, RoundQuiescence::BackgroundShareWorkOnly { .. }) {
@@ -624,13 +671,27 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
                 now_seconds: now_secs(),
                 vote_end_time_seconds: Some(ends),
             });
-            let tracked = ShareTrackingDriver::new(&db, &client, &round_id)
-                .run(&shares_host, &control, &NoopShareTrackingReporter {})
-                .await;
+            let share_key = key.clone();
+            let progress = ShareTrackingReporterBridge::new(move |event| {
+                if let ShareTrackingEvent::PassFinished { report, .. } = event {
+                    let (confirmed, resent) = (report.confirmed.len(), report.resubmitted.len());
+                    update_job(&share_key, |r| {
+                        r["shares_confirmed"] = json!(r["shares_confirmed"].as_u64().unwrap_or(0) + confirmed as u64);
+                        if resent > 0 {
+                            r["shares_resent"] = json!(r["shares_resent"].as_u64().unwrap_or(0) + resent as u64);
+                        }
+                    });
+                }
+            });
+            let tracked =
+                ShareTrackingDriver::new(&db, &client, &round_id).run(&shares_host, &control, &progress).await;
+            summary = jobs().lock().ok().and_then(|j| j.get(&key).map(|v| v.report.clone())).unwrap_or(summary);
             summary["shares"] = json!(format!("{:?}", tracked.quiescence));
+            if voted {
+                summary["stage"] = json!("done");
+            }
         }
         if let Ok(mut j) = jobs().lock() {
-            let started = j.get(&key).map_or(0, |v| v.started);
             j.insert(key, VoteJob { running: false, started, finished: Some(now_secs()), report: summary });
         }
     });
