@@ -50,11 +50,12 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
         return Ok(json!({"isvalid": false}));
     };
     let kind = address_type(&parsed);
+    let receivers = crate::parity_rpc::receiver_types_of(&parsed);
     let owned = addr.to_string();
     let ismine = crate::rpc::with_w(state, move |w| {
         Ok(match &parsed {
             Address::Transparent(t) => w.transparent_receivers()?.contains_key(t),
-            _ => w.handed_out_addresses()?.contains(&owned),
+            _ => w.owns_shielded(&network, &owned)?.is_some(),
         })
     })
     .await?;
@@ -62,6 +63,7 @@ pub async fn validateaddress(state: &Arc<AppState>, params: &[Value]) -> Result<
         "isvalid": true,
         "address": addr,
         "address_type": kind,
+        "receiver_types": receivers,
         "isscript": kind == "p2sh",
         "ismine": ismine,
     }))

@@ -2922,6 +2922,134 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR));
     }
 
+    /// `validateaddress`, `getaddressinfo` and `z_validateaddress` for one address.
+    async fn address_views(s: &Arc<AppState>, a: &str) -> [Value; 3] {
+        let mut out = [Value::Null, Value::Null, Value::Null];
+        for (i, m) in ["validateaddress", "getaddressinfo", "z_validateaddress"].iter().enumerate() {
+            let (_, v) = post_with(s.clone(), None, &format!(r#"{{"method":"{m}","params":["{a}"],"id":1}}"#)).await;
+            assert!(v["error"].is_null(), "{m} {a}: {v}");
+            out[i] = v["result"].clone();
+        }
+        out
+    }
+
+    /// An address another wallet issued from the same key (any diversifier
+    /// index, either scope) is this wallet's without importing it; an
+    /// address that is not, or that splices ours with someone else's
+    /// receivers, is not. Both stores; nothing is recorded by asking.
+    #[tokio::test]
+    async fn own_addresses_are_recognised_without_import() {
+        use zcash_keys::address::{Address, UnifiedAddress};
+        use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+        use zip32::{DiversifierIndex, Scope};
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for s in [lean_state(d1.path()), wallet_state(d2.path())] {
+            let network = s.config.chain.network();
+            let ufvk = with_w(&s, |w| Ok(w.ufvk()?.unwrap())).await.unwrap();
+            let foreign = UnifiedSpendingKey::from_seed(&network, &[9u8; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key();
+            let at = |k: &zcash_keys::keys::UnifiedFullViewingKey, j: u32, req| {
+                k.find_address(DiversifierIndex::from(j), req).unwrap().0
+            };
+            let enc = |ua: &UnifiedAddress| ua.encode(&network);
+            let only_orchard = |o: orchard::Address| UnifiedAddress::from_receivers(Some(o), None, None, None, None);
+
+            // Ours, at indices this wallet never handed out.
+            use zcash_keys::keys::ReceiverRequirement::{Omit, Require};
+            let all = UnifiedAddressRequest::custom(Require, Require, Require).unwrap();
+            let shielded = UnifiedAddressRequest::custom(Require, Require, Omit).unwrap();
+            let both = at(&ufvk, 987_654_321, shielded);
+            let orchard = at(&ufvk, 1_234_567_890, UnifiedAddressRequest::ORCHARD);
+            let with_t = at(&ufvk, 77_777, all);
+            assert!(with_t.has_transparent() && with_t.has_sapling());
+            let sapling = Address::Sapling(Box::new(*both.sapling().unwrap())).encode(&network);
+            let internal = ufvk.orchard().unwrap().address_at(5u32, Scope::Internal);
+            let internal = enc(&only_orchard(internal).unwrap());
+            let handed = with_w(&s, |w| w.handed_out_addresses()).await.unwrap();
+            for a in [enc(&both), enc(&orchard), enc(&with_t), sapling.clone(), internal.clone()] {
+                assert!(!handed.contains(&a));
+                let [v, info, z] = address_views(&s, &a).await;
+                assert_eq!(
+                    (&v["ismine"], &info["ismine"], &z["ismine"]),
+                    (&json!(true), &json!(true), &json!(true)),
+                    "{a}"
+                );
+                assert_eq!(info["solvable"], json!(true), "{a}");
+                assert_eq!(info["ischange"], json!(a == internal), "{a}");
+                assert_eq!(v["receiver_types"], info["receiver_types"]);
+            }
+            // The send paths agree (owns_address).
+            let (_, v) = post_with(
+                s.clone(),
+                None,
+                &format!(r#"{{"method":"z_exportviewingkey","params":["{}"],"id":1}}"#, enc(&both)),
+            )
+            .await;
+            assert!(v["error"].is_null(), "{v}");
+            // Asking records nothing: an import is still what changes the listed form.
+            assert_eq!(with_w(&s, |w| w.handed_out_addresses()).await.unwrap(), handed);
+
+            // receiver_types in zecd's names; z_validateaddress also in zcashd's.
+            let [v, info, z] = address_views(&s, &enc(&with_t)).await;
+            assert_eq!(info["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(v["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(z["address_type"], json!("unified"));
+            assert_eq!(z["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(z["receivers"], json!(["p2pkh", "sapling", "orchard"]));
+            let [_, info, z] = address_views(&s, &enc(&orchard)).await;
+            assert_eq!(info["receiver_types"], json!(["orchard"]));
+            assert_eq!(z["receivers"], json!(["orchard"]));
+            let [_, info, z] = address_views(&s, &sapling).await;
+            assert_eq!(info["receiver_types"], json!(["sapling"]));
+            assert!(z.get("receivers").is_none(), "{z}");
+            // A post-quantum receiver is `pq` (and, not issued here, not ours).
+            let pq = zcash_client_backend::pq_transparent::PqTransparentReceiver::from_commitment(
+                zcash_protocol::consensus::Parameters::network_type(&network),
+                zcash_address::unified::PqScheme::Bonsai,
+                [3u8; 32],
+            )
+            .address();
+            let [v, info, z] = address_views(&s, &pq).await;
+            assert_eq!((&v["address_type"], &v["receiver_types"]), (&json!("post_quantum"), &json!(["pq"])), "{v}");
+            assert_eq!((&info["receiver_types"], &info["ismine"]), (&json!(["pq"]), &json!(false)));
+            assert_eq!(z["receivers"], json!(["pq"]));
+
+            // Not ours: someone else's, and splices of ours with theirs or of two indices.
+            let theirs = at(&foreign, 987_654_321, shielded);
+            let theirs_t = at(&foreign, 77_777, all);
+            let splices = [
+                UnifiedAddress::from_receivers(both.orchard().copied(), theirs.sapling().copied(), None, None, None),
+                UnifiedAddress::from_receivers(orchard.orchard().copied(), both.sapling().copied(), None, None, None),
+                UnifiedAddress::from_receivers(
+                    with_t.orchard().copied(),
+                    with_t.sapling().copied(),
+                    theirs_t.transparent().copied(),
+                    None,
+                    None,
+                ),
+            ];
+            let mut others =
+                vec![enc(&theirs), Address::Sapling(Box::new(*theirs.sapling().unwrap())).encode(&network)];
+            others.extend(splices.iter().map(|ua| enc(ua.as_ref().unwrap())));
+            for a in others {
+                let [v, info, z] = address_views(&s, &a).await;
+                assert_eq!(
+                    (&v["ismine"], &info["ismine"], &z["ismine"]),
+                    (&json!(false), &json!(false), &json!(false)),
+                    "{a}"
+                );
+                let (_, v) = post_with(
+                    s.clone(),
+                    None,
+                    &format!(r#"{{"method":"z_exportviewingkey","params":["{a}"],"id":1}}"#),
+                )
+                .await;
+                assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shielding_requires_funds_and_unlock() {
         let dir = tempfile::tempdir().unwrap();

@@ -117,6 +117,52 @@ impl AddrKeys {
     }
 }
 
+/// The diversifier index and scope `address` sits at when it is made of
+/// `ufvk`'s receivers: what lets a restored wallet recognise an address
+/// another wallet issued from the same seed without importing it.
+///
+/// Every shielded receiver must decrypt to this key at one index and scope
+/// (an address that splices ours with someone else's, or ours from two
+/// indices, is not ours). A transparent receiver must be the key's P2PKH
+/// receiver at that index (external scope, index below 2^31). A Unified
+/// Address with no shielded receiver, or with a post-quantum receiver, is
+/// never recognised here: those are only ours when handed out.
+pub fn own_index(ufvk: &UnifiedFullViewingKey, address: &Address) -> Option<(DiversifierIndex, Scope)> {
+    let sapling_at = |r: &sapling::PaymentAddress| ufvk.sapling()?.decrypt_diversifier(r);
+    let orchard_at = |r: &orchard::Address| {
+        let fvk = ufvk.orchard()?;
+        [Scope::External, Scope::Internal].into_iter().find_map(|scope| {
+            let j = fvk.to_ivk(scope).diversifier_index(r)?;
+            Some((DiversifierIndex::from(*j.as_bytes()), scope))
+        })
+    };
+    match address {
+        Address::Sapling(pa) => sapling_at(pa),
+        Address::Unified(ua) => {
+            if ua.pq_transparent().is_some() {
+                return None;
+            }
+            let found = match (ua.sapling().map(sapling_at), ua.orchard().map(orchard_at)) {
+                (None, None) => None,
+                (Some(j), None) | (None, Some(j)) => j,
+                (Some(a), Some(b)) => a.filter(|a| Some(*a) == b),
+            }?;
+            if let Some(t) = ua.transparent() {
+                let (j, scope) = found;
+                if scope != Scope::External {
+                    return None;
+                }
+                let full = ufvk.address(j, UnifiedAddressRequest::ALLOW_ALL).ok()?;
+                if full.transparent() != Some(t) {
+                    return None;
+                }
+            }
+            Some(found)
+        }
+        _ => None,
+    }
+}
+
 impl Store {
     /// The address the note listings give a note `account` received at
     /// diversifier index `j` (see the module documentation).

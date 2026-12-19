@@ -454,6 +454,22 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   On a wallet without spending keys (watch-only, offline signing) its outputs
   are `spendable: false` and `solvable: true`.
 
+- Address checks: `validateaddress`, `getaddressinfo` and `z_validateaddress`
+  report `receiver_types`, the receivers an address carries (`pq` or
+  `transparent`, then `sapling`, `orchard`: a unified address lists each; a
+  bare address is its one receiver). For a unified address
+  `z_validateaddress` also lists them as `receivers` in the names
+  `z_getaddressforaccount` takes (`p2pkh` for transparent). `ismine` is true
+  for an address made of this wallet's receivers at one diversifier index,
+  whether or not this wallet handed it out: one issued from the same seed by
+  another wallet counts without `zipherd_importaddresses`, and so does a
+  change (internal) address (`getaddressinfo` reports `ischange: true`). A
+  transparent receiver in such an address must be the key's at that index.
+  An address that mixes this wallet's receivers with someone else's, or this
+  wallet's from two indices, is not the wallet's. Spending RPCs that need one
+  of the wallet's own addresses (a `fromaddress`, a shielding or merge
+  destination) accept these too.
+
 - **`listunspent` lists shielded notes too** (node store), in the shape zecd
   uses: `listunspent ( minconf maxconf ["address",...] include_unsafe )`
   returns the transparent outputs, then one entry per unspent shielded note,
@@ -504,8 +520,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     zipherd the addresses that were given to payers, once:
     `zipherd_importaddresses ["address", ...]` (extension) records each
     unified address made of this wallet's receivers as handed out by this
-    wallet. Notes there are then listed under those strings, the addresses
-    count as the wallet's own, and their indices are not handed out again.
+    wallet. Notes there are then listed under those strings and their
+    indices are not handed out again (they already count as the wallet's
+    own in `ismine`).
     Other kinds of address are skipped. The answer counts what was
     `imported`, `already_known` and `skipped`, and names the addresses that
     are `not_ours` or `kept` (this wallet had handed out another string at
