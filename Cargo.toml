@@ -8,10 +8,16 @@ description = "Shielded Zcash wallet server for exchanges and mining pools, spea
 publish = false
 
 [dependencies]
+# Coinholder voting (ZIP 1244). 5.5.0 is the last release on Common 7.0.0 and
+# pins the wallet libraries at 0.2.0-rc.2; later releases need Common
+# 7.0.1 prereleases.
 zcash_voting = { version = "=5.5.0" }
 # Zakura wallet stack, one Common family, all from crates.io: wallet libraries
-# 0.2.0-rc.3 (364a7f8) with Common 7.0.0 (910a126) and Bonsai zpq-blake2-160
-# 0.4.0. Common 7.0.0 carries the Mainnet NU8 height (3,685,000) and ZIP 317
+# 0.2.0-rc.2 with Common 7.0.0 (910a126) and Bonsai zpq-blake2-160 0.4.0.
+# rc.3 differs from rc.2 only in the SDK store's ZIP 333 discovery window
+# (zakura-pq-keys `external_discovery_end`, client-sqlite `pq_transparent`),
+# which zipherd does not use: its Bonsai discovery is its own (lean_pq).
+# Common 7.0.0 carries the Mainnet NU8 height (3,685,000) and ZIP 317
 # revision 3 fees. Versions are pinned exactly so a prerelease never joins.
 zcash_client_backend = { package = "zakura-client-backend", version = "=0.2.0-rc.2", features = ["sync", "lightwalletd-tonic-tls-webpki-roots", "lightwalletd-tonic-transport", "orchard", "transparent-inputs", "pczt"] }
 zcash_client_sqlite = { package = "zakura-client-sqlite", version = "=0.2.0-rc.2", features = ["orchard", "transparent-inputs", "serde"] }
