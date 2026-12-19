@@ -26,7 +26,6 @@ fn param_err(msg: impl Into<String>) -> RpcError {
 pub const NODE_METHODS: &[&str] = &[
     "getblockhash",
     "getblockheader",
-    "getnetworkinfo",
     "getconnectioncount",
     "getpeerinfo",
     "getmempoolinfo",
@@ -54,6 +53,86 @@ pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Valu
             .map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")));
     }
     result.map_err(node_error)
+}
+
+/// zipherd's version as a number, in zcashd's `CLIENT_VERSION` encoding:
+/// `major * 1_000_000 + minor * 10_000 + patch * 100 + build`, where build is
+/// 50 for a release and 25 for a pre-release (zcashd: 0-24 beta, 25-49
+/// release candidate, 50 release). 0.5.0 is 50050; zcashd 5.4.2 is 5040250.
+pub fn version_number() -> u64 {
+    let n = |s: &str| s.parse::<u64>().unwrap_or(0);
+    encode_version(
+        n(env!("CARGO_PKG_VERSION_MAJOR")),
+        n(env!("CARGO_PKG_VERSION_MINOR")),
+        n(env!("CARGO_PKG_VERSION_PATCH")),
+        !env!("CARGO_PKG_VERSION_PRE").is_empty(),
+    )
+}
+
+fn encode_version(major: u64, minor: u64, patch: u64, pre_release: bool) -> u64 {
+    major * 1_000_000 + minor * 10_000 + patch * 100 + if pre_release { 25 } else { 50 }
+}
+
+/// zipherd's user agent, as `getnetworkinfo.subversion`: `/zipherd:0.5.0/`.
+pub fn subversion() -> String {
+    format!("/zipherd:{}/", env!("CARGO_PKG_VERSION"))
+}
+
+/// The source commit of this build: `ZIPHERD_REV` at compile time, else the
+/// `zipherd.rev` file release archives place next to the binary.
+fn build_rev() -> Option<String> {
+    static REV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    REV.get_or_init(|| {
+        let valid = |s: &str| {
+            let s = s.trim();
+            ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+        };
+        option_env!("ZIPHERD_REV").and_then(valid).or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let text = std::fs::read_to_string(exe.parent()?.join("zipherd.rev")).ok()?;
+            valid(&text)
+        })
+    })
+    .clone()
+}
+
+/// `zipherd_version` → `{version, rev, network}`: this zipherd's version, the
+/// source commit when the build records one (else null), and its network.
+pub fn zipherd_version(state: &Arc<AppState>) -> RpcResult {
+    Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "rev": build_rev(),
+        "network": state.config.chain.bitcoind_name(),
+    }))
+}
+
+/// `getnetworkinfo`: zipherd itself in `version` and `subversion`; the node's
+/// answer otherwise (connections, relay fee, ...), with its own version and
+/// user agent kept as `node_version` and `node_subversion`. Without a node
+/// backend only zipherd's fields are known.
+pub async fn getnetworkinfo(state: &Arc<AppState>) -> RpcResult {
+    let backend = Backend::from_config(&state.config).map_err(|e| RpcError::new(code::MISC_ERROR, e.to_string()))?;
+    let node = match backend {
+        Backend::Node(node) => Some(node.call("getnetworkinfo", json!([])).await.map_err(node_error)?),
+        _ => None,
+    };
+    Ok(network_info(node))
+}
+
+fn network_info(node: Option<Value>) -> Value {
+    let mut out = match node {
+        Some(Value::Object(mut m)) => {
+            let version = m.remove("version").unwrap_or(Value::Null);
+            let sub = m.remove("subversion").unwrap_or(Value::Null);
+            m.insert("node_version".into(), version);
+            m.insert("node_subversion".into(), sub);
+            m
+        }
+        _ => serde_json::Map::new(),
+    };
+    out.insert("version".into(), json!(version_number()));
+    out.insert("subversion".into(), json!(subversion()));
+    Value::Object(out)
 }
 
 /// The node's own error code and message when it answered with one (for
@@ -306,6 +385,27 @@ mod tests {
         assert_eq!((r.code, r.message.as_str()), (-5, "No such mempool or main chain transaction"));
         let r = node_error(anyhow::anyhow!("connection refused"));
         assert_eq!(r.code, code::MISC_ERROR);
+    }
+
+    /// getnetworkinfo described the node (`/Zakura:1.10.0/`, 1100000): it
+    /// now names zipherd and keeps the node's under `node_*`.
+    #[test]
+    fn network_info_reports_zipherd_and_keeps_the_node_apart() {
+        assert_eq!(encode_version(5, 4, 2, false), 5_040_250, "zcashd's encoding");
+        assert_eq!(encode_version(0, 5, 0, false), 50_050);
+        assert_eq!(encode_version(0, 6, 0, true), 60_025);
+        let node =
+            json!({"version": 1_100_000, "subversion": "/Zakura:1.10.0/", "connections": 8, "relayfee": 0.000001});
+        let v = network_info(Some(node));
+        assert_eq!(v["version"], json!(version_number()));
+        assert_eq!(v["subversion"], json!(format!("/zipherd:{}/", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(v["node_version"], json!(1_100_000));
+        assert_eq!(v["node_subversion"], json!("/Zakura:1.10.0/"));
+        assert_eq!((v["connections"].clone(), v["relayfee"].clone()), (json!(8), json!(0.000001)));
+        let alone = network_info(None);
+        assert_eq!(alone["subversion"], v["subversion"]);
+        assert!(alone.get("node_version").is_none());
+        assert!(!NODE_METHODS.contains(&"getnetworkinfo"), "no longer forwarded unchanged");
     }
 
     #[test]

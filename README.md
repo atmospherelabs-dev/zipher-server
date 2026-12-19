@@ -176,9 +176,40 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `z_getaddressforaccount` (receiver types, exact diversifier index),
   `getbalance`, `getbalances`, `waitforsync`, `waitfor*`, `ping`, `getrpcinfo`,
   `help`, `uptime`, `stop`.
-- Health endpoints for probes (`health_port`): `/healthz`, `/readyz` (`readiness`
-  = `synced`, `scanned` or `connected`; `max_scan_lag`) and `/status`. They
-  report sync state only and never wait on the wallet.
+  - `getwalletinfo` has zcashd's and Bitcoin Core's fields: `walletversion`
+    (169900), `format` (`"sqlite"`), `txcount` (transactions recorded for
+    the wallet; on the node store it grows as history is fetched),
+    `keypoolsize` 1 and `keypoolsize_hd_internal` 0 (addresses are derived
+    on demand), `enhanced_through` (history, memos included, is complete
+    through this height; the scanned height once every transaction is
+    fetched), `fetch_memos` (always `true`: zipherd fetches every full
+    transaction) and `scanning`: `false` when synced, else
+    `{"duration": seconds since the wallet fell behind, "progress": 0..1}`.
+  - `getbalance ( "*" minconf )` returns spendable shielded funds. Only mined
+    funds are spendable, so `minconf` 0 answers as 1, as `listunspent` does
+    (`z_gettotalbalance 0` does add unmined outputs to the wallet).
+  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.5.0/` and
+    `version` zipherd's version in zcashd's encoding (`major*1000000 +
+    minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.5.0
+    is 50050). On the node backend the node's other fields follow
+    (`connections`, `relayfee`, ...), its own version and user agent as
+    `node_version` and `node_subversion`.
+  - `zipherd_version` returns `{"version", "rev", "network"}`: `rev` is the
+    source commit (`zipherd.rev` next to a release binary, or `ZIPHERD_REV`
+    at build time), `null` when the build records none.
+- Health endpoints for probes and wallet pages: `/healthz`, `/readyz` and
+  `/status`. **They are off by default: set `health_port` (for example
+  `health_port = 8283` in `zipherd.toml`) to serve them** on `127.0.0.1`
+  (`health_bind` for another address; a non-loopback one needs
+  `rpcallowremote = true`). They need no credentials, report sync state
+  only and never wait on the wallet. `/status` (always 200) and `/readyz`
+  (200 when ready, else 503 with a `reason`) return `ready`, `locked`
+  (needs `walletpassphrase` to send) and per wallet under `wallets.<name>`
+  `scan_lag` (blocks behind the node's tip), `chain_tip`, `scanned` and
+  history progress, in the same shape as zecd's status listener.
+  `readiness` (`synced`, `scanned` or `connected`) and `max_scan_lag` decide
+  when a wallet counts as ready. Example: `curl -s
+  http://127.0.0.1:8283/status`.
 - Sends: `walletpassphrase`/`walletlock` (timed unlock, as in Bitcoin Core),
   `sendtoaddress`, `sendmany`, and `z_sendmany` (hex memos, zcashd privacy
   policy for transparent recipients) with `z_getoperationstatus`,
@@ -582,7 +613,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     at most once a minute (in batches), and `zipherd_listevents` shows
     them as they are recorded; `listsinceblock` and `listtransactions`
     answer as usual.
-    Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
+    Meanwhile `getwalletinfo` reports `scanning: {"duration": s, "progress": 1.0,
     "fetching_transactions": true, "remaining_transactions": n,
     "history_height": h}`, `/status` shows `history_remaining`, and
     `waitforsync` waits for it. History (and with it `listtransactions` and
