@@ -371,41 +371,56 @@ pub async fn z_listtransactions(state: &Arc<AppState>, params: &[Value]) -> RpcR
             .collect();
         let stop = all.len().saturating_sub(from);
         let begin = stop.saturating_sub(count);
-        let out = all[begin..stop].iter().map(|e| z_entry(e, tip)).collect();
+        let out = all[begin..stop]
+            .iter()
+            .map(|e| z_entry(e, tip, |h| w.block_hash_hex(h)))
+            .collect::<anyhow::Result<Vec<_>>>()?;
         Ok(Value::Array(out))
     })
     .await
 }
 
-fn z_entry(e: &crate::history::Entry, tip: u32) -> Value {
+/// One `z_listtransactions` entry, in zcashd's vocabulary with zecd's
+/// transaction metadata: confirmations -1 once expired unmined, `time` its
+/// block's time else when the wallet created it else 0, `address` "" when the
+/// output has none, and `blockhash` / `blockindex` / `expiryheight` where the
+/// store knows them (no node or block lookup per entry).
+fn z_entry(
+    e: &crate::history::Entry,
+    tip: u32,
+    block_hash: impl Fn(u32) -> anyhow::Result<Option<String>>,
+) -> anyhow::Result<Value> {
     let send = e.category == "send";
-    let status = match e.mined_height {
-        Some(_) => "mined",
-        None if e.expired => "expired",
-        None => "waiting",
-    };
-    let confirmations = e.mined_height.map_or(0, |h| i64::from(tip.saturating_sub(h)) + 1);
     let mut v = json!({
         "txid": e.txid,
-        "status": status,
-        "confirmations": confirmations,
-        "time": e.block_time,
+        "status": crate::history::status(e),
+        "confirmations": crate::history::confirmations(e, tip),
+        "time": crate::history::tx_time(e),
         "walletconflicts": [],
         "pool": e.pool,
         "category": e.category,
         "amount": crate::history_rpc::zec_signed(e.amount_zat),
         "amountZat": e.amount_zat,
-        "address": e.address,
+        "address": e.address.as_deref().unwrap_or(""),
         "outindex": e.vout,
         "change": false,
         "outgoing": send,
     });
     let obj = v.as_object_mut().expect("object");
     if let Some(h) = e.mined_height {
+        if let Some(hash) = crate::history::entry_block_hash(e, &block_hash)? {
+            obj.insert("blockhash".into(), json!(hash));
+        }
         obj.insert("blockheight".into(), json!(h));
+        if let Some(i) = e.meta.tx_index {
+            obj.insert("blockindex".into(), json!(i));
+        }
         if let Some(t) = e.block_time {
             obj.insert("blocktime".into(), json!(t));
         }
+    }
+    if let Some(x) = e.meta.expiry_height {
+        obj.insert("expiryheight".into(), json!(x));
     }
     if send && let Some(fee) = e.fee_zat {
         obj.insert("fee".into(), json!(crate::history_rpc::zec_signed(fee)));
@@ -425,5 +440,5 @@ fn z_entry(e: &crate::history::Entry, tip: u32) -> Value {
             }
         }
     }
-    v
+    Ok(v)
 }

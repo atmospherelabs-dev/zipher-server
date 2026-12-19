@@ -391,9 +391,12 @@ const METHODS: &[(&str, &str)] = &[
         "z_sendmany",
         "z_sendmany \"fromaddress\"|\"ANY_ORCHARD\"|\"ANY_TADDR\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf fee \"privacyPolicy\" )",
     ),
-    ("gettransaction", "gettransaction \"txid\""),
-    ("listsinceblock", "listsinceblock ( \"blockhash\" target_confirmations )"),
-    ("listtransactions", "listtransactions ( \"*\" count skip )"),
+    ("gettransaction", "gettransaction \"txid\" ( include_watchonly verbose asOfHeight )"),
+    (
+        "listsinceblock",
+        "listsinceblock ( \"blockhash\" target_confirmations include_watchonly include_removed include_change asOfHeight )  (an unknown well-formed hash replays all history; asOfHeight only -1)",
+    ),
+    ("listtransactions", "listtransactions ( \"*\" count skip include_watchonly asOfHeight )"),
     ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
     (
         "listunspent",
@@ -1576,6 +1579,282 @@ mod tests {
         }
         let next = call(format!(r#"{{"method":"listsinceblock","params":["{last}"],"id":1}}"#)).await;
         assert_eq!(next["result"]["transactions"].as_array().map(|a| a.len()), Some(1), "deposit missed: {next}");
+    }
+
+    /// A wallet with history of every shape for the history RPC tests: the
+    /// fixture's deposit (05, mined at 950), our unmined send (11, created at
+    /// 1_700_000_500, expiring at 1_040), our expired send (12), a coinbase
+    /// (13, mined at 960) and someone else's unmined payment to us (14).
+    async fn history_shapes_state(dir: &std::path::Path) -> Arc<AppState> {
+        let s = lean_state(dir);
+        let lean = s.backend.lean().unwrap().lock().await;
+        let tx = |id: u8, height: Option<u32>, coinbase: bool, fee: Option<i64>, expiry: u32, raw: Vec<u8>| {
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        vec![id; 32],
+                        height,
+                        height.map(|_| vec![0xeeu8; 32]),
+                        height.map(|h| 1_700_000_000 + i64::from(h)),
+                        coinbase,
+                        fee,
+                        expiry,
+                        raw
+                    ],
+                )
+                .unwrap();
+        };
+        let out = |id: u8, kind: u8, address: &str, value: i64| {
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 0, ?2, ?3, ?4)",
+                    rusqlite::params![vec![id; 32], kind, address, value],
+                )
+                .unwrap();
+        };
+        // A v5 transaction's header: version 5, overwintered.
+        tx(0x11, None, false, Some(1_000), 1_040, vec![0x05, 0, 0, 0x80, 1, 2, 3]);
+        out(0x11, crate::lean_h::SEND, "tmPayee", 7_000);
+        lean.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', 1001, 1040, 1000, 0, 1700000500)",
+                [vec![0x11u8; 32]],
+            )
+            .unwrap();
+        tx(0x12, None, false, Some(1_000), 990, vec![0]);
+        out(0x12, crate::lean_h::SEND, "tmPayee", 8_000);
+        tx(0x13, Some(960), true, None, 0, vec![0]);
+        out(0x13, crate::lean_h::RECEIVE, "tmMiner", 625_000);
+        tx(0x14, None, false, None, 0, vec![0]);
+        out(0x14, crate::lean_h::RECEIVE, "tmDeposit", 9_000);
+        drop(lean);
+        s
+    }
+
+    /// The transaction fields zcashd and zecd give on every history entry
+    /// (Bitcoin Core's `WalletTxToJSON`), each present and typed.
+    fn assert_wallet_tx_fields(e: &Value) {
+        for k in ["address", "category", "label", "pool", "txid"] {
+            assert!(e[k].is_string(), "{k}: {e}");
+        }
+        assert_eq!(e["label"], json!(""));
+        assert!(e["amount"].is_f64(), "{e}");
+        for k in ["amountZat", "vout", "confirmations", "time", "timereceived"] {
+            assert!(e[k].is_i64(), "{k}: {e}");
+        }
+        assert_eq!(e["walletconflicts"], json!([]), "{e}");
+        assert_eq!(e["bip125-replaceable"], json!("no"), "{e}");
+        assert_eq!(e["involvesWatchonly"], json!(true), "the fixture holds no spending key: {e}");
+        if e["confirmations"].as_i64().unwrap() > 0 {
+            assert!(e["blockhash"].is_string() && e["blockheight"].is_u64() && e["blocktime"].is_i64(), "{e}");
+            assert!(e.get("trusted").is_none(), "{e}");
+        } else {
+            assert!(e["trusted"].is_boolean(), "{e}");
+            assert!(e.get("blockhash").is_none() && e.get("blockheight").is_none(), "{e}");
+        }
+        if e["category"] == "send" {
+            assert!(e["abandoned"].is_boolean() && e["fee"].is_f64(), "{e}");
+        }
+    }
+
+    /// `listtransactions`, `listsinceblock` and `gettransaction` carry the
+    /// transaction fields zcashd and zecd give (`time` and `timereceived`
+    /// always, `trusted` when unmined, `walletconflicts`, `blockindex`,
+    /// `bip125-replaceable`, and on `gettransaction` `status`, `expiryheight`,
+    /// `amountZat` and `version`), from what the store keeps.
+    #[tokio::test]
+    async fn history_entries_carry_the_transaction_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let l = call(r#"{"method":"listtransactions","params":["*",100],"id":1}"#.into()).await;
+        let l = l["result"].as_array().unwrap().clone();
+        assert_eq!(l.len(), 5, "{l:?}");
+        let by = |id: u8| l.iter().find(|e| e["txid"] == json!(format!("{id:02x}").repeat(32))).unwrap().clone();
+        for e in &l {
+            assert_wallet_tx_fields(e);
+        }
+        let deposit = by(0x05);
+        assert_eq!(
+            (deposit["time"].clone(), deposit["timereceived"].clone()),
+            (json!(1_700_000_000), json!(1_700_000_000))
+        );
+        assert!(deposit.get("blockindex").is_none(), "the node store does not know its place in the block");
+        let sent = by(0x11);
+        assert_eq!(sent["trusted"], json!(true), "our own send, still minable");
+        assert_eq!(sent["time"], json!(1_700_000_500), "unmined: when the wallet created it");
+        assert_eq!(sent["amountZat"], json!(-7_000));
+        let expired = by(0x12);
+        assert_eq!((expired["confirmations"].clone(), expired["trusted"].clone()), (json!(-1), json!(false)));
+        assert_eq!(expired["abandoned"], json!(true));
+        let coinbase = by(0x13);
+        assert_eq!((coinbase["blockindex"].clone(), coinbase["generated"].clone()), (json!(0), json!(true)));
+        assert_eq!(coinbase["blockhash"], json!("ee".repeat(32)));
+        let foreign = by(0x14);
+        assert_eq!((foreign["trusted"].clone(), foreign["time"].clone()), (json!(false), json!(0)));
+
+        // listsinceblock: the same entries.
+        let since = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        assert_eq!(since["result"]["transactions"].as_array().unwrap(), &l, "{since}");
+
+        // gettransaction: top-level fields.
+        let get = |id: u8| {
+            call(format!(r#"{{"method":"gettransaction","params":["{}"],"id":1}}"#, format!("{id:02x}").repeat(32)))
+        };
+        let g = get(0x11).await["result"].clone();
+        for k in ["amountZat", "confirmations", "time", "timereceived", "expiryheight", "version"] {
+            assert!(g[k].is_i64(), "{k}: {g}");
+        }
+        assert_eq!(g["amountZat"], json!(-7_000));
+        assert_eq!(g["version"], json!(5));
+        assert_eq!(g["status"], json!("waiting"));
+        assert_eq!(g["expiryheight"], json!(1_040));
+        assert_eq!(g["trusted"], json!(true));
+        assert_eq!(g["time"], json!(1_700_000_500));
+        assert_eq!(g["timereceived"], json!(1_700_000_500));
+        assert_eq!(g["walletconflicts"], json!([]));
+        assert_eq!(g["bip125-replaceable"], json!("no"));
+        assert!(g["fee"].is_f64() && g["details"].is_array(), "{g}");
+        let g = get(0x12).await["result"].clone();
+        assert_eq!((g["status"].clone(), g["confirmations"].clone()), (json!("expired"), json!(-1)));
+        assert_eq!(g["trusted"], json!(false));
+        let g = get(0x05).await["result"].clone();
+        assert_eq!(g["status"], json!("mined"));
+        assert_eq!((g["blockheight"].clone(), g["confirmations"].clone()), (json!(950), json!(51)));
+        assert_eq!((g["time"].clone(), g["timereceived"].clone()), (json!(1_700_000_000), json!(1_700_000_000)));
+        assert!(g.get("trusted").is_none() && g["blockhash"].is_string(), "{g}");
+        assert!(g["walletconflicts"].is_array() && g["bip125-replaceable"].is_string(), "{g}");
+        let g = get(0x13).await["result"].clone();
+        assert_eq!(g["blockindex"], json!(0));
+    }
+
+    /// `listsinceblock` from a checkpoint the wallet no longer has (pruned,
+    /// reorged away, or a cursor from a rebuilt store) replays the history it
+    /// keeps instead of failing forever; a malformed hash is still -5, and
+    /// `lastblock` is always a hash string.
+    #[tokio::test]
+    async fn listsinceblock_replays_history_from_an_unknown_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let all = call(r#"{"method":"listsinceblock","id":1}"#.into()).await["result"].clone();
+        assert_eq!(all["transactions"].as_array().unwrap().len(), 5);
+        let unknown = "f1".repeat(32);
+        let r = call(format!(r#"{{"method":"listsinceblock","params":["{unknown}"],"id":1}}"#)).await;
+        assert_eq!(r["result"], all, "{r}");
+        for bad in ["xyz", "abcd", &"zz".repeat(32), &"ab".repeat(33)] {
+            let r = call(format!(r#"{{"method":"listsinceblock","params":["{bad}"],"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code::INVALID_ADDRESS), "{bad}: {r}");
+        }
+        // A known checkpoint still narrows: only what was mined above the
+        // coinbase's block (960), and the unmined.
+        let known = "ee".repeat(32);
+        let r = call(format!(r#"{{"method":"listsinceblock","params":["{known}"],"id":1}}"#)).await;
+        assert_eq!(r["result"]["transactions"].as_array().unwrap().len(), 3, "{r}");
+        assert!(r["result"]["lastblock"].is_string(), "{r}");
+
+        // No complete height yet: the null hash, never null, and passing it
+        // back replays everything.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn.execute("DELETE FROM meta WHERE key = 'hist_height'", []).unwrap();
+        }
+        let r = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        let zeros = "00".repeat(32);
+        assert_eq!(r["result"]["lastblock"], json!(zeros), "{r}");
+        let again = call(format!(r#"{{"method":"listsinceblock","params":["{zeros}"],"id":1}}"#)).await;
+        assert_eq!(again["result"]["transactions"], r["result"]["transactions"], "{again}");
+    }
+
+    /// The history RPCs' watch-only and historical arguments: accepted where
+    /// they change nothing, refused where honouring them is not possible
+    /// (zipherd keeps no history as of a past height), never ignored into
+    /// silently current data.
+    #[tokio::test]
+    async fn history_rpcs_accept_or_refuse_watch_only_and_historical_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |method: &str, params: &str| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let txid = "05".repeat(32);
+        // Accepted: watch-only flags, null cursors, asOfHeight null or -1.
+        for (method, params) in [
+            ("listtransactions", r#"["*",10,0,true,-1]"#),
+            ("listtransactions", r#"[null,null,null,null,null]"#),
+            ("listsinceblock", r#"[null,1,true,true,false,-1]"#),
+            ("listsinceblock", r#"[null,null,null,null,null,null]"#),
+            ("listreceivedbyaddress", r#"[1,false,true,null,false,-1]"#),
+        ] {
+            let r = call(method, params).await;
+            assert!(r["error"].is_null() && !r["result"].is_null(), "{method} {params}: {r}");
+        }
+        let r = call("gettransaction", &format!(r#"["{txid}",true,false,-1]"#)).await;
+        assert!(r["error"].is_null(), "{r}");
+        // include_removed false drops `removed`; the default keeps it.
+        let r = call("listsinceblock", r#"[null,1,false,false]"#).await;
+        assert!(r["result"].get("removed").is_none() && r["result"]["lastblock"].is_string(), "{r}");
+        assert_eq!(call("listsinceblock", "[]").await["result"]["removed"], json!([]));
+        // Refused: a past height (-8), change (-8), wrong types (-3).
+        for (method, params, want) in [
+            ("listtransactions", r#"["*",10,0,false,900]"#, code::INVALID_PARAMETER),
+            ("listsinceblock", r#"[null,1,false,true,false,900]"#, code::INVALID_PARAMETER),
+            ("listsinceblock", r#"[null,1,false,true,true]"#, code::INVALID_PARAMETER),
+            ("listreceivedbyaddress", r#"[1,false,false,null,false,900]"#, code::INVALID_PARAMETER),
+            ("listtransactions", r#"["*",10,0,"yes"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,"yes"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,false,"no"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,false,true,false,"900"]"#, code::TYPE_ERROR),
+        ] {
+            let r = call(method, params).await;
+            assert_eq!(r["error"]["code"], json!(want), "{method} {params}: {r}");
+        }
+        let r = call("gettransaction", &format!(r#"["{txid}",false,false,900]"#)).await;
+        assert_eq!(r["error"]["code"], json!(code::INVALID_PARAMETER), "{r}");
+        let r = call("gettransaction", &format!(r#"["{txid}","yes"]"#)).await;
+        assert_eq!(r["error"]["code"], json!(code::TYPE_ERROR), "{r}");
+    }
+
+    /// `z_listtransactions` gives zecd's transaction metadata: -1
+    /// confirmations once expired, a numeric `time` always, an `address`
+    /// string always, and `blockhash`, `blockindex`, `expiryheight` where known.
+    #[tokio::test]
+    async fn z_listtransactions_carries_expiry_time_address_and_block_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let r = post(s, Some("__cookie__:secret"), r#"{"method":"z_listtransactions","params":[100],"id":1}"#).await.1;
+        let l = r["result"].as_array().unwrap().clone();
+        assert_eq!(l.len(), 5, "{r}");
+        let by = |id: u8| l.iter().find(|e| e["txid"] == json!(format!("{id:02x}").repeat(32))).unwrap().clone();
+        for e in &l {
+            assert!(e["address"].is_string() && e["status"].is_string(), "{e}");
+            assert!(e["time"].is_i64() && e["confirmations"].is_i64() && e["amountZat"].is_i64(), "{e}");
+            assert_eq!(e["walletconflicts"], json!([]));
+        }
+        let expired = by(0x12);
+        assert_eq!((expired["confirmations"].clone(), expired["status"].clone()), (json!(-1), json!("expired")));
+        assert_eq!(expired["expiryheight"], json!(990));
+        let sent = by(0x11);
+        assert_eq!((sent["status"].clone(), sent["confirmations"].clone()), (json!("waiting"), json!(0)));
+        assert_eq!((sent["expiryheight"].clone(), sent["time"].clone()), (json!(1_040), json!(1_700_000_500)));
+        assert_eq!(by(0x14)["time"], json!(0));
+        let deposit = by(0x05);
+        assert_eq!(deposit["blockhash"], json!("cd".repeat(32)));
+        assert_eq!((deposit["blockheight"].clone(), deposit["time"].clone()), (json!(950), json!(1_700_000_000)));
+        assert!(deposit.get("expiryheight").is_none(), "expiry 0: never expires");
+        let coinbase = by(0x13);
+        assert_eq!((coinbase["blockindex"].clone(), coinbase["blockhash"].clone()), (json!(0), json!("ee".repeat(32))));
     }
 
     /// `gettransaction`'s hex for a mined transaction whose raw bytes the

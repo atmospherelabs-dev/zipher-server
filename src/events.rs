@@ -749,6 +749,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         }
     }
 

@@ -768,6 +768,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         };
         let entries = vec![
             e("aa", "generate", true, "MINER"),

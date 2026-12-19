@@ -786,6 +786,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         };
         // Two accounts' deposits in one pass, tagged by owner.
         let entries = vec![e("a", Some(90)), e("b", Some(95)), e("c", None)];
@@ -822,6 +823,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         };
         let read = |entries: Vec<Entry>, tip: u32, node_tip: Option<u32>| HistoryRead {
             entries,
@@ -871,6 +873,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         };
         let all: Vec<Entry> = (0..50).map(e).collect();
         let (tip, n) = (700, NotifyConfig { deposit_confirmations: 10, ..Default::default() });
@@ -933,6 +936,7 @@ mod tests {
             vout: 1,
             pool: "orchard",
             memo: Some(b"customer 42".to_vec()),
+            meta: Default::default(),
         };
         let p = deposit_payload(&e, 19, false);
         assert!(p.get("memo").is_none());
@@ -1071,6 +1075,7 @@ mod tests {
             vout,
             pool: if vout.is_multiple_of(2) { "orchard" } else { "transparent" },
             memo: None,
+            meta: Default::default(),
         }
     }
 
@@ -1776,6 +1781,7 @@ mod tests {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         };
         let read = |entries: Vec<Entry>, tip: u32, node_tip: Option<u32>| HistoryRead {
             entries,

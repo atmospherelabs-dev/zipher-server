@@ -12,6 +12,28 @@ Versioning](https://semver.org/).
   send entries carry `abandoned` (Bitcoin Core's field): `true` for a send
   that expired unmined, otherwise `false`. Callers that treat a missing
   field as unknown no longer hold their payouts.
+- `listsinceblock` from a well-formed block hash the wallet does not know
+  (pruned, reorged away or from a rebuilt store) replays the history the
+  wallet keeps, as zcashd does, instead of failing with -5 forever; a
+  malformed hash is still -5. `lastblock` is never `null`: the null hash
+  (64 zeros) when no block can be named yet.
+- `gettransaction`, `listtransactions` and `listsinceblock` carry the
+  transaction fields zcashd clients read: `time` and `timereceived` always
+  (also for unmined transactions), `trusted` for unmined ones,
+  `walletconflicts`, `bip125-replaceable`, `blockindex` where the store
+  knows it, `amountZat`, `label` and an `address` string on every entry;
+  `gettransaction` adds `status`, `expiryheight` and `version`, and gives
+  its transaction fields also for a transaction with no listed entry (a
+  shielding).
+- `z_listtransactions` reports -1 confirmations for an expired transaction,
+  a numeric `time` (never `null`), an `address` string (never `null`), and
+  `blockhash`, `blockindex` and `expiryheight` where known.
+- History calls accept zcashd's `include_watchonly` (entries of a watch-only
+  wallet are marked `involvesWatchonly`), `listsinceblock` honours
+  `include_removed` and refuses `include_change: true`, and `asOfHeight`
+  (`listtransactions`, `listsinceblock`, `gettransaction`,
+  `listreceivedbyaddress`) is accepted only as omitted, `null` or -1: a past
+  height is refused (-8) instead of answered with current data.
 - Zero-value shielded notes are no longer listed by `listunspent` and
   `z_listunspent`, counted by `zipherd_notesummary`, or selected as inputs
   (sends and note automation), as in zcashd.
