@@ -674,6 +674,9 @@ pub enum Work {
         to: String,
         amount: Option<zcash_protocol::value::Zatoshis>,
         min_conf: u32,
+        /// Which Bonsai coins it may take (`z_shieldcoinbase` from a Bonsai
+        /// address: that key's mature coinbase outputs).
+        pick: crate::lean_pq::PqPick,
     },
     /// Up to `max_notes` Sapling notes into the wallet's own address `to`
     /// (`zipherd_sweepsapling`). The notes are picked when it is built, so a
@@ -751,9 +754,12 @@ impl Work {
                 ids.sort();
                 h.update(format!("notes|{to}|{}", ids.join(";")).as_bytes());
             }
-            Work::PqSend { source, to, amount, min_conf } => {
+            Work::PqSend { source, to, amount, min_conf, pick } => {
                 let amount = amount.map_or_else(|| "max".to_string(), |a| a.into_u64().to_string());
                 h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
+                if *pick != crate::lean_pq::PqPick::default() {
+                    h.update(format!("|{pick:?}").as_bytes());
+                }
             }
             Work::SweepSapling { max_notes, to } => h.update(format!("sweepsapling|{to}|{max_notes}").as_bytes()),
         }
@@ -816,8 +822,8 @@ impl Work {
                 policy: wallet::default_policy(),
                 max_fee_zat,
             },
-            Work::PqSend { source, to, amount, min_conf } => {
-                send::Job::PqSend { source, to, amount, min_conf, coins: vec![], funding: vec![] }
+            Work::PqSend { source, to, amount, min_conf, pick } => {
+                send::Job::PqSend { source, to, amount, min_conf, pick, coins: vec![], funding: vec![] }
             }
             Work::SweepSapling { max_notes, to } => send::Job::SweepSapling {
                 max_notes,
@@ -1498,7 +1504,7 @@ async fn discard_refused(state: &Arc<AppState>, txid: &str, reason: &str) -> any
 /// under the store's lock and fetched from the node without it (the build
 /// checks again, under the lock, that every coin is still unspent and free).
 async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, RpcError> {
-    let send::Job::PqSend { source, to, amount, min_conf, .. } = job else { return Ok(job) };
+    let send::Job::PqSend { source, to, amount, min_conf, pick, .. } = job else { return Ok(job) };
     let err = |e: String| RpcError::new(code::WALLET_ERROR, e);
     let network = state.config.chain.network();
     let h = state.backend.handle().ok_or_else(|| err("post-quantum payments need the node store".into()))?;
@@ -1508,7 +1514,7 @@ async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, Rp
     let coins = {
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store".into()))?;
-        crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64()))
+        crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64()), pick)
             .map_err(|e| err(format!("{e:#}")))?
     };
     let funding = futures_util::future::try_join_all(crate::lean_pq::funding_txids(&coins).into_iter().map(|id| {
@@ -1523,7 +1529,7 @@ async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, Rp
         }
     }))
     .await?;
-    Ok(send::Job::PqSend { source, to, amount, min_conf, coins, funding })
+    Ok(send::Job::PqSend { source, to, amount, min_conf, pick, coins, funding })
 }
 
 /// Broadcasts in a row the node must refuse for an unknown anchor, on separate

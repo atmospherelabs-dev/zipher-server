@@ -100,7 +100,7 @@ pub(crate) fn default_profile() -> PqProfile {
 /// Parse `pq_profile`: custody/unpruned or regular/pruned.
 pub fn parse_profile(s: &str) -> Option<PqProfile> {
     match s {
-        "custody" | "unpruned" => Some(PqProfile::HighVolume),
+        "custody" | "unpruned" | "high-volume" => Some(PqProfile::HighVolume),
         "regular" | "pruned" => Some(PqProfile::Regular),
         _ => None,
     }
@@ -744,6 +744,102 @@ pub(crate) fn new_address_with(
     Ok(address)
 }
 
+/// Refused until the operator agrees to reuse the mining address.
+pub const MINING_REUSE: &str = "Payments to the same mining receiver are publicly linked. Set allow_reuse \
+                                (argument 5) to true to agree to reuse this address.";
+
+impl Store {
+    /// Whether `account` has its mining address (key 0, reused by consent).
+    pub fn pq_mining_enrolled(&self, account: u32) -> Result<bool> {
+        Ok(self.pq_meta(&format!("pq_mining_{account}"))?.is_some_and(|v| v != 0))
+    }
+
+    fn enroll_pq_mining(&self, account: u32) -> Result<()> {
+        self.conn.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [format!("pq_mining_{account}")])?;
+        Ok(())
+    }
+
+    /// The profile `account`'s keys have, if it has any or one is recorded.
+    fn pq_profile_known(&self, account: u32) -> Result<Option<PqProfile>> {
+        Ok(match self.pq_profile_recorded(account)? {
+            Some(p) => Some(p),
+            None if self.pq_keys.iter().any(|k| k.account == account) => Some(PqProfile::Regular),
+            None => None,
+        })
+    }
+}
+
+/// The mining address of `account`: its Bonsai key 0, the same for every
+/// block, as zecd's `z_getaddressforaccount 0 ["pq"] 0 mode true` gives it.
+/// Payments to it are publicly linked, so the first call needs
+/// `allow_reuse`. `profile` must match the account's keys when it has any;
+/// a new account takes it (or the configured default). The seed is needed
+/// only to derive key 0 the first time.
+pub fn mining_address(
+    store: &mut Store,
+    network: Network,
+    seed: Option<&SecretVec<u8>>,
+    account: u32,
+    profile: Option<PqProfile>,
+    allow_reuse: bool,
+) -> Result<String> {
+    active(&network, store.pq_next_height())?;
+    mining_address_with(store, account, profile, allow_reuse, default_profile(), |ctx, p| {
+        let seed = seed.ok_or_else(|| anyhow!("Error: Please enter the wallet passphrase with walletpassphrase first."))?;
+        derive_key(ctx, network, seed, account, 0, p)
+    })
+}
+
+/// [`mining_address`] with the default profile and key derivation given.
+pub(crate) fn mining_address_with(
+    store: &mut Store,
+    account: u32,
+    profile: Option<PqProfile>,
+    allow_reuse: bool,
+    default: PqProfile,
+    derive: impl FnOnce(&KeyCtx, PqProfile) -> Result<PqKey>,
+) -> Result<String> {
+    if !allow_reuse && !store.pq_mining_enrolled(account)? {
+        bail!(MINING_REUSE);
+    }
+    if hand_out_waits(store, account)? {
+        bail!("post-quantum discovery is still running; retry shortly");
+    }
+    let chosen = match (store.pq_profile_known(account)?, profile) {
+        (Some(have), Some(asked)) if have != asked => bail!(
+            "this wallet has {} post-quantum keys, not {} (one seed gives a different mining address under each)",
+            profile_name(have),
+            profile_name(asked)
+        ),
+        (Some(have), _) => have,
+        (None, asked) => asked.unwrap_or(default),
+    };
+    let tip = store.chain_tip.or(store.scanned_height()).unwrap_or(0);
+    let address = match store.pq_keys.iter_mut().find(|k| k.account == account && k.index == 0) {
+        Some(k) => {
+            if k.exposed_at.is_none() {
+                k.exposed_at = Some(tip);
+                store.conn.execute(
+                    "UPDATE pq_keys SET exposed_at = ?1 WHERE account = ?2 AND idx = 0",
+                    rusqlite::params![tip, account],
+                )?;
+            }
+            k.address.clone()
+        }
+        None => {
+            let mut key = derive(&key_ctx(store, account)?, chosen)?;
+            store.fix_pq_profile(account, chosen)?;
+            key.exposed_at = Some(tip);
+            let address = key.address.clone();
+            store.insert_pq_key(key)?;
+            store.note_pq_gap_used(account, gap_needed(&store.pq_keys, account, 0))?;
+            address
+        }
+    };
+    store.enroll_pq_mining(account)?;
+    Ok(address)
+}
+
 impl Store {
     /// Store keys of `profile` discovery found for `account`. An index the
     /// account already holds (an address handed out meanwhile) keeps its key,
@@ -1090,6 +1186,25 @@ pub enum PqSource {
     Bonsai,
 }
 
+/// Which of the account's Bonsai coins a payment may take: all of them by
+/// default; `z_shieldcoinbase` from a Bonsai address takes that key's
+/// mature coinbase outputs, at most `limit` of them.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PqPick {
+    /// Only coins at this key.
+    pub key: Option<u32>,
+    /// Only coinbase outputs (mature ones: a payment never takes an immature coin).
+    pub coinbase_only: bool,
+    /// At most this many coins, largest first.
+    pub limit: Option<usize>,
+}
+
+impl PqPick {
+    fn takes(&self, u: &PqUtxo) -> bool {
+        self.key.is_none_or(|k| k == u.key) && (!self.coinbase_only || u.coinbase)
+    }
+}
+
 /// A coin chosen for a payment, before its funding transaction is fetched.
 #[derive(Clone, Debug)]
 pub enum CoinRef {
@@ -1117,6 +1232,7 @@ pub fn select(
     source: PqSource,
     min_conf: u32,
     amount: Option<u64>,
+    pick: PqPick,
 ) -> Result<Vec<CoinRef>> {
     let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
     let coins: Vec<(u64, CoinRef)> = match source {
@@ -1134,12 +1250,15 @@ pub fn select(
         PqSource::Bonsai => store
             .pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.spendable(target, min_conf))
+            .filter(|u| u.account == account && pick.takes(u) && u.spendable(target, min_conf))
             .map(|u| (u.value_zat, CoinRef::Pq { txid: u.txid, index: u.index, key: u.key }))
             .collect(),
     };
     let mut coins = coins;
     coins.sort_by_key(|c| std::cmp::Reverse(c.0));
+    if coins.is_empty() && pick.coinbase_only {
+        bail!("no mature post-quantum coinbase outputs to shield");
+    }
     if coins.is_empty() {
         bail!(
             "no spendable {} coins with {min_conf} confirmations",
@@ -1150,7 +1269,7 @@ pub fn select(
         );
     }
     let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(target), source, n);
-    let fits = max_inputs(source);
+    let fits = pick.limit.map_or(max_inputs(source), |n| n.clamp(1, max_inputs(source)));
     let Some(amount) = amount else {
         return Ok(coins.into_iter().take(fits).map(|(_, c)| c).collect());
     };
@@ -1360,20 +1479,29 @@ pub fn pay_signed(
             }
         }
     }
-    // "shield": into the account's own Ironwood pool (internal address).
-    let shield = to == "shield";
-    let destination = if shield {
-        let fvk = usk.to_unified_full_viewing_key().orchard().cloned().ok_or_else(|| anyhow!("no Orchard key"))?;
+    // "shield": into the account's own Ironwood pool (internal address). A
+    // Unified Address with an Orchard receiver (this wallet's or another's,
+    // such as a pool's payout wallet) is paid in Ironwood too, with the
+    // account's outgoing viewing key so the wallet can read its output.
+    let fvk = usk.to_unified_full_viewing_key().orchard().cloned().ok_or_else(|| anyhow!("no Orchard key"))?;
+    let destination = if to == "shield" {
         Destination::Ironwood {
             network: network.network_type(),
             address: fvk.address_at(0u32, orchard::keys::Scope::Internal),
             ovk: None,
         }
+    } else if let Some(address) = ironwood_receiver(&network, to)? {
+        Destination::Ironwood {
+            network: network.network_type(),
+            address,
+            ovk: Some(fvk.to_ovk(orchard::keys::Scope::External)),
+        }
     } else {
         Destination::from_payment_address(&network, target, to)
             .map_err(|e| anyhow!("{to}: {e:?}"))?
-            .ok_or_else(|| anyhow!("{to} has a shielded receiver: pay it with sendtoaddress"))?
+            .ok_or_else(|| anyhow!("{to} has no Orchard receiver: pay it with sendtoaddress"))?
     };
+    let shield = matches!(destination, Destination::Ironwood { .. });
     // Legacy coins alone take caller change: one of our internal t-addresses.
     let change = match source {
         PqSource::Transparent => {
@@ -1440,6 +1568,21 @@ pub fn pay_signed(
     let expiry = u32::from(tx.expiry_height());
     let record = PqRecord { raw: raw.clone(), target: tip + 1, fee_zat, account, nullifiers: vec![], prevouts };
     Ok((PqPayment { txid: tx.txid().to_string(), raw, expiry }, record))
+}
+
+/// The Orchard receiver of `to`, a Unified Address with one and no expiry
+/// (paid in Ironwood after NU8); `None` for other addresses.
+pub(crate) fn ironwood_receiver(network: &Network, to: &str) -> Result<Option<orchard::Address>> {
+    match crate::wallet::decode_address(network, to) {
+        Some(zcash_keys::address::Address::Unified(ua)) if ua.pq_transparent().is_none() => match ua.orchard() {
+            Some(_) if ua.expiry_height().is_some() || ua.expiry_time().is_some() => {
+                bail!("{to} has an expiry; ask the recipient for an address without one")
+            }
+            Some(a) => Ok(Some(*a)),
+            None => Ok(None),
+        },
+        _ => Ok(None),
+    }
 }
 
 /// A signed post-quantum payment, ready to be recorded as ours.

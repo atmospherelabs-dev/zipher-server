@@ -136,6 +136,8 @@ pub enum Job {
         to: String,
         amount: Option<Zatoshis>,
         min_conf: u32,
+        /// Which Bonsai coins it may take (all by default).
+        pick: crate::lean_pq::PqPick,
         coins: Vec<crate::lean_pq::CoinRef>,
         funding: Vec<Vec<u8>>,
     },
