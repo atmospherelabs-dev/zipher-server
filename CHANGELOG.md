@@ -6,6 +6,14 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `gettransaction` hex (node store) is the mined transaction: a copy kept
+  from the mempool or from our own send, signed differently from the one
+  mined (same txid, e.g. re-signed by another wallet with the same seed),
+  is replaced by the block's bytes once mined (and by the new block's on a
+  reorg); a later unmined copy no longer overwrites a mined row.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

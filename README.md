@@ -907,7 +907,11 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   the hex of the others, and adding an account to the store fetches again
   the transactions it may have outputs in. A busy wallet's store is then a
   fraction of its size (a 20,000-transaction history: about 10 MiB instead
-  of 250 MiB). `"all"` keeps every one, as before.
+  of 250 MiB). `"all"` keeps every one, as before. Once a transaction is
+  mined, the kept bytes are the mined ones: a copy seen in the mempool or
+  built here, signed differently (same txid: since v5 the txid does not
+  commit to signatures), is replaced by the block's copy, so
+  `gettransaction`'s hex matches the node's `getrawtransaction`.
 - A store written by an earlier build drops the raw bytes of its mined
   transactions when zipherd starts (in batches; it logs how many). SQLite
   reuses the freed space but does not give it back to the file system; to
