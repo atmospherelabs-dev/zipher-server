@@ -690,8 +690,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   named. A zipherd wallet has one account: `z_getnewaccount` returns
   `{"account": 0}` the first time and refuses after that (a separate
   account is another wallet, `createwallet`). `getinfo` returns zcashd's
-  summary: `version` (zcashd's numeric encoding of zipherd's version),
-  `build`, `subversion`, `walletversion`, `balance` (as `getbalance`),
+  summary: `version` and `subversion` (as in `getnetworkinfo`), `build`,
+  `walletversion` (as in `getwalletinfo`), `balance` (as `getbalance`),
   `blocks` (the scanned height), `keypoolsize` (the deposit gap limit),
   `unlocked_until`, `paytxfee` 0, `errors`, and the node's
   `protocolversion`, `connections`, `difficulty` and `relayfee` (0, or

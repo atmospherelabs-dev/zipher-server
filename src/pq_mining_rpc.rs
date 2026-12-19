@@ -164,6 +164,8 @@ pub async fn listunspent(
         .pq_utxos
         .iter()
         .filter(|u| u.account == account && u.key == key && u.height > 0)
+        // An output locked with `lockunspent` is not listed (Bitcoin Core).
+        .filter(|u| !s.is_locked(account, &u.txid, u.index))
         .filter(|u| include_held || u.pending.is_none_or(|(_, exp)| exp != 0 && exp < target))
         .filter(|u| (minconf..=maxconf).contains(&confirmations(u, target)))
         .map(|u| entry(address, u, target, include_held))
@@ -229,7 +231,13 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
         let target = s.pq_next_height();
         s.pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.key == key && u.coinbase && u.spendable(target, 1))
+            .filter(|u| {
+                u.account == account
+                    && u.key == key
+                    && u.coinbase
+                    && u.spendable(target, 1)
+                    && !s.is_locked(account, &u.txid, u.index)
+            })
             .map(|u| u.value_zat)
             .collect()
     };

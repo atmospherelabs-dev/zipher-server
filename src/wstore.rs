@@ -1346,6 +1346,8 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         let id = self.id()?;
         let mut rows = self.store.unmined_outputs(id)?;
+        // A transparent output locked with `lockunspent` is not listed (Bitcoin Core).
+        rows.retain(|r| r.pool != crate::lean_h::P_TRANSPARENT || !self.store.is_locked(id, &r.txid, r.index));
         let mut listed: std::collections::HashMap<String, String> = Default::default();
         for row in rows.iter_mut().filter(|r| r.pool != crate::lean_h::P_TRANSPARENT) {
             if let Some(a) = &mut row.address {

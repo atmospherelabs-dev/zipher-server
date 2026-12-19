@@ -237,14 +237,6 @@ pub async fn z_getnotescount(state: &Arc<AppState>, params: &[Value]) -> RpcResu
 
 // ---------------------------------------------------------------- getinfo
 
-/// zcashd's numeric client version for `major.minor.patch`:
-/// `1000000 * major + 10000 * minor + 100 * patch + 50` (a release build).
-pub fn client_version(v: &str) -> u64 {
-    let mut parts = v.split(['.', '-']).map(|p| p.parse::<u64>().unwrap_or(0));
-    let (major, minor, patch) = (parts.next().unwrap_or(0), parts.next().unwrap_or(0), parts.next().unwrap_or(0));
-    1_000_000 * major + 10_000 * minor + 100 * patch + 50
-}
-
 /// A node answer, or `None` when there is no node or it does not answer
 /// within a few seconds (getinfo then reports the field as unknown).
 async fn ask_node(state: &Arc<AppState>, method: &str) -> Option<Value> {
@@ -274,11 +266,11 @@ pub async fn getinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let version = env!("CARGO_PKG_VERSION");
     let last_error = state.status.read().await.last_error.clone();
     Ok(json!({
-        "version": client_version(version),
+        "version": crate::extra_rpc::version_number(),
         "build": format!("v{version}"),
-        "subversion": format!("/zipherd:{version}/"),
+        "subversion": crate::extra_rpc::subversion(),
         "protocolversion": network.get("protocolversion").and_then(Value::as_u64).unwrap_or(0),
-        "walletversion": 60000,
+        "walletversion": crate::rpc::WALLET_VERSION,
         "balance": crate::wallet::zec_amount(balance),
         "blocks": blocks.unwrap_or(0),
         "timeoffset": 0,
@@ -424,13 +416,6 @@ pub async fn listlockunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResu
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn client_version_is_zcashds_encoding() {
-        assert_eq!(client_version("0.5.0"), 50_050);
-        assert_eq!(client_version("6.2.1"), 6_020_150);
-        assert_eq!(client_version("1.0.0-rc.1"), 1_000_050);
-    }
 
     use crate::rpc::tests::{lean_state, post, state};
 
@@ -745,9 +730,17 @@ mod tests {
             .unwrap()
             .len()
         };
+        // z_mergetoaddress's transparent selection (merge limits).
+        let merging = |lean: &mut crate::lean::Store| {
+            let db = crate::lean_db::LeanDb::new(lean, network);
+            let all = zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs;
+            crate::lean_db::merge_utxos(&db, 0, None, all, 50).unwrap().1.merging
+        };
         assert_eq!(pick(&mut lean), 1);
+        assert_eq!(merging(&mut lean), 1);
         lean.lock_utxos(0, &[([5; 32], 0)], false);
         assert_eq!(pick(&mut lean), 0, "a locked output is not selected");
+        assert_eq!(merging(&mut lean), 0, "a locked output is not merged");
     }
 
     #[tokio::test]
@@ -757,7 +750,10 @@ mod tests {
         let call = caller(&s);
         let i = call(r#"{"method":"getinfo","id":1}"#.into()).await;
         let i = &i["result"];
-        assert_eq!(i["version"], json!(client_version(env!("CARGO_PKG_VERSION"))), "{i}");
+        // One version encoding and wallet version with getnetworkinfo / getwalletinfo.
+        assert_eq!(i["version"], json!(crate::extra_rpc::version_number()), "{i}");
+        assert_eq!(i["subversion"], json!(crate::extra_rpc::subversion()), "{i}");
+        assert_eq!(i["walletversion"], json!(169_900), "as getwalletinfo: {i}");
         assert_eq!(i["build"], json!(format!("v{}", env!("CARGO_PKG_VERSION"))));
         assert_eq!(i["blocks"], json!(1_000));
         assert_eq!(i["testnet"], json!(true));

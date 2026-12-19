@@ -1154,7 +1154,7 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
 
 /// Bitcoin Core's `walletversion` for a current wallet (FEATURE_LATEST), as
 /// zcashd-compatible servers report it.
-const WALLET_VERSION: u32 = 169_900;
+pub(crate) const WALLET_VERSION: u32 = 169_900;
 
 /// `getwalletinfo`: Bitcoin Core's and zcashd's fields, with `scanning` as
 /// `{duration, progress}` while the wallet catches up and `false` when synced.
@@ -2610,6 +2610,11 @@ pub(crate) mod tests {
         assert_eq!(safe.as_array().unwrap().len(), 7);
         assert!(!safe.as_array().unwrap().contains(&z[6]));
         // maxconf 0: only what is not mined.
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[1], z[6], z[7]]));
+        // A transparent output locked with lockunspent is not listed, mined or not.
+        s.backend.lean().unwrap().lock().await.lock_utxos(0, &[([0x88; 32], 2)], false);
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[6], z[7]]), "locked unmined output");
+        s.backend.lean().unwrap().lock().await.unlock_all_utxos(0);
         assert_eq!(list("[0,0]".into()).await["result"], json!([z[1], z[6], z[7]]));
         // An address filter matches an unmined payment in any form of the
         // address; change matches none.
