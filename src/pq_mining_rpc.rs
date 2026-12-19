@@ -247,7 +247,8 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
         min_conf: 1,
         pick: PqPick { key: Some(key), coinbase_only: true, limit: Some(n) },
     };
-    let opid = crate::send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, work).await;
+    let context = json!({ "fromaddress": from, "toaddress": params.get(1).cloned().unwrap_or(Value::Null) });
+    let opid = crate::send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, work).await;
     Ok(json!({
         "remainingUTXOs": rest.len(),
         "remainingValue": zec(rest.iter().sum()),

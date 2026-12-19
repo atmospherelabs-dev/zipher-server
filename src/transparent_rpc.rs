@@ -287,6 +287,7 @@ pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         ctx,
         "z_shieldcoinbase",
         params,
+        json!({ "fromaddress": params.first().cloned().unwrap_or(Value::Null), "toaddress": to }),
         Work::Shield { from, filter: CoinbaseFilter::CoinbaseOnly, max_utxos: None },
     )
     .await;

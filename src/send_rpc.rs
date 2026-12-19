@@ -507,7 +507,14 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
     // Validate fully before queueing, as zcashd does.
     Work::Pay { recipients: recipients.clone(), minconf, source: source.clone() }.into_job(network)?;
 
-    let opid = spawn_operation(state, ctx, "z_sendmany", params, Work::Pay { recipients, minconf, source }).await;
+    // The call's context, named as zcashd and zecd echo it on the status object.
+    let context = json!({
+        "fromaddress": from,
+        "amounts": Value::Array(entries.clone()),
+        "minconf": params.get(2).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!(1)),
+    });
+    let opid =
+        spawn_operation(state, ctx, "z_sendmany", params, context, Work::Pay { recipients, minconf, source }).await;
     Ok(json!(opid))
 }
 
@@ -550,6 +557,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
     let shielded_limit = merge_limit(params.get(4), MERGE_DEFAULT_SHIELDED_LIMIT, "shielded")?;
     let policy = Privacy::parse(params.get(6))?;
     let network = state.config.chain.network();
+    let context = json!({ "fromaddresses": Value::Array(froms.clone()), "toaddress": to });
     if crate::wallet::decode_address(&network, &to).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"));
     }
@@ -633,9 +641,15 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
         }
         let max_utxos = counts.as_ref().map(|_| cap);
-        let opid =
-            spawn_operation(state, ctx, "z_mergetoaddress", params, Work::Shield { from: taddrs, filter, max_utxos })
-                .await;
+        let opid = spawn_operation(
+            state,
+            ctx,
+            "z_mergetoaddress",
+            params,
+            context,
+            Work::Shield { from: taddrs, filter, max_utxos },
+        )
+        .await;
         return Ok(merge_result(opid, counts.as_ref(), None));
     }
 
@@ -669,6 +683,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         ctx,
         "z_mergetoaddress",
         params,
+        context,
         Work::Merge { to, pools, memo, minconf: None, max_notes },
     )
     .await;
@@ -2038,11 +2053,14 @@ fn new_opid() -> String {
 }
 
 /// Queue `work` as a zcashd-style async operation and return its id.
+/// `context` is the named `params` object the status reports (zcashd and
+/// zecd build one per method, e.g. `{"fromaddress", "amounts", "minconf"}`).
 pub async fn spawn_operation(
     state: &Arc<AppState>,
     ctx: &Ctx,
     method: &'static str,
     params: &[Value],
+    context: Value,
     work: Work,
 ) -> String {
     let opid = new_opid();
@@ -2051,13 +2069,13 @@ pub async fn spawn_operation(
         // Bound memory: forget the oldest finished operations past the cap.
         if ops.len() >= MAX_OPERATIONS {
             let mut finished: Vec<(u64, String)> =
-                ops.values().filter(|o| o.finished()).map(|o| (o.creation_time, o.id.clone())).collect();
+                ops.values().filter(|o| o.finished()).map(|o| (o.seq, o.id.clone())).collect();
             finished.sort();
             for (_, id) in finished.into_iter().take(ops.len() + 1 - MAX_OPERATIONS) {
                 ops.remove(&id);
             }
         }
-        ops.insert(opid.clone(), Operation::new(&opid, method, params));
+        ops.insert(opid.clone(), Operation::new(&opid, method, context));
     }
     let (st, ctx, params_owned, id) = (Arc::clone(state), ctx.clone(), params.to_vec(), opid.clone());
     tokio::spawn(async move {
@@ -2065,7 +2083,7 @@ pub async fn spawn_operation(
         let started = std::time::Instant::now();
         let result = execute(&st, &ctx, method, &params_owned, work).await;
         set_status(&st, &id, |o| {
-            o.secs = started.elapsed().as_secs_f64();
+            o.secs = started.elapsed().as_secs();
             match result {
                 Ok(txid) => {
                     o.status = "success";
@@ -2091,24 +2109,31 @@ pub struct Operation {
     id: String,
     status: &'static str,
     creation_time: u64,
+    /// Creation order: `creation_time` has one-second resolution, so ties
+    /// are broken by this to list operations oldest first.
+    seq: u64,
     method: &'static str,
-    params: Vec<Value>,
+    params: Value,
     result: Option<Value>,
     error: Option<Value>,
-    secs: f64,
+    /// Whole seconds, as zecd reports `execution_secs`.
+    secs: u64,
 }
 
+static NEXT_OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Operation {
-    fn new(id: &str, method: &'static str, params: &[Value]) -> Self {
+    fn new(id: &str, method: &'static str, params: Value) -> Self {
         Self {
             id: id.to_string(),
             status: "queued",
             creation_time: unix_now(),
+            seq: NEXT_OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             method,
-            params: params.to_vec(),
+            params,
             result: None,
             error: None,
-            secs: 0.0,
+            secs: 0,
         }
     }
 
@@ -2116,13 +2141,13 @@ impl Operation {
         matches!(self.status, "success" | "failed")
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(self.id));
         m.insert("status".into(), json!(self.status));
         m.insert("creation_time".into(), json!(self.creation_time));
         m.insert("method".into(), json!(self.method));
-        m.insert("params".into(), Value::Array(self.params.clone()));
+        m.insert("params".into(), self.params.clone());
         if let Some(r) = &self.result {
             m.insert("result".into(), r.clone());
             m.insert("execution_secs".into(), json!(self.secs));
@@ -2142,46 +2167,89 @@ async fn set_status(state: &Arc<AppState>, id: &str, f: impl FnOnce(&mut Operati
     }
 }
 
+/// Whether `id` is an operation id as zcashd and zecd issue them:
+/// `opid-` and a UUID (hyphenated, or 32 bare hex digits).
+pub(crate) fn is_opid(id: &str) -> bool {
+    let Some(u) = id.strip_prefix("opid-") else { return false };
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    match u.len() {
+        32 => hex(u),
+        36 => {
+            u.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+        }
+        _ => false,
+    }
+}
+
+/// The operation ids a tracking call names: `None` for all of them. Absent,
+/// `null` and `[]` all mean every operation (zcashd: an empty list is no
+/// filter). A malformed id or a non-string element is `-8`, as in zecd; a
+/// well-formed id that is not known is skipped.
 fn opid_filter(params: &[Value]) -> Result<Option<Vec<String>>, RpcError> {
     match params.first() {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => Ok(None),
         Some(Value::Array(a)) => a
             .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operation ids must be strings"))
+            .map(|v| match v.as_str() {
+                Some(s) if is_opid(s) => Ok(s.to_string()),
+                Some(_) => Err(param_err("Invalid operation ID")),
+                None => Err(param_err("Invalid operation ID, expected a string")),
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
-        _ => Err(RpcError::new(code::TYPE_ERROR, "operationid must be an array")),
+        _ => Err(param_err("Invalid parameter, expected an array of operation ids")),
     }
+}
+
+/// The operations `keep` selects, oldest first (zcashd and zecd order).
+fn oldest_first(ops: &BTreeMap<String, Operation>, keep: impl Fn(&Operation) -> bool) -> Vec<&Operation> {
+    let mut v: Vec<&Operation> = ops.values().filter(|o| keep(o)).collect();
+    v.sort_by_key(|o| o.seq);
+    v
 }
 
 pub async fn z_getoperationstatus(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let filter = opid_filter(params)?;
     let ops = state.operations.lock().await;
-    Ok(Value::Array(
-        ops.values().filter(|o| filter.as_ref().is_none_or(|f| f.contains(&o.id))).map(Operation::to_json).collect(),
-    ))
+    let selected = oldest_first(&ops, |o| filter.as_ref().is_none_or(|f| f.contains(&o.id)));
+    Ok(Value::Array(selected.into_iter().map(Operation::to_json).collect()))
 }
 
-/// Returns finished operations and forgets them.
+/// Returns finished operations, oldest first, and forgets them.
 pub async fn z_getoperationresult(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let filter = opid_filter(params)?;
     let mut ops = state.operations.lock().await;
-    let ids: Vec<String> = ops
-        .values()
-        .filter(|o| o.finished() && filter.as_ref().is_none_or(|f| f.contains(&o.id)))
+    let ids: Vec<String> = oldest_first(&ops, |o| o.finished() && filter.as_ref().is_none_or(|f| f.contains(&o.id)))
+        .into_iter()
         .map(|o| o.id.clone())
         .collect();
     Ok(Value::Array(ids.iter().filter_map(|id| ops.remove(id)).map(|o| o.to_json()).collect()))
 }
 
+/// Operation ids, oldest first, optionally those in one state.
 pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let status = params.first().and_then(Value::as_str);
     let ops = state.operations.lock().await;
-    Ok(Value::Array(ops.values().filter(|o| status.is_none_or(|s| o.status == s)).map(|o| json!(o.id)).collect()))
+    let selected = oldest_first(&ops, |o| status.is_none_or(|s| o.status == s));
+    Ok(Value::Array(selected.into_iter().map(|o| json!(o.id)).collect()))
+}
+
+/// Record an operation in `status` (tests): `secs` is its run time when it succeeded.
+#[cfg(test)]
+pub(crate) async fn insert_test_operation(state: &Arc<AppState>, id: &str, status: &'static str, secs: u64) {
+    let mut op = Operation::new(id, "z_sendmany", json!({}));
+    op.status = status;
+    op.secs = secs;
+    if status == "success" {
+        op.result = Some(json!({ "txid": "00" }));
+    }
+    state.operations.lock().await.insert(id.to_string(), op);
+}
+
+/// One operation's status (non-destructive), if it is known.
+pub(crate) async fn operation_status(state: &Arc<AppState>, id: &str) -> Option<Value> {
+    state.operations.lock().await.get(id).map(Operation::to_json)
 }
 
 #[cfg(test)]

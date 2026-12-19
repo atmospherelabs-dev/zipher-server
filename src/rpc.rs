@@ -501,7 +501,7 @@ const METHODS: &[(&str, &str)] = &[
     ("sendrawtransaction", "sendrawtransaction \"hexstring\" ( maxfeerate )"),
     ("z_getaddressforaccount", "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index )"),
     ("z_listtransactions", "z_listtransactions ( count from includeWatchonly start_height end_height )"),
-    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_ms )"),
+    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_secs )"),
     ("getblockhash", "getblockhash height  (forwarded to the node)"),
     ("getblockheader", "getblockheader \"hash\" ( verbose )  (forwarded to the node)"),
     ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )  (forwarded to the node)"),
@@ -1024,6 +1024,52 @@ async fn scanned_height(state: &Arc<AppState>) -> Result<BlockHeight, RpcError> 
         .ok_or_else(|| RpcError::new(code::IN_WARMUP, "Wallet has not scanned any blocks yet"))
 }
 
+/// zcashd's `getblockchaininfo.upgrades` and `.consensus` for `network` at
+/// `height`: upgrades keyed by branch id in lowercase hex, each
+/// `{name, activationheight, status}`, and the branch ids of the tip and the
+/// next block (the one new transactions are built for).
+fn upgrades_json(network: &crate::net::Network, height: u32) -> (Value, Value) {
+    use zcash_protocol::consensus::{BranchId, NetworkUpgrade, Parameters};
+    let name = |nu: NetworkUpgrade| match nu {
+        NetworkUpgrade::Overwinter => "Overwinter",
+        NetworkUpgrade::Sapling => "Sapling",
+        NetworkUpgrade::Blossom => "Blossom",
+        NetworkUpgrade::Heartwood => "Heartwood",
+        NetworkUpgrade::Canopy => "Canopy",
+        NetworkUpgrade::Nu5 => "NU5",
+        NetworkUpgrade::Nu6 => "NU6",
+        NetworkUpgrade::Nu6_1 => "NU6.1",
+        NetworkUpgrade::Nu6_2 => "NU6.2",
+        NetworkUpgrade::Nu6_3 => "NU6.3",
+        NetworkUpgrade::Nu7 => "NU7",
+        NetworkUpgrade::Nu8 => "NU8",
+        #[allow(unreachable_patterns)]
+        _ => "unknown",
+    };
+    let mut upgrades = serde_json::Map::new();
+    for (nu, _) in crate::net::UPGRADES {
+        let Some(at) = network.activation_height(nu).map(u32::from) else { continue };
+        upgrades.insert(
+            format!("{:08x}", u32::from(nu.branch_id())),
+            json!({
+                "name": name(nu),
+                "activationheight": at,
+                "status": if height >= at { "active" } else { "pending" },
+            }),
+        );
+    }
+    let branch = |h: u32| format!("{:08x}", u32::from(BranchId::for_height(network, BlockHeight::from_u32(h))));
+    (Value::Object(upgrades), json!({ "chaintip": branch(height), "nextblock": branch(height.saturating_add(1)) }))
+}
+
+/// `getblockchaininfo`: the wallet's view of the chain, in the shape zcashd
+/// and zecd return. `blocks` is the scanned height, `headers` (and
+/// `estimatedheight`) the node's tip. `initialblockdownload` stays true
+/// (and `initial_block_download_complete` false) until the wallet has
+/// scanned to the tip *and* fetched every transaction the scan found, so a
+/// wallet still completing its history never looks ready. A wallet does not
+/// check proof of work or keep the chain: `difficulty` is 1 and
+/// `size_on_disk` 0, as in zecd.
 async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
     let scanned = with_w(state, |w| Ok(w.scanned_height()?.map(BlockHeight::from_u32))).await?;
     let status = state.status.read().await.clone();
@@ -1034,14 +1080,22 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
         None => None,
     };
     let progress = if headers == 0 { 0.0 } else { (blocks as f64 / headers as f64).min(1.0) };
+    let ibd = scanned.is_none() || headers.saturating_sub(blocks) > 1 || status.fetching_transactions;
+    let (upgrades, consensus) = upgrades_json(&state.config.chain.network(), headers);
     Ok(json!({
         "chain": state.config.chain.bitcoind_name(),
         "blocks": blocks,
         "headers": headers,
-        "bestblockhash": best,
+        "estimatedheight": headers,
+        "bestblockhash": best.unwrap_or_default(),
+        "difficulty": 1.0,
         "verificationprogress": progress,
-        "initialblockdownload": headers.saturating_sub(blocks) > 1,
+        "initialblockdownload": ibd,
+        "initial_block_download_complete": !ibd,
+        "size_on_disk": 0,
         "pruned": false,
+        "upgrades": upgrades,
+        "consensus": consensus,
         "warnings": status.last_error.map(|e| format!("sync: {e}")).unwrap_or_default(),
     }))
 }
@@ -3773,5 +3827,258 @@ mod tests {
         let (_, v) = post_with(s.clone(), None, &body).await;
         assert_eq!(v["error"], Value::Null, "{v}");
         assert!(crate::secrets::read_sealed(&s.config.seed_path(), &ok, "test").is_ok());
+    }
+
+    const OP_A: &str = "opid-ffffffff-0000-4000-8000-000000000001";
+    const OP_B: &str = "opid-00000000-0000-4000-8000-000000000002";
+    const OP_C: &str = "opid-88888888-0000-4000-8000-000000000003";
+
+    /// An operation's `params` is the call's named context (zcashd and
+    /// zecd), not the positional arguments; `execution_secs` is an integer.
+    #[tokio::test]
+    async fn operations_report_named_params_and_whole_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":0.5}}]],"id":1}}"#
+            ),
+        )
+        .await;
+        let opid = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        let (_, r) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"z_getoperationstatus","params":[["{opid}"]],"id":1}}"#))
+                .await;
+        let op = &r["result"][0];
+        assert_eq!(op["method"], json!("z_sendmany"), "{r}");
+        assert_eq!(
+            op["params"],
+            json!({"fromaddress": "ANY_ORCHARD", "amounts": [{"address": UA, "amount": 0.5}], "minconf": 1}),
+            "{r}"
+        );
+
+        crate::send_rpc::insert_test_operation(&s, OP_A, "success", 2).await;
+        let (_, r) =
+            post_with(s, None, &format!(r#"{{"method":"z_getoperationresult","params":[["{OP_A}"]],"id":1}}"#)).await;
+        assert_eq!(r["result"][0]["execution_secs"], json!(2), "{r}");
+        assert!(r["result"][0]["execution_secs"].is_u64(), "{r}");
+    }
+
+    /// Operations are listed oldest first, not by id; `[]` is no filter
+    /// (zcashd); a malformed id is -8 and an unknown well-formed one skipped.
+    #[tokio::test]
+    async fn operations_are_listed_oldest_first_and_an_empty_filter_is_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        for id in [OP_A, OP_B, OP_C] {
+            crate::send_rpc::insert_test_operation(&s, id, "success", 0).await;
+        }
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let order = json!([OP_A, OP_B, OP_C]);
+        let r = call(r#"{"method":"z_listoperationids","id":1}"#.into()).await;
+        assert_eq!(r["result"], order, "{r}");
+        let r = call(r#"{"method":"z_getoperationstatus","params":[[]],"id":1}"#.into()).await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), order, "{r}");
+        let unknown = "opid-12345678-0000-4000-8000-000000000009";
+        let r =
+            call(format!(r#"{{"method":"z_getoperationstatus","params":[["{OP_C}","{unknown}","{OP_A}"]],"id":1}}"#))
+                .await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), json!([OP_A, OP_C]), "{r}");
+        for bad in [r#"[["nope"]]"#, r#"[["opid-123"]]"#, r#"[[7]]"#, r#"["opid"]"#] {
+            let r = call(format!(r#"{{"method":"z_getoperationresult","params":{bad},"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code::INVALID_PARAMETER), "{bad}: {r}");
+        }
+        // Nothing was consumed by the refused calls; [] consumes all, oldest first.
+        let r = call(r#"{"method":"z_getoperationresult","params":[[]],"id":1}"#.into()).await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), order, "{r}");
+    }
+
+    /// `z_waitforoperation`'s timeout is in seconds (zecd), 0 answers at once,
+    /// and the answer says whether the operation `finished`.
+    #[tokio::test]
+    async fn z_waitforoperation_waits_seconds_and_reports_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        crate::send_rpc::insert_test_operation(&s, OP_A, "queued", 0).await;
+        crate::send_rpc::insert_test_operation(&s, OP_B, "success", 1).await;
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let t = Instant::now();
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_A}",0],"id":1}}"#)).await;
+        assert_eq!((&r["result"]["finished"], &r["result"]["status"]), (&json!(false), &json!("queued")), "{r}");
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        // One second, not one millisecond.
+        let t = Instant::now();
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_A}",1],"id":1}}"#)).await;
+        assert_eq!(r["result"]["finished"], json!(false), "{r}");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(900), "{:?}", t.elapsed());
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_B}"],"id":1}}"#)).await;
+        assert_eq!((&r["result"]["finished"], &r["result"]["status"]), (&json!(true), &json!("success")), "{r}");
+        assert_eq!(r["result"]["result"]["txid"], json!("00"));
+        // Not consumed by the wait.
+        let r = call(r#"{"method":"z_listoperationids","id":1}"#.into()).await;
+        assert_eq!(r["result"].as_array().unwrap().len(), 2, "{r}");
+        let unknown = "opid-12345678-0000-4000-8000-000000000009";
+        for (params, code) in [
+            (format!(r#"["{unknown}"]"#), code::INVALID_PARAMETER),
+            (r#"["opid-nope"]"#.to_string(), code::INVALID_PARAMETER),
+            (format!(r#"["{OP_A}",-1]"#), code::INVALID_PARAMETER),
+            (format!(r#"["{OP_A}",1.5]"#), code::INVALID_PARAMETER),
+            ("[]".to_string(), code::MISC_ERROR),
+            ("[7]".to_string(), code::TYPE_ERROR),
+        ] {
+            let r = call(format!(r#"{{"method":"z_waitforoperation","params":{params},"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code), "{params}: {r}");
+        }
+    }
+
+    /// Malformed `waitfor*` requests are refused before any wait.
+    #[tokio::test]
+    async fn waitfor_calls_refuse_malformed_requests_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let t = Instant::now();
+        for (body, code) in [
+            (r#"{"method":"waitforblock","params":["zz"],"id":1}"#, code::INVALID_PARAMETER),
+            (
+                r#"{"method":"waitforblock","params":["0000000000000000000000000000000000000000000000000000000000000g"],"id":1}"#,
+                code::INVALID_PARAMETER,
+            ),
+            (r#"{"method":"waitforblock","id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitforblock","params":[7],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforblockheight","id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitforblockheight","params":["x"],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforblockheight","params":[-1],"id":1}"#, code::INVALID_PARAMETER),
+            (r#"{"method":"waitforblockheight","params":[5000,-1],"id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitfornewblock","params":[-5],"id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitfornewblock","params":["soon"],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforsync","params":[-5],"id":1}"#, code::MISC_ERROR),
+        ] {
+            let r = post_with(s.clone(), None, body).await.1;
+            assert_eq!(r["error"]["code"], json!(code), "{body}: {r}");
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// `waitfornewblock` sees a reorg to a block at the same height.
+    #[tokio::test]
+    async fn waitfornewblock_sees_a_same_height_reorg() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let before =
+            post_with(s.clone(), None, r#"{"method":"getblockchaininfo","id":1}"#).await.1["result"]["bestblockhash"]
+                .clone();
+        assert!(before.as_str().is_some_and(|h| h.len() == 64), "{before}");
+        let waiter = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                post_with(s, None, r#"{"method":"waitfornewblock","params":[20000],"id":1}"#).await.1
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let t = Instant::now();
+        {
+            let lean = s.backend.lean().unwrap();
+            let mut lean = lean.lock().await;
+            lean.blocks.pop_back();
+            lean.blocks.push_back((1_000, vec![0xcd; 32], [0, 0, 0]));
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the wait ended").unwrap();
+        assert_eq!(r["result"]["height"], json!(1_000), "{r}");
+        assert_ne!(r["result"]["hash"], before, "{r}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `getblockchaininfo` has the fields zcashd and zecd clients read, and
+    /// is still in initial download while history is being fetched.
+    #[tokio::test]
+    async fn getblockchaininfo_reports_upgrades_and_incomplete_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let v = post(s, Some("__cookie__:secret"), r#"{"method":"getblockchaininfo","id":1}"#).await.1;
+        assert_eq!(v["result"]["bestblockhash"], json!(""), "never null: {v}");
+        assert_eq!(v["result"]["initialblockdownload"], json!(true), "nothing scanned: {v}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut st = s.status.write().await;
+            st.node_tip = Some(BlockHeight::from_u32(1_000));
+            st.fetching_transactions = true;
+        }
+        let call = || {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, r#"{"method":"getblockchaininfo","id":1}"#).await.1["result"].clone() }
+        };
+        let r = call().await;
+        for f in [
+            "chain",
+            "blocks",
+            "headers",
+            "bestblockhash",
+            "difficulty",
+            "verificationprogress",
+            "estimatedheight",
+            "size_on_disk",
+            "upgrades",
+            "consensus",
+        ] {
+            assert!(!r[f].is_null(), "{f} missing: {r}");
+        }
+        assert_eq!((&r["blocks"], &r["headers"], &r["estimatedheight"]), (&json!(1_000), &json!(1_000), &json!(1_000)));
+        assert_eq!(r["initialblockdownload"], json!(true), "history is still being fetched: {r}");
+        assert_eq!(r["initial_block_download_complete"], json!(false));
+        // Testnet height 1000 is before Overwinter (Sprout).
+        assert_eq!(r["upgrades"]["c2d6d0b4"]["name"], json!("NU5"), "{r}");
+        assert_eq!(r["upgrades"]["5ba81b19"]["status"], json!("pending"), "{r}");
+        assert_eq!(r["consensus"], json!({"chaintip": "00000000", "nextblock": "00000000"}), "{r}");
+        s.status.write().await.fetching_transactions = false;
+        let r = call().await;
+        assert_eq!((&r["initialblockdownload"], &r["initial_block_download_complete"]), (&json!(false), &json!(true)));
+    }
+
+    /// Upgrades are keyed by branch id with zcashd's names; `consensus` names
+    /// the branches of the tip and of the next block.
+    #[test]
+    fn upgrades_follow_the_schedule() {
+        use zcash_protocol::consensus::Parameters;
+        let net = crate::net::Network::TestNetwork;
+        let nu5 = u32::from(net.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu5).unwrap());
+        let nu6 = u32::from(net.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu6).unwrap());
+        let (u, c) = upgrades_json(&net, nu5);
+        assert_eq!(u["c2d6d0b4"], json!({"name": "NU5", "activationheight": nu5, "status": "active"}));
+        assert_eq!(u["5ba81b19"]["name"], json!("Overwinter"));
+        assert_eq!(u["c8e71055"]["status"], json!("pending"), "NU6: {u}");
+        assert_eq!(c, json!({"chaintip": "c2d6d0b4", "nextblock": "c2d6d0b4"}));
+        let (_, c) = upgrades_json(&net, nu6 - 1);
+        assert_eq!(c, json!({"chaintip": "c2d6d0b4", "nextblock": "c8e71055"}));
+    }
+
+    /// `waitforsync` reports zecd's import and history progress.
+    #[tokio::test]
+    async fn waitforsync_reports_import_and_history_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut st = s.status.write().await;
+            st.node_tip = Some(BlockHeight::from_u32(1_000));
+            st.fetching_transactions = true;
+            st.hist_remaining = 7;
+        }
+        let w = post_with(s.clone(), None, r#"{"method":"waitforsync","params":[1],"id":1}"#).await.1;
+        assert_eq!(w["result"]["imported"], json!(true), "{w}");
+        assert_eq!(w["result"]["pending_enhancements"], json!(7), "{w}");
+        assert_eq!(w["result"]["enhanced_through"], json!(1_000), "{w}");
+        assert_eq!(w["result"]["synced"], json!(false), "{w}");
     }
 }

@@ -63,21 +63,27 @@ fn is_synced(tip: Option<u32>, height: Option<u32>, fetching: bool, error: Optio
 }
 
 /// `waitforsync ( timeout )`: wait (milliseconds; 0 or omitted is up to an
-/// hour) until the wallet has scanned to the node's tip, fetched every
-/// transaction the scan found and its last sync pass succeeded, then report
-/// where it is (with the last pass's error, if it failed).
+/// hour) until the wallet has an account, has scanned to the node's tip,
+/// fetched every transaction the scan found and its last sync pass
+/// succeeded, then report where it is (with the last pass's error, if it
+/// failed). Besides `synced`, the answer carries zecd's progress fields:
+/// `imported` (the wallet has an account to scan for), `pending_enhancements`
+/// (full transactions still to fetch, where the store counts them) and
+/// `enhanced_through` (the height history is complete to).
 pub async fn waitforsync(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let limit = crate::extra_rpc::timeout(params.first())?;
-    let deadline = Instant::now() + limit.unwrap_or(Duration::from_secs(3600));
+    let deadline = Instant::now() + limit.unwrap_or(Duration::from_millis(crate::extra_rpc::MAX_WAIT_MS));
     let mut shutdown = state.shutdown.subscribe();
     loop {
-        let (tip, fetching, error) = {
+        let (tip, fetching, remaining, error) = {
             let s = state.status.read().await;
-            (s.node_tip.map(u32::from), s.fetching_transactions, s.last_error.clone())
+            (s.node_tip.map(u32::from), s.fetching_transactions, s.hist_remaining, s.last_error.clone())
         };
         let scanned = crate::extra_rpc::scanned(state).await?;
+        let (imported, enhanced_through) =
+            crate::rpc::with_w(state, |w| Ok((w.has_account()?, w.history_height()?))).await?;
         let height = scanned.as_ref().map(|s| s.0);
-        let synced = is_synced(tip, height, fetching, error.as_deref());
+        let synced = imported && is_synced(tip, height, fetching, error.as_deref());
         if synced || Instant::now() >= deadline || *shutdown.borrow() {
             let (height, hash) = scanned.map(|(h, hash)| (h, hash.unwrap_or_default())).unwrap_or_default();
             let mut out = json!({
@@ -86,6 +92,9 @@ pub async fn waitforsync(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
                 "chain_tip": tip,
                 "synced": synced,
                 "fetching_transactions": fetching,
+                "imported": imported,
+                "pending_enhancements": remaining,
+                "enhanced_through": enhanced_through,
             });
             if let Some(e) = error {
                 out["last_error"] = json!(e);

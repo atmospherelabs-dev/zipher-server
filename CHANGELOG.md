@@ -74,6 +74,30 @@ Versioning](https://semver.org/).
   and accepted where a spending RPC needs one of the wallet's addresses,
   without `zipherd_importaddresses`. Addresses that splice the wallet's
   receivers with others are not.
+- **Breaking:** `z_waitforoperation`'s timeout is in seconds, as in zecd
+  (it was milliseconds, so a 30-second wait returned after 30 ms):
+  default 120, clamped to 3600, `0` returns the current status at once. The
+  answer adds `finished`. A malformed or unknown opid, or a negative or
+  non-integer timeout, is -8. Callers that passed milliseconds must divide
+  by 1,000.
+- Operation status objects (`z_getoperationstatus`, `z_getoperationresult`)
+  carry zcashd's named `params` context for `z_sendmany`, `z_shieldcoinbase`
+  and `z_mergetoaddress` instead of the positional arguments, and an
+  integer `execution_secs`.
+- `z_getoperationstatus`, `z_getoperationresult` and `z_listoperationids`
+  list operations oldest first (they were in opid order); an empty id list
+  means every operation (zcashd), and a malformed id is -8.
+- `getblockchaininfo` adds `estimatedheight`, `difficulty`, `size_on_disk`,
+  `upgrades`, `consensus` and `initial_block_download_complete`;
+  `initialblockdownload` is true while transactions found by the scan are
+  still being fetched (history incomplete), and `bestblockhash` is `""`
+  instead of `null` before the first scan.
+- `waitfornewblock` returns on a reorg to another block at the same height.
+  `waitforblock` refuses a hash that is not 64 hex digits (-8),
+  `waitforblockheight` a missing (-1) or out-of-range (-8) height, and the
+  `waitfor*` calls a negative timeout (-1), instead of waiting.
+- `waitforsync` reports `imported`, `pending_enhancements` and
+  `enhanced_through`, and is not synced before the wallet has an account.
 
 ## [0.5.0] - 2026-12-19
 
