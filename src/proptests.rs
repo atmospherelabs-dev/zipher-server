@@ -275,6 +275,7 @@ fn entries(deps: &[Dep]) -> Vec<Entry> {
             vout: 0,
             pool: "orchard",
             memo: None,
+            meta: Default::default(),
         })
         .collect()
 }

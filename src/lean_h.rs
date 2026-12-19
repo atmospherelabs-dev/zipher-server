@@ -738,8 +738,12 @@ impl Store {
         };
         let sql = format!(
             "SELECT o.txid, t.height, t.block_time, t.coinbase, t.expiry, t.fee_zat, o.pool, o.idx, o.kind,
-                    o.address, o.value_zat, o.memo
+                    o.address, o.value_zat, o.memo, t.block_hash, s.created_unix,
+                    CASE WHEN t.height IS NULL THEN s.txid IS NOT NULL OR t.fee_zat IS NOT NULL OR EXISTS (
+                      SELECT 1 FROM tx_outputs x WHERE x.txid = o.txid AND x.account = o.account AND x.kind != {RECEIVE})
+                    ELSE 0 END
              FROM {join} ON t.txid = o.txid
+             LEFT JOIN sent_txs s ON s.txid = o.txid AND s.account = o.account
              WHERE o.account = ?1 AND o.kind != 2 AND {cond}
              ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0"
         );
@@ -759,6 +763,7 @@ impl Store {
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, i64>(10)?,
                     r.get::<_, Option<Vec<u8>>>(11)?,
+                    (r.get::<_, Option<Vec<u8>>>(12)?, r.get::<_, Option<i64>>(13)?, r.get::<_, bool>(14)?),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -769,8 +774,9 @@ impl Store {
         let tip = self.hist_height().map_or(0, |h| h.min(self.chain_tip.unwrap_or(h)));
         Ok(rows
             .into_iter()
-            .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo)| {
+            .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo, more)| {
                 let send = kind == SEND;
+                let (block_hash, created, from_me) = more;
                 Entry {
                     txid: crate::history::display_hex(&txid),
                     mined_height: height,
@@ -792,6 +798,14 @@ impl Store {
                     // Like the SDK history, memos are reported on receives
                     // (the send's memo stays in the table).
                     memo: if send { None } else { memo },
+                    meta: crate::history::TxMeta {
+                        // Only a coinbase's place in its block is known (first).
+                        tx_index: (coinbase && height.is_some()).then_some(0),
+                        block_hash: height.and(block_hash).map(|h| crate::history::display_hex(&h)),
+                        expiry_height: (expiry != 0).then_some(expiry),
+                        created,
+                        from_me,
+                    },
                 }
             })
             .collect())
@@ -2488,6 +2502,39 @@ mod tests {
         put(&s, 5, Some(1_001), false, None, &[(3, 0, RECEIVE, "utest1x", 1, None)]);
         s.rewind_history(995).unwrap();
         assert!(s.history(0, Filter::Txid(&[5; 32])).unwrap().is_empty());
+    }
+
+    /// History entries carry what the store knows of their transaction:
+    /// block hash, expiry, creation time of our sends, whether we funded an
+    /// unmined one, and a coinbase's place in its block.
+    #[test]
+    fn history_carries_transaction_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        put(&s, 1, Some(900), false, None, &[(4, 0, RECEIVE, "utest1deposit", 300_000, None)]);
+        put(&s, 2, Some(990), true, None, &[(0, 0, RECEIVE, "tmMiner", 625_000, None)]);
+        // Our unmined sends: one recorded at broadcast, one known by its change.
+        put(&s, 3, None, false, None, &[(0, 0, SEND, "tmPayee", 50_000, None)]);
+        s.conn.execute("INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 1700000500)", [vec![3u8; 32]]).unwrap();
+        put(&s, 4, None, false, None, &[(4, 0, RECEIVE, "utest1self", 1, None), (4, 1, CHANGE, "", 2, None)]);
+        // Someone else's unmined payment to us.
+        put(&s, 5, None, false, None, &[(4, 0, RECEIVE, "utest1deposit", 9, None)]);
+        let h = s.history(0, Filter::All).unwrap();
+        let meta = |id: u8| h.iter().find(|e| e.txid == format!("{id:02x}").repeat(32)).unwrap().meta.clone();
+        assert_eq!(
+            meta(1),
+            crate::history::TxMeta {
+                tx_index: None,
+                block_hash: Some(crate::history::display_hex(&[1; 32])),
+                expiry_height: Some(1_040),
+                created: None,
+                from_me: false,
+            }
+        );
+        assert_eq!(meta(2).tx_index, Some(0), "a coinbase is first in its block");
+        assert_eq!((meta(3).created, meta(3).from_me, meta(3).block_hash), (Some(1_700_000_500), true, None));
+        assert!(meta(4).from_me, "funded by us: it has change");
+        assert!(!meta(5).from_me);
     }
 
     // -----------------------------------------------------------------------

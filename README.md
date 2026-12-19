@@ -688,6 +688,33 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   mined; its inputs are spendable again), otherwise `false`. A send the
   wallet stopped rebroadcasting (`invalid`) stays `false` until it expires,
   since a reorg can still make it valid.
+  Every entry (and `gettransaction` at its top level) also carries the
+  transaction fields zcashd and Bitcoin Core clients read: `time` and
+  `timereceived` (the block's time once mined, else when this wallet created
+  it, else 0), `walletconflicts` (`[]`), `bip125-replaceable` (`"no"`),
+  `amountZat`, `label` (`""`), an `address` string (`""` when the output has
+  none), and either `blockhash`, `blockheight`, `blockindex` and `blocktime`
+  (mined) or `trusted` (unmined: `true` for this wallet's own send that can
+  still be mined). `blockindex` is given where the store knows it: on the
+  node store only for coinbase transactions (index 0), on the SDK store
+  always. `gettransaction` adds `status` (`mined`, `waiting` or `expired`),
+  `expiryheight` (when the transaction expires) and `version` (when its raw
+  bytes are known). `z_listtransactions` entries report -1 confirmations
+  once expired, a numeric `time`, and `blockhash`, `blockindex` and
+  `expiryheight` where known. All of it comes from the wallet's store, with
+  no per-entry request to the node.
+  `listsinceblock` from a well-formed block hash the wallet does not know
+  (reorged away, older than the blocks it keeps, or from a rebuilt store)
+  replays all the history it keeps, as zcashd does, so a poller
+  restarting from an old cursor never fails at it (credit deposits once per
+  txid, pool and vout); a malformed hash is refused (-5). `lastblock` is
+  always a hash: the null hash (64 zeros) when no block can be named yet,
+  which replays all history when passed back. The history calls accept
+  zcashd's `include_watchonly` (a watch-only wallet's entries are marked
+  `involvesWatchonly`) and `asOfHeight` only as omitted, `null` or -1: a
+  past height is refused (-8) rather than answered with current data.
+  `listsinceblock` honours `include_removed` (`false` leaves out `removed`)
+  and refuses `include_change: true` (-8), as zcashd does.
   - Large histories (node store): after scanning new blocks, a sync pass
     fetches full transactions oldest first, in whole blocks, with fetching
     from the node, decrypting and applying overlapped. After 8 seconds
