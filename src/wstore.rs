@@ -298,6 +298,38 @@ pub trait WalletOps {
     fn voting_notes(&mut self, _snapshot: u32, _size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
         Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
     }
+    /// `z_listreceivedbyaddress`: what was received at `address` (any form
+    /// of it), spent or not; `None` when it is not this wallet's (node store).
+    fn received_at(&mut self, _address: &str, _minconf: u32) -> Result<Option<Vec<crate::lean_v::Received>>> {
+        Err(anyhow!("z_listreceivedbyaddress needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_viewtransaction`: this wallet's spends and readable shielded
+    /// outputs of `txid`; `None` when it is not this wallet's (node store).
+    fn view_transaction(&mut self, _txid: &TxId) -> Result<Option<crate::lean_v::TxView>> {
+        Err(anyhow!("z_viewtransaction needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_getnotescount`: notes per pool (Sapling, Orchard, Ironwood) in
+    /// transactions with `minconf` confirmations, spent or not (node store).
+    fn notes_count(&mut self, _minconf: u32) -> Result<[u64; 3]> {
+        Err(anyhow!("z_getnotescount needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_getbalanceforaccount`: spendable value per pool (node store).
+    fn spendable_totals(&mut self, _minconf: u32) -> Result<crate::lean_v::PoolTotals> {
+        Err(anyhow!("z_getbalanceforaccount needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `listaddresses` (node store).
+    fn address_inventory(&mut self) -> Result<crate::lean_v::Inventory> {
+        Err(anyhow!("listaddresses needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `lockunspent`: lock or unlock transparent outputs for input selection
+    /// (`None`: unlock every one), in memory (node store).
+    fn lock_utxos(&mut self, _outpoints: Option<&[(crate::lean::Bytes32, u32)]>, _unlock: bool) -> Result<()> {
+        Err(anyhow!("lockunspent needs the node store (wallet_store = \"sdk\" does not support it)"))
+    }
+    /// `listlockunspent` (node store).
+    fn locked_utxos(&mut self) -> Result<Vec<(crate::lean::Bytes32, u32)>> {
+        Err(anyhow!("listlockunspent needs the node store (wallet_store = \"sdk\" does not support it)"))
+    }
 }
 
 /// The wallet is still catching up after moving to the lean store: balances
@@ -1332,6 +1364,46 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         let id = self.id()?;
         self.store.note_summary(id, policy)
+    }
+    fn received_at(&mut self, address: &str, minconf: u32) -> Result<Option<Vec<crate::lean_v::Received>>> {
+        self.ready()?;
+        let id = self.id()?;
+        match self.store.receipt_forms(&self.network, id, address)? {
+            Some(forms) => Ok(Some(self.store.received_at(id, &forms, minconf)?)),
+            None => Ok(None),
+        }
+    }
+    fn view_transaction(&mut self, txid: &TxId) -> Result<Option<crate::lean_v::TxView>> {
+        self.ready()?;
+        let id = self.id()?;
+        self.store.view_transaction(&self.network, id, txid.as_ref())
+    }
+    fn notes_count(&mut self, minconf: u32) -> Result<[u64; 3]> {
+        self.ready()?;
+        let id = self.id()?;
+        Ok(self.store.notes_count(id, minconf))
+    }
+    fn spendable_totals(&mut self, minconf: u32) -> Result<crate::lean_v::PoolTotals> {
+        self.ready()?;
+        let id = self.id()?;
+        Ok(self.store.spendable_totals(id, minconf))
+    }
+    fn address_inventory(&mut self) -> Result<crate::lean_v::Inventory> {
+        let id = self.id()?;
+        self.store.address_inventory(&self.network, id)
+    }
+    fn lock_utxos(&mut self, outpoints: Option<&[(crate::lean::Bytes32, u32)]>, unlock: bool) -> Result<()> {
+        let id = self.id()?;
+        match outpoints {
+            Some(list) => self.store.lock_utxos(id, list, unlock),
+            None if unlock => self.store.unlock_all_utxos(id),
+            None => {}
+        }
+        Ok(())
+    }
+    fn locked_utxos(&mut self) -> Result<Vec<(crate::lean::Bytes32, u32)>> {
+        let id = self.id()?;
+        Ok(self.store.locked_utxos_of(id))
     }
     fn voting_notes(&mut self, snapshot: u32, size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
         self.ready()?;
