@@ -269,6 +269,15 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
             ));
         }
     }
+    if crate::pq_mining_rpc::asks_pq(params.get(1))? {
+        return crate::pq_mining_rpc::mining_address(state, params).await;
+    }
+    if params.get(3).is_some_and(|v| !v.is_null()) || params.get(4).is_some_and(|v| !v.is_null()) {
+        return Err(RpcError::new(
+            code::INVALID_PARAMETER,
+            "key mode and allow_reuse apply only to a [\"pq\"] receiver",
+        ));
+    }
     let kind = parse_receiver_types(params.get(1))?;
     let index = match params.get(2) {
         None | Some(Value::Null) => None,

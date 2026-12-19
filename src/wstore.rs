@@ -121,6 +121,16 @@ pub trait WalletOps {
     }
     /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
     fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String>;
+    /// The post-quantum mining address (Bonsai key 0, reused by consent;
+    /// node store): `z_getaddressforaccount 0 ["pq"]`.
+    fn pq_mining_address(
+        &mut self,
+        _seed: Option<&SecretVec<u8>>,
+        _profile: Option<zakura_pq_keys::PqProfile>,
+        _allow_reuse: bool,
+    ) -> Result<String> {
+        anyhow::bail!("post-quantum addresses need the node store")
+    }
     /// `z_getaddressforaccount`: an address of `kind` at `index` (or the next
     /// valid one), or the next unused one; with its index and receiver types.
     fn address_for_account(
@@ -1009,6 +1019,15 @@ impl WalletOps for LeanOps<'_> {
     fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String> {
         self.ready()?;
         crate::lean_pq::new_address(self.store, self.network, seed, self.id()?)
+    }
+    fn pq_mining_address(
+        &mut self,
+        seed: Option<&SecretVec<u8>>,
+        profile: Option<zakura_pq_keys::PqProfile>,
+        allow_reuse: bool,
+    ) -> Result<String> {
+        self.ready()?;
+        crate::lean_pq::mining_address(self.store, self.network, seed, self.id()?, profile, allow_reuse)
     }
     fn address_for_account(
         &mut self,

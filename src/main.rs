@@ -51,6 +51,7 @@ mod parity_rpc;
 mod payout;
 mod pczt_rpc;
 mod pczt_wallet;
+mod pq_mining_rpc;
 mod pq_rpc;
 #[cfg(test)]
 mod pq_vectors;

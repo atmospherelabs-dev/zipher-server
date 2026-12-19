@@ -258,6 +258,10 @@ pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
 /// object with an operation id. Shields mature coinbase into this wallet.
 pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     let network = state.config.chain.network();
+    if let Some(from) = params.first().and_then(Value::as_str).filter(|s| crate::pq_mining_rpc::is_bonsai(&network, s))
+    {
+        return crate::pq_mining_rpc::shieldcoinbase(state, ctx, params, from).await;
+    }
     let from = parse_taddrs(network, params.first())?;
     let to = params
         .get(1)

@@ -573,3 +573,56 @@ async fn a_bonsai_address_waits_for_a_running_discovery() {
     new_address_with(&mut *shared.lock().await, ACCOUNT, PqProfile::HighVolume, 3, fake).unwrap();
     shared.lock().await.abort_pq_discovery(ACCOUNT);
 }
+
+/// The mining address (zecd's `z_getaddressforaccount 0 ["pq"] 0 mode true`):
+/// key 0, the same on every call, consent needed once, the profile fixed by
+/// the first call or the account's keys, and never handed out as a deposit
+/// address afterwards.
+#[test]
+fn the_mining_address_is_key_zero_reused_by_consent() {
+    use crate::lean_pq::{MINING_REUSE, mining_address_with};
+    let (_dir, shared) = new_store();
+    let mut s = rt().block_on(shared.lock());
+    let fake = |_: &lean_pq::KeyCtx, p| Ok(fake_key(p, 0));
+    let e = mining_address_with(&mut s, ACCOUNT, Some(PqProfile::HighVolume), false, PqProfile::Regular, fake)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(e, MINING_REUSE);
+    assert!(s.pq_keys.is_empty(), "nothing derived without consent");
+    let a = mining_address_with(&mut s, ACCOUNT, Some(PqProfile::HighVolume), true, PqProfile::Regular, fake).unwrap();
+    assert_eq!(a, fake_key(PqProfile::HighVolume, 0).address);
+    assert_eq!(s.pq_profile(ACCOUNT).unwrap(), PqProfile::HighVolume, "the asked profile is recorded");
+    // Again, without consent or profile: the same address, nothing derived.
+    let again =
+        mining_address_with(&mut s, ACCOUNT, None, false, PqProfile::Regular, |_, _| bail!("derived again")).unwrap();
+    assert_eq!(again, a);
+    // The other profile is refused: it would be another address.
+    let e = mining_address_with(&mut s, ACCOUNT, Some(PqProfile::Regular), true, PqProfile::Regular, fake)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("custody") && e.contains("regular"), "{e}");
+    // Deposit addresses continue after it.
+    let fake_n = |_: &lean_pq::KeyCtx, p, i| Ok(fake_key(p, i));
+    let next = new_address_with(&mut s, ACCOUNT, PqProfile::HighVolume, 10, fake_n).unwrap();
+    assert_eq!(next, fake_key(PqProfile::HighVolume, 1).address);
+}
+
+/// A wallet that already handed out Bonsai deposit addresses: key 0 becomes
+/// the mining address under the account's own profile (no new derivation).
+#[test]
+fn the_mining_address_of_a_wallet_with_keys_is_its_key_zero() {
+    use crate::lean_pq::mining_address_with;
+    let (_dir, shared) = new_store();
+    let mut s = rt().block_on(shared.lock());
+    let fake_n = |_: &lean_pq::KeyCtx, p, i| Ok(fake_key(p, i));
+    new_address_with(&mut s, ACCOUNT, PqProfile::Regular, 10, fake_n).unwrap();
+    new_address_with(&mut s, ACCOUNT, PqProfile::Regular, 10, fake_n).unwrap();
+    let a = mining_address_with(&mut s, ACCOUNT, None, true, PqProfile::HighVolume, |_, _| bail!("derived")).unwrap();
+    assert_eq!(a, fake_key(PqProfile::Regular, 0).address);
+    assert!(
+        mining_address_with(&mut s, ACCOUNT, Some(PqProfile::HighVolume), true, PqProfile::HighVolume, |_, _| bail!(
+            "derived"
+        ))
+        .is_err()
+    );
+}

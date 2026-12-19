@@ -68,7 +68,7 @@ impl From<anyhow::Error> for RpcError {
     }
 }
 
-type RpcResult = Result<Value, RpcError>;
+pub(crate) type RpcResult = Result<Value, RpcError>;
 
 pub struct AppState {
     pub config: Config,
@@ -428,7 +428,14 @@ const METHODS: &[(&str, &str)] = &[
         "z_mergetoaddress",
         "z_mergetoaddress [\"fromaddress\",..] \"toaddress\" ( fee transparent_limit shielded_limit \"memo\" \"privacyPolicy\" )",
     ),
-    ("z_shieldcoinbase", "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\""),
+    (
+        "z_shieldcoinbase",
+        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit )  (a post-quantum mining address as fromaddress: its mature coinbase into Ironwood, this wallet's or another wallet's Unified Address; \"*\" spans legacy transparent addresses only)",
+    ),
+    (
+        "z_getbalance",
+        "z_getbalance \"address\" ( minconf )  (one of this wallet's addresses: transparent or post-quantum coins at it, immature coinbase excluded; for a Unified Address with an Orchard receiver the wallet's spendable shielded funds)",
+    ),
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
     (
@@ -574,6 +581,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "validateaddress" => transparent_rpc::validateaddress(state, params).await,
         "listunspent" => transparent_rpc::listunspent(state, params).await,
         "z_listunspent" => crate::notes_rpc::z_listunspent(state, params).await,
+        "z_getbalance" => crate::pq_mining_rpc::z_getbalance(state, params).await,
         "zipherd_notesummary" => crate::notes_rpc::zipherd_notesummary(state, params).await,
         "zipherd_listpolls" => crate::vote_rpc::zipherd_listpolls(state, params).await,
         "zipherd_vote" => crate::vote_rpc::zipherd_vote(state, params).await,
