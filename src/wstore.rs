@@ -241,6 +241,19 @@ pub trait WalletOps {
     fn unspent_notes(&mut self, _filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
         Err(anyhow!("listing shielded notes needs the node store (wallet_store = \"sdk\" does not list them)"))
     }
+    /// Outputs to the wallet in transactions not mined yet that can still
+    /// be (`listunspent` with `minconf` 0, node store; the SDK store lists
+    /// none). Shielded ones at the address the note listings would give.
+    fn unmined_outputs(&mut self) -> Result<Vec<crate::lean_m::UnminedOutput>> {
+        Ok(vec![])
+    }
+    /// The key the received-by-address RPCs match `address` by, when it is
+    /// made of this wallet's shielded receivers at one diversifier index (any
+    /// form of it maps to one string, see `lean_addr`); `None` for any other
+    /// address, which is its own key. The SDK store matches strings exactly.
+    fn receipt_key(&self, _address: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Aggregates over the unspent notes (`zipherd_notesummary`, node store).
     fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
@@ -1245,6 +1258,24 @@ impl WalletOps for LeanOps<'_> {
             }
         }
         Ok((self.store.census_tip(), rows))
+    }
+    fn unmined_outputs(&mut self) -> Result<Vec<crate::lean_m::UnminedOutput>> {
+        self.ready()?;
+        let id = self.id()?;
+        let mut rows = self.store.unmined_outputs(id)?;
+        let mut listed: std::collections::HashMap<String, String> = Default::default();
+        for row in rows.iter_mut().filter(|r| r.pool != crate::lean_h::P_TRANSPARENT) {
+            if let Some(a) = &mut row.address {
+                if !listed.contains_key(a.as_str()) {
+                    listed.insert(a.clone(), self.store.listed_form(&self.network, id, a)?);
+                }
+                a.clone_from(&listed[a.as_str()]);
+            }
+        }
+        Ok(rows)
+    }
+    fn receipt_key(&self, address: &str) -> Result<Option<String>> {
+        self.store.receipt_key(&self.network, self.id()?, address)
     }
     fn note_summary(&mut self, policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         self.ready()?;

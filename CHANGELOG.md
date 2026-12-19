@@ -6,6 +6,28 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- `listunspent` with `minconf` 0 lists the outputs to the wallet of
+  transactions not mined yet (node store), with 0 confirmations and never
+  spendable; `safe` is false for someone else's unmined payment and
+  `include_unsafe` false leaves those out. What sends spend is unchanged.
+- `getreceivedbyaddress` and `listreceivedbyaddress` honour `minconf` 0
+  (receipts not mined yet count) instead of answering as 1.
+- `getreceivedbyaddress` and `listreceivedbyaddress` match an address of the
+  wallet in any form and sum receipts at one diversifier index (node store),
+  as zecd does; `listreceivedbyaddress` also lists addresses that received
+  but were not handed out by this wallet.
+- `listreceivedbyaddress` takes zcashd's `""` address filter as no filter.
+- Immature transparent coinbase is left out of `getreceivedbyaddress` and
+  `listreceivedbyaddress` unless their `include_immature_coinbase` argument
+  (zecd's) is true.
+
+### Added
+
+- `getbalance`'s fourth argument `inZat` (zcashd): the balance in zatoshis.
+- `listreceivedbyaddress` entries carry `amountZat`.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

@@ -396,13 +396,40 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
-  lists confirmed transparent outputs with depth and coinbase flag (`minconf`
-  0 is accepted and answers as 1: unmined outputs are never listed);
+  lists transparent outputs with depth and coinbase flag (with `minconf` 0
+  also the outputs of transactions not mined yet, see below);
   `getbalances` reports a `transparent` section; `validateaddress` reports type
   and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
   array; an empty array means every address, as in Bitcoin Core and zcashd.
   On a wallet without spending keys (watch-only, offline signing) its outputs
   are `spendable: false` and `solvable: true`.
+
+- Received by address: `getreceivedbyaddress "address" ( minconf
+  include_immature_coinbase )` and `listreceivedbyaddress ( minconf
+  include_empty include_watchonly "address_filter" include_immature_coinbase )`
+  count what the wallet received with at least `minconf` confirmations
+  (default 1); `minconf` 0 adds receipts not mined yet, so a deposit is seen
+  while it is in the mempool (seeing it is not crediting it). Expired
+  transactions never count. Immature transparent coinbase is left out unless
+  `include_immature_coinbase` is true; mature transparent coinbase and
+  shielded coinbase count (zecd's rule; zcashd leaves coinbase out
+  entirely). What arrives at the [miner address](#mining) is left out.
+  On the node store an address of this wallet matches in any form (the
+  address handed out, its receivers on their own, every receiver the key has
+  at that index) and receipts at one index are summed, as in zecd;
+  `listreceivedbyaddress` lists each address once, in the form `listunspent`
+  gives it, and also lists addresses that received but were not handed out
+  by this wallet (after a restore). A bare transparent address is its own.
+  `getreceivedbyaddress` refuses an address that is not the wallet's (-4), as
+  zecd does; zcashd answers 0 for someone else's transparent address.
+  `listreceivedbyaddress` takes `""` as no address filter (zcashd requires
+  it) and adds `amountZat`, the amount in zatoshis, as zcashd does.
+  **Argument 3 of `getreceivedbyaddress` is zecd's
+  `include_immature_coinbase`, not zcashd's `inZat`**: the two references
+  disagree there and zipherd follows zecd, so a zcashd client passing `true`
+  for `inZat` still gets ZEC; read `amountZat` from `listreceivedbyaddress`
+  for zatoshis. `getbalance ( "*" minconf include_watchonly inZat )` honours
+  zcashd's `inZat`: true answers in zatoshis, as an integer.
 
 - **`listunspent` lists shielded notes too** (node store), in the shape zecd
   uses: `listunspent ( minconf maxconf ["address",...] include_unsafe )`
@@ -415,7 +442,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   | `txid`, `vout` | the outpoint | the transaction and the index of the Sapling output or Orchard/Ironwood action that created the note |
   | `address` | the t-address | the address the note was paid to; `""` for change |
   | `scriptPubKey`, `generated` | present | absent |
-  | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same; `safe` is always true |
+  | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same |
   | `spendable` | false without spending keys | also false for Sapling notes (moved with `zipherd_sweepsapling`) and immature shielded coinbase |
   | `pool` | `"transparent"` | `"sapling"`, `"orchard"` or `"ironwood"` |
 
@@ -424,8 +451,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   outpoint and its entry is not a deposit to a t-address. To get transparent
   outputs only, without `pool`, as zcashd answers and as zipherd answered
   before it listed notes, set `listunspent_shielded = false` in
-  `zipherd.toml`. Only mined funds are listed (`minconf` 0 answers as 1), so
-  `include_unsafe` changes nothing. Notes held by an unmined send, an open
+  `zipherd.toml`. With `minconf` 0 (node store) the outputs to this wallet of
+  transactions not mined yet are listed too, after the mined ones of their
+  kind, with 0 confirmations and `spendable: false` (sends spend only mined
+  funds): those of our own transactions (change) are `safe: true`, a payment
+  from someone else is `safe: false`, and `include_unsafe` false (default
+  true, as in Bitcoin Core and zecd) leaves those out. Mined entries are
+  always safe; an expired transaction is never listed. The SDK store lists
+  mined funds only. Notes held by an unmined send, an open
   PCZT or a mempool spend are left out, as in `z_listunspent`, which still
   has the per-note detail (memo, change flag, held state). The address filter
   takes shielded addresses as well and matches a note by the address it was
