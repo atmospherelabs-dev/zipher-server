@@ -80,14 +80,20 @@ pub fn settxfee() -> RpcResult {
     Err(param_err("Fees follow ZIP 317 (5000 zatoshis per logical action) and cannot be set"))
 }
 
+/// Whether the address is this wallet's and, when it is, whether it is a
+/// change (internal) address.
 async fn ownership(state: &Arc<AppState>, parsed: Address, encoded: String) -> Result<(bool, Option<bool>), RpcError> {
+    let network = state.config.chain.network();
     crate::rpc::with_w(state, move |w| {
         Ok(match &parsed {
             Address::Transparent(t) => match w.transparent_receivers()?.get(t) {
                 Some((scope, _)) => (true, Some(*scope == zcash_transparent::keys::TransparentKeyScope::INTERNAL)),
                 None => (false, None),
             },
-            _ => (w.handed_out_addresses()?.contains(&encoded), Some(false)),
+            _ => match w.owns_shielded(&network, &encoded)? {
+                Some(scope) => (true, Some(scope == zip32::Scope::Internal)),
+                None => (false, Some(false)),
+            },
         })
     })
     .await
@@ -117,10 +123,12 @@ pub async fn getaddressinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResul
     };
     let isscript = matches!(parsed, Address::Transparent(TransparentAddress::ScriptHash(_)));
     let kind = transparent_rpc::address_type(&parsed);
+    let receivers = crate::parity_rpc::receiver_types_of(&parsed);
     let (ismine, ischange) = ownership(state, parsed, addr.to_string()).await?;
     let mut out = json!({
         "address": addr,
         "address_type": kind,
+        "receiver_types": receivers,
         "scriptPubKey": script,
         "ismine": ismine,
         "iswatchonly": ismine && state.config.is_watch_only(),
@@ -146,8 +154,21 @@ pub async fn z_validateaddress(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         return Ok(json!({ "isvalid": false }));
     };
     let kind = transparent_rpc::address_type(&parsed);
+    // zcashd says nothing more about a unified address; list its receivers
+    // as getaddressinfo does (`receiver_types`) and in zcashd's
+    // `z_getaddressforaccount` names, where transparent is `p2pkh` (`receivers`).
+    let receivers = matches!(parsed, Address::Unified(_)).then(|| {
+        let ours = crate::parity_rpc::receiver_types_of(&parsed);
+        let zcashd: Vec<&str> = ours.iter().map(|t| if *t == "transparent" { "p2pkh" } else { t }).collect();
+        (ours, zcashd)
+    });
     let (ismine, _) = ownership(state, parsed, addr.to_string()).await?;
-    Ok(json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine }))
+    let mut out = json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine });
+    if let Some((ours, zcashd)) = receivers {
+        out["receiver_types"] = json!(ours);
+        out["receivers"] = json!(zcashd);
+    }
+    Ok(out)
 }
 
 /// `z_listunifiedreceivers "unified_address"` → each receiver as a

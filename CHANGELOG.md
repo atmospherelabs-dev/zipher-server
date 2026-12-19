@@ -6,6 +6,22 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `getaddressinfo`, `validateaddress` and `z_validateaddress` report
+  `receiver_types` (`pq`/`transparent`, `sapling`, `orchard`); for a unified
+  address `z_validateaddress` also reports `receivers` in zcashd's names
+  (`p2pkh` for transparent).
+
+### Fixed
+
+- An address made of this wallet's receivers at one diversifier index (one
+  issued from the same seed by another wallet, or a change address) is
+  `ismine` in `validateaddress`, `getaddressinfo` and `z_validateaddress`,
+  and accepted where a spending RPC needs one of the wallet's addresses,
+  without `zipherd_importaddresses`. Addresses that splice the wallet's
+  receivers with others are not.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

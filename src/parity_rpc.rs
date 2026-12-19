@@ -303,6 +303,35 @@ pub async fn z_getaddressforaccount(state: &Arc<AppState>, params: &[Value]) -> 
     }))
 }
 
+/// The receivers an address carries, as `getaddressinfo` and
+/// `validateaddress` report them (zecd's names): `pq` for a post-quantum
+/// receiver, else `transparent` for a transparent one, then `sapling` and
+/// `orchard`. A bare transparent address is `["transparent"]`, a bare
+/// Sapling address `["sapling"]`.
+pub fn receiver_types_of(address: &zcash_keys::address::Address) -> Vec<&'static str> {
+    use zcash_keys::address::Address;
+    let mut out = vec![];
+    let (pq, transparent, sapling, orchard) = match address {
+        Address::Unified(ua) => {
+            (ua.pq_transparent().is_some(), ua.has_transparent(), ua.has_sapling(), ua.has_orchard())
+        }
+        Address::Transparent(_) | Address::Tex(_) => (false, true, false, false),
+        Address::Sapling(_) => (false, false, true, false),
+    };
+    if pq {
+        out.push("pq");
+    } else if transparent {
+        out.push("transparent");
+    }
+    if sapling {
+        out.push("sapling");
+    }
+    if orchard {
+        out.push("orchard");
+    }
+    out
+}
+
 /// The receiver types of an encoded address, in zcashd's names.
 pub fn receiver_types(network: &crate::net::Network, address: &str) -> Vec<&'static str> {
     match crate::wallet::decode_address(network, address) {

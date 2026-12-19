@@ -125,6 +125,25 @@ pub trait WalletOps {
     ) -> Result<(String, u128, Vec<&'static str>)>;
     /// Shielded/Unified Addresses handed out (encoded).
     fn handed_out_addresses(&self) -> Result<Vec<String>>;
+    /// Whether the shielded or Unified Address `address` is this wallet's,
+    /// and in which scope: made of the account's receivers at one
+    /// diversifier index ([`crate::lean_addr::own_index`], so an address
+    /// another wallet issued from the same seed counts without an import),
+    /// or one of [`Self::handed_out_addresses`] (post-quantum addresses).
+    /// Transparent addresses are [`Self::transparent_receivers`]'s.
+    fn owns_shielded(&self, network: &Network, address: &str) -> Result<Option<zip32::Scope>> {
+        if let Some(parsed) = wallet::decode_address(network, address) {
+            if matches!(parsed, zcash_keys::address::Address::Transparent(_)) {
+                return Ok(None);
+            }
+            if let Some(ufvk) = self.ufvk()?
+                && let Some((_, scope)) = crate::lean_addr::own_index(&ufvk, &parsed)
+            {
+                return Ok(Some(scope));
+            }
+        }
+        Ok(self.handed_out_addresses()?.iter().any(|a| a == address).then_some(zip32::Scope::External))
+    }
     /// Record Unified Addresses another wallet handed out for this wallet's
     /// key (`zipherd_importaddresses`, node store).
     fn import_addresses(&mut self, _addresses: &[String]) -> Result<crate::lean_addr::ImportedAddresses> {
