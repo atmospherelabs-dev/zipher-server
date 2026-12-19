@@ -512,7 +512,10 @@ const METHODS: &[(&str, &str)] = &[
     ("getconnectioncount", "getconnectioncount  (forwarded to the node)"),
     ("getdifficulty", "getdifficulty  (forwarded to the node)"),
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
-    ("getbalance", "getbalance ( \"*\" minconf )  (spendable shielded funds; minconf 0 answers as 1)"),
+    (
+        "getbalance",
+        "getbalance ( \"*\" minconf )  (spendable shielded funds; minconf 0 adds the change of this wallet's unmined sends)",
+    ),
     (
         "getbalances",
         "getbalances  (node store: \"held\" is what unmined sends, open PCZTs and mempool spends hold, in no other bucket)",
@@ -703,13 +706,14 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     "dummy first argument must be excluded or set to \"*\"",
                 ));
             }
-            // minconf 0 answers as 1, as listunspent does: only mined funds
-            // are spendable, so there is no unconfirmed amount to add.
-            let minconf = opt_u32(params, 1, "minconf")?.map(|m| m.max(1));
-            let policy = wallet::confirmations_policy(minconf)
+            // minconf 0 (zcashd): also the wallet's own unconfirmed funds, i.e.
+            // the change of its unmined sends (`pending` at depth 1); never
+            // payments from others still in the mempool.
+            let minconf = opt_u32(params, 1, "minconf")?;
+            let policy = wallet::confirmations_policy(minconf.map(|m| m.max(1)))
                 .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
             let b = with_w(state, move |w| w.balances(policy)).await?;
-            Ok(json!(wallet::zec_amount(b.spendable)))
+            Ok(json!(wallet::zec_amount(getbalance_zat(&b, minconf == Some(0)))))
         }
         "z_gettotalbalance" => z_gettotalbalance(state, params).await,
         "getbalances" => {
@@ -1100,6 +1104,12 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
         "fetch_memos": true,
         "descriptors": false,
     }))
+}
+
+/// `getbalance`'s answer: spendable funds, plus at minconf 0 the wallet's own
+/// unconfirmed change (the `pending` bucket at depth 1).
+fn getbalance_zat(b: &wallet::Balances, unconfirmed: bool) -> zcash_protocol::value::Zatoshis {
+    if unconfirmed { (b.spendable + b.pending).unwrap_or(b.spendable) } else { b.spendable }
 }
 
 #[cfg(test)]
@@ -1743,6 +1753,32 @@ mod tests {
         assert_eq!(w["result"]["immature_balance"], json!(0.0));
     }
 
+    /// minconf 0 adds the wallet's own unconfirmed change (`pending` at
+    /// depth 1), as zcashd counts trusted unconfirmed outputs.
+    #[test]
+    fn getbalance_minconf_zero_counts_unconfirmed_change() {
+        use zcash_protocol::value::Zatoshis;
+        let z = |v| Zatoshis::const_from_u64(v);
+        let b = wallet::Balances {
+            spendable: z(5_000),
+            pending: z(700),
+            immature: z(0),
+            unspendable_sapling: z(0),
+            total: z(5_700),
+            transparent_spendable: z(0),
+            transparent_pending: z(0),
+            pq_spendable: z(0),
+            pq_pending: z(0),
+            pq_profile: None,
+            pq_discovery: None,
+            pq_other_profile_funded: false,
+            transparent_immature: z(0),
+            held: None,
+        };
+        assert_eq!(getbalance_zat(&b, false), z(5_000));
+        assert_eq!(getbalance_zat(&b, true), z(5_700));
+    }
+
     /// Field report: getbalance "*" 0 was refused; getwalletinfo lacked
     /// zcashd's walletversion, format, txcount, keypoolsize,
     /// enhanced_through and fetch_memos, and `scanning` had no duration; no
@@ -1759,7 +1795,7 @@ mod tests {
         let zero = call(r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
         let one = call(r#"{"method":"getbalance","params":["*",1],"id":1}"#).await;
         assert!(zero["error"].is_null(), "{zero}");
-        assert_eq!(zero["result"], one["result"], "minconf 0 answers as 1");
+        assert_eq!(zero["result"], one["result"], "no unconfirmed change: minconf 0 equals 1");
 
         let w = call(r#"{"method":"getwalletinfo","id":1}"#).await["result"].clone();
         assert_eq!(w["walletversion"], json!(169_900));

@@ -22,7 +22,8 @@ Versioning](https://semver.org/).
   encoding; the node's own are kept as `node_version` and
   `node_subversion`, its other fields (connections, ...) unchanged.
 - `getbalance "*" 0` was refused ("minconf must be at least 1"); minconf 0
-  now answers as 1 (only mined funds are spendable), as `listunspent` does.
+  now answers, adding the change of the wallet's own unmined sends to the
+  spendable funds, as zcashd counts its trusted unconfirmed outputs.
 - `getwalletinfo.scanning` is Bitcoin Core's `{duration, progress}` while
   the wallet catches up (`duration`: seconds since it fell behind); it was
   `{progress}` only.
