@@ -2987,8 +2987,116 @@ mod tests {
         }
         let v = merge(format!(r#"[["ANY_ORCHARD","ANY_IRONWOOD"],"{UA}"]"#)).await;
         assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+        // ANY_SHIELDED names every note zipherd spends (Orchard and Ironwood).
+        let v = merge(format!(r#"[["ANY_SHIELDED"],"{UA}",null,null,10]"#)).await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+        for limits in ["-1,null", "null,-1", "null,\"x\""] {
+            let v = merge(format!(r#"[["ANY_SHIELDED"],"{UA}",null,{limits}]"#)).await;
+            assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{limits}: {v}");
+        }
+        let body = format!(
+            r#"{{"method":"z_sendmany","params":["ANY_SHIELDED",[{{"address":"{UA}","amount":0.1}}]],"id":1}}"#
+        );
+        let v = post_with(s.clone(), None, &body).await.1;
+        assert!(v["result"].is_string(), "z_sendmany takes ANY_SHIELDED too: {v}");
         let v = merge(format!(r#"[["ANY_ORCHARD"],"{TADDR}",null,null,null,null,"AllowRevealedRecipients"]"#)).await;
         assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+    }
+
+    /// Node store: `z_mergetoaddress` merges at most `shielded_limit` notes
+    /// (`transparent_limit` UTXOs), smallest first, never more than one
+    /// transaction under `max_tx_bytes` holds (`0` and the default: as many
+    /// as fit), and counts what is left. ANY_SHIELDED and ANY_ORCHARD find
+    /// Ironwood notes; ANY_IRONWOOD only those.
+    #[tokio::test]
+    async fn merge_applies_limits_and_counts_on_the_node_store() {
+        use crate::lean::Pool;
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        // A signing wallet (a sealed seed on disk); it stays locked, so nothing is sent.
+        crate::secrets::write_sealed(&s.config.seed_path(), PHRASE, "correct horse battery", "test").unwrap();
+        let call = |params: String| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_mergetoaddress","params":{params},"id":1}}"#);
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let ua =
+            post(s.clone(), Some("__cookie__:secret"), r#"{"method":"z_getaddressforaccount","params":[0],"id":1}"#)
+                .await
+                .1["result"]["address"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        // Nothing to merge yet: refused at once, as zcashd does.
+        let v = call(format!(r#"[["ANY_SHIELDED"],"{ua}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{v}");
+
+        let note = |i: u64, pool: Pool, value_zat: u64| crate::lean::Note {
+            pool,
+            txid: [(i % 251) as u8; 32],
+            index: 0,
+            height: 900,
+            position: i,
+            value_zat,
+            nf: [(i % 251) as u8; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending: None,
+        };
+        {
+            let mut lean = s.backend.handle().unwrap().store.lock().await;
+            // 120 notes, half Orchard (odd) and half Ironwood (even), valued
+            // 11,000 + 1,000 * i zat; plus dust, a Sapling note and a held note.
+            lean.notes = (1..=120u64)
+                .map(|i| note(i, if i % 2 == 0 { Pool::Ironwood } else { Pool::Orchard }, 10_000 + 1_000 * i))
+                .collect();
+            lean.notes.push(note(200, Pool::Ironwood, 5_000));
+            lean.notes.push(note(201, Pool::Sapling, 1_000_000));
+            lean.notes.push(crate::lean::Note { pending: Some(([1; 32], 0)), ..note(202, Pool::Ironwood, 1_000) });
+        }
+        let zec = |zat: u64| crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(zat));
+        let fit = crate::mining::max_note_inputs(crate::tx_size::max_tx_bytes());
+        assert!(fit > 10 && fit < 120, "{fit}");
+
+        // An explicit limit: the 10 smallest notes, the other 110 counted.
+        let v = call(format!(r#"[["ANY_SHIELDED"],"{ua}",null,0,10]"#)).await;
+        let r = &v["result"];
+        assert_eq!(r["mergingNotes"], json!(10), "{v}");
+        assert_eq!(r["mergingShieldedValue"], zec((1..=10).map(|i| 10_000 + 1_000 * i).sum()), "{v}");
+        assert_eq!(r["remainingNotes"], json!(110), "{v}");
+        assert_eq!(r["remainingShieldedValue"], zec((11..=120).map(|i| 10_000 + 1_000 * i).sum()), "{v}");
+        assert_eq!((r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()), (json!(0), json!(0)), "{v}");
+        assert!(r["opid"].as_str().is_some(), "{v}");
+
+        // 0, a limit over what fits, and the default 200: as many as fit.
+        for limit in ["0", "100000", "null"] {
+            let v = call(format!(r#"[["ANY_ORCHARD"],"{ua}",null,null,{limit}]"#)).await;
+            assert_eq!(v["result"]["mergingNotes"], json!(fit), "{limit}: {v}");
+            assert_eq!(v["result"]["remainingNotes"], json!(120 - fit), "{limit}: {v}");
+        }
+
+        // ANY_IRONWOOD: only the 60 Ironwood notes, smallest (i = 2, 4) first.
+        let v = call(format!(r#"[["ANY_IRONWOOD"],"{ua}",null,null,2]"#)).await;
+        assert_eq!(v["result"]["mergingNotes"], json!(2), "{v}");
+        assert_eq!(v["result"]["mergingShieldedValue"], zec(12_000 + 14_000), "{v}");
+        assert_eq!(v["result"]["remainingNotes"], json!(58), "{v}");
+
+        // transparent_limit: the one 50,000-zat deposit.
+        let v = call(format!(r#"[["ANY_TADDR"],"{ua}",null,1,null,null,"AllowRevealedSenders"]"#)).await;
+        let r = &v["result"];
+        assert_eq!((r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()), (json!(1), json!(0)), "{v}");
+        assert_eq!(r["mergingTransparentValue"], zec(50_000), "{v}");
+        assert_eq!(r["mergingNotes"], json!(0), "{v}");
     }
 
     #[tokio::test]

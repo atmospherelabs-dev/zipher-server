@@ -978,6 +978,7 @@ async fn lean_act(
             from: None,
             filter: zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
             threshold: Zatoshis::const_from_u64(10_000),
+            max_utxos: None,
         }
     } else {
         let recipients: Vec<send::Recipient> = match (&act.pay, act.send_self) {

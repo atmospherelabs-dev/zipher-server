@@ -206,6 +206,25 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   send whose notes were spent or held in between is built again from the new
   state. `walletpassphrasechange` re-seals the seed
   atomically; `sendrawtransaction` relays a transaction built elsewhere.
+- Shielded sources: `ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_ZADDR` and the
+  wallet's own shielded or unified addresses spend Orchard and Ironwood notes
+  (from NU8 the Orchard protocol's notes are Ironwood, so `ANY_ORCHARD` keeps
+  finding them); `ANY_IRONWOOD` merges Ironwood notes only. Sapling notes are
+  spent only by `zipherd_sweepsapling`. `ANY_TADDR` spends transparent UTXOs.
+- `z_mergetoaddress ["fromaddress",..] "toaddress" ( fee transparent_limit
+  shielded_limit "memo" "privacyPolicy" )`: on the node store one call merges
+  at most `shielded_limit` notes (default 200) or `transparent_limit` UTXOs
+  (default 50), smallest first, and never more than one transaction under
+  `max_tx_bytes` holds; `0`, like a limit above that, means as many as fit
+  (about 74 notes at 250,000 bytes). It answers zcashd's `mergingNotes`,
+  `mergingShieldedValue`, `remainingNotes`, `remainingShieldedValue`,
+  `mergingUTXOs`, `mergingTransparentValue`, `remainingUTXOs`,
+  `remainingTransparentValue` and `opid`: call again while `remaining*` is
+  not zero. The counts are those at the time of the call (notes are picked
+  again when the transaction is built). Notes worth no more than the
+  5,000-zatoshi fee their spend adds are neither merged nor counted. With
+  nothing to merge it fails at once. The SDK store merges everything
+  spendable and answers only the `opid`.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from
   transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
   `z_sendmany` (privacy policy `AllowRevealedRecipients` or weaker), as the

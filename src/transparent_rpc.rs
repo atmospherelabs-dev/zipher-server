@@ -281,7 +281,7 @@ pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         ctx,
         "z_shieldcoinbase",
         params,
-        Work::Shield { from, filter: CoinbaseFilter::CoinbaseOnly },
+        Work::Shield { from, filter: CoinbaseFilter::CoinbaseOnly, max_utxos: None },
     )
     .await;
     Ok(json!({
@@ -323,7 +323,7 @@ pub async fn zipherd_shield(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         ctx,
         "zipherd_shield",
         params,
-        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs },
+        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs, max_utxos: None },
     )
     .await?;
     Ok(json!(txid))

@@ -13,6 +13,21 @@ Versioning](https://semver.org/).
   mined (same txid, e.g. re-signed by another wallet with the same seed),
   is replaced by the block's bytes once mined (and by the new block's on a
   reorg); a later unmined copy no longer overwrites a mined row.
+### Added
+
+- `ANY_SHIELDED` as a source for `z_mergetoaddress`, `z_sendmany` and
+  `walletcreatefundedpczt`: every Orchard and Ironwood note.
+
+### Fixed
+
+- `z_mergetoaddress` applies `shielded_limit` (default 200) and
+  `transparent_limit` (default 50) on the node store, smallest first, and
+  never merges more than fits in one transaction under `max_tx_bytes` (`0`:
+  as many as fit). Before, every call tried to merge all notes and failed on
+  a large wallet. It now answers zcashd's `merging*` and `remaining*`
+  counters, and fails at once when there is nothing to merge.
+- `z_mergetoaddress` with `ANY_ORCHARD` merges Ironwood notes too (from NU8
+  the Orchard protocol's notes are Ironwood); before it found a balance of 0.
 
 ## [0.5.0] - 2026-12-19
 
