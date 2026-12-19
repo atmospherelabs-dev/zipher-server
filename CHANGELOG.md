@@ -65,6 +65,9 @@ Versioning](https://semver.org/).
 
 ### Changed
 
+- Documented: `getbalance` returns what a default send can spend, shielded
+  funds only (unchanged behaviour). Transparent funds are in `getbalances`'
+  `transparent` section and in `z_gettotalbalance`.
 - **Breaking:** `z_waitforoperation`'s timeout is in seconds, as in zecd
   (it was milliseconds, so a 30-second wait returned after 30 ms):
   default 120, clamped to 3600, `0` returns the current status at once. A

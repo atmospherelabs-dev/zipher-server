@@ -197,8 +197,12 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     fetched), `fetch_memos` (always `true`: zipherd fetches every full
     transaction) and `scanning`: `false` when synced, else
     `{"duration": seconds since the wallet fell behind, "progress": 0..1}`.
-  - `getbalance ( "*" minconf include_watchonly inZat )` returns spendable
-    shielded funds. `minconf` 0 adds the change of the wallet's own unmined
+  - `getbalance ( "*" minconf include_watchonly inZat )` returns the funds a
+    default send (`z_sendmany`, `sendtoaddress`) can spend: shielded funds
+    only. Transparent funds, such as coinbase not yet shielded, are not
+    included (zcashd counts only transparent funds here, zecd counts both);
+    read them from `getbalances`' `transparent` section or
+    `z_gettotalbalance`. `minconf` 0 adds the change of the wallet's own unmined
     sends, as zcashd counts its trusted unconfirmed outputs (never payments
     from others still in the mempool). `inZat` true answers in zatoshis, as
     an integer (zcashd).
