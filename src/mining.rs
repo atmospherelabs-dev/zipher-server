@@ -815,7 +815,7 @@ mod tests {
         assert!(listed.contains(&("deposit.detected".into(), "cc".into())));
         assert!(listed.contains(&("coinbase.found".into(), "aa".into())));
         // listreceivedbyaddress sums only what is left.
-        let received = crate::history_rpc::received_by_address(&deposits, 300, 1);
+        let received = crate::history_rpc::received_by_address(&deposits, 300, 1, false);
         assert!(!received.contains_key("MINER"));
     }
 

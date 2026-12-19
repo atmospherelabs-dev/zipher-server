@@ -198,14 +198,29 @@ pub fn customer_receives(
     Ok(all)
 }
 
-/// Sum mined, non-change receives (including coinbase) per address, counting
-/// only those with at least `minconf` confirmations.
-pub fn received_by_address(entries: &[history::Entry], tip: u32, minconf: u32) -> BTreeMap<String, Received> {
+/// Transparent coinbase needs this many confirmations to be spent.
+const COINBASE_MATURITY: i64 = 100;
+
+/// Sum non-change receives (including coinbase) per address, counting only
+/// those with at least `minconf` confirmations: with 0, receives still in the
+/// mempool count too (as in zcashd and zecd; seeing a deposit is not
+/// crediting it). Expired transactions never count. Immature transparent
+/// coinbase is left out unless `include_immature_coinbase` (zecd's rule);
+/// shielded coinbase has no maturity rule and always counts.
+pub fn received_by_address(
+    entries: &[history::Entry],
+    tip: u32,
+    minconf: u32,
+    include_immature_coinbase: bool,
+) -> BTreeMap<String, Received> {
     let mut out: BTreeMap<String, Received> = BTreeMap::new();
     for e in entries.iter().filter(|e| matches!(e.category, "receive" | "generate")) {
         let Some(addr) = &e.address else { continue };
         let conf = history::confirmations(e, tip);
-        if conf < i64::from(minconf.max(1)) {
+        if conf < i64::from(minconf) || conf < 0 {
+            continue;
+        }
+        if e.coinbase && e.pool == "transparent" && conf < COINBASE_MATURITY && !include_immature_coinbase {
             continue;
         }
         let r = out.entry(addr.clone()).or_default();
@@ -218,6 +233,22 @@ pub fn received_by_address(entries: &[history::Entry], tip: u32, minconf: u32) -
     out
 }
 
+/// Rewrite each receive's address to its receipt key
+/// ([`crate::wstore::WalletOps::receipt_key`]), so the forms of one address
+/// (the one handed out, the receiver paid on its own) are summed as one.
+fn key_receives(w: &dyn crate::wstore::WalletOps, entries: &mut [history::Entry]) -> anyhow::Result<()> {
+    let mut keys: std::collections::HashMap<String, String> = Default::default();
+    for e in entries.iter_mut().filter(|e| matches!(e.category, "receive" | "generate")) {
+        let Some(a) = &mut e.address else { continue };
+        if !keys.contains_key(a.as_str()) {
+            let k = w.receipt_key(a)?.unwrap_or_else(|| a.clone());
+            keys.insert(a.clone(), k);
+        }
+        a.clone_from(&keys[a.as_str()]);
+    }
+    Ok(())
+}
+
 fn minconf_arg(v: Option<&Value>) -> Result<u32, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(1),
@@ -225,6 +256,14 @@ fn minconf_arg(v: Option<&Value>) -> Result<u32, RpcError> {
             .as_u64()
             .and_then(|n| u32::try_from(n).ok())
             .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "minconf must be a non-negative integer")),
+    }
+}
+
+fn bool_arg(v: Option<&Value>, name: &str) -> Result<bool, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(RpcError::new(code::TYPE_ERROR, format!("{name} must be a boolean"))),
     }
 }
 
@@ -253,7 +292,16 @@ async fn wallet_addresses(state: &Arc<AppState>) -> Result<Vec<String>, RpcError
     .await
 }
 
-/// `getreceivedbyaddress "address" ( minconf )` → total received, in ZEC.
+/// `getreceivedbyaddress "address" ( minconf include_immature_coinbase )` →
+/// total received, in ZEC.
+///
+/// The third argument is zecd's `include_immature_coinbase`; zcashd's
+/// `inZat` at the same position is not supported (`listreceivedbyaddress`
+/// gives `amountZat`). An address made of this wallet's receivers at one
+/// diversifier index matches in any form (the address handed out, the
+/// receivers on their own, every receiver the key has there), as in zecd; a
+/// bare transparent address is its own. Any other address is refused with
+/// -4, as zecd does (zcashd answers 0 for someone else's address).
 pub async fn getreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let address = params
         .first()
@@ -261,52 +309,76 @@ pub async fn getreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Re
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?
         .to_string();
     let minconf = minconf_arg(params.get(1))?;
+    let include_immature_coinbase = bool_arg(params.get(2), "include_immature_coinbase")?;
     let network = state.config.chain.network();
     if crate::wallet::decode_address(&network, &address).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid Zcash address"));
     }
     let addrs = wallet_addresses(state).await?;
-    if !addrs.contains(&address) {
-        return Err(RpcError::new(code::WALLET_ERROR, "Address not found in wallet"));
-    }
     with_history(state, move |w, tip| {
-        let all = customer_receives(w, network)?;
-        let total = received_by_address(&all, tip, minconf).get(&address).map(|r| r.amount_zat).unwrap_or(0);
+        let key = w.receipt_key(&address)?;
+        if key.is_none() && !addrs.contains(&address) {
+            return Err(RpcError::new(code::WALLET_ERROR, "Address not found in wallet"));
+        }
+        let key = key.unwrap_or(address);
+        let mut all = customer_receives(w, network)?;
+        key_receives(w, &mut all)?;
+        let total = received_by_address(&all, tip, minconf, include_immature_coinbase)
+            .get(&key)
+            .map(|r| r.amount_zat)
+            .unwrap_or(0);
         Ok(zec_value(total))
     })
     .await
 }
 
-/// `listreceivedbyaddress ( minconf include_empty include_watchonly "address_filter" )`.
+/// `listreceivedbyaddress ( minconf include_empty include_watchonly "address_filter" include_immature_coinbase )`.
+///
+/// An empty `address_filter` is no filter (zcashd requires `""` there); any
+/// form of one of our addresses selects it, as in `getreceivedbyaddress`.
+/// Each address is listed once, in the form the note listings give it, with
+/// what it received (`amount`, and `amountZat` in zatoshis as zcashd adds).
+/// The miner address is left out: what arrives there is the wallet's own.
 pub async fn listreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let minconf = minconf_arg(params.first())?;
     let include_empty = params.get(1).and_then(Value::as_bool).unwrap_or(false);
     let filter = match params.get(3) {
         None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
         Some(Value::String(s)) => Some(s.clone()),
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "address_filter must be a string")),
     };
+    let include_immature_coinbase = bool_arg(params.get(4), "include_immature_coinbase")?;
     let network = state.config.chain.network();
     let addrs = wallet_addresses(state).await?;
     with_history(state, move |w, tip| {
-        let all = customer_receives(w, network)?;
-        let received = received_by_address(&all, tip, minconf);
+        let mut all = customer_receives(w, network)?;
+        key_receives(w, &mut all)?;
+        let received = received_by_address(&all, tip, minconf, include_immature_coinbase);
+        let key = |a: &str| -> Result<String, RpcError> { Ok(w.receipt_key(a)?.unwrap_or_else(|| a.to_string())) };
         // The miner address is the wallet's own, not a customer's.
-        let miner = w.miner_address(network)?;
-        let addrs: Vec<String> = addrs.iter().filter(|a| Some(*a) != miner.as_ref()).cloned().collect();
+        let miner = match w.miner_address(network)? {
+            Some(m) => vec![key(&m)?, m],
+            None => vec![],
+        };
+        let filter = filter.as_deref().map(key).transpose()?;
+        // What received, and with `include_empty` every receiving address.
+        let mut universe: std::collections::BTreeSet<String> = received.keys().cloned().collect();
+        if include_empty {
+            for a in &addrs {
+                universe.insert(key(a)?);
+            }
+        }
         let mut rows = Vec::new();
-        for addr in &addrs {
-            if filter.as_ref().is_some_and(|f| f != addr) {
+        for addr in universe {
+            if miner.contains(&addr) || filter.as_ref().is_some_and(|f| *f != addr) {
                 continue;
             }
-            let r = received.get(addr);
-            if r.is_none() && !include_empty {
-                continue;
-            }
-            let r = r.cloned().unwrap_or_default();
+            let r = received.get(&addr).cloned().unwrap_or_default();
             rows.push(json!({
                 "address": addr,
                 "amount": zec_value(r.amount_zat),
+                "amountZat": r.amount_zat.max(0),
                 "confirmations": r.confirmations,
                 "label": "",
                 "txids": r.txids,
@@ -344,19 +416,42 @@ mod received_tests {
         let entries = [
             e("a", "A", "receive", Some(100), 5),
             e("b", "A", "receive", Some(109), 7),
-            e("c", "A", "receive", None, 100),     // unmined: never counted
+            e("c", "A", "receive", None, 100),     // unmined: only at minconf 0
             e("d", "A", "send", Some(100), -3),    // sends are not receives
-            e("f", "B", "generate", Some(50), 11), // coinbase counts
+            e("f", "B", "generate", Some(50), 11), // shielded coinbase counts
             e("g", "B", "receive", Some(110), 13), // 1 confirmation
         ];
-        let r = received_by_address(&entries, 110, 1);
+        let r = received_by_address(&entries, 110, 1, false);
         assert_eq!(r["A"], Received { amount_zat: 12, confirmations: 2, txids: vec!["a".into(), "b".into()] });
         assert_eq!(r["B"].amount_zat, 24);
         assert_eq!(r["B"].confirmations, 1);
-        let deep = received_by_address(&entries, 110, 10);
+        let deep = received_by_address(&entries, 110, 10, false);
         assert_eq!(deep["A"].amount_zat, 5);
         assert_eq!(deep["B"].amount_zat, 11);
-        // minconf 0 is treated as 1: unmined receives are never credited.
-        assert_eq!(received_by_address(&entries, 110, 0)["A"].amount_zat, 12);
+    }
+
+    /// minconf 0 shows receives still in the mempool (zcashd, zecd); an
+    /// expired one never counts.
+    #[test]
+    fn minconf_zero_shows_unconfirmed_receives() {
+        let mut expired = e("x", "A", "receive", None, 1_000);
+        expired.expired = true;
+        let entries = [e("a", "A", "receive", Some(100), 5), e("c", "A", "receive", None, 100), expired];
+        let r = received_by_address(&entries, 110, 0, false);
+        assert_eq!(r["A"], Received { amount_zat: 105, confirmations: 0, txids: vec!["a".into(), "c".into()] });
+        assert_eq!(received_by_address(&entries, 110, 1, false)["A"].amount_zat, 5);
+    }
+
+    /// Immature transparent coinbase only with `include_immature_coinbase`;
+    /// mature transparent and shielded coinbase always (zecd).
+    #[test]
+    fn immature_transparent_coinbase_on_request() {
+        let t = |txid: &str, mined: u32| Entry { pool: "transparent", ..e(txid, "T", "generate", Some(mined), 3) };
+        let entries = [t("young", 150), t("old", 11), e("z", "Z", "generate", Some(150), 7)];
+        let r = received_by_address(&entries, 200, 1, false);
+        assert_eq!(r["T"].txids, ["old"]);
+        assert_eq!(r["Z"].amount_zat, 7);
+        let r = received_by_address(&entries, 200, 1, true);
+        assert_eq!((r["T"].amount_zat, r["T"].confirmations), (6, 51));
     }
 }

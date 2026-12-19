@@ -189,37 +189,90 @@ fn utxo_entry(o: &crate::wstore::UtxoRow, network: Network, spendable: bool, poo
     entry
 }
 
+/// An output of a transaction not mined yet as a `listunspent` entry: 0
+/// confirmations, never spendable (sends spend only mined funds), `safe`
+/// only when the transaction is ours (Bitcoin Core: our own unconfirmed
+/// change is safe, someone else's unconfirmed payment is not).
+fn unmined_entry(o: &crate::lean_m::UnminedOutput, network: Network, pool: bool) -> Option<Value> {
+    let txid = TxId::from_bytes(o.txid).to_string();
+    let amount = wallet::zec_amount(Zatoshis::const_from_u64(o.value_zat));
+    if o.pool == crate::lean_h::P_TRANSPARENT {
+        let Some(Address::Transparent(t)) = crate::wallet::decode_address(&network, o.address.as_deref()?) else {
+            return None;
+        };
+        let mut entry = json!({
+            "txid": txid,
+            "vout": o.index,
+            "address": Address::Transparent(t).encode(&network),
+            "scriptPubKey": hex::encode(wallet::script_bytes(&t)),
+            "amount": amount,
+            "confirmations": 0,
+            "generated": false,
+            "spendable": false,
+            "solvable": true,
+            "safe": o.trusted,
+        });
+        if pool {
+            entry["pool"] = json!("transparent");
+        }
+        return Some(entry);
+    }
+    let pool = match o.pool {
+        2 => Pool::Sapling,
+        3 => Pool::Orchard,
+        4 => Pool::Ironwood,
+        _ => return None,
+    };
+    let address = if o.is_change { "" } else { o.address.as_deref().unwrap_or("") };
+    Some(json!({
+        "txid": txid,
+        "vout": o.index,
+        "address": address,
+        "amount": amount,
+        "confirmations": 0,
+        "spendable": false,
+        "solvable": true,
+        "safe": o.trusted,
+        "pool": pool.name(),
+    }))
+}
+
 /// `listunspent ( minconf maxconf ["address",...] include_unsafe )`: the
 /// wallet's unspent funds in Bitcoin Core's UTXO shape, as zecd answers it.
 /// Transparent outputs come first, then one entry per unspent shielded note
 /// (oldest first; see [`note_entry`]); every entry names its `pool`
 /// (`"transparent"`, `"sapling"`, `"orchard"` or `"ironwood"`).
 ///
-/// Only mined funds are listed, so every entry is `safe` and `include_unsafe`
-/// changes nothing. Notes held by an unmined send, an open PCZT or a mempool
-/// spend are left out, as in `z_listunspent`. An address filter matches a
-/// note by the address it was paid to; change matches no address.
+/// With `minconf` 0 the outputs to the wallet of transactions not mined yet
+/// are listed too (node store), after the mined ones of their kind, with 0
+/// confirmations and never `spendable`: sends spend only mined funds. Those
+/// of our own transactions (change) are `safe`, a payment from someone else
+/// is not; `include_unsafe` false (default true, as in Bitcoin Core and
+/// zecd) leaves the unsafe ones out. Mined entries are always safe. Notes
+/// held by an unmined send, an open PCZT or a mempool spend are left out, as
+/// in `z_listunspent`. An address filter matches a note by the address it
+/// was paid to, in any form; change matches no address.
 ///
 /// With `listunspent_shielded = false` (and on the SDK store, which does not
 /// list notes) only transparent outputs are listed, without `pool`: the
 /// answer before shielded notes were added, as zcashd gives it.
 pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
-    // Bitcoin Core, zcashd and zecd callers pass 0. Unmined funds are never
-    // listed (a deposit view must not show what may not confirm), so 0 answers
-    // as 1, like `getreceivedbyaddress`.
-    let minconf = opt_u32(params.first(), 1, "minconf")?.max(1);
+    let minconf = opt_u32(params.first(), 1, "minconf")?;
     let maxconf = opt_u32(params.get(1), 9_999_999, "maxconf")?;
     let network = state.config.chain.network();
     let shielded = state.config.listunspent_shielded;
+    let include_unsafe;
     // `None`: every address. Otherwise the transparent addresses asked for
     // and, when notes are listed, the shielded ones.
     let filter: Option<AddrFilter> = if shielded {
-        match params.get(3) {
-            None | Some(Value::Null | Value::Bool(_)) => {}
+        include_unsafe = match params.get(3) {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
             Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "include_unsafe must be a boolean")),
-        }
+        };
         parse_any_addrs(network, params.get(2))?
     } else {
+        include_unsafe = params.get(3).and_then(Value::as_bool).unwrap_or(true);
         parse_taddrs(network, params.get(2))?.map(|t| (t, Vec::new()))
     };
     // A wallet without spending keys cannot spend them (zcashd and Bitcoin
@@ -232,22 +285,66 @@ pub async fn listunspent(state: &Arc<AppState>, params: &[Value]) -> Result<Valu
             None => ours,
         };
         let shielded = shielded && w.lists_notes();
+        // Unmined outputs to us: only asked for with minconf 0.
+        let unmined = if minconf == 0 { w.unmined_outputs()? } else { vec![] };
+        let (unmined_t, unmined_z): (Vec<_>, Vec<_>) =
+            unmined.iter().partition(|o| o.pool == crate::lean_h::P_TRANSPARENT);
+        // Mined funds come from the stores as before, at 1 confirmation or more.
+        let mined_minconf = minconf.max(1);
         let mut rows = Vec::new();
-        for o in w.spendable_utxos(&addrs, minconf)? {
+        for o in w.spendable_utxos(&addrs, mined_minconf)? {
             // Belt and braces: never report an output below the requested depth.
-            if o.confirmations < minconf || o.confirmations > maxconf {
+            if o.confirmations < mined_minconf || o.confirmations > maxconf {
                 continue;
             }
             rows.push(utxo_entry(&o, network, spendable, shielded));
         }
+        let encoded: Vec<String> = addrs.iter().map(|a| Address::Transparent(*a).encode(&network)).collect();
+        rows.extend(
+            unmined_t
+                .iter()
+                .filter(|o| o.address.as_ref().is_some_and(|a| encoded.contains(a)))
+                .filter_map(|o| unmined_entry(o, network, shielded)),
+        );
         let addresses = filter.as_ref().map(|(_, s)| s.clone());
         // An address filter naming no shielded address matches no note.
-        if shielded && maxconf >= minconf && addresses.as_ref().is_none_or(|a| !a.is_empty()) {
+        if shielded && addresses.as_ref().is_none_or(|a| !a.is_empty()) {
             let by_address = addresses.is_some();
-            let (tip, notes) = w.unspent_notes(&NoteFilter { minconf, maxconf, addresses, include_held: false })?;
-            rows.reserve(notes.len());
-            // Change is listed without an address, so no address matches it.
-            rows.extend(notes.iter().filter(|n| !(by_address && n.is_change)).map(|n| note_entry(n, tip, spendable)));
+            if maxconf >= mined_minconf {
+                let (tip, notes) = w.unspent_notes(&NoteFilter {
+                    minconf: mined_minconf,
+                    maxconf,
+                    addresses: addresses.clone(),
+                    include_held: false,
+                })?;
+                rows.reserve(notes.len());
+                // Change is listed without an address, so no address matches it.
+                rows.extend(
+                    notes.iter().filter(|n| !(by_address && n.is_change)).map(|n| note_entry(n, tip, spendable)),
+                );
+            }
+            // Unmined notes are listed at the form the note listings give, so
+            // the filter is compared in that form too.
+            let keys = match &addresses {
+                Some(a) => Some(
+                    a.iter()
+                        .map(|s| Ok(w.receipt_key(s)?.unwrap_or_else(|| s.clone())))
+                        .collect::<anyhow::Result<Vec<_>>>()?,
+                ),
+                None => None,
+            };
+            rows.extend(
+                unmined_z
+                    .iter()
+                    .filter(|o| match &keys {
+                        None => true,
+                        Some(k) => !o.is_change && o.address.as_ref().is_some_and(|a| k.contains(a)),
+                    })
+                    .filter_map(|o| unmined_entry(o, network, true)),
+            );
+        }
+        if !include_unsafe {
+            rows.retain(|r| r["safe"] != json!(false));
         }
         Ok(Value::Array(rows))
     })

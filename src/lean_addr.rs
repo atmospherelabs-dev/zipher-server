@@ -178,11 +178,22 @@ impl Store {
     /// `account`'s receivers at one diversifier index; any other address
     /// (transparent, Bonsai, someone else's, malformed) comes back unchanged.
     pub fn listed_form(&self, network: &Network, account: u32, address: &str) -> Result<String> {
+        Ok(self.receipt_key(network, account, address)?.unwrap_or_else(|| address.to_string()))
+    }
+
+    /// The one string every form of `address` maps to, when it is made of
+    /// `account`'s receivers at one diversifier index: the form the note
+    /// listings give (see the module documentation). `None` for any other
+    /// address (transparent, Bonsai, someone else's, malformed), which is its
+    /// own key. The received-by-address RPCs match an address and the
+    /// addresses history recorded by this key, as zecd matches them by
+    /// diversifier index.
+    pub fn receipt_key(&self, network: &Network, account: u32, address: &str) -> Result<Option<String>> {
         let keys = self.tx_keys(network)?;
         let Some(j) = keys.addr(account).and_then(|k| k.index_of(network, address)) else {
-            return Ok(address.to_string());
+            return Ok(None);
         };
-        Ok(self.listed_at(network, account, &j)?.unwrap_or_else(|| address.to_string()))
+        Ok(Some(self.listed_at(network, account, &j)?.unwrap_or_else(|| address.to_string())))
     }
 
     /// Every string history may hold for a payment at `address`: the address

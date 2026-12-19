@@ -480,8 +480,11 @@ const METHODS: &[(&str, &str)] = &[
         "z_importviewingkey \"vkey\" ( \"whenkeyisnew\"|\"yes\"|\"no\" startHeight )  (watch-only wallets)",
     ),
     ("getaddressinfo", "getaddressinfo \"address\""),
-    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf )"),
-    ("listreceivedbyaddress", "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" )"),
+    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf include_immature_coinbase )"),
+    (
+        "listreceivedbyaddress",
+        "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" include_immature_coinbase )",
+    ),
     ("z_validateaddress", "z_validateaddress \"address\""),
     ("signmessage", "signmessage \"t-address\" \"message\""),
     ("verifymessage", "verifymessage \"t-address\" \"signature\" \"message\""),
@@ -521,7 +524,7 @@ const METHODS: &[(&str, &str)] = &[
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
     (
         "getbalance",
-        "getbalance ( \"*\" minconf )  (spendable shielded funds; minconf 0 adds the change of this wallet's unmined sends)",
+        "getbalance ( \"*\" minconf include_watchonly inZat )  (spendable shielded funds; minconf 0 adds the change of this wallet's unmined sends; inZat: integer zatoshis)",
     ),
     (
         "getbalances",
@@ -720,8 +723,15 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
             let minconf = opt_u32(params, 1, "minconf")?;
             let policy = wallet::confirmations_policy(minconf.map(|m| m.max(1)))
                 .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
+            // zcashd's fourth argument: the amount in zatoshis, as an integer.
+            let in_zat = match params.get(3) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "inZat must be a boolean")),
+            };
             let b = with_w(state, move |w| w.balances(policy)).await?;
-            Ok(json!(wallet::zec_amount(getbalance_zat(&b, minconf == Some(0)))))
+            let zat = getbalance_zat(&b, minconf == Some(0));
+            if in_zat { Ok(json!(zat.into_u64())) } else { Ok(json!(wallet::zec_amount(zat))) }
         }
         "z_gettotalbalance" => z_gettotalbalance(state, params).await,
         "getbalances" => {
@@ -2203,10 +2213,90 @@ mod tests {
         // Change has no address, whatever history recorded.
         assert_eq!((&rows[4]["address"], &rows[4]["confirmations"]), (&json!(""), &json!(2)));
 
-        // Depth. Unmined funds are never listed: minconf 0 answers as 1.
-        assert_eq!(list("[0]".into()).await["result"], all);
+        // Depth. Mined funds are always safe.
         assert_eq!(list("[1,9999999,[],true]".into()).await["result"], all);
-        assert_eq!(list("[1,9999999,[],false]".into()).await["result"], all, "every entry is safe");
+        assert_eq!(list("[1,9999999,[],false]".into()).await["result"], all, "every mined entry is safe");
+        // minconf 0 adds what is not mined yet (zecd, Bitcoin Core): with 0
+        // confirmations, never spendable; someone else's payment is unsafe,
+        // the outputs of our own unmined send are safe; an expired
+        // transaction is gone.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            for (txid, expiry) in [(0x88u8, 0u32), (0x99, 900)] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                         VALUES (?1, NULL, NULL, NULL, 0, NULL, ?2, x'00')",
+                        rusqlite::params![vec![txid; 32], expiry],
+                    )
+                    .unwrap();
+            }
+            lean.conn
+                .execute(
+                    "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                     VALUES (?1, x'00', 1001, 1040, 10000, 0, 0)",
+                    [vec![0x88u8; 32]],
+                )
+                .unwrap();
+            for (txid, pool, idx, kind, address, value) in [
+                (0x88u8, 3u8, 1u32, crate::lean_h::CHANGE, Some(ua.as_str()), 40_000i64),
+                (0x88, 0, 2, crate::lean_h::RECEIVE, Some(deposit.as_str()), 30_000),
+                (0x99, 3, 0, crate::lean_h::RECEIVE, Some(ua.as_str()), 1_000),
+            ] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, NULL)",
+                        rusqlite::params![vec![txid; 32], pool, idx, kind, address, value],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(list("[1]".into()).await["result"], all, "minconf 1 lists mined funds only");
+        let zero = list("[0]".into()).await["result"].clone();
+        let z = zero.as_array().unwrap();
+        let id0 = |r: &Value| (r["pool"].as_str().unwrap().to_string(), r["txid"].as_str().unwrap()[..2].to_string());
+        assert_eq!(
+            z.iter().map(id0).collect::<Vec<_>>(),
+            [
+                ("transparent", "05"),
+                ("transparent", "88"),
+                ("orchard", "04"),
+                ("sapling", "01"),
+                ("orchard", "02"),
+                ("ironwood", "03"),
+                ("orchard", "77"),
+                ("orchard", "88"),
+            ]
+            .map(|(p, t)| (p.to_string(), t.to_string())),
+            "{zero}"
+        );
+        assert_eq!(
+            z[1],
+            json!({
+                "txid": "88".repeat(32), "vout": 2, "address": deposit,
+                "scriptPubKey": t["scriptPubKey"], "amount": 0.0003, "confirmations": 0, "generated": false,
+                "spendable": false, "solvable": true, "safe": true, "pool": "transparent",
+            })
+        );
+        assert_eq!(
+            z[6],
+            json!({
+                "txid": "77".repeat(32), "vout": 0, "address": ua, "amount": 0.00007, "confirmations": 0,
+                "spendable": false, "solvable": true, "safe": false, "pool": "orchard",
+            })
+        );
+        assert_eq!((&z[7]["address"], &z[7]["safe"], &z[7]["vout"]), (&json!(""), &json!(true), &json!(1)), "change");
+        // include_unsafe false leaves out someone else's unmined payment only.
+        let safe = list("[0,9999999,[],false]".into()).await["result"].clone();
+        assert_eq!(safe.as_array().unwrap().len(), 7);
+        assert!(!safe.as_array().unwrap().contains(&z[6]));
+        // maxconf 0: only what is not mined.
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[1], z[6], z[7]]));
+        // An address filter matches an unmined payment in any form of the
+        // address; change matches none.
+        assert_eq!(list(format!(r#"[0,0,["{full}"]]"#)).await["result"], json!([z[6]]));
+        assert_eq!(list(format!(r#"[0,0,["{deposit}"]]"#)).await["result"], json!([z[1]]));
         assert_eq!(list("[11]".into()).await["result"].as_array().unwrap().len(), 4);
         assert_eq!(list("[12]".into()).await["result"].as_array().unwrap().len(), 2);
         let shallow = list("[1,11]".into()).await["result"].clone();
@@ -2262,6 +2352,161 @@ mod tests {
         );
         assert_eq!(import("[]".into()).await["error"]["code"], json!(code::INVALID_PARAMETER));
         assert_eq!(import("[[1]]".into()).await["error"]["code"], json!(code::TYPE_ERROR));
+    }
+
+    /// `getreceivedbyaddress` and `listreceivedbyaddress`: minconf 0 shows
+    /// receipts not mined yet, an address matches in any form (zecd), immature
+    /// transparent coinbase only on request (zecd's argument), zcashd's empty
+    /// address filter and `amountZat`.
+    #[tokio::test]
+    async fn received_by_address_minconf_forms_and_coinbase() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        // An Orchard-only address handed out at an index where the key has
+        // a Sapling receiver too, and that index's other forms.
+        let (j, full, sapling) = {
+            use zcash_keys::address::Address;
+            let network = s.config.chain.network();
+            let lean = s.backend.lean().unwrap().lock().await;
+            let keys = lean.tx_keys(&network).unwrap();
+            let k = keys.addr(crate::wstore::LEAN_ACCOUNT).unwrap();
+            (crate::parity_rpc::SHIELDED_FLOOR..)
+                .find_map(|j| {
+                    let full = k.full_address(&network, &zip32::DiversifierIndex::try_from(j).unwrap())?;
+                    let Some(Address::Unified(u)) = Address::decode(&network, &full) else { return None };
+                    let sapling = Address::Sapling(Box::new(*u.sapling()?)).encode(&network);
+                    Some((j, full, sapling))
+                })
+                .unwrap()
+        };
+        let ua = call(format!(r#"{{"method":"z_getaddressforaccount","params":[0,["orchard"],{j}],"id":1}}"#)).await
+            ["result"]["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deposit = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap().encoded.clone()
+        };
+        {
+            // Tip 1,000. Orchard at `ua` 11 deep, Sapling at the bare Sapling
+            // form 6 deep, Orchard at `ua` not mined, transparent coinbase at
+            // the deposit address 41 deep (immature).
+            let lean = s.backend.lean().unwrap().lock().await;
+            for (txid, height, coinbase, pool, idx, address, value) in [
+                (0xa1u8, Some(990u32), false, 3u8, 0u32, ua.as_str(), 100_000i64),
+                (0xa2, Some(995), false, 2, 0, sapling.as_str(), 20_000),
+                (0xa3, None, false, 3, 1, ua.as_str(), 3_000),
+                (0xa4, Some(960), true, 0, 0, deposit.as_str(), 625_000_000),
+            ] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                         VALUES (?1, ?2, NULL, NULL, ?3, NULL, 0, x'00')",
+                        rusqlite::params![vec![txid; 32], height, coinbase],
+                    )
+                    .unwrap();
+                lean.conn
+                    .execute(
+                        "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, NULL)",
+                        rusqlite::params![vec![txid; 32], pool, idx, address, value],
+                    )
+                    .unwrap();
+            }
+        }
+        let get = |params: String| call(format!(r#"{{"method":"getreceivedbyaddress","params":{params},"id":1}}"#));
+        let list = |params: String| call(format!(r#"{{"method":"listreceivedbyaddress","params":{params},"id":1}}"#));
+
+        // Any form of the address answers with what the index received.
+        for form in [&ua, &full, &sapling] {
+            assert_eq!(get(format!(r#"["{form}"]"#)).await["result"], json!(0.0012), "{form}");
+            assert_eq!(get(format!(r#"["{form}",0]"#)).await["result"], json!(0.00123), "minconf 0: {form}");
+            assert_eq!(get(format!(r#"["{form}",7]"#)).await["result"], json!(0.001), "{form}");
+        }
+        // Immature transparent coinbase only on request (zecd's third argument).
+        assert_eq!(get(format!(r#"["{deposit}"]"#)).await["result"], json!(0.0005));
+        assert_eq!(get(format!(r#"["{deposit}",1,false]"#)).await["result"], json!(0.0005));
+        assert_eq!(get(format!(r#"["{deposit}",1,true]"#)).await["result"], json!(6.2505));
+        assert_eq!(get(format!(r#"["{deposit}",1,1]"#)).await["error"]["code"], json!(code::TYPE_ERROR));
+        let foreign = get(r#"["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]"#.into()).await;
+        assert_eq!(foreign["error"]["code"], json!(code::WALLET_ERROR), "{foreign}");
+
+        let all = list("[]".into()).await["result"].clone();
+        assert_eq!(
+            all,
+            json!([
+                {"address": deposit, "amount": 0.0005, "amountZat": 50_000, "confirmations": 51, "label": "",
+                 "txids": ["05".repeat(32)]},
+                {"address": ua, "amount": 0.0012, "amountZat": 120_000, "confirmations": 6, "label": "",
+                 "txids": ["a1".repeat(32), "a2".repeat(32)]},
+            ]),
+            "{all}"
+        );
+        // zcashd's placeholder: an empty filter is no filter.
+        assert_eq!(list(r#"[1,false,false,""]"#.into()).await["result"], all);
+        let zero = list("[0]".into()).await["result"].clone();
+        assert_eq!((&zero[1]["amountZat"], &zero[1]["confirmations"]), (&json!(123_000), &json!(0)), "{zero}");
+        assert_eq!(zero[1]["txids"].as_array().unwrap().len(), 3);
+        // A filter in any form selects the address, listed as handed out.
+        for form in [&full, &sapling, &ua] {
+            assert_eq!(list(format!(r#"[1,false,false,"{form}"]"#)).await["result"], json!([all[1]]), "{form}");
+        }
+        let cb = list(format!(r#"[1,false,false,"{deposit}",true]"#)).await["result"].clone();
+        assert_eq!((&cb[0]["amount"], &cb[0]["amountZat"]), (&json!(6.2505), &json!(625_050_000)), "{cb}");
+        assert_eq!(cb[0]["confirmations"], json!(41));
+        assert_eq!(list(r#"[1,false,false,"",1]"#.into()).await["error"]["code"], json!(code::TYPE_ERROR));
+    }
+
+    /// `getbalance`'s fourth argument (zcashd's inZat): integer zatoshis.
+    #[tokio::test]
+    async fn getbalance_in_zatoshis() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: &'static str| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), body).await.1 }
+        };
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            lean.notes = vec![crate::lean::Note {
+                pool: crate::lean::Pool::Orchard,
+                txid: [2; 32],
+                index: 1,
+                height: 900,
+                position: 2,
+                value_zat: 150_000_123,
+                nf: [2; 32],
+                cm: [0; 32],
+                is_change: false,
+                coinbase: false,
+                spent: None,
+                path: None,
+                account: 0,
+                scope: 0,
+                recipient: vec![],
+                rseed: [0; 32],
+                rho: [0; 32],
+                version: 2,
+                pending: None,
+            }];
+        }
+        assert_eq!(call(r#"{"method":"getbalance","id":1}"#).await["result"], json!(1.50000123));
+        assert_eq!(
+            call(r#"{"method":"getbalance","params":["*",1,false,false],"id":1}"#).await["result"],
+            json!(1.50000123)
+        );
+        let z = call(r#"{"method":"getbalance","params":["*",1,false,true],"id":1}"#).await;
+        assert_eq!(z["result"], json!(150_000_123), "{z}");
+        assert!(z["result"].is_u64());
+        let z = call(r#"{"method":"getbalance","params":[null,null,null,true],"id":1}"#).await;
+        assert_eq!(z["result"], json!(150_000_123), "{z}");
+        let bad = call(r#"{"method":"getbalance","params":["*",1,false,"yes"],"id":1}"#).await;
+        assert_eq!(bad["error"]["code"], json!(code::TYPE_ERROR), "{bad}");
     }
 
     /// `listunspent_shielded = false`: transparent outputs only, in the shape
