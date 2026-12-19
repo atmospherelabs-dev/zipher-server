@@ -3793,6 +3793,23 @@ pub(crate) mod tests {
                 .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("post-quantum"), "{v}");
+        // From a post-quantum mining address the fee follows the same rule as
+        // every send: a string is -3, 0 passes (and the call fails later).
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_shieldcoinbase","params":["{pq}","ANY_ORCHARD","0.0001"],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_shieldcoinbase","params":["{pq}","ANY_ORCHARD",0],"id":1}}"#),
+        )
+        .await;
+        assert_ne!(v["error"]["code"], json!(code::TYPE_ERROR), "{v}");
+        assert_ne!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
         let body =
             format!(r#"{{"method":"z_sendmany","params":["{pq}",[{{"address":"{TADDR}","amount":0.001}}]],"id":1}}"#);
         let (_, v) = post_with(s.clone(), None, &body).await;

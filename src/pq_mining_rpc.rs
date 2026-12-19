@@ -197,14 +197,9 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
             Err(e) => return Err(param_err(format!("{e:#}"))),
         }
     };
-    // As zecd: a fee is accepted for compatibility, and the ZIP 317 fee is paid.
-    match params.get(2) {
-        None | Some(Value::Null) => {}
-        Some(v) if crate::amount::parse_zec(v).is_ok() => {
-            tracing::debug!("z_shieldcoinbase: ignoring the requested fee {v}; the ZIP 317 fee is paid");
-        }
-        Some(_) => return Err(param_err("Invalid fee amount")),
-    }
+    // As zecd: a fee is accepted for compatibility, and the ZIP 317 fee is
+    // paid; the same rule as every other send (0 allowed, a string is -3).
+    crate::send_rpc::requested_fee("z_shieldcoinbase", params.get(2))?;
     let max = crate::lean_pq::max_inputs(PqSource::Bonsai);
     let limit = match params.get(3) {
         None | Some(Value::Null) => SHIELD_DEFAULT_LIMIT.min(max),
