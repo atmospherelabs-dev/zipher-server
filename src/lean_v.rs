@@ -14,14 +14,15 @@ use anyhow::Result;
 use zcash_keys::address::Address;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 
-use crate::lean::{Bytes32, COINBASE_MATURITY, Pool, Store, arr};
+use crate::lean::{Bytes32, Pool, Store, arr};
 use crate::lean_h::{CHANGE, RECEIVE, SEND};
 use crate::net::Network;
 
 /// A payment received at one address (`z_listreceivedbyaddress`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Received {
-    /// History pool code: 0 transparent, 2 Sapling, 3 Orchard, 4 Ironwood.
+    /// History pool code: 0 transparent, 2 Sapling, 3 Orchard, 4 Ironwood,
+    /// 5 post-quantum (Bonsai).
     pub pool: u8,
     pub txid: Bytes32,
     pub index: u32,
@@ -108,12 +109,17 @@ fn pool_of_code(code: u8) -> Option<Pool> {
 impl Store {
     /// The strings history may hold for payments at `address` when it is one
     /// of `account`'s addresses (see `stored_forms`; a Unified Address also
-    /// covers its transparent receiver when that is ours); `None` when it is
-    /// not this account's.
+    /// covers its transparent receiver when that is ours; a Bonsai address is
+    /// ours when it is one of the account's post-quantum keys); `None` when
+    /// it is not this account's.
     pub fn receipt_forms(&self, network: &Network, account: u32, address: &str) -> Result<Option<Vec<String>>> {
         let own_taddr = |t: &zcash_transparent::address::TransparentAddress| {
             self.taddrs.iter().any(|a| a.account == account && a.address == *t)
         };
+        // History records a Bonsai receipt at the key's address string.
+        if let Some(k) = self.pq_key_by_address(address) {
+            return Ok((k.account == account).then(|| vec![k.address.clone()]));
+        }
         match Address::decode(network, address) {
             Some(Address::Transparent(t)) => Ok(own_taddr(&t).then(|| vec![address.to_string()])),
             Some(a @ (Address::Sapling(_) | Address::Unified(_))) => {
@@ -340,45 +346,40 @@ impl Store {
     }
 
     /// What `account` can spend now with at least `minconf` confirmations,
-    /// per pool: unspent, not held by an unmined spend, mature, and for
-    /// transparent outputs not locked with `lockunspent`. Sapling notes count
-    /// (as in zcashd and `z_gettotalbalance`) though zipherd's sends do not
-    /// spend them.
+    /// per pool, by the rules input selection applies: unspent, not held by
+    /// an unmined spend, mature, non-zero; a shielded note also in the tree
+    /// of the anchor a send at that depth uses (`lean_db::anchor_height`,
+    /// at least one block deep: no send spends a note mined in the tip
+    /// block); a transparent output worth more than its spend's marginal
+    /// fee (`lean_t::MIN_VALUE_ZAT`) and not locked with `lockunspent`; a
+    /// Bonsai coin (counted as transparent, as in `z_gettotalbalance`) at
+    /// least one block deep and not locked. Sapling notes count (as in
+    /// zcashd and `z_gettotalbalance`): `zipherd_sweepsapling` spends them,
+    /// though zipherd's payments do not.
     pub fn spendable_totals(&self, account: u32, minconf: u32) -> PoolTotals {
         // Judged where `z_gettotalbalance` judges holds (never above the
         // scanned height), so a send of ours mined in a block not scanned
         // yet keeps its inputs out.
         let target = self.verified_tip() + 1;
-        let deep = |height: u32| minconf == 0 || (height > 0 && target.saturating_sub(height) >= minconf);
-        let mature = |height: u32, coinbase: bool| !coinbase || target.saturating_sub(height) >= COINBASE_MATURITY;
-        let free = |pending: Option<(Bytes32, u32)>| pending.is_none_or(|(_, exp)| exp != 0 && exp < target);
+        let anchor = crate::lean_db::anchor_height(target, minconf.max(1));
         let mut t = PoolTotals::default();
-        for n in self.notes.iter().filter(|n| n.account == account && n.spent.is_none()) {
-            if deep(n.height) && mature(n.height, n.coinbase) && free(n.pending) {
-                match n.pool {
-                    Pool::Sapling => t.sapling += n.value_zat,
-                    Pool::Orchard => t.orchard += n.value_zat,
-                    Pool::Ironwood => t.ironwood += n.value_zat,
-                }
+        for n in self.spendable(target).filter(|n| n.account == account && n.height <= anchor) {
+            match n.pool {
+                Pool::Sapling => t.sapling += n.value_zat,
+                Pool::Orchard => t.orchard += n.value_zat,
+                Pool::Ironwood => t.ironwood += n.value_zat,
             }
         }
         for u in &self.utxos {
             if self.taddrs[u.addr].account == account
-                && deep(u.height)
-                && mature(u.height, u.coinbase)
-                && free(u.pending)
+                && u.spendable(target, minconf, zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs)
                 && !self.is_locked(account, &u.txid, u.index)
             {
                 t.transparent += u.value_zat;
             }
         }
-        // Bonsai coins count as transparent, as in `z_gettotalbalance`.
         for u in self.pq_utxos.iter().filter(|u| u.account == account) {
-            if deep(u.height)
-                && mature(u.height, u.coinbase)
-                && free(u.pending)
-                && !self.is_locked(account, &u.txid, u.index)
-            {
+            if u.spendable(target, minconf.max(1)) && !self.is_locked(account, &u.txid, u.index) {
                 t.transparent += u.value_zat;
             }
         }
