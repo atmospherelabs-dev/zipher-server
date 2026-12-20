@@ -2003,12 +2003,12 @@ pub(crate) fn propose_pczt(
     expiry: Option<BlockHeight>,
 ) -> Result<pczt::Pczt, crate::send::SendError> {
     use crate::rpc::code;
-    use crate::send::{Job, SendError, Source, classify, wallet_err};
+    use crate::send::{Job, SendError, Source, wallet_err};
     use zcash_client_backend::data_api::MaxSpendMode;
     use zcash_client_backend::data_api::wallet::input_selection::{
         GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
     };
-    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
+    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_transfer};
     use zcash_client_backend::fees::{StandardFeeRule, TransparentChangePolicy};
     let network = db.network;
     let id = LeanAccountId(account);
