@@ -433,7 +433,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "z_shieldcoinbase",
-        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )  (mature coinbase, the limit largest outputs (default 50, 0 = as many as fit), into one shielded payment to toaddress: ANY_ORCHARD, a shielded address of this wallet or another wallet's Unified Address with an Orchard receiver; the fee is ZIP 317; a post-quantum mining address as fromaddress: its mature coinbase into Ironwood; \"*\" spans legacy transparent addresses only)",
+        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )  (mature coinbase, the limit largest outputs (default 50, 0 = as many as fit), into one shielded payment to toaddress: ANY_ORCHARD, a shielded address of this wallet or another wallet's Unified Address with an Orchard receiver; the fee is ZIP 317; a post-quantum mining address as fromaddress: its mature coinbase into Ironwood (default limit 20, no memo); \"*\" spans legacy transparent addresses only)",
     ),
     (
         "z_getbalance",
