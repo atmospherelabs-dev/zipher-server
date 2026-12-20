@@ -8,6 +8,23 @@ Versioning](https://semver.org/).
 
 ## [0.6.1] - 2026-12-20
 
+### Added
+
+- `llms.txt` and `docs/install-with-an-llm.md`: a step-by-step install and
+  setup guide an AI agent can follow (the person types the seed phrase and
+  passphrase; the agent never handles them).
+- README: table of contents, configure-and-connect, RPC authentication,
+  health endpoints, a quick start for pools and exchanges, a post-quantum
+  mining quick start, upgrading (with the 0.6.0 breaking changes) and backups.
+
+### Changed
+
+- `help "<method>"` gives every argument by position, its default, units and
+  notable errors; `help` alone lists one signature per method. A test keeps
+  every method documented.
+- The install guide and `install.sh` write `zipherd.toml` before `init`,
+  which contacts the node.
+
 ### Fixed
 
 - Wallets sharing one node store no longer treat another wallet's
