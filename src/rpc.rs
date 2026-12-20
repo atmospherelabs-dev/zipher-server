@@ -68,7 +68,7 @@ impl From<anyhow::Error> for RpcError {
     }
 }
 
-type RpcResult = Result<Value, RpcError>;
+pub(crate) type RpcResult = Result<Value, RpcError>;
 
 pub struct AppState {
     pub config: Config,
@@ -391,9 +391,12 @@ const METHODS: &[(&str, &str)] = &[
         "z_sendmany",
         "z_sendmany \"fromaddress\"|\"ANY_ORCHARD\"|\"ANY_TADDR\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf fee \"privacyPolicy\" )",
     ),
-    ("gettransaction", "gettransaction \"txid\""),
-    ("listsinceblock", "listsinceblock ( \"blockhash\" target_confirmations )"),
-    ("listtransactions", "listtransactions ( \"*\" count skip )"),
+    ("gettransaction", "gettransaction \"txid\" ( include_watchonly verbose asOfHeight )"),
+    (
+        "listsinceblock",
+        "listsinceblock ( \"blockhash\" target_confirmations include_watchonly include_removed include_change asOfHeight )  (an unknown well-formed hash replays all history; asOfHeight only -1)",
+    ),
+    ("listtransactions", "listtransactions ( \"*\" count skip include_watchonly asOfHeight )"),
     ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
     (
         "listunspent",
@@ -428,7 +431,14 @@ const METHODS: &[(&str, &str)] = &[
         "z_mergetoaddress",
         "z_mergetoaddress [\"fromaddress\",..] \"toaddress\" ( fee transparent_limit shielded_limit \"memo\" \"privacyPolicy\" )",
     ),
-    ("z_shieldcoinbase", "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\""),
+    (
+        "z_shieldcoinbase",
+        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )  (mature coinbase, the limit largest outputs (default 50, 0 = as many as fit), into one shielded payment to toaddress: ANY_ORCHARD, a shielded address of this wallet or another wallet's Unified Address with an Orchard receiver; the fee is ZIP 317; a post-quantum mining address as fromaddress: its mature coinbase into Ironwood; \"*\" spans legacy transparent addresses only)",
+    ),
+    (
+        "z_getbalance",
+        "z_getbalance \"address\" ( minconf )  (one of this wallet's addresses: transparent or post-quantum coins at it, immature coinbase excluded; for a Unified Address with an Orchard receiver the wallet's spendable shielded funds)",
+    ),
     ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
     ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
     (
@@ -473,8 +483,11 @@ const METHODS: &[(&str, &str)] = &[
         "z_importviewingkey \"vkey\" ( \"whenkeyisnew\"|\"yes\"|\"no\" startHeight )  (watch-only wallets)",
     ),
     ("getaddressinfo", "getaddressinfo \"address\""),
-    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf )"),
-    ("listreceivedbyaddress", "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" )"),
+    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf include_immature_coinbase )"),
+    (
+        "listreceivedbyaddress",
+        "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" include_immature_coinbase asOfHeight )",
+    ),
     ("z_validateaddress", "z_validateaddress \"address\""),
     ("signmessage", "signmessage \"t-address\" \"message\""),
     ("verifymessage", "verifymessage \"t-address\" \"signature\" \"message\""),
@@ -494,18 +507,28 @@ const METHODS: &[(&str, &str)] = &[
     ("sendrawtransaction", "sendrawtransaction \"hexstring\" ( maxfeerate )"),
     ("z_getaddressforaccount", "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index )"),
     ("z_listtransactions", "z_listtransactions ( count from includeWatchonly start_height end_height )"),
-    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_ms )"),
+    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_secs )"),
     ("getblockhash", "getblockhash height  (forwarded to the node)"),
     ("getblockheader", "getblockheader \"hash\" ( verbose )  (forwarded to the node)"),
     ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )  (forwarded to the node)"),
     ("getrawmempool", "getrawmempool ( verbose )  (forwarded to the node)"),
     ("getmempoolinfo", "getmempoolinfo  (forwarded to the node)"),
-    ("getnetworkinfo", "getnetworkinfo  (forwarded to the node)"),
+    (
+        "getnetworkinfo",
+        "getnetworkinfo  (zipherd's version and subversion; the node's other fields, its own as node_version and node_subversion)",
+    ),
+    (
+        "zipherd_version",
+        "zipherd_version  (returns {version, rev, network}: rev is the source commit, null if the build has none)",
+    ),
     ("getpeerinfo", "getpeerinfo  (forwarded to the node)"),
     ("getconnectioncount", "getconnectioncount  (forwarded to the node)"),
     ("getdifficulty", "getdifficulty  (forwarded to the node)"),
     ("getmininginfo", "getmininginfo  (forwarded to the node)"),
-    ("getbalance", "getbalance ( \"*\" minconf )"),
+    (
+        "getbalance",
+        "getbalance ( \"*\" minconf include_watchonly inZat )  (spendable shielded funds; minconf 0 adds the change of this wallet's unmined sends; inZat: integer zatoshis)",
+    ),
     (
         "getbalances",
         "getbalances  (node store: \"held\" is what unmined sends, open PCZTs and mempool spends hold, in no other bucket)",
@@ -519,6 +542,36 @@ const METHODS: &[(&str, &str)] = &[
     ("getblockcount", "getblockcount"),
     ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\"|\"bonsai\" )"),
     ("getwalletinfo", "getwalletinfo"),
+    (
+        "getinfo",
+        "getinfo  (zcashd's summary: version, balance, blocks as getblockcount; protocolversion, connections, difficulty and relayfee from the node)",
+    ),
+    (
+        "z_listreceivedbyaddress",
+        "z_listreceivedbyaddress \"address\" ( minconf )  (every payment received at one of this wallet's addresses, spent or not; node store)",
+    ),
+    (
+        "z_viewtransaction",
+        "z_viewtransaction \"txid\"  (the notes of ours a wallet transaction spends and the shielded outputs this wallet can read; node store)",
+    ),
+    (
+        "z_getbalanceforaccount",
+        "z_getbalanceforaccount account ( minconf )  (spendable zatoshis per pool, Ironwood under orchard; account 0; node store)",
+    ),
+    (
+        "z_getnotescount",
+        "z_getnotescount ( minconf )  (notes per pool, spent or not, Ironwood under orchard; node store)",
+    ),
+    (
+        "z_getnewaccount",
+        "z_getnewaccount  (returns account 0 once: a zipherd wallet has one account; createwallet for another)",
+    ),
+    ("listaddresses", "listaddresses  (this wallet's addresses, grouped as zcashd groups them; node store)"),
+    (
+        "lockunspent",
+        "lockunspent unlock ( [{\"txid\":\"txid\",\"vout\":n},...] )  (transparent outputs left out of input selection and listunspent, in memory only; node store)",
+    ),
+    ("listlockunspent", "listlockunspent  (the outputs lockunspent locked)"),
     ("help", "help ( \"command\" )"),
     ("stop", "stop"),
     ("uptime", "uptime"),
@@ -564,6 +617,7 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "validateaddress" => transparent_rpc::validateaddress(state, params).await,
         "listunspent" => transparent_rpc::listunspent(state, params).await,
         "z_listunspent" => crate::notes_rpc::z_listunspent(state, params).await,
+        "z_getbalance" => crate::pq_mining_rpc::z_getbalance(state, params).await,
         "zipherd_notesummary" => crate::notes_rpc::zipherd_notesummary(state, params).await,
         "zipherd_listpolls" => crate::vote_rpc::zipherd_listpolls(state, params).await,
         "zipherd_vote" => crate::vote_rpc::zipherd_vote(state, params).await,
@@ -593,6 +647,8 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "waitforblockheight" => extra_rpc::waitforblockheight(state, params).await,
         "waitforblock" => extra_rpc::waitforblock(state, params).await,
         "z_waitforoperation" => extra_rpc::z_waitforoperation(state, params).await,
+        "getnetworkinfo" => extra_rpc::getnetworkinfo(state).await,
+        "zipherd_version" => extra_rpc::zipherd_version(state),
         m if extra_rpc::NODE_METHODS.contains(&m) => extra_rpc::forward_to_node(state, m, params).await,
         "zipherd_shield" => transparent_rpc::zipherd_shield(state, ctx, params).await,
         "zipherd_pqsend" => crate::pq_rpc::zipherd_pqsend(state, ctx, params).await,
@@ -603,6 +659,15 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
         "zipherd_cancelpayout" => crate::mining_rpc::zipherd_cancelpayout(state, params).await,
         "zipherd_mineraddress" => crate::mining_rpc::zipherd_mineraddress(state).await,
         "zipherd_miningreport" => crate::mining_rpc::zipherd_miningreport(state, params).await,
+        "getinfo" => crate::compat_rpc::getinfo(state, params).await,
+        "z_listreceivedbyaddress" => crate::compat_rpc::z_listreceivedbyaddress(state, params).await,
+        "z_viewtransaction" => crate::compat_rpc::z_viewtransaction(state, params).await,
+        "z_getbalanceforaccount" => crate::compat_rpc::z_getbalanceforaccount(state, params).await,
+        "z_getnotescount" => crate::compat_rpc::z_getnotescount(state, params).await,
+        "z_getnewaccount" => crate::compat_rpc::z_getnewaccount(state, params).await,
+        "listaddresses" => crate::compat_rpc::listaddresses(state, params).await,
+        "lockunspent" => crate::compat_rpc::lockunspent(state, params).await,
+        "listlockunspent" => crate::compat_rpc::listlockunspent(state, params).await,
         "listtransactions" => history_rpc::listtransactions(state, params).await,
         "gettransaction" => history_rpc::gettransaction(state, params).await,
         "listsinceblock" => history_rpc::listsinceblock(state, params).await,
@@ -694,11 +759,21 @@ async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) 
                     "dummy first argument must be excluded or set to \"*\"",
                 ));
             }
+            // minconf 0 (zcashd): also the wallet's own unconfirmed funds, i.e.
+            // the change of its unmined sends (`pending` at depth 1); never
+            // payments from others still in the mempool.
             let minconf = opt_u32(params, 1, "minconf")?;
-            let policy = wallet::confirmations_policy(minconf)
+            let policy = wallet::confirmations_policy(minconf.map(|m| m.max(1)))
                 .map_err(|e| RpcError::new(code::INVALID_PARAMETER, e.to_string()))?;
+            // zcashd's fourth argument: the amount in zatoshis, as an integer.
+            let in_zat = match params.get(3) {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "inZat must be a boolean")),
+            };
             let b = with_w(state, move |w| w.balances(policy)).await?;
-            Ok(json!(wallet::zec_amount(b.spendable)))
+            let zat = getbalance_zat(&b, minconf == Some(0));
+            if in_zat { Ok(json!(zat.into_u64())) } else { Ok(json!(wallet::zec_amount(zat))) }
         }
         "z_gettotalbalance" => z_gettotalbalance(state, params).await,
         "getbalances" => {
@@ -1001,6 +1076,52 @@ async fn scanned_height(state: &Arc<AppState>) -> Result<BlockHeight, RpcError> 
         .ok_or_else(|| RpcError::new(code::IN_WARMUP, "Wallet has not scanned any blocks yet"))
 }
 
+/// zcashd's `getblockchaininfo.upgrades` and `.consensus` for `network` at
+/// `height`: upgrades keyed by branch id in lowercase hex, each
+/// `{name, activationheight, status}`, and the branch ids of the tip and the
+/// next block (the one new transactions are built for).
+fn upgrades_json(network: &crate::net::Network, height: u32) -> (Value, Value) {
+    use zcash_protocol::consensus::{BranchId, NetworkUpgrade, Parameters};
+    let name = |nu: NetworkUpgrade| match nu {
+        NetworkUpgrade::Overwinter => "Overwinter",
+        NetworkUpgrade::Sapling => "Sapling",
+        NetworkUpgrade::Blossom => "Blossom",
+        NetworkUpgrade::Heartwood => "Heartwood",
+        NetworkUpgrade::Canopy => "Canopy",
+        NetworkUpgrade::Nu5 => "NU5",
+        NetworkUpgrade::Nu6 => "NU6",
+        NetworkUpgrade::Nu6_1 => "NU6.1",
+        NetworkUpgrade::Nu6_2 => "NU6.2",
+        NetworkUpgrade::Nu6_3 => "NU6.3",
+        NetworkUpgrade::Nu7 => "NU7",
+        NetworkUpgrade::Nu8 => "NU8",
+        #[allow(unreachable_patterns)]
+        _ => "unknown",
+    };
+    let mut upgrades = serde_json::Map::new();
+    for (nu, _) in crate::net::UPGRADES {
+        let Some(at) = network.activation_height(nu).map(u32::from) else { continue };
+        upgrades.insert(
+            format!("{:08x}", u32::from(nu.branch_id())),
+            json!({
+                "name": name(nu),
+                "activationheight": at,
+                "status": if height >= at { "active" } else { "pending" },
+            }),
+        );
+    }
+    let branch = |h: u32| format!("{:08x}", u32::from(BranchId::for_height(network, BlockHeight::from_u32(h))));
+    (Value::Object(upgrades), json!({ "chaintip": branch(height), "nextblock": branch(height.saturating_add(1)) }))
+}
+
+/// `getblockchaininfo`: the wallet's view of the chain, in the shape zcashd
+/// and zecd return. `blocks` is the scanned height, `headers` (and
+/// `estimatedheight`) the node's tip. `initialblockdownload` stays true
+/// (and `initial_block_download_complete` false) until the wallet has
+/// scanned to the tip *and* fetched every transaction the scan found, so a
+/// wallet still completing its history never looks ready. A wallet does not
+/// check proof of work or keep the chain: `difficulty` is 1 and
+/// `size_on_disk` 0, as in zecd.
 async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
     let scanned = with_w(state, |w| Ok(w.scanned_height()?.map(BlockHeight::from_u32))).await?;
     let status = state.status.read().await.clone();
@@ -1011,37 +1132,54 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
         None => None,
     };
     let progress = if headers == 0 { 0.0 } else { (blocks as f64 / headers as f64).min(1.0) };
+    let ibd = scanned.is_none() || headers.saturating_sub(blocks) > 1 || status.fetching_transactions;
+    let (upgrades, consensus) = upgrades_json(&state.config.chain.network(), headers);
     Ok(json!({
         "chain": state.config.chain.bitcoind_name(),
         "blocks": blocks,
         "headers": headers,
-        "bestblockhash": best,
+        "estimatedheight": headers,
+        "bestblockhash": best.unwrap_or_default(),
+        "difficulty": 1.0,
         "verificationprogress": progress,
-        "initialblockdownload": headers.saturating_sub(blocks) > 1,
+        "initialblockdownload": ibd,
+        "initial_block_download_complete": !ibd,
+        "size_on_disk": 0,
         "pruned": false,
+        "upgrades": upgrades,
+        "consensus": consensus,
         "warnings": status.last_error.map(|e| format!("sync: {e}")).unwrap_or_default(),
     }))
 }
 
+/// Bitcoin Core's `walletversion` for a current wallet (FEATURE_LATEST), as
+/// zcashd-compatible servers report it.
+pub(crate) const WALLET_VERSION: u32 = 169_900;
+
+/// `getwalletinfo`: Bitcoin Core's and zcashd's fields, with `scanning` as
+/// `{duration, progress}` while the wallet catches up and `false` when synced.
 async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
-    let (balances, scanned, complete) = with_w(state, |w| {
+    let (balances, scanned, complete, txcount) = with_w(state, |w| {
         Ok((
             w.balances(wallet::confirmations_policy(None)?)?,
             w.scanned_height()?.map(BlockHeight::from_u32),
             w.history_height()?,
+            w.tx_count()?,
         ))
     })
     .await?;
-    let (tip, fetching, remaining, stalled) = {
+    let (tip, fetching, remaining, stalled, duration) = {
         let s = state.status.read().await;
-        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes)
+        (s.node_tip, s.fetching_transactions, s.hist_remaining, s.hist_stalled_passes, s.scan_duration())
     };
     let scanning = match (scanned, tip) {
-        (Some(s), Some(t)) if s < t => json!({"progress": u32::from(s) as f64 / u32::from(t) as f64}),
+        (Some(s), Some(t)) if s < t => {
+            json!({"duration": duration, "progress": u32::from(s) as f64 / u32::from(t) as f64})
+        }
         // Blocks are scanned; full transactions found in them are still being
         // fetched (on the node store, a backlog fetched over several passes).
         _ if fetching => {
-            let mut v = json!({"progress": 1.0, "fetching_transactions": true});
+            let mut v = json!({"duration": duration, "progress": 1.0, "fetching_transactions": true});
             if remaining > 0 {
                 v["remaining_transactions"] = json!(remaining);
                 // History (listtransactions, z_listtransactions ranges) is
@@ -1057,17 +1195,39 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
     };
     Ok(json!({
         "walletname": state.wallet_name,
+        "walletversion": WALLET_VERSION,
+        "format": "sqlite",
         "balance": wallet::zec_amount(balances.spendable),
         "unconfirmed_balance": wallet::zec_amount(balances.pending),
         "immature_balance": wallet::zec_amount(balances.immature),
+        "txcount": txcount,
+        // Addresses are derived on demand: there is no pool of pregenerated
+        // keys to run out of (zcashd-compatible servers report 1 and 0).
+        "keypoolsize": 1,
+        "keypoolsize_hd_internal": 0,
+        "paytxfee": 0.0,
         "private_keys_enabled": !state.config.is_watch_only(),
+        "avoid_reuse": false,
         "unlocked_until": state.keystore.unlocked_until().await,
         "scanning": scanning,
+        // History, memos included, is complete through this height (the
+        // scanned height once every transaction is fetched); null before the
+        // first scan.
+        "enhanced_through": complete,
+        // zipherd always fetches full transactions, memos included.
+        "fetch_memos": true,
+        "descriptors": false,
     }))
 }
 
+/// `getbalance`'s answer: spendable funds, plus at minconf 0 the wallet's own
+/// unconfirmed change (the `pending` bucket at depth 1).
+fn getbalance_zat(b: &wallet::Balances, unconfirmed: bool) -> zcash_protocol::value::Zatoshis {
+    if unconfirmed { (b.spendable + b.pending).unwrap_or(b.spendable) } else { b.spendable }
+}
+
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Every method `dispatch` answers is in `help` and accepted by
@@ -1099,7 +1259,7 @@ mod tests {
 
     use crate::config::{Chain, FileConfig};
 
-    fn state(dir: &std::path::Path) -> Arc<AppState> {
+    pub(crate) fn state(dir: &std::path::Path) -> Arc<AppState> {
         let config =
             Config::load_from(dir, FileConfig::default(), Some(Chain::Test), Some("https://x:443".into())).unwrap();
         std::fs::create_dir_all(&config.datadir).unwrap();
@@ -1127,7 +1287,7 @@ mod tests {
         })
     }
 
-    async fn post(state: Arc<AppState>, auth: Option<&str>, body: &str) -> (StatusCode, Value) {
+    pub(crate) async fn post(state: Arc<AppState>, auth: Option<&str>, body: &str) -> (StatusCode, Value) {
         let mut req = Request::post("/").header("content-type", "application/json");
         if let Some(a) = auth {
             req = req.header("authorization", format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(a)));
@@ -1187,7 +1347,8 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
         let (_, v) =
             post(s.clone(), Some("__cookie__:secret"), r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        // minconf 0 is accepted (answered as 1); the wallet has no account yet.
+        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "{v}");
         let (_, v) = post(s, Some("__cookie__:secret"), r#"{"method":"getblockchaininfo","id":1}"#).await;
         assert_eq!(v["result"]["chain"], json!("test"));
         assert_eq!(v["result"]["blocks"], json!(0));
@@ -1195,7 +1356,7 @@ mod tests {
 
     /// A wallet on the lean store (next to a node), with a scanned height,
     /// deposit addresses, a mined transparent deposit and its history row.
-    fn lean_state(dir: &std::path::Path) -> Arc<AppState> {
+    pub(crate) fn lean_state(dir: &std::path::Path) -> Arc<AppState> {
         lean_state_with(dir, crate::auth::Auth::single("__cookie__:secret"))
     }
 
@@ -1578,6 +1739,282 @@ mod tests {
         assert_eq!(next["result"]["transactions"].as_array().map(|a| a.len()), Some(1), "deposit missed: {next}");
     }
 
+    /// A wallet with history of every shape for the history RPC tests: the
+    /// fixture's deposit (05, mined at 950), our unmined send (11, created at
+    /// 1_700_000_500, expiring at 1_040), our expired send (12), a coinbase
+    /// (13, mined at 960) and someone else's unmined payment to us (14).
+    async fn history_shapes_state(dir: &std::path::Path) -> Arc<AppState> {
+        let s = lean_state(dir);
+        let lean = s.backend.lean().unwrap().lock().await;
+        let tx = |id: u8, height: Option<u32>, coinbase: bool, fee: Option<i64>, expiry: u32, raw: Vec<u8>| {
+            lean.conn
+                .execute(
+                    "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    rusqlite::params![
+                        vec![id; 32],
+                        height,
+                        height.map(|_| vec![0xeeu8; 32]),
+                        height.map(|h| 1_700_000_000 + i64::from(h)),
+                        coinbase,
+                        fee,
+                        expiry,
+                        raw
+                    ],
+                )
+                .unwrap();
+        };
+        let out = |id: u8, kind: u8, address: &str, value: i64| {
+            lean.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 0, 0, 0, ?2, ?3, ?4)",
+                    rusqlite::params![vec![id; 32], kind, address, value],
+                )
+                .unwrap();
+        };
+        // A v5 transaction's header: version 5, overwintered.
+        tx(0x11, None, false, Some(1_000), 1_040, vec![0x05, 0, 0, 0x80, 1, 2, 3]);
+        out(0x11, crate::lean_h::SEND, "tmPayee", 7_000);
+        lean.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', 1001, 1040, 1000, 0, 1700000500)",
+                [vec![0x11u8; 32]],
+            )
+            .unwrap();
+        tx(0x12, None, false, Some(1_000), 990, vec![0]);
+        out(0x12, crate::lean_h::SEND, "tmPayee", 8_000);
+        tx(0x13, Some(960), true, None, 0, vec![0]);
+        out(0x13, crate::lean_h::RECEIVE, "tmMiner", 625_000);
+        tx(0x14, None, false, None, 0, vec![0]);
+        out(0x14, crate::lean_h::RECEIVE, "tmDeposit", 9_000);
+        drop(lean);
+        s
+    }
+
+    /// The transaction fields zcashd and zecd give on every history entry
+    /// (Bitcoin Core's `WalletTxToJSON`), each present and typed.
+    fn assert_wallet_tx_fields(e: &Value) {
+        for k in ["address", "category", "label", "pool", "txid"] {
+            assert!(e[k].is_string(), "{k}: {e}");
+        }
+        assert_eq!(e["label"], json!(""));
+        assert!(e["amount"].is_f64(), "{e}");
+        for k in ["amountZat", "vout", "confirmations", "time", "timereceived"] {
+            assert!(e[k].is_i64(), "{k}: {e}");
+        }
+        assert_eq!(e["walletconflicts"], json!([]), "{e}");
+        assert_eq!(e["bip125-replaceable"], json!("no"), "{e}");
+        assert_eq!(e["involvesWatchonly"], json!(true), "the fixture holds no spending key: {e}");
+        if e["confirmations"].as_i64().unwrap() > 0 {
+            assert!(e["blockhash"].is_string() && e["blockheight"].is_u64() && e["blocktime"].is_i64(), "{e}");
+            assert!(e.get("trusted").is_none(), "{e}");
+        } else {
+            assert!(e["trusted"].is_boolean(), "{e}");
+            assert!(e.get("blockhash").is_none() && e.get("blockheight").is_none(), "{e}");
+        }
+        if e["category"] == "send" {
+            assert!(e["abandoned"].is_boolean() && e["fee"].is_f64(), "{e}");
+        }
+    }
+
+    /// `listtransactions`, `listsinceblock` and `gettransaction` carry the
+    /// transaction fields zcashd and zecd give (`time` and `timereceived`
+    /// always, `trusted` when unmined, `walletconflicts`, `blockindex`,
+    /// `bip125-replaceable`, and on `gettransaction` `status`, `expiryheight`,
+    /// `amountZat` and `version`), from what the store keeps.
+    #[tokio::test]
+    async fn history_entries_carry_the_transaction_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let l = call(r#"{"method":"listtransactions","params":["*",100],"id":1}"#.into()).await;
+        let l = l["result"].as_array().unwrap().clone();
+        assert_eq!(l.len(), 5, "{l:?}");
+        let by = |id: u8| l.iter().find(|e| e["txid"] == json!(format!("{id:02x}").repeat(32))).unwrap().clone();
+        for e in &l {
+            assert_wallet_tx_fields(e);
+        }
+        let deposit = by(0x05);
+        assert_eq!(
+            (deposit["time"].clone(), deposit["timereceived"].clone()),
+            (json!(1_700_000_000), json!(1_700_000_000))
+        );
+        assert!(deposit.get("blockindex").is_none(), "the node store does not know its place in the block");
+        let sent = by(0x11);
+        assert_eq!(sent["trusted"], json!(true), "our own send, still minable");
+        assert_eq!(sent["time"], json!(1_700_000_500), "unmined: when the wallet created it");
+        assert_eq!(sent["amountZat"], json!(-7_000));
+        let expired = by(0x12);
+        assert_eq!((expired["confirmations"].clone(), expired["trusted"].clone()), (json!(-1), json!(false)));
+        assert_eq!(expired["abandoned"], json!(true));
+        let coinbase = by(0x13);
+        assert_eq!((coinbase["blockindex"].clone(), coinbase["generated"].clone()), (json!(0), json!(true)));
+        assert_eq!(coinbase["blockhash"], json!("ee".repeat(32)));
+        let foreign = by(0x14);
+        assert_eq!((foreign["trusted"].clone(), foreign["time"].clone()), (json!(false), json!(0)));
+
+        // listsinceblock: the same entries.
+        let since = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        assert_eq!(since["result"]["transactions"].as_array().unwrap(), &l, "{since}");
+
+        // gettransaction: top-level fields.
+        let get = |id: u8| {
+            call(format!(r#"{{"method":"gettransaction","params":["{}"],"id":1}}"#, format!("{id:02x}").repeat(32)))
+        };
+        let g = get(0x11).await["result"].clone();
+        for k in ["amountZat", "confirmations", "time", "timereceived", "expiryheight", "version"] {
+            assert!(g[k].is_i64(), "{k}: {g}");
+        }
+        assert_eq!(g["amountZat"], json!(-7_000));
+        assert_eq!(g["version"], json!(5));
+        assert_eq!(g["status"], json!("waiting"));
+        assert_eq!(g["expiryheight"], json!(1_040));
+        assert_eq!(g["trusted"], json!(true));
+        assert_eq!(g["time"], json!(1_700_000_500));
+        assert_eq!(g["timereceived"], json!(1_700_000_500));
+        assert_eq!(g["walletconflicts"], json!([]));
+        assert_eq!(g["bip125-replaceable"], json!("no"));
+        assert!(g["fee"].is_f64() && g["details"].is_array(), "{g}");
+        let g = get(0x12).await["result"].clone();
+        assert_eq!((g["status"].clone(), g["confirmations"].clone()), (json!("expired"), json!(-1)));
+        assert_eq!(g["trusted"], json!(false));
+        let g = get(0x05).await["result"].clone();
+        assert_eq!(g["status"], json!("mined"));
+        assert_eq!((g["blockheight"].clone(), g["confirmations"].clone()), (json!(950), json!(51)));
+        assert_eq!((g["time"].clone(), g["timereceived"].clone()), (json!(1_700_000_000), json!(1_700_000_000)));
+        assert!(g.get("trusted").is_none() && g["blockhash"].is_string(), "{g}");
+        assert!(g["walletconflicts"].is_array() && g["bip125-replaceable"].is_string(), "{g}");
+        let g = get(0x13).await["result"].clone();
+        assert_eq!(g["blockindex"], json!(0));
+    }
+
+    /// `listsinceblock` from a checkpoint the wallet no longer has (pruned,
+    /// reorged away, or a cursor from a rebuilt store) replays the history it
+    /// keeps instead of failing forever; a malformed hash is still -5, and
+    /// `lastblock` is always a hash string.
+    #[tokio::test]
+    async fn listsinceblock_replays_history_from_an_unknown_checkpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let all = call(r#"{"method":"listsinceblock","id":1}"#.into()).await["result"].clone();
+        assert_eq!(all["transactions"].as_array().unwrap().len(), 5);
+        let unknown = "f1".repeat(32);
+        let r = call(format!(r#"{{"method":"listsinceblock","params":["{unknown}"],"id":1}}"#)).await;
+        assert_eq!(r["result"], all, "{r}");
+        for bad in ["xyz", "abcd", &"zz".repeat(32), &"ab".repeat(33)] {
+            let r = call(format!(r#"{{"method":"listsinceblock","params":["{bad}"],"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code::INVALID_ADDRESS), "{bad}: {r}");
+        }
+        // A known checkpoint still narrows: only what was mined above the
+        // coinbase's block (960), and the unmined.
+        let known = "ee".repeat(32);
+        let r = call(format!(r#"{{"method":"listsinceblock","params":["{known}"],"id":1}}"#)).await;
+        assert_eq!(r["result"]["transactions"].as_array().unwrap().len(), 3, "{r}");
+        assert!(r["result"]["lastblock"].is_string(), "{r}");
+
+        // No complete height yet: the null hash, never null, and passing it
+        // back replays everything.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.conn.execute("DELETE FROM meta WHERE key = 'hist_height'", []).unwrap();
+        }
+        let r = call(r#"{"method":"listsinceblock","id":1}"#.into()).await;
+        let zeros = "00".repeat(32);
+        assert_eq!(r["result"]["lastblock"], json!(zeros), "{r}");
+        let again = call(format!(r#"{{"method":"listsinceblock","params":["{zeros}"],"id":1}}"#)).await;
+        assert_eq!(again["result"]["transactions"], r["result"]["transactions"], "{again}");
+    }
+
+    /// The history RPCs' watch-only and historical arguments: accepted where
+    /// they change nothing, refused where honouring them is not possible
+    /// (zipherd keeps no history as of a past height), never ignored into
+    /// silently current data.
+    #[tokio::test]
+    async fn history_rpcs_accept_or_refuse_watch_only_and_historical_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let call = |method: &str, params: &str| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"{method}","params":{params},"id":1}}"#);
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let txid = "05".repeat(32);
+        // Accepted: watch-only flags, null cursors, asOfHeight null or -1.
+        for (method, params) in [
+            ("listtransactions", r#"["*",10,0,true,-1]"#),
+            ("listtransactions", r#"[null,null,null,null,null]"#),
+            ("listsinceblock", r#"[null,1,true,true,false,-1]"#),
+            ("listsinceblock", r#"[null,null,null,null,null,null]"#),
+            ("listreceivedbyaddress", r#"[1,false,true,null,false,-1]"#),
+        ] {
+            let r = call(method, params).await;
+            assert!(r["error"].is_null() && !r["result"].is_null(), "{method} {params}: {r}");
+        }
+        let r = call("gettransaction", &format!(r#"["{txid}",true,false,-1]"#)).await;
+        assert!(r["error"].is_null(), "{r}");
+        // include_removed false drops `removed`; the default keeps it.
+        let r = call("listsinceblock", r#"[null,1,false,false]"#).await;
+        assert!(r["result"].get("removed").is_none() && r["result"]["lastblock"].is_string(), "{r}");
+        assert_eq!(call("listsinceblock", "[]").await["result"]["removed"], json!([]));
+        // Refused: a past height (-8), change (-8), wrong types (-3).
+        for (method, params, want) in [
+            ("listtransactions", r#"["*",10,0,false,900]"#, code::INVALID_PARAMETER),
+            ("listsinceblock", r#"[null,1,false,true,false,900]"#, code::INVALID_PARAMETER),
+            ("listsinceblock", r#"[null,1,false,true,true]"#, code::INVALID_PARAMETER),
+            ("listreceivedbyaddress", r#"[1,false,false,null,false,900]"#, code::INVALID_PARAMETER),
+            ("listtransactions", r#"["*",10,0,"yes"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,"yes"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,false,"no"]"#, code::TYPE_ERROR),
+            ("listsinceblock", r#"[null,1,false,true,false,"900"]"#, code::TYPE_ERROR),
+        ] {
+            let r = call(method, params).await;
+            assert_eq!(r["error"]["code"], json!(want), "{method} {params}: {r}");
+        }
+        let r = call("gettransaction", &format!(r#"["{txid}",false,false,900]"#)).await;
+        assert_eq!(r["error"]["code"], json!(code::INVALID_PARAMETER), "{r}");
+        let r = call("gettransaction", &format!(r#"["{txid}","yes"]"#)).await;
+        assert_eq!(r["error"]["code"], json!(code::TYPE_ERROR), "{r}");
+    }
+
+    /// `z_listtransactions` gives zecd's transaction metadata: -1
+    /// confirmations once expired, a numeric `time` always, an `address`
+    /// string always, and `blockhash`, `blockindex`, `expiryheight` where known.
+    #[tokio::test]
+    async fn z_listtransactions_carries_expiry_time_address_and_block_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = history_shapes_state(dir.path()).await;
+        let r = post(s, Some("__cookie__:secret"), r#"{"method":"z_listtransactions","params":[100],"id":1}"#).await.1;
+        let l = r["result"].as_array().unwrap().clone();
+        assert_eq!(l.len(), 5, "{r}");
+        let by = |id: u8| l.iter().find(|e| e["txid"] == json!(format!("{id:02x}").repeat(32))).unwrap().clone();
+        for e in &l {
+            assert!(e["address"].is_string() && e["status"].is_string(), "{e}");
+            assert!(e["time"].is_i64() && e["confirmations"].is_i64() && e["amountZat"].is_i64(), "{e}");
+            assert_eq!(e["walletconflicts"], json!([]));
+        }
+        let expired = by(0x12);
+        assert_eq!((expired["confirmations"].clone(), expired["status"].clone()), (json!(-1), json!("expired")));
+        assert_eq!(expired["expiryheight"], json!(990));
+        let sent = by(0x11);
+        assert_eq!((sent["status"].clone(), sent["confirmations"].clone()), (json!("waiting"), json!(0)));
+        assert_eq!((sent["expiryheight"].clone(), sent["time"].clone()), (json!(1_040), json!(1_700_000_500)));
+        assert_eq!(by(0x14)["time"], json!(0));
+        let deposit = by(0x05);
+        assert_eq!(deposit["blockhash"], json!("cd".repeat(32)));
+        assert_eq!((deposit["blockheight"].clone(), deposit["time"].clone()), (json!(950), json!(1_700_000_000)));
+        assert!(deposit.get("expiryheight").is_none(), "expiry 0: never expires");
+        let coinbase = by(0x13);
+        assert_eq!((coinbase["blockindex"].clone(), coinbase["blockhash"].clone()), (json!(0), json!("ee".repeat(32))));
+    }
+
     /// `gettransaction`'s hex for a mined transaction whose raw bytes the
     /// store does not keep (`store_raw_txs = "own"`): asked of the node.
     #[tokio::test]
@@ -1704,6 +2141,87 @@ mod tests {
         let w = call(r#"{"method":"getwalletinfo","id":1}"#.into()).await;
         assert_eq!(w["result"]["balance"], json!(0.0));
         assert_eq!(w["result"]["immature_balance"], json!(0.0));
+    }
+
+    /// minconf 0 adds the wallet's own unconfirmed change (`pending` at
+    /// depth 1), as zcashd counts trusted unconfirmed outputs.
+    #[test]
+    fn getbalance_minconf_zero_counts_unconfirmed_change() {
+        use zcash_protocol::value::Zatoshis;
+        let z = |v| Zatoshis::const_from_u64(v);
+        let b = wallet::Balances {
+            spendable: z(5_000),
+            pending: z(700),
+            immature: z(0),
+            unspendable_sapling: z(0),
+            total: z(5_700),
+            transparent_spendable: z(0),
+            transparent_pending: z(0),
+            pq_spendable: z(0),
+            pq_pending: z(0),
+            pq_profile: None,
+            pq_discovery: None,
+            pq_other_profile_funded: false,
+            transparent_immature: z(0),
+            held: None,
+        };
+        assert_eq!(getbalance_zat(&b, false), z(5_000));
+        assert_eq!(getbalance_zat(&b, true), z(5_700));
+    }
+
+    /// Field report: getbalance "*" 0 was refused; getwalletinfo lacked
+    /// zcashd's walletversion, format, txcount, keypoolsize,
+    /// enhanced_through and fetch_memos, and `scanning` had no duration; no
+    /// RPC named zipherd's own version.
+    #[tokio::test]
+    async fn wallet_info_balance_minconf_zero_and_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: &str| {
+            let s = s.clone();
+            let body = body.to_string();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let zero = call(r#"{"method":"getbalance","params":["*",0],"id":1}"#).await;
+        let one = call(r#"{"method":"getbalance","params":["*",1],"id":1}"#).await;
+        assert!(zero["error"].is_null(), "{zero}");
+        assert_eq!(zero["result"], one["result"], "no unconfirmed change: minconf 0 equals 1");
+
+        let w = call(r#"{"method":"getwalletinfo","id":1}"#).await["result"].clone();
+        assert_eq!(w["walletversion"], json!(169_900));
+        assert_eq!(w["format"], json!("sqlite"));
+        assert_eq!(w["txcount"], json!(1), "{w}");
+        assert_eq!((w["keypoolsize"].clone(), w["keypoolsize_hd_internal"].clone()), (json!(1), json!(0)));
+        assert_eq!(w["enhanced_through"], json!(1_000));
+        assert_eq!(w["fetch_memos"], json!(true));
+        assert_eq!(w["scanning"], json!(false), "synced");
+
+        // Behind the node: Core's {duration, progress}.
+        s.status.write().await.set_tip(BlockHeight::from_u32(2_000));
+        s.status.write().await.scan_started = Some(Instant::now() - std::time::Duration::from_secs(42));
+        let w = call(r#"{"method":"getwalletinfo","id":1}"#).await["result"].clone();
+        assert_eq!(w["scanning"]["progress"], json!(0.5), "{w}");
+        assert!((42..50).contains(&w["scanning"]["duration"].as_u64().unwrap()), "{w}");
+        // Caught up again: the scan clock stops.
+        let mut st = s.status.write().await;
+        st.scanned = Some(2_000);
+        st.track_scan();
+        assert!(st.scan_started.is_none());
+        drop(st);
+
+        let v = call(r#"{"method":"zipherd_version","id":1}"#).await["result"].clone();
+        assert_eq!(v["version"], json!(env!("CARGO_PKG_VERSION")));
+        assert_eq!(v["network"], json!("test"));
+        assert!(v["rev"].is_null() || v["rev"].is_string(), "{v}");
+    }
+
+    /// `getwalletinfo.txcount` on the SDK store reads its transactions table.
+    #[tokio::test]
+    async fn wallet_info_txcount_on_the_sdk_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(s, None, r#"{"method":"getwalletinfo","id":1}"#).await;
+        assert_eq!(v["result"]["txcount"], json!(0), "{v}");
     }
 
     /// `z_listunspent` and `zipherd_notesummary` on the node store.
@@ -2013,10 +2531,95 @@ mod tests {
         // Change has no address, whatever history recorded.
         assert_eq!((&rows[4]["address"], &rows[4]["confirmations"]), (&json!(""), &json!(2)));
 
-        // Depth. Unmined funds are never listed: minconf 0 answers as 1.
-        assert_eq!(list("[0]".into()).await["result"], all);
+        // Depth. Mined funds are always safe.
         assert_eq!(list("[1,9999999,[],true]".into()).await["result"], all);
-        assert_eq!(list("[1,9999999,[],false]".into()).await["result"], all, "every entry is safe");
+        assert_eq!(list("[1,9999999,[],false]".into()).await["result"], all, "every mined entry is safe");
+        // minconf 0 adds what is not mined yet (zecd, Bitcoin Core): with 0
+        // confirmations, never spendable; someone else's payment is unsafe,
+        // the outputs of our own unmined send are safe; an expired
+        // transaction is gone.
+        {
+            let lean = s.backend.lean().unwrap().lock().await;
+            for (txid, expiry) in [(0x88u8, 0u32), (0x99, 900)] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                         VALUES (?1, NULL, NULL, NULL, 0, NULL, ?2, x'00')",
+                        rusqlite::params![vec![txid; 32], expiry],
+                    )
+                    .unwrap();
+            }
+            lean.conn
+                .execute(
+                    "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                     VALUES (?1, x'00', 1001, 1040, 10000, 0, 0)",
+                    [vec![0x88u8; 32]],
+                )
+                .unwrap();
+            for (txid, pool, idx, kind, address, value) in [
+                (0x88u8, 3u8, 1u32, crate::lean_h::CHANGE, Some(ua.as_str()), 40_000i64),
+                (0x88, 0, 2, crate::lean_h::RECEIVE, Some(deposit.as_str()), 30_000),
+                (0x99, 3, 0, crate::lean_h::RECEIVE, Some(ua.as_str()), 1_000),
+            ] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                         VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6, NULL)",
+                        rusqlite::params![vec![txid; 32], pool, idx, kind, address, value],
+                    )
+                    .unwrap();
+            }
+        }
+        assert_eq!(list("[1]".into()).await["result"], all, "minconf 1 lists mined funds only");
+        let zero = list("[0]".into()).await["result"].clone();
+        let z = zero.as_array().unwrap();
+        let id0 = |r: &Value| (r["pool"].as_str().unwrap().to_string(), r["txid"].as_str().unwrap()[..2].to_string());
+        assert_eq!(
+            z.iter().map(id0).collect::<Vec<_>>(),
+            [
+                ("transparent", "05"),
+                ("transparent", "88"),
+                ("orchard", "04"),
+                ("sapling", "01"),
+                ("orchard", "02"),
+                ("ironwood", "03"),
+                ("orchard", "77"),
+                ("orchard", "88"),
+            ]
+            .map(|(p, t)| (p.to_string(), t.to_string())),
+            "{zero}"
+        );
+        assert_eq!(
+            z[1],
+            json!({
+                "txid": "88".repeat(32), "vout": 2, "address": deposit,
+                "scriptPubKey": t["scriptPubKey"], "amount": 0.0003, "confirmations": 0, "generated": false,
+                "spendable": false, "solvable": true, "safe": true, "pool": "transparent",
+            })
+        );
+        assert_eq!(
+            z[6],
+            json!({
+                "txid": "77".repeat(32), "vout": 0, "address": ua, "amount": 0.00007, "confirmations": 0,
+                "spendable": false, "solvable": true, "safe": false, "pool": "orchard",
+            })
+        );
+        assert_eq!((&z[7]["address"], &z[7]["safe"], &z[7]["vout"]), (&json!(""), &json!(true), &json!(1)), "change");
+        // include_unsafe false leaves out someone else's unmined payment only.
+        let safe = list("[0,9999999,[],false]".into()).await["result"].clone();
+        assert_eq!(safe.as_array().unwrap().len(), 7);
+        assert!(!safe.as_array().unwrap().contains(&z[6]));
+        // maxconf 0: only what is not mined.
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[1], z[6], z[7]]));
+        // A transparent output locked with lockunspent is not listed, mined or not.
+        s.backend.lean().unwrap().lock().await.lock_utxos(0, &[([0x88; 32], 2)], false);
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[6], z[7]]), "locked unmined output");
+        s.backend.lean().unwrap().lock().await.unlock_all_utxos(0);
+        assert_eq!(list("[0,0]".into()).await["result"], json!([z[1], z[6], z[7]]));
+        // An address filter matches an unmined payment in any form of the
+        // address; change matches none.
+        assert_eq!(list(format!(r#"[0,0,["{full}"]]"#)).await["result"], json!([z[6]]));
+        assert_eq!(list(format!(r#"[0,0,["{deposit}"]]"#)).await["result"], json!([z[1]]));
         assert_eq!(list("[11]".into()).await["result"].as_array().unwrap().len(), 4);
         assert_eq!(list("[12]".into()).await["result"].as_array().unwrap().len(), 2);
         let shallow = list("[1,11]".into()).await["result"].clone();
@@ -2072,6 +2675,161 @@ mod tests {
         );
         assert_eq!(import("[]".into()).await["error"]["code"], json!(code::INVALID_PARAMETER));
         assert_eq!(import("[[1]]".into()).await["error"]["code"], json!(code::TYPE_ERROR));
+    }
+
+    /// `getreceivedbyaddress` and `listreceivedbyaddress`: minconf 0 shows
+    /// receipts not mined yet, an address matches in any form (zecd), immature
+    /// transparent coinbase only on request (zecd's argument), zcashd's empty
+    /// address filter and `amountZat`.
+    #[tokio::test]
+    async fn received_by_address_minconf_forms_and_coinbase() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: String| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        // An Orchard-only address handed out at an index where the key has
+        // a Sapling receiver too, and that index's other forms.
+        let (j, full, sapling) = {
+            use zcash_keys::address::Address;
+            let network = s.config.chain.network();
+            let lean = s.backend.lean().unwrap().lock().await;
+            let keys = lean.tx_keys(&network).unwrap();
+            let k = keys.addr(crate::wstore::LEAN_ACCOUNT).unwrap();
+            (crate::parity_rpc::SHIELDED_FLOOR..)
+                .find_map(|j| {
+                    let full = k.full_address(&network, &zip32::DiversifierIndex::try_from(j).unwrap())?;
+                    let Some(Address::Unified(u)) = Address::decode(&network, &full) else { return None };
+                    let sapling = Address::Sapling(Box::new(*u.sapling()?)).encode(&network);
+                    Some((j, full, sapling))
+                })
+                .unwrap()
+        };
+        let ua = call(format!(r#"{{"method":"z_getaddressforaccount","params":[0,["orchard"],{j}],"id":1}}"#)).await
+            ["result"]["address"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let deposit = {
+            let lean = s.backend.lean().unwrap().lock().await;
+            lean.taddrs.iter().find(|x| x.scope == 0 && x.index == 0).unwrap().encoded.clone()
+        };
+        {
+            // Tip 1,000. Orchard at `ua` 11 deep, Sapling at the bare Sapling
+            // form 6 deep, Orchard at `ua` not mined, transparent coinbase at
+            // the deposit address 41 deep (immature).
+            let lean = s.backend.lean().unwrap().lock().await;
+            for (txid, height, coinbase, pool, idx, address, value) in [
+                (0xa1u8, Some(990u32), false, 3u8, 0u32, ua.as_str(), 100_000i64),
+                (0xa2, Some(995), false, 2, 0, sapling.as_str(), 20_000),
+                (0xa3, None, false, 3, 1, ua.as_str(), 3_000),
+                (0xa4, Some(960), true, 0, 0, deposit.as_str(), 625_000_000),
+            ] {
+                lean.conn
+                    .execute(
+                        "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
+                         VALUES (?1, ?2, NULL, NULL, ?3, NULL, 0, x'00')",
+                        rusqlite::params![vec![txid; 32], height, coinbase],
+                    )
+                    .unwrap();
+                lean.conn
+                    .execute(
+                        "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat, memo)
+                         VALUES (?1, ?2, ?3, 0, 0, ?4, ?5, NULL)",
+                        rusqlite::params![vec![txid; 32], pool, idx, address, value],
+                    )
+                    .unwrap();
+            }
+        }
+        let get = |params: String| call(format!(r#"{{"method":"getreceivedbyaddress","params":{params},"id":1}}"#));
+        let list = |params: String| call(format!(r#"{{"method":"listreceivedbyaddress","params":{params},"id":1}}"#));
+
+        // Any form of the address answers with what the index received.
+        for form in [&ua, &full, &sapling] {
+            assert_eq!(get(format!(r#"["{form}"]"#)).await["result"], json!(0.0012), "{form}");
+            assert_eq!(get(format!(r#"["{form}",0]"#)).await["result"], json!(0.00123), "minconf 0: {form}");
+            assert_eq!(get(format!(r#"["{form}",7]"#)).await["result"], json!(0.001), "{form}");
+        }
+        // Immature transparent coinbase only on request (zecd's third argument).
+        assert_eq!(get(format!(r#"["{deposit}"]"#)).await["result"], json!(0.0005));
+        assert_eq!(get(format!(r#"["{deposit}",1,false]"#)).await["result"], json!(0.0005));
+        assert_eq!(get(format!(r#"["{deposit}",1,true]"#)).await["result"], json!(6.2505));
+        assert_eq!(get(format!(r#"["{deposit}",1,1]"#)).await["error"]["code"], json!(code::TYPE_ERROR));
+        let foreign = get(r#"["tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU"]"#.into()).await;
+        assert_eq!(foreign["error"]["code"], json!(code::WALLET_ERROR), "{foreign}");
+
+        let all = list("[]".into()).await["result"].clone();
+        assert_eq!(
+            all,
+            json!([
+                {"address": deposit, "amount": 0.0005, "amountZat": 50_000, "confirmations": 51, "label": "",
+                 "txids": ["05".repeat(32)]},
+                {"address": ua, "amount": 0.0012, "amountZat": 120_000, "confirmations": 6, "label": "",
+                 "txids": ["a1".repeat(32), "a2".repeat(32)]},
+            ]),
+            "{all}"
+        );
+        // zcashd's placeholder: an empty filter is no filter.
+        assert_eq!(list(r#"[1,false,false,""]"#.into()).await["result"], all);
+        let zero = list("[0]".into()).await["result"].clone();
+        assert_eq!((&zero[1]["amountZat"], &zero[1]["confirmations"]), (&json!(123_000), &json!(0)), "{zero}");
+        assert_eq!(zero[1]["txids"].as_array().unwrap().len(), 3);
+        // A filter in any form selects the address, listed as handed out.
+        for form in [&full, &sapling, &ua] {
+            assert_eq!(list(format!(r#"[1,false,false,"{form}"]"#)).await["result"], json!([all[1]]), "{form}");
+        }
+        let cb = list(format!(r#"[1,false,false,"{deposit}",true]"#)).await["result"].clone();
+        assert_eq!((&cb[0]["amount"], &cb[0]["amountZat"]), (&json!(6.2505), &json!(625_050_000)), "{cb}");
+        assert_eq!(cb[0]["confirmations"], json!(41));
+        assert_eq!(list(r#"[1,false,false,"",1]"#.into()).await["error"]["code"], json!(code::TYPE_ERROR));
+    }
+
+    /// `getbalance`'s fourth argument (zcashd's inZat): integer zatoshis.
+    #[tokio::test]
+    async fn getbalance_in_zatoshis() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let call = |body: &'static str| {
+            let s = s.clone();
+            async move { post(s, Some("__cookie__:secret"), body).await.1 }
+        };
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            lean.notes = vec![crate::lean::Note {
+                pool: crate::lean::Pool::Orchard,
+                txid: [2; 32],
+                index: 1,
+                height: 900,
+                position: 2,
+                value_zat: 150_000_123,
+                nf: [2; 32],
+                cm: [0; 32],
+                is_change: false,
+                coinbase: false,
+                spent: None,
+                path: None,
+                account: 0,
+                scope: 0,
+                recipient: vec![],
+                rseed: [0; 32],
+                rho: [0; 32],
+                version: 2,
+                pending: None,
+            }];
+        }
+        assert_eq!(call(r#"{"method":"getbalance","id":1}"#).await["result"], json!(1.50000123));
+        assert_eq!(
+            call(r#"{"method":"getbalance","params":["*",1,false,false],"id":1}"#).await["result"],
+            json!(1.50000123)
+        );
+        let z = call(r#"{"method":"getbalance","params":["*",1,false,true],"id":1}"#).await;
+        assert_eq!(z["result"], json!(150_000_123), "{z}");
+        assert!(z["result"].is_u64());
+        let z = call(r#"{"method":"getbalance","params":[null,null,null,true],"id":1}"#).await;
+        assert_eq!(z["result"], json!(150_000_123), "{z}");
+        let bad = call(r#"{"method":"getbalance","params":["*",1,false,"yes"],"id":1}"#).await;
+        assert_eq!(bad["error"]["code"], json!(code::TYPE_ERROR), "{bad}");
     }
 
     /// `listunspent_shielded = false`: transparent outputs only, in the shape
@@ -2633,10 +3391,10 @@ mod tests {
         let (_, v) = post_with(
             s.clone(),
             None,
-            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":1}}],1,0.0001],"id":1}}"#),
+            &format!(r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":1}}],1,"0.0001"],"id":1}}"#),
         )
         .await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER));
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR), "a fee is a number: {v}");
         // Post-quantum (Bonsai) recipients: alone, without a memo, from shielded funds.
         let pq = zcash_keys::address::UnifiedAddress::from_pq_transparent_receiver(
             zcash_address::unified::PqScheme::Bonsai,
@@ -2707,6 +3465,49 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
         let (_, v) = post_with(s, Some("k"), &format!(r#"[{},{}]"#, send_body(UA, "1"), send_body(UA, "2"))).await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_REQUEST));
+    }
+
+    /// What zcashd clients pass (a fixed fee, minconf 0, "LegacyCompat", a
+    /// memo-only zero-value output) is accepted: the call is queued (and then
+    /// fails on the locked wallet), where it used to be refused with -8.
+    #[tokio::test]
+    async fn zcashd_style_send_arguments_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":0,"memo":"00"}}],0,0.0001,"LegacyCompat"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert!(v["result"].as_str().is_some_and(|o| o.starts_with("opid-")), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"sendmany","params":["",{{"{UA}":0.001}},0,"",[],null,null,null,null,true],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"sendtoaddress","params":["{UA}",0.001,"","",false,null,null,null,null,null,true,"68656c6c6f"],"id":1}}"#
+            ),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        let (_, v) = post_with(
+            s,
+            None,
+            &format!(r#"{{"method":"z_mergetoaddress","params":[["ANY_ORCHARD"],"{UA}",0],"id":1}}"#),
+        )
+        .await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
     }
 
     #[tokio::test]
@@ -2794,17 +3595,195 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR));
     }
 
+    /// `validateaddress`, `getaddressinfo` and `z_validateaddress` for one address.
+    async fn address_views(s: &Arc<AppState>, a: &str) -> [Value; 3] {
+        let mut out = [Value::Null, Value::Null, Value::Null];
+        for (i, m) in ["validateaddress", "getaddressinfo", "z_validateaddress"].iter().enumerate() {
+            let (_, v) = post_with(s.clone(), None, &format!(r#"{{"method":"{m}","params":["{a}"],"id":1}}"#)).await;
+            assert!(v["error"].is_null(), "{m} {a}: {v}");
+            out[i] = v["result"].clone();
+        }
+        out
+    }
+
+    /// An address another wallet issued from the same key (any diversifier
+    /// index, either scope) is this wallet's without importing it; an
+    /// address that is not, or that splices ours with someone else's
+    /// receivers, is not. Both stores; nothing is recorded by asking.
+    #[tokio::test]
+    async fn own_addresses_are_recognised_without_import() {
+        use zcash_keys::address::{Address, UnifiedAddress};
+        use zcash_keys::keys::{UnifiedAddressRequest, UnifiedSpendingKey};
+        use zip32::{DiversifierIndex, Scope};
+        let (d1, d2) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for s in [lean_state(d1.path()), wallet_state(d2.path())] {
+            let network = s.config.chain.network();
+            let ufvk = with_w(&s, |w| Ok(w.ufvk()?.unwrap())).await.unwrap();
+            let foreign = UnifiedSpendingKey::from_seed(&network, &[9u8; 32], zip32::AccountId::ZERO)
+                .unwrap()
+                .to_unified_full_viewing_key();
+            let at = |k: &zcash_keys::keys::UnifiedFullViewingKey, j: u32, req| {
+                k.find_address(DiversifierIndex::from(j), req).unwrap().0
+            };
+            let enc = |ua: &UnifiedAddress| ua.encode(&network);
+            let only_orchard = |o: orchard::Address| UnifiedAddress::from_receivers(Some(o), None, None, None, None);
+
+            // Ours, at indices this wallet never handed out.
+            use zcash_keys::keys::ReceiverRequirement::{Omit, Require};
+            let all = UnifiedAddressRequest::custom(Require, Require, Require).unwrap();
+            let shielded = UnifiedAddressRequest::custom(Require, Require, Omit).unwrap();
+            let both = at(&ufvk, 987_654_321, shielded);
+            let orchard = at(&ufvk, 1_234_567_890, UnifiedAddressRequest::ORCHARD);
+            let with_t = at(&ufvk, 77_777, all);
+            assert!(with_t.has_transparent() && with_t.has_sapling());
+            let sapling = Address::Sapling(Box::new(*both.sapling().unwrap())).encode(&network);
+            let internal = ufvk.orchard().unwrap().address_at(5u32, Scope::Internal);
+            let internal = enc(&only_orchard(internal).unwrap());
+            let handed = with_w(&s, |w| w.handed_out_addresses()).await.unwrap();
+            for a in [enc(&both), enc(&orchard), enc(&with_t), sapling.clone(), internal.clone()] {
+                assert!(!handed.contains(&a));
+                let [v, info, z] = address_views(&s, &a).await;
+                assert_eq!(
+                    (&v["ismine"], &info["ismine"], &z["ismine"]),
+                    (&json!(true), &json!(true), &json!(true)),
+                    "{a}"
+                );
+                assert_eq!(info["solvable"], json!(true), "{a}");
+                assert_eq!(info["ischange"], json!(a == internal), "{a}");
+                assert_eq!(v["receiver_types"], info["receiver_types"]);
+            }
+            // The send paths agree (owns_address).
+            let (_, v) = post_with(
+                s.clone(),
+                None,
+                &format!(r#"{{"method":"z_exportviewingkey","params":["{}"],"id":1}}"#, enc(&both)),
+            )
+            .await;
+            assert!(v["error"].is_null(), "{v}");
+            // Asking records nothing: an import is still what changes the listed form.
+            assert_eq!(with_w(&s, |w| w.handed_out_addresses()).await.unwrap(), handed);
+
+            // receiver_types in zecd's names; z_validateaddress also in zcashd's.
+            let [v, info, z] = address_views(&s, &enc(&with_t)).await;
+            assert_eq!(info["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(v["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(z["address_type"], json!("unified"));
+            assert_eq!(z["receiver_types"], json!(["transparent", "sapling", "orchard"]));
+            assert_eq!(z["receivers"], json!(["p2pkh", "sapling", "orchard"]));
+            let [_, info, z] = address_views(&s, &enc(&orchard)).await;
+            assert_eq!(info["receiver_types"], json!(["orchard"]));
+            assert_eq!(z["receivers"], json!(["orchard"]));
+            let [_, info, z] = address_views(&s, &sapling).await;
+            assert_eq!(info["receiver_types"], json!(["sapling"]));
+            assert!(z.get("receivers").is_none(), "{z}");
+            // A post-quantum receiver is `pq` (and, not issued here, not ours).
+            let pq = zcash_client_backend::pq_transparent::PqTransparentReceiver::from_commitment(
+                zcash_protocol::consensus::Parameters::network_type(&network),
+                zcash_address::unified::PqScheme::Bonsai,
+                [3u8; 32],
+            )
+            .address();
+            let [v, info, z] = address_views(&s, &pq).await;
+            assert_eq!((&v["address_type"], &v["receiver_types"]), (&json!("post_quantum"), &json!(["pq"])), "{v}");
+            assert_eq!((&info["receiver_types"], &info["ismine"]), (&json!(["pq"]), &json!(false)));
+            assert_eq!(z["receivers"], json!(["pq"]));
+
+            // Not ours: someone else's, and splices of ours with theirs or of two indices.
+            let theirs = at(&foreign, 987_654_321, shielded);
+            let theirs_t = at(&foreign, 77_777, all);
+            let splices = [
+                UnifiedAddress::from_receivers(both.orchard().copied(), theirs.sapling().copied(), None, None, None),
+                UnifiedAddress::from_receivers(orchard.orchard().copied(), both.sapling().copied(), None, None, None),
+                UnifiedAddress::from_receivers(
+                    with_t.orchard().copied(),
+                    with_t.sapling().copied(),
+                    theirs_t.transparent().copied(),
+                    None,
+                    None,
+                ),
+            ];
+            let mut others =
+                vec![enc(&theirs), Address::Sapling(Box::new(*theirs.sapling().unwrap())).encode(&network)];
+            others.extend(splices.iter().map(|ua| enc(ua.as_ref().unwrap())));
+            for a in others {
+                let [v, info, z] = address_views(&s, &a).await;
+                assert_eq!(
+                    (&v["ismine"], &info["ismine"], &z["ismine"]),
+                    (&json!(false), &json!(false), &json!(false)),
+                    "{a}"
+                );
+                let (_, v) = post_with(
+                    s.clone(),
+                    None,
+                    &format!(r#"{{"method":"z_exportviewingkey","params":["{a}"],"id":1}}"#),
+                )
+                .await;
+                assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn shielding_requires_funds_and_unlock() {
         let dir = tempfile::tempdir().unwrap();
         let s = wallet_state(dir.path());
-        let (_, v) =
-            post_with(s.clone(), None, r#"{"method":"z_shieldcoinbase","params":["*","ANY_ORCHARD"],"id":1}"#).await;
-        assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR));
-        let (_, v) =
-            post_with(s.clone(), None, &format!(r#"{{"method":"z_shieldcoinbase","params":["*","{TADDR}"],"id":1}}"#))
-                .await;
-        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+        let shield = |params: String| {
+            let s = s.clone();
+            async move {
+                post_with(s, None, &format!(r#"{{"method":"z_shieldcoinbase","params":{params},"id":1}}"#)).await.1
+            }
+        };
+        // Locked: the unlock is checked before the funds (zecd), -13 not -6.
+        let v = shield(r#"["*","ANY_ORCHARD"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED), "{v}");
+        // A transparent destination has no shielded receiver: -8, as zecd.
+        let v = shield(format!(r#"["*","{TADDR}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        let v = shield(r#"["*","nonsense"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("unknown address format"), "{v}");
+        // Arguments are checked before the unlock.
+        for (params, code) in [
+            (r#"["*","ANY_ORCHARD","0.0001"]"#, code::TYPE_ERROR),
+            (r#"["*","ANY_ORCHARD",null,-1]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,"zz"]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,5]"#, code::TYPE_ERROR),
+            (r#"["*","ANY_ORCHARD",null,null,null,"FullPrivacy"]"#, code::INVALID_PARAMETER),
+            (r#"["*","ANY_ORCHARD",null,null,null,"AllowRevealedRecipients"]"#, code::INVALID_PARAMETER),
+        ] {
+            assert_eq!(shield(params.into()).await["error"]["code"], json!(code), "{params}");
+        }
+        // Accepted arguments, and another wallet's Unified Address, get as
+        // far as the unlock.
+        let network = s.config.chain.network();
+        let other = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[9u8; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let external =
+            other.default_address(zcash_keys::keys::UnifiedAddressRequest::SHIELDED).unwrap().0.encode(&network);
+        let sapling_only =
+            zcash_keys::address::Address::Sapling(Box::new(other.sapling().unwrap().default_address().1))
+                .encode(&network);
+        for params in [
+            r#"["*","ANY_ORCHARD",0,0,"","AllowRevealedSenders"]"#.to_string(),
+            r#"["*","ANY_ORCHARD",0.0001,10,"cafe","NoPrivacy"]"#.to_string(),
+            format!(r#"["*","{external}"]"#),
+        ] {
+            assert_eq!(shield(params.clone()).await["error"]["code"], json!(code::UNLOCK_NEEDED), "{params}");
+        }
+        // Another wallet's address needs an Orchard receiver.
+        let v = shield(format!(r#"["*","{sapling_only}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        // Unlocked, with no coinbase: zecd's -6.
+        post_with(s.clone(), None, r#"{"method":"walletpassphrase","params":["correct horse battery",60],"id":1}"#)
+            .await;
+        let v = shield(r#"["*","ANY_ORCHARD"]"#.into()).await;
+        assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{v}");
+        assert_eq!(v["error"]["message"], json!("Could not find any coinbase funds to shield."));
+        // A source address that is not this wallet's.
+        let v = shield(format!(r#"["{TADDR}","ANY_ORCHARD"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+        post_with(s.clone(), None, r#"{"method":"walletlock","id":1}"#).await;
         // A post-quantum (Bonsai) address is neither a shielding target nor a
         // z_sendmany source: refused, not served from the shielded pool.
         let vectors: Value = serde_json::from_str(include_str!("../testdata/pq_receiver_vectors.json")).unwrap();
@@ -2814,6 +3793,23 @@ mod tests {
                 .await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
         assert!(v["error"]["message"].as_str().unwrap().contains("post-quantum"), "{v}");
+        // From a post-quantum mining address the fee follows the same rule as
+        // every send: a string is -3, 0 passes (and the call fails later).
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_shieldcoinbase","params":["{pq}","ANY_ORCHARD","0.0001"],"id":1}}"#),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], json!(code::TYPE_ERROR), "{v}");
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(r#"{{"method":"z_shieldcoinbase","params":["{pq}","ANY_ORCHARD",0],"id":1}}"#),
+        )
+        .await;
+        assert_ne!(v["error"]["code"], json!(code::TYPE_ERROR), "{v}");
+        assert_ne!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
         let body =
             format!(r#"{{"method":"z_sendmany","params":["{pq}",[{{"address":"{TADDR}","amount":0.001}}]],"id":1}}"#);
         let (_, v) = post_with(s.clone(), None, &body).await;
@@ -2823,6 +3819,57 @@ mod tests {
         assert_eq!(v["error"]["code"], json!(code::UNLOCK_NEEDED));
         let (_, v) = post_with(s, None, r#"{"method":"zipherd_shield","params":["nonsense"],"id":1}"#).await;
         assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS));
+    }
+
+    /// The summary comes from the selection: the `limit` largest mature
+    /// coinbase outputs shield, the other mature ones remain; immature
+    /// coinbase and other deposits count in neither.
+    #[tokio::test]
+    async fn shieldcoinbase_reports_what_it_takes_and_leaves() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut store = s.backend.handle().unwrap().store.lock().await;
+            let a0 = store.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
+            let utxo = |n: u8, zat: u64, height: u32| crate::node_rpc::Utxo {
+                address: a0.encoded.clone(),
+                txid: [n; 32],
+                index: 0,
+                script: a0.script.clone(),
+                value_zat: zat,
+                height,
+            };
+            // Five mature coinbase outputs (tip 1,000), one immature, one deposit.
+            let mut reported: Vec<_> = (1..=5u8).map(|n| utxo(n + 10, u64::from(n) * 100_000, 850)).collect();
+            reported.push(utxo(8, 800_000, 950));
+            reported.push(utxo(9, 900_000, 850));
+            let coinbase = reported.iter().map(|u| ((u.txid, u.index), u.txid[0] != 9)).collect();
+            store.replace_utxos(&reported, &coinbase).unwrap();
+        }
+        std::fs::write(s.config.seed_path(), "{}").unwrap();
+        let phrase = PHRASE;
+        let seed = bip0039::Mnemonic::<bip0039::English>::from_phrase(phrase).unwrap().to_seed("").to_vec();
+        s.keystore.unlock_with_seed(secrecy::SecretVec::new(seed)).await;
+        let shield = |params: &str| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_shieldcoinbase","params":{params},"id":1}}"#);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let summary = |v: &Value| {
+            assert!(v["result"]["opid"].as_str().is_some_and(|o| o.starts_with("opid-")), "{v}");
+            (
+                v["result"]["shieldingUTXOs"].clone(),
+                v["result"]["shieldingValue"].clone(),
+                v["result"]["remainingUTXOs"].clone(),
+                v["result"]["remainingValue"].clone(),
+            )
+        };
+        let v = shield(r#"["*","ANY_ORCHARD",null,2]"#).await;
+        assert_eq!(summary(&v), (json!(2), json!(0.009), json!(3), json!(0.006)));
+        let v = shield(r#"["*","ANY_ORCHARD"]"#).await;
+        assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
+        let v = shield(r#"["*","ANY_ORCHARD",0.0001,0]"#).await;
+        assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
     }
 
     #[tokio::test]
@@ -2987,8 +4034,116 @@ mod tests {
         }
         let v = merge(format!(r#"[["ANY_ORCHARD","ANY_IRONWOOD"],"{UA}"]"#)).await;
         assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+        // ANY_SHIELDED names every note zipherd spends (Orchard and Ironwood).
+        let v = merge(format!(r#"[["ANY_SHIELDED"],"{UA}",null,null,10]"#)).await;
+        assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+        for limits in ["-1,null", "null,-1", "null,\"x\""] {
+            let v = merge(format!(r#"[["ANY_SHIELDED"],"{UA}",null,{limits}]"#)).await;
+            assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{limits}: {v}");
+        }
+        let body = format!(
+            r#"{{"method":"z_sendmany","params":["ANY_SHIELDED",[{{"address":"{UA}","amount":0.1}}]],"id":1}}"#
+        );
+        let v = post_with(s.clone(), None, &body).await.1;
+        assert!(v["result"].is_string(), "z_sendmany takes ANY_SHIELDED too: {v}");
         let v = merge(format!(r#"[["ANY_ORCHARD"],"{TADDR}",null,null,null,null,"AllowRevealedRecipients"]"#)).await;
         assert!(v["result"]["opid"].as_str().is_some(), "{v}");
+    }
+
+    /// Node store: `z_mergetoaddress` merges at most `shielded_limit` notes
+    /// (`transparent_limit` UTXOs), smallest first, never more than one
+    /// transaction under `max_tx_bytes` holds (`0` and the default: as many
+    /// as fit), and counts what is left. ANY_SHIELDED and ANY_ORCHARD find
+    /// Ironwood notes; ANY_IRONWOOD only those.
+    #[tokio::test]
+    async fn merge_applies_limits_and_counts_on_the_node_store() {
+        use crate::lean::Pool;
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        // A signing wallet (a sealed seed on disk); it stays locked, so nothing is sent.
+        crate::secrets::write_sealed(&s.config.seed_path(), PHRASE, "correct horse battery", "test").unwrap();
+        let call = |params: String| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_mergetoaddress","params":{params},"id":1}}"#);
+            async move { post(s, Some("__cookie__:secret"), &body).await.1 }
+        };
+        let ua =
+            post(s.clone(), Some("__cookie__:secret"), r#"{"method":"z_getaddressforaccount","params":[0],"id":1}"#)
+                .await
+                .1["result"]["address"]
+                .as_str()
+                .unwrap()
+                .to_string();
+
+        // Nothing to merge yet: refused at once, as zcashd does.
+        let v = call(format!(r#"[["ANY_SHIELDED"],"{ua}"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{v}");
+
+        let note = |i: u64, pool: Pool, value_zat: u64| crate::lean::Note {
+            pool,
+            txid: [(i % 251) as u8; 32],
+            index: 0,
+            height: 900,
+            position: i,
+            value_zat,
+            nf: [(i % 251) as u8; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending: None,
+        };
+        {
+            let mut lean = s.backend.handle().unwrap().store.lock().await;
+            // 120 notes, half Orchard (odd) and half Ironwood (even), valued
+            // 11,000 + 1,000 * i zat; plus dust, a Sapling note and a held note.
+            lean.notes = (1..=120u64)
+                .map(|i| note(i, if i % 2 == 0 { Pool::Ironwood } else { Pool::Orchard }, 10_000 + 1_000 * i))
+                .collect();
+            lean.notes.push(note(200, Pool::Ironwood, 5_000));
+            lean.notes.push(note(201, Pool::Sapling, 1_000_000));
+            lean.notes.push(crate::lean::Note { pending: Some(([1; 32], 0)), ..note(202, Pool::Ironwood, 1_000) });
+        }
+        let zec = |zat: u64| crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(zat));
+        let fit = crate::mining::max_note_inputs(crate::tx_size::max_tx_bytes());
+        assert!(fit > 10 && fit < 120, "{fit}");
+
+        // An explicit limit: the 10 smallest notes, the other 110 counted.
+        let v = call(format!(r#"[["ANY_SHIELDED"],"{ua}",null,0,10]"#)).await;
+        let r = &v["result"];
+        assert_eq!(r["mergingNotes"], json!(10), "{v}");
+        assert_eq!(r["mergingShieldedValue"], zec((1..=10).map(|i| 10_000 + 1_000 * i).sum()), "{v}");
+        assert_eq!(r["remainingNotes"], json!(110), "{v}");
+        assert_eq!(r["remainingShieldedValue"], zec((11..=120).map(|i| 10_000 + 1_000 * i).sum()), "{v}");
+        assert_eq!((r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()), (json!(0), json!(0)), "{v}");
+        assert!(r["opid"].as_str().is_some(), "{v}");
+
+        // 0, a limit over what fits, and the default 200: as many as fit.
+        for limit in ["0", "100000", "null"] {
+            let v = call(format!(r#"[["ANY_ORCHARD"],"{ua}",null,null,{limit}]"#)).await;
+            assert_eq!(v["result"]["mergingNotes"], json!(fit), "{limit}: {v}");
+            assert_eq!(v["result"]["remainingNotes"], json!(120 - fit), "{limit}: {v}");
+        }
+
+        // ANY_IRONWOOD: only the 60 Ironwood notes, smallest (i = 2, 4) first.
+        let v = call(format!(r#"[["ANY_IRONWOOD"],"{ua}",null,null,2]"#)).await;
+        assert_eq!(v["result"]["mergingNotes"], json!(2), "{v}");
+        assert_eq!(v["result"]["mergingShieldedValue"], zec(12_000 + 14_000), "{v}");
+        assert_eq!(v["result"]["remainingNotes"], json!(58), "{v}");
+
+        // transparent_limit: the one 50,000-zat deposit.
+        let v = call(format!(r#"[["ANY_TADDR"],"{ua}",null,1,null,null,"AllowRevealedSenders"]"#)).await;
+        let r = &v["result"];
+        assert_eq!((r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()), (json!(1), json!(0)), "{v}");
+        assert_eq!(r["mergingTransparentValue"], zec(50_000), "{v}");
+        assert_eq!(r["mergingNotes"], json!(0), "{v}");
     }
 
     #[tokio::test]
@@ -3401,5 +4556,258 @@ mod tests {
         let (_, v) = post_with(s.clone(), None, &body).await;
         assert_eq!(v["error"], Value::Null, "{v}");
         assert!(crate::secrets::read_sealed(&s.config.seed_path(), &ok, "test").is_ok());
+    }
+
+    const OP_A: &str = "opid-ffffffff-0000-4000-8000-000000000001";
+    const OP_B: &str = "opid-00000000-0000-4000-8000-000000000002";
+    const OP_C: &str = "opid-88888888-0000-4000-8000-000000000003";
+
+    /// An operation's `params` is the call's named context (zcashd and
+    /// zecd), not the positional arguments; `execution_secs` is an integer.
+    #[tokio::test]
+    async fn operations_report_named_params_and_whole_seconds() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        let (_, v) = post_with(
+            s.clone(),
+            None,
+            &format!(
+                r#"{{"method":"z_sendmany","params":["ANY_ORCHARD",[{{"address":"{UA}","amount":0.5}}]],"id":1}}"#
+            ),
+        )
+        .await;
+        let opid = v["result"].as_str().unwrap_or_else(|| panic!("{v}")).to_string();
+        let (_, r) =
+            post_with(s.clone(), None, &format!(r#"{{"method":"z_getoperationstatus","params":[["{opid}"]],"id":1}}"#))
+                .await;
+        let op = &r["result"][0];
+        assert_eq!(op["method"], json!("z_sendmany"), "{r}");
+        assert_eq!(
+            op["params"],
+            json!({"fromaddress": "ANY_ORCHARD", "amounts": [{"address": UA, "amount": 0.5}], "minconf": 1}),
+            "{r}"
+        );
+
+        crate::send_rpc::insert_test_operation(&s, OP_A, "success", 2).await;
+        let (_, r) =
+            post_with(s, None, &format!(r#"{{"method":"z_getoperationresult","params":[["{OP_A}"]],"id":1}}"#)).await;
+        assert_eq!(r["result"][0]["execution_secs"], json!(2), "{r}");
+        assert!(r["result"][0]["execution_secs"].is_u64(), "{r}");
+    }
+
+    /// Operations are listed oldest first, not by id; `[]` is no filter
+    /// (zcashd); a malformed id is -8 and an unknown well-formed one skipped.
+    #[tokio::test]
+    async fn operations_are_listed_oldest_first_and_an_empty_filter_is_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        for id in [OP_A, OP_B, OP_C] {
+            crate::send_rpc::insert_test_operation(&s, id, "success", 0).await;
+        }
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let order = json!([OP_A, OP_B, OP_C]);
+        let r = call(r#"{"method":"z_listoperationids","id":1}"#.into()).await;
+        assert_eq!(r["result"], order, "{r}");
+        let r = call(r#"{"method":"z_getoperationstatus","params":[[]],"id":1}"#.into()).await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), order, "{r}");
+        let unknown = "opid-12345678-0000-4000-8000-000000000009";
+        let r =
+            call(format!(r#"{{"method":"z_getoperationstatus","params":[["{OP_C}","{unknown}","{OP_A}"]],"id":1}}"#))
+                .await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), json!([OP_A, OP_C]), "{r}");
+        for bad in [r#"[["nope"]]"#, r#"[["opid-123"]]"#, r#"[[7]]"#, r#"["opid"]"#] {
+            let r = call(format!(r#"{{"method":"z_getoperationresult","params":{bad},"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code::INVALID_PARAMETER), "{bad}: {r}");
+        }
+        // Nothing was consumed by the refused calls; [] consumes all, oldest first.
+        let r = call(r#"{"method":"z_getoperationresult","params":[[]],"id":1}"#.into()).await;
+        let ids: Vec<Value> = r["result"].as_array().unwrap().iter().map(|o| o["id"].clone()).collect();
+        assert_eq!(Value::Array(ids), order, "{r}");
+    }
+
+    /// `z_waitforoperation`'s timeout is in seconds (zecd), 0 answers at once,
+    /// and the answer says whether the operation `finished`.
+    #[tokio::test]
+    async fn z_waitforoperation_waits_seconds_and_reports_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        crate::send_rpc::insert_test_operation(&s, OP_A, "queued", 0).await;
+        crate::send_rpc::insert_test_operation(&s, OP_B, "success", 1).await;
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let t = Instant::now();
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_A}",0],"id":1}}"#)).await;
+        assert_eq!((&r["result"]["finished"], &r["result"]["status"]), (&json!(false), &json!("queued")), "{r}");
+        assert!(t.elapsed() < std::time::Duration::from_millis(500));
+        // One second, not one millisecond.
+        let t = Instant::now();
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_A}",1],"id":1}}"#)).await;
+        assert_eq!(r["result"]["finished"], json!(false), "{r}");
+        assert!(t.elapsed() >= std::time::Duration::from_millis(900), "{:?}", t.elapsed());
+        let r = call(format!(r#"{{"method":"z_waitforoperation","params":["{OP_B}"],"id":1}}"#)).await;
+        assert_eq!((&r["result"]["finished"], &r["result"]["status"]), (&json!(true), &json!("success")), "{r}");
+        assert_eq!(r["result"]["result"]["txid"], json!("00"));
+        // Not consumed by the wait.
+        let r = call(r#"{"method":"z_listoperationids","id":1}"#.into()).await;
+        assert_eq!(r["result"].as_array().unwrap().len(), 2, "{r}");
+        let unknown = "opid-12345678-0000-4000-8000-000000000009";
+        for (params, code) in [
+            (format!(r#"["{unknown}"]"#), code::INVALID_PARAMETER),
+            (r#"["opid-nope"]"#.to_string(), code::INVALID_PARAMETER),
+            (format!(r#"["{OP_A}",-1]"#), code::INVALID_PARAMETER),
+            (format!(r#"["{OP_A}",1.5]"#), code::INVALID_PARAMETER),
+            ("[]".to_string(), code::MISC_ERROR),
+            ("[7]".to_string(), code::TYPE_ERROR),
+        ] {
+            let r = call(format!(r#"{{"method":"z_waitforoperation","params":{params},"id":1}}"#)).await;
+            assert_eq!(r["error"]["code"], json!(code), "{params}: {r}");
+        }
+    }
+
+    /// Malformed `waitfor*` requests are refused before any wait.
+    #[tokio::test]
+    async fn waitfor_calls_refuse_malformed_requests_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let t = Instant::now();
+        for (body, code) in [
+            (r#"{"method":"waitforblock","params":["zz"],"id":1}"#, code::INVALID_PARAMETER),
+            (
+                r#"{"method":"waitforblock","params":["0000000000000000000000000000000000000000000000000000000000000g"],"id":1}"#,
+                code::INVALID_PARAMETER,
+            ),
+            (r#"{"method":"waitforblock","id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitforblock","params":[7],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforblockheight","id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitforblockheight","params":["x"],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforblockheight","params":[-1],"id":1}"#, code::INVALID_PARAMETER),
+            (r#"{"method":"waitforblockheight","params":[5000,-1],"id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitfornewblock","params":[-5],"id":1}"#, code::MISC_ERROR),
+            (r#"{"method":"waitfornewblock","params":["soon"],"id":1}"#, code::TYPE_ERROR),
+            (r#"{"method":"waitforsync","params":[-5],"id":1}"#, code::MISC_ERROR),
+        ] {
+            let r = post_with(s.clone(), None, body).await.1;
+            assert_eq!(r["error"]["code"], json!(code), "{body}: {r}");
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    /// `waitfornewblock` sees a reorg to a block at the same height.
+    #[tokio::test]
+    async fn waitfornewblock_sees_a_same_height_reorg() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let before =
+            post_with(s.clone(), None, r#"{"method":"getblockchaininfo","id":1}"#).await.1["result"]["bestblockhash"]
+                .clone();
+        assert!(before.as_str().is_some_and(|h| h.len() == 64), "{before}");
+        let waiter = {
+            let s = Arc::clone(&s);
+            tokio::spawn(async move {
+                post_with(s, None, r#"{"method":"waitfornewblock","params":[20000],"id":1}"#).await.1
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        let t = Instant::now();
+        {
+            let lean = s.backend.lean().unwrap();
+            let mut lean = lean.lock().await;
+            lean.blocks.pop_back();
+            lean.blocks.push_back((1_000, vec![0xcd; 32], [0, 0, 0]));
+        }
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), waiter).await.expect("the wait ended").unwrap();
+        assert_eq!(r["result"]["height"], json!(1_000), "{r}");
+        assert_ne!(r["result"]["hash"], before, "{r}");
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    /// `getblockchaininfo` has the fields zcashd and zecd clients read, and
+    /// is still in initial download while history is being fetched.
+    #[tokio::test]
+    async fn getblockchaininfo_reports_upgrades_and_incomplete_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let v = post(s, Some("__cookie__:secret"), r#"{"method":"getblockchaininfo","id":1}"#).await.1;
+        assert_eq!(v["result"]["bestblockhash"], json!(""), "never null: {v}");
+        assert_eq!(v["result"]["initialblockdownload"], json!(true), "nothing scanned: {v}");
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut st = s.status.write().await;
+            st.node_tip = Some(BlockHeight::from_u32(1_000));
+            st.fetching_transactions = true;
+        }
+        let call = || {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, r#"{"method":"getblockchaininfo","id":1}"#).await.1["result"].clone() }
+        };
+        let r = call().await;
+        for f in [
+            "chain",
+            "blocks",
+            "headers",
+            "bestblockhash",
+            "difficulty",
+            "verificationprogress",
+            "estimatedheight",
+            "size_on_disk",
+            "upgrades",
+            "consensus",
+        ] {
+            assert!(!r[f].is_null(), "{f} missing: {r}");
+        }
+        assert_eq!((&r["blocks"], &r["headers"], &r["estimatedheight"]), (&json!(1_000), &json!(1_000), &json!(1_000)));
+        assert_eq!(r["initialblockdownload"], json!(true), "history is still being fetched: {r}");
+        assert_eq!(r["initial_block_download_complete"], json!(false));
+        // Testnet height 1000 is before Overwinter (Sprout).
+        assert_eq!(r["upgrades"]["c2d6d0b4"]["name"], json!("NU5"), "{r}");
+        assert_eq!(r["upgrades"]["5ba81b19"]["status"], json!("pending"), "{r}");
+        assert_eq!(r["consensus"], json!({"chaintip": "00000000", "nextblock": "00000000"}), "{r}");
+        s.status.write().await.fetching_transactions = false;
+        let r = call().await;
+        assert_eq!((&r["initialblockdownload"], &r["initial_block_download_complete"]), (&json!(false), &json!(true)));
+    }
+
+    /// Upgrades are keyed by branch id with zcashd's names; `consensus` names
+    /// the branches of the tip and of the next block.
+    #[test]
+    fn upgrades_follow_the_schedule() {
+        use zcash_protocol::consensus::Parameters;
+        let net = crate::net::Network::TestNetwork;
+        let nu5 = u32::from(net.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu5).unwrap());
+        let nu6 = u32::from(net.activation_height(zcash_protocol::consensus::NetworkUpgrade::Nu6).unwrap());
+        let (u, c) = upgrades_json(&net, nu5);
+        assert_eq!(u["c2d6d0b4"], json!({"name": "NU5", "activationheight": nu5, "status": "active"}));
+        assert_eq!(u["5ba81b19"]["name"], json!("Overwinter"));
+        assert_eq!(u["c8e71055"]["status"], json!("pending"), "NU6: {u}");
+        assert_eq!(c, json!({"chaintip": "c2d6d0b4", "nextblock": "c2d6d0b4"}));
+        let (_, c) = upgrades_json(&net, nu6 - 1);
+        assert_eq!(c, json!({"chaintip": "c2d6d0b4", "nextblock": "c8e71055"}));
+    }
+
+    /// `waitforsync` reports zecd's import and history progress.
+    #[tokio::test]
+    async fn waitforsync_reports_import_and_history_progress() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        {
+            let mut st = s.status.write().await;
+            st.node_tip = Some(BlockHeight::from_u32(1_000));
+            st.fetching_transactions = true;
+            st.hist_remaining = 7;
+        }
+        let w = post_with(s.clone(), None, r#"{"method":"waitforsync","params":[1],"id":1}"#).await.1;
+        assert_eq!(w["result"]["imported"], json!(true), "{w}");
+        assert_eq!(w["result"]["pending_enhancements"], json!(7), "{w}");
+        assert_eq!(w["result"]["enhanced_through"], json!(1_000), "{w}");
+        assert_eq!(w["result"]["synced"], json!(false), "{w}");
     }
 }

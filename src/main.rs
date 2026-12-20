@@ -10,6 +10,7 @@ static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 mod amount;
 mod auth;
 mod chain;
+mod compat_rpc;
 mod config;
 mod config_doc;
 #[cfg(test)]
@@ -31,6 +32,7 @@ mod lean_m;
 mod lean_n;
 mod lean_pq;
 mod lean_t;
+mod lean_v;
 mod message_rpc;
 mod mining;
 mod mining_rpc;
@@ -51,6 +53,7 @@ mod parity_rpc;
 mod payout;
 mod pczt_rpc;
 mod pczt_wallet;
+mod pq_mining_rpc;
 mod pq_rpc;
 #[cfg(test)]
 mod pq_vectors;
@@ -978,6 +981,7 @@ async fn lean_act(
             from: None,
             filter: zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
             threshold: Zatoshis::const_from_u64(10_000),
+            max_utxos: None,
         }
     } else {
         let recipients: Vec<send::Recipient> = match (&act.pay, act.send_self) {

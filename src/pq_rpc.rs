@@ -51,7 +51,7 @@ pub async fn zipherd_pqsend(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
     };
     let next = h.store.lock().await.pq_next_height();
     crate::lean_pq::active(&state.config.chain.network(), next).map_err(err)?;
-    let work = crate::send_rpc::Work::PqSend { source, to, amount, min_conf };
+    let work = crate::send_rpc::Work::PqSend { source, to, amount, min_conf, pick: Default::default() };
     let txid = crate::send_rpc::execute(state, ctx, "zipherd_pqsend", params, work).await?;
     let fee = sent_fee(h, &txid).await.unwrap_or(0);
     Ok(json!({ "txid": txid, "fee": crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(fee)) }))

@@ -678,6 +678,43 @@ fn a_build_is_recorded_only_if_nothing_it_spends_changed() {
     assert_eq!(store.notes[big].pending, Some(([4; 32], tip + 40)));
 }
 
+/// zcashd's memo-only payment: a zero-value output with a memo to a shielded
+/// address (accepted by `z_sendmany`) builds; the wallet spends a note for
+/// the fee alone.
+#[test]
+fn a_memo_only_zero_value_payment_builds() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut store, keys, _) = store(dir.path());
+    let r = vec![Recipient { address: ua(&keys, 0), amount: Zatoshis::ZERO, memo: Some(b"deposit 42".to_vec()) }];
+    let request = crate::send::build_request(NET, &r).unwrap();
+    let job = Job::Pay { request, policy: crate::wallet::default_policy(), source: Source::Shielded };
+    let signed = unproved(&mut LeanDb::new(&mut store, NET), job);
+    let (nfs, _) = crate::pczt_wallet::spends(signed.pczt.as_ref().unwrap()).unwrap();
+    assert!(!nfs.is_empty(), "a note pays the fee");
+}
+
+/// `sendtoaddress` with zecd's `verbose` (argument 10) and hex memo
+/// (argument 11) sends and answers `{"txid", "fee_reason"}`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sendtoaddress_takes_a_memo_and_answers_verbose() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, keys, _) = store(dir.path());
+    let s = wallet(dir.path(), store).await;
+    // A sealed seed on disk: without one the wallet is watch-only and the RPC refuses to send.
+    crate::secrets::write_sealed(&s.config.seed_path(), PHRASE, "correct horse battery", "test").unwrap();
+    let to = ua(&keys, 0);
+    let (v, _) = call(
+        &s,
+        "sendtoaddress",
+        json!([to, 0.0005, "", "", false, null, null, null, null, null, true, "6465706f736974203432"]),
+    )
+    .await;
+    let txid = v["result"]["txid"].as_str().unwrap_or_else(|| panic!("{v}"));
+    assert_eq!(txid.len(), 64, "{v}");
+    assert_eq!(v["result"]["fee_reason"], json!("ZIP 317"));
+    assert_eq!(hooks::started(&s), 1);
+}
+
 /// The size estimated from a proposal (before any witness) is exactly the
 /// shape of the PCZT built from it.
 #[test]

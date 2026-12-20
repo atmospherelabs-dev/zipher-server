@@ -28,7 +28,7 @@ use zcash_client_backend::data_api::wallet::input_selection::{
 };
 use zcash_client_backend::data_api::wallet::{
     ConfirmationsPolicy, create_pczt_from_proposal, extract_and_store_transaction_from_pczt, propose_send_max_transfer,
-    propose_shielding, propose_transfer,
+    propose_shielding, propose_shielding_coinbase, propose_transfer,
 };
 use zcash_client_backend::data_api::{Account, MaxSpendMode, WalletRead};
 use zcash_client_backend::fees::zip317::MultiOutputChangeStrategy;
@@ -120,7 +120,15 @@ pub enum Job {
     /// Pay a ZIP-321 request from `source`.
     Pay { request: TransactionRequest, policy: ConfirmationsPolicy, source: Source },
     /// Send every spendable note of `pools` to one address, less the fee.
-    SendMax { to: Address, pools: Vec<ShieldedPool>, memo: Option<MemoBytes>, policy: ConfirmationsPolicy },
+    /// `max_notes` (node store, `z_mergetoaddress`): only that many notes,
+    /// smallest first (`lean_db::merge_notes`), picked when it is built.
+    SendMax {
+        to: Address,
+        pools: Vec<ShieldedPool>,
+        memo: Option<MemoBytes>,
+        policy: ConfirmationsPolicy,
+        max_notes: Option<usize>,
+    },
     /// Pay `amount` to a TEX address (ZIP 320, its P2PKH hash) through a
     /// one-time transparent hop: two transactions (node store only).
     PayTex { tex: [u8; 20], amount: Zatoshis, policy: ConfirmationsPolicy },
@@ -136,12 +144,26 @@ pub enum Job {
         to: String,
         amount: Option<Zatoshis>,
         min_conf: u32,
+        /// Which Bonsai coins it may take (all by default).
+        pick: crate::lean_pq::PqPick,
         coins: Vec<crate::lean_pq::CoinRef>,
         funding: Vec<Vec<u8>>,
     },
     /// Move transparent funds into the wallet's own shielded pool.
     /// `from = None` means every transparent address of the account.
-    Shield { from: Option<Vec<TransparentAddress>>, filter: CoinbaseFilter, threshold: Zatoshis },
+    /// `max_utxos` (node store, `z_mergetoaddress`): only that many outputs,
+    /// smallest first (`lean_db::merge_utxos`), picked when it is built.
+    Shield {
+        from: Option<Vec<TransparentAddress>>,
+        filter: CoinbaseFilter,
+        threshold: Zatoshis,
+        max_utxos: Option<usize>,
+    },
+    /// `z_shieldcoinbase`: up to `limit` mature coinbase outputs of `from`
+    /// (`None`: every transparent address of the account), largest first,
+    /// into one shielded payment to `to` (this wallet's or another's) of
+    /// their total less the ZIP 317 fee, with `memo`; no change in any pool.
+    ShieldCoinbase { from: Option<Vec<TransparentAddress>>, to: Address, memo: Option<MemoBytes>, limit: usize },
     /// A transaction this wallet created unsigned (`walletcreatefundedpczt`)
     /// and an external signer signed: finalize, store and broadcast it. The
     /// PCZT is the wallet's own copy with the signatures combined in.
@@ -233,7 +255,8 @@ pub fn build_signed(
             .map_err(|e| classify(e.to_string()))?;
             to_pczt(db, network, account_id, &proposal)?
         }
-        Job::SendMax { to, pools, memo, policy } => {
+        // The SDK store merges everything: the limits apply on the node store.
+        Job::SendMax { to, pools, memo, policy, .. } => {
             let proposal = propose_send_max_transfer::<_, _, _, Infallible>(
                 db,
                 &network,
@@ -268,7 +291,7 @@ pub fn build_signed(
                 "Payout batches, consolidation and sweeps need the node store (wallet_store = \"node\")",
             ));
         }
-        Job::Shield { from, filter, threshold } => {
+        Job::Shield { from, filter, threshold, .. } => {
             let from = match from {
                 Some(addrs) => addrs,
                 None => wallet::transparent_receivers(db, account_id).map_err(wallet_err)?.into_keys().collect(),
@@ -303,6 +326,26 @@ pub fn build_signed(
                     classify(text)
                 }
             })?;
+            to_pczt(db, network, account_id, &proposal)?
+        }
+        Job::ShieldCoinbase { from, to, memo, limit } => {
+            let from = match from {
+                Some(addrs) => addrs,
+                None => wallet::transparent_receivers(db, account_id).map_err(wallet_err)?.into_keys().collect(),
+            };
+            let proposal = propose_shielding_coinbase::<_, _, _, _, Infallible>(
+                db,
+                &network,
+                &GreedyInputSelector::new(),
+                &StandardFeeRule::Zip317,
+                Zatoshis::ZERO,
+                &from,
+                to.to_zcash_address(&network),
+                memo,
+                Some(limit),
+                None,
+            )
+            .map_err(|e| classify(e.to_string()))?;
             to_pczt(db, network, account_id, &proposal)?
         }
     };

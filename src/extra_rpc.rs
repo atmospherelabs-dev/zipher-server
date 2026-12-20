@@ -26,7 +26,6 @@ fn param_err(msg: impl Into<String>) -> RpcError {
 pub const NODE_METHODS: &[&str] = &[
     "getblockhash",
     "getblockheader",
-    "getnetworkinfo",
     "getconnectioncount",
     "getpeerinfo",
     "getmempoolinfo",
@@ -56,6 +55,86 @@ pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Valu
     result.map_err(node_error)
 }
 
+/// zipherd's version as a number, in zcashd's `CLIENT_VERSION` encoding:
+/// `major * 1_000_000 + minor * 10_000 + patch * 100 + build`, where build is
+/// 50 for a release and 25 for a pre-release (zcashd: 0-24 beta, 25-49
+/// release candidate, 50 release). 0.5.0 is 50050; zcashd 5.4.2 is 5040250.
+pub fn version_number() -> u64 {
+    let n = |s: &str| s.parse::<u64>().unwrap_or(0);
+    encode_version(
+        n(env!("CARGO_PKG_VERSION_MAJOR")),
+        n(env!("CARGO_PKG_VERSION_MINOR")),
+        n(env!("CARGO_PKG_VERSION_PATCH")),
+        !env!("CARGO_PKG_VERSION_PRE").is_empty(),
+    )
+}
+
+fn encode_version(major: u64, minor: u64, patch: u64, pre_release: bool) -> u64 {
+    major * 1_000_000 + minor * 10_000 + patch * 100 + if pre_release { 25 } else { 50 }
+}
+
+/// zipherd's user agent, as `getnetworkinfo.subversion`: `/zipherd:0.5.0/`.
+pub fn subversion() -> String {
+    format!("/zipherd:{}/", env!("CARGO_PKG_VERSION"))
+}
+
+/// The source commit of this build: `ZIPHERD_REV` at compile time, else the
+/// `zipherd.rev` file release archives place next to the binary.
+fn build_rev() -> Option<String> {
+    static REV: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    REV.get_or_init(|| {
+        let valid = |s: &str| {
+            let s = s.trim();
+            ((7..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
+        };
+        option_env!("ZIPHERD_REV").and_then(valid).or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            let text = std::fs::read_to_string(exe.parent()?.join("zipherd.rev")).ok()?;
+            valid(&text)
+        })
+    })
+    .clone()
+}
+
+/// `zipherd_version` → `{version, rev, network}`: this zipherd's version, the
+/// source commit when the build records one (else null), and its network.
+pub fn zipherd_version(state: &Arc<AppState>) -> RpcResult {
+    Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "rev": build_rev(),
+        "network": state.config.chain.bitcoind_name(),
+    }))
+}
+
+/// `getnetworkinfo`: zipherd itself in `version` and `subversion`; the node's
+/// answer otherwise (connections, relay fee, ...), with its own version and
+/// user agent kept as `node_version` and `node_subversion`. Without a node
+/// backend only zipherd's fields are known.
+pub async fn getnetworkinfo(state: &Arc<AppState>) -> RpcResult {
+    let backend = Backend::from_config(&state.config).map_err(|e| RpcError::new(code::MISC_ERROR, e.to_string()))?;
+    let node = match backend {
+        Backend::Node(node) => Some(node.call("getnetworkinfo", json!([])).await.map_err(node_error)?),
+        _ => None,
+    };
+    Ok(network_info(node))
+}
+
+fn network_info(node: Option<Value>) -> Value {
+    let mut out = match node {
+        Some(Value::Object(mut m)) => {
+            let version = m.remove("version").unwrap_or(Value::Null);
+            let sub = m.remove("subversion").unwrap_or(Value::Null);
+            m.insert("node_version".into(), version);
+            m.insert("node_subversion".into(), sub);
+            m
+        }
+        _ => serde_json::Map::new(),
+    };
+    out.insert("version".into(), json!(version_number()));
+    out.insert("subversion".into(), json!(subversion()));
+    Value::Object(out)
+}
+
 /// The node's own error code and message when it answered with one (for
 /// example -5 for an unknown transaction); -1 when it could not be reached.
 fn node_error(e: anyhow::Error) -> RpcError {
@@ -80,14 +159,20 @@ pub fn settxfee() -> RpcResult {
     Err(param_err("Fees follow ZIP 317 (5000 zatoshis per logical action) and cannot be set"))
 }
 
+/// Whether the address is this wallet's and, when it is, whether it is a
+/// change (internal) address.
 async fn ownership(state: &Arc<AppState>, parsed: Address, encoded: String) -> Result<(bool, Option<bool>), RpcError> {
+    let network = state.config.chain.network();
     crate::rpc::with_w(state, move |w| {
         Ok(match &parsed {
             Address::Transparent(t) => match w.transparent_receivers()?.get(t) {
                 Some((scope, _)) => (true, Some(*scope == zcash_transparent::keys::TransparentKeyScope::INTERNAL)),
                 None => (false, None),
             },
-            _ => (w.handed_out_addresses()?.contains(&encoded), Some(false)),
+            _ => match w.owns_shielded(&network, &encoded)? {
+                Some(scope) => (true, Some(scope == zip32::Scope::Internal)),
+                None => (false, Some(false)),
+            },
         })
     })
     .await
@@ -117,10 +202,12 @@ pub async fn getaddressinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResul
     };
     let isscript = matches!(parsed, Address::Transparent(TransparentAddress::ScriptHash(_)));
     let kind = transparent_rpc::address_type(&parsed);
+    let receivers = crate::parity_rpc::receiver_types_of(&parsed);
     let (ismine, ischange) = ownership(state, parsed, addr.to_string()).await?;
     let mut out = json!({
         "address": addr,
         "address_type": kind,
+        "receiver_types": receivers,
         "scriptPubKey": script,
         "ismine": ismine,
         "iswatchonly": ismine && state.config.is_watch_only(),
@@ -146,8 +233,21 @@ pub async fn z_validateaddress(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         return Ok(json!({ "isvalid": false }));
     };
     let kind = transparent_rpc::address_type(&parsed);
+    // zcashd says nothing more about a unified address; list its receivers
+    // as getaddressinfo does (`receiver_types`) and in zcashd's
+    // `z_getaddressforaccount` names, where transparent is `p2pkh` (`receivers`).
+    let receivers = matches!(parsed, Address::Unified(_)).then(|| {
+        let ours = crate::parity_rpc::receiver_types_of(&parsed);
+        let zcashd: Vec<&str> = ours.iter().map(|t| if *t == "transparent" { "p2pkh" } else { t }).collect();
+        (ours, zcashd)
+    });
     let (ismine, _) = ownership(state, parsed, addr.to_string()).await?;
-    Ok(json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine }))
+    let mut out = json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine });
+    if let Some((ours, zcashd)) = receivers {
+        out["receiver_types"] = json!(ours);
+        out["receivers"] = json!(zcashd);
+    }
+    Ok(out)
 }
 
 /// `z_listunifiedreceivers "unified_address"` → each receiver as a
@@ -188,16 +288,23 @@ pub async fn getunconfirmedbalance(state: &Arc<AppState>) -> RpcResult {
     Ok(json!(wallet::zec_amount(b.pending)))
 }
 
-/// The longest a wait call holds its connection, whatever the caller asks.
+/// The longest a wait call holds its connection, whatever the caller asks:
+/// an omitted or zero timeout (Bitcoin Core: wait indefinitely) also ends
+/// here, so a forgotten waiter cannot hold one of the server's connection
+/// slots forever. Like any timeout it answers with the current tip.
 pub(crate) const MAX_WAIT_MS: u64 = 3_600_000;
 
+/// A `waitfor*` timeout in milliseconds (Bitcoin Core): omitted, `null` or
+/// `0` is `None` (no timeout of the caller's own); a non-integer is `-3` and
+/// a negative one `-1` ("Negative timeout"), refused before waiting.
 pub(crate) fn timeout(v: Option<&Value>) -> Result<Option<Duration>, RpcError> {
     match v {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => match v.as_u64() {
+        Some(v) => match v.as_i64() {
+            Some(ms) if ms < 0 => Err(RpcError::new(code::MISC_ERROR, "Negative timeout")),
             Some(0) => Ok(None),
-            Some(ms) => Ok(Some(Duration::from_millis(ms.min(MAX_WAIT_MS)))),
-            None => Err(RpcError::new(code::TYPE_ERROR, "timeout must be milliseconds")),
+            Some(ms) => Ok(Some(Duration::from_millis((ms as u64).min(MAX_WAIT_MS)))),
+            None => Err(RpcError::new(code::TYPE_ERROR, "Timeout must be an integer number of milliseconds")),
         },
     }
 }
@@ -217,8 +324,7 @@ async fn wait_until(
     limit: Option<Duration>,
     done: impl Fn(u32, Option<&str>) -> bool,
 ) -> RpcResult {
-    // Without a timeout, a wait still ends eventually so a client never hangs forever.
-    let deadline = Instant::now() + limit.unwrap_or(Duration::from_secs(3600));
+    let deadline = Instant::now() + limit.unwrap_or(Duration::from_millis(MAX_WAIT_MS));
     let mut shutdown = state.shutdown.subscribe();
     loop {
         let tip = scanned(state).await?;
@@ -234,53 +340,97 @@ async fn wait_until(
     }
 }
 
-/// `waitfornewblock ( timeout )`
+/// `waitfornewblock ( timeout )`: until the scanned tip is another block,
+/// by height or, after a reorg to the same height, by hash.
 pub async fn waitfornewblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let limit = timeout(params.first())?;
-    let start = scanned(state).await?.map(|(h, _)| h);
-    wait_until(state, limit, move |h, _| Some(h) != start).await
+    let start = scanned(state).await?;
+    wait_until(state, limit, move |h, hash| match &start {
+        Some((sh, shash)) => h != *sh || hash != shash.as_deref(),
+        None => true,
+    })
+    .await
 }
 
-/// `waitforblockheight height ( timeout )`
+/// `waitforblockheight height ( timeout )`: until the wallet has scanned to
+/// at least `height`. Omitted is `-1`, a non-integer `-3`, out of range `-8`.
 pub async fn waitforblockheight(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let target = params
-        .first()
-        .and_then(Value::as_u64)
-        .and_then(|h| u32::try_from(h).ok())
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "height must be a non-negative integer"))?;
+    let target = match params.first() {
+        None | Some(Value::Null) => {
+            return Err(RpcError::new(code::MISC_ERROR, "waitforblockheight requires a height"));
+        }
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "Block height must be an integer"))?;
+            u32::try_from(n).map_err(|_| param_err("Block height out of range"))?
+        }
+    };
     let limit = timeout(params.get(1))?;
     wait_until(state, limit, move |h, _| h >= target).await
 }
 
-/// `waitforblock "blockhash" ( timeout )`: until the scanned tip is that block.
+/// `waitforblock "blockhash" ( timeout )`: until the scanned tip is that
+/// block. A hash that is not 64 hex digits is `-8` before any wait.
 pub async fn waitforblock(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let want = params
-        .first()
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "blockhash must be a string"))?
-        .to_lowercase();
+    let want = match params.first() {
+        None | Some(Value::Null) => return Err(RpcError::new(code::MISC_ERROR, "waitforblock requires a block hash")),
+        Some(v) => v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "blockhash must be a string"))?,
+    };
+    if want.len() != 64 {
+        return Err(param_err(format!("blockhash must be of length 64 (not {}, for '{want}')", want.len())));
+    }
+    if !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(param_err(format!("blockhash must be hexadecimal string (not '{want}')")));
+    }
+    let want = want.to_ascii_lowercase();
     let limit = timeout(params.get(1))?;
     wait_until(state, limit, move |_, hash| hash == Some(want.as_str())).await
 }
 
-/// `z_waitforoperation "opid" ( timeout )` → the finished operation, or the
-/// current status if the timeout passes first.
+/// How long `z_waitforoperation` waits when the caller does not say (zecd).
+const DEFAULT_OPERATION_WAIT_SECS: u64 = 120;
+/// The longest `z_waitforoperation` waits; longer timeouts are clamped.
+const MAX_OPERATION_WAIT_SECS: u64 = 3600;
+
+/// `z_waitforoperation "opid" ( timeout )` → the operation's status object
+/// plus `finished`: `true` once it succeeded or failed, `false` when the
+/// timeout passed (or the server began stopping) first. `timeout` is in
+/// seconds (zecd): omitted is 120, `0` returns the current status at once,
+/// longer than an hour is clamped. Timing out is not an error. A missing
+/// opid is `-1`, a non-string `-3`; a malformed or unknown opid, or a
+/// negative or non-integer timeout, is `-8`. The operation is not consumed.
 pub async fn z_waitforoperation(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
-    let id = params
-        .first()
-        .and_then(Value::as_str)
-        .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operationid must be a string"))?;
-    let deadline = Instant::now() + timeout(params.get(1))?.unwrap_or(Duration::from_secs(3600));
+    let id = match params.first() {
+        None | Some(Value::Null) => {
+            return Err(RpcError::new(code::MISC_ERROR, "z_waitforoperation requires an operation id"));
+        }
+        Some(v) => v.as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operationid must be a string"))?,
+    };
+    if !crate::send_rpc::is_opid(id) {
+        return Err(param_err("Invalid operation ID"));
+    }
+    let secs = match params.get(1) {
+        None | Some(Value::Null) => DEFAULT_OPERATION_WAIT_SECS,
+        Some(v) => match v.as_i64() {
+            Some(n) if n < 0 => return Err(param_err("Timeout cannot be negative.")),
+            Some(n) => (n as u64).min(MAX_OPERATION_WAIT_SECS),
+            None => return Err(param_err("Invalid parameter, timeout must be an integer number of seconds")),
+        },
+    };
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    let mut shutdown = state.shutdown.subscribe();
     loop {
-        let status = crate::send_rpc::z_getoperationstatus(state, &[json!([id])]).await?;
-        let Some(op) = status.as_array().and_then(|a| a.first()).cloned() else {
-            return Err(param_err(format!("Unknown operation {id}")));
+        let Some(mut op) = crate::send_rpc::operation_status(state, id).await else {
+            return Err(param_err(format!("No operation {id} in this wallet")));
         };
         let finished = matches!(op["status"].as_str(), Some("success" | "failed" | "cancelled"));
-        if finished || Instant::now() >= deadline {
+        if finished || Instant::now() >= deadline || *shutdown.borrow() {
+            op["finished"] = json!(finished);
             return Ok(op);
         }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(100).min(deadline.saturating_duration_since(Instant::now()))) => {}
+            _ = shutdown.changed() => {}
+        }
     }
 }
 
@@ -306,6 +456,27 @@ mod tests {
         assert_eq!((r.code, r.message.as_str()), (-5, "No such mempool or main chain transaction"));
         let r = node_error(anyhow::anyhow!("connection refused"));
         assert_eq!(r.code, code::MISC_ERROR);
+    }
+
+    /// getnetworkinfo described the node (`/Zakura:1.10.0/`, 1100000): it
+    /// now names zipherd and keeps the node's under `node_*`.
+    #[test]
+    fn network_info_reports_zipherd_and_keeps_the_node_apart() {
+        assert_eq!(encode_version(5, 4, 2, false), 5_040_250, "zcashd's encoding");
+        assert_eq!(encode_version(0, 5, 0, false), 50_050);
+        assert_eq!(encode_version(0, 6, 0, true), 60_025);
+        let node =
+            json!({"version": 1_100_000, "subversion": "/Zakura:1.10.0/", "connections": 8, "relayfee": 0.000001});
+        let v = network_info(Some(node));
+        assert_eq!(v["version"], json!(version_number()));
+        assert_eq!(v["subversion"], json!(format!("/zipherd:{}/", env!("CARGO_PKG_VERSION"))));
+        assert_eq!(v["node_version"], json!(1_100_000));
+        assert_eq!(v["node_subversion"], json!("/Zakura:1.10.0/"));
+        assert_eq!((v["connections"].clone(), v["relayfee"].clone()), (json!(8), json!(0.000001)));
+        let alone = network_info(None);
+        assert_eq!(alone["subversion"], v["subversion"]);
+        assert!(alone.get("node_version").is_none());
+        assert!(!NODE_METHODS.contains(&"getnetworkinfo"), "no longer forwarded unchanged");
     }
 
     #[test]

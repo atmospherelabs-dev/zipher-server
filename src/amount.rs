@@ -12,15 +12,22 @@ pub const MAX_MONEY: u64 = 21_000_000 * 100_000_000;
 
 /// Parse a positive ZEC amount from a JSON number or numeric string.
 pub fn parse_zec(v: &Value) -> Result<Zatoshis, String> {
+    let z = parse_zec_or_zero(v)?;
+    if z == Zatoshis::ZERO {
+        return Err("Amount must be greater than 0".into());
+    }
+    Ok(z)
+}
+
+/// [`parse_zec`], but zero is allowed: zcashd's `z_sendmany` takes a
+/// zero-value (memo-only) output, and its `fee` argument may be 0.
+pub fn parse_zec_or_zero(v: &Value) -> Result<Zatoshis, String> {
     let text = match v {
         Value::Number(n) => n.to_string(),
         Value::String(s) => s.trim().to_string(),
         _ => return Err("Amount is not a number or string".into()),
     };
     let z = parse_decimal(&text)?;
-    if z == 0 {
-        return Err("Amount must be greater than 0".into());
-    }
     Zatoshis::from_u64(z).map_err(|_| "Amount out of range".into())
 }
 
@@ -112,6 +119,18 @@ mod tests {
         }
         for bad in [json!("abc"), json!(""), json!("1.2.3"), json!(true), json!(null), json!(".")] {
             assert!(z(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn zero_where_allowed() {
+        let z0 = |v: Value| parse_zec_or_zero(&v).map(Zatoshis::into_u64);
+        assert_eq!(z0(num("0")), Ok(0));
+        assert_eq!(z0(num("0.00000000")), Ok(0));
+        assert_eq!(z0(json!("0")), Ok(0));
+        assert_eq!(z0(num("0.0001")), Ok(10_000));
+        for bad in ["-0.0001", "0.000000001", "21000000.00000001"] {
+            assert!(z0(num(bad)).is_err(), "{bad}");
         }
     }
 }

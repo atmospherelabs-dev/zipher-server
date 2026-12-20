@@ -184,6 +184,20 @@ impl Store {
         }
     }
 
+    /// Transactions recorded for `account` (`getwalletinfo.txcount`). A store
+    /// with one account (`only`) counts its transactions table through the
+    /// height index; a shared store counts the account's distinct
+    /// transactions in its outputs. Grows as history is fetched.
+    pub fn tx_count(&self, account: u32, only: bool) -> Result<u64> {
+        let n: i64 = if only {
+            self.conn.query_row("SELECT COUNT(*) FROM txs", [], |r| r.get(0))?
+        } else {
+            self.conn
+                .query_row("SELECT COUNT(DISTINCT txid) FROM tx_outputs WHERE account = ?1", [account], |r| r.get(0))?
+        };
+        Ok(n.max(0) as u64)
+    }
+
     /// Remember a Unified Address handed out at a diversifier index, so
     /// receives to it are attributed to that exact string.
     pub fn remember_ua(&self, account: u32, j: &zip32::DiversifierIndex, address: &str) -> Result<()> {
@@ -619,12 +633,25 @@ impl Store {
         // pass) has one open.
         let own = if self.conn.is_autocommit() { Some(self.conn.unchecked_transaction()?) } else { None };
         let t: &rusqlite::Connection = &self.conn;
+        // An unmined copy never replaces a mined row: since v5 the txid does
+        // not commit to signatures (ZIP 244), so a copy seen in the mempool
+        // (or built here) can differ from the one mined, and the mined one
+        // wins. A reorg clears the height first (`rewind_history_rows`), so
+        // a transaction that really became unmined is updated as before.
         t.prepare_cached(
             "INSERT INTO txs(txid, height, block_hash, block_time, coinbase, fee_zat, expiry, raw)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
-             ON CONFLICT(txid) DO UPDATE SET height = excluded.height, block_hash = excluded.block_hash,
-               block_time = excluded.block_time, coinbase = excluded.coinbase,
-               fee_zat = COALESCE(excluded.fee_zat, txs.fee_zat), raw = excluded.raw",
+             ON CONFLICT(txid) DO UPDATE SET
+               height = CASE WHEN excluded.height IS NULL AND txs.height IS NOT NULL THEN txs.height
+                 ELSE excluded.height END,
+               block_hash = CASE WHEN excluded.height IS NULL AND txs.height IS NOT NULL THEN txs.block_hash
+                 ELSE excluded.block_hash END,
+               block_time = CASE WHEN excluded.height IS NULL AND txs.height IS NOT NULL THEN txs.block_time
+                 ELSE excluded.block_time END,
+               coinbase = excluded.coinbase,
+               fee_zat = COALESCE(excluded.fee_zat, txs.fee_zat),
+               raw = CASE WHEN excluded.height IS NULL AND txs.height IS NOT NULL THEN txs.raw
+                 ELSE excluded.raw END",
         )?
         .execute(rusqlite::params![
             &txid[..],
@@ -638,9 +665,14 @@ impl Store {
         ])?;
         // One of our sends seen mined. The scan marks sends that spent notes;
         // this also covers sends funded only by transparent UTXOs.
+        // Its send-log copy becomes the mined bytes: another holder of the
+        // seed may have signed the same transaction (same txid) differently,
+        // and `raw_tx` answers from this copy once mined.
         if let Some(h) = mined.height {
             t.prepare_cached("UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2")?
                 .execute(rusqlite::params![h, &txid[..]])?;
+            t.prepare_cached("UPDATE sent_txs SET raw = ?1 WHERE txid = ?2 AND raw != ?1")?
+                .execute(rusqlite::params![raw, &txid[..]])?;
         }
         // Rows recorded at broadcast are kept; decrypted rows replace older
         // decrypted rows of the same output.
@@ -706,8 +738,12 @@ impl Store {
         };
         let sql = format!(
             "SELECT o.txid, t.height, t.block_time, t.coinbase, t.expiry, t.fee_zat, o.pool, o.idx, o.kind,
-                    o.address, o.value_zat, o.memo
+                    o.address, o.value_zat, o.memo, t.block_hash, s.created_unix,
+                    CASE WHEN t.height IS NULL THEN s.txid IS NOT NULL OR t.fee_zat IS NOT NULL OR EXISTS (
+                      SELECT 1 FROM tx_outputs x WHERE x.txid = o.txid AND x.account = o.account AND x.kind != {RECEIVE})
+                    ELSE 0 END
              FROM {join} ON t.txid = o.txid
+             LEFT JOIN sent_txs s ON s.txid = o.txid AND s.account = o.account
              WHERE o.account = ?1 AND o.kind != 2 AND {cond}
              ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0"
         );
@@ -727,6 +763,7 @@ impl Store {
                     r.get::<_, Option<String>>(9)?,
                     r.get::<_, i64>(10)?,
                     r.get::<_, Option<Vec<u8>>>(11)?,
+                    (r.get::<_, Option<Vec<u8>>>(12)?, r.get::<_, Option<i64>>(13)?, r.get::<_, bool>(14)?),
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -737,8 +774,9 @@ impl Store {
         let tip = self.hist_height().map_or(0, |h| h.min(self.chain_tip.unwrap_or(h)));
         Ok(rows
             .into_iter()
-            .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo)| {
+            .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo, more)| {
                 let send = kind == SEND;
+                let (block_hash, created, from_me) = more;
                 Entry {
                     txid: crate::history::display_hex(&txid),
                     mined_height: height,
@@ -760,6 +798,14 @@ impl Store {
                     // Like the SDK history, memos are reported on receives
                     // (the send's memo stays in the table).
                     memo: if send { None } else { memo },
+                    meta: crate::history::TxMeta {
+                        // Only a coinbase's place in its block is known (first).
+                        tx_index: (coinbase && height.is_some()).then_some(0),
+                        block_hash: height.and(block_hash).map(|h| crate::history::display_hex(&h)),
+                        expiry_height: (expiry != 0).then_some(expiry),
+                        created,
+                        from_me,
+                    },
                 }
             })
             .collect())
@@ -2458,6 +2504,39 @@ mod tests {
         assert!(s.history(0, Filter::Txid(&[5; 32])).unwrap().is_empty());
     }
 
+    /// History entries carry what the store knows of their transaction:
+    /// block hash, expiry, creation time of our sends, whether we funded an
+    /// unmined one, and a coinbase's place in its block.
+    #[test]
+    fn history_carries_transaction_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        put(&s, 1, Some(900), false, None, &[(4, 0, RECEIVE, "utest1deposit", 300_000, None)]);
+        put(&s, 2, Some(990), true, None, &[(0, 0, RECEIVE, "tmMiner", 625_000, None)]);
+        // Our unmined sends: one recorded at broadcast, one known by its change.
+        put(&s, 3, None, false, None, &[(0, 0, SEND, "tmPayee", 50_000, None)]);
+        s.conn.execute("INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 1700000500)", [vec![3u8; 32]]).unwrap();
+        put(&s, 4, None, false, None, &[(4, 0, RECEIVE, "utest1self", 1, None), (4, 1, CHANGE, "", 2, None)]);
+        // Someone else's unmined payment to us.
+        put(&s, 5, None, false, None, &[(4, 0, RECEIVE, "utest1deposit", 9, None)]);
+        let h = s.history(0, Filter::All).unwrap();
+        let meta = |id: u8| h.iter().find(|e| e.txid == format!("{id:02x}").repeat(32)).unwrap().meta.clone();
+        assert_eq!(
+            meta(1),
+            crate::history::TxMeta {
+                tx_index: None,
+                block_hash: Some(crate::history::display_hex(&[1; 32])),
+                expiry_height: Some(1_040),
+                created: None,
+                from_me: false,
+            }
+        );
+        assert_eq!(meta(2).tx_index, Some(0), "a coinbase is first in its block");
+        assert_eq!((meta(3).created, meta(3).from_me, meta(3).block_hash), (Some(1_700_000_500), true, None));
+        assert!(meta(4).from_me, "funded by us: it has change");
+        assert!(!meta(5).from_me);
+    }
+
     // -----------------------------------------------------------------------
     // Prepared keys and the chunked history pass
 
@@ -3259,6 +3338,75 @@ mod tests {
         enhance_with(&node2, NET, Target::Held(&mut all)).await.unwrap();
         for (t, (raw, _)) in &node2.txs {
             assert_eq!(all.raw_tx(t).unwrap().as_ref(), Some(raw));
+        }
+    }
+
+    /// The same transaction signed differently: the txid does not commit to
+    /// signatures (ZIP 244), so changing the last 64 bytes (the final
+    /// binding signature) keeps it.
+    fn resigned(raw: &[u8], k: u8) -> Vec<u8> {
+        let mut other = raw.to_vec();
+        let n = other.len();
+        for b in &mut other[n - 64..] {
+            *b ^= k;
+        }
+        other
+    }
+
+    /// Regression (pool report): a copy seen in the mempool, or our own
+    /// send, signed differently from the copy that was mined (another holder
+    /// of the seed re-signed it on a rebroadcast). Once mined, the stored and
+    /// returned bytes are the mined ones, in both `store_raw_txs` modes, and a
+    /// late unmined copy does not replace them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_mined_copy_replaces_a_differently_signed_one() {
+        for raw_all in [false, true] {
+            for own_send in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let (mut s, node) = history_setup(&dir, 1);
+                s.raw_all = raw_all;
+                let (&txid, (mined_raw, mined)) = node.txs.iter().next().unwrap();
+                let (mined_raw, mined) = (mined_raw.clone(), mined.clone());
+                let pool_raw = resigned(&mined_raw, 0x5A);
+                assert_ne!(pool_raw, mined_raw);
+                let branch = BranchId::for_height(&NET, BlockHeight::from_u32(mined.height.unwrap()));
+                let pool_tx = Transaction::read(&pool_raw[..], branch).unwrap();
+                assert_eq!(*pool_tx.txid().as_ref(), txid, "same txid, other signature");
+                // The mempool copy (or our broadcast copy) first.
+                if own_send {
+                    s.conn
+                        .execute(
+                            "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                             VALUES (?1, ?2, 1, 1040, 10000, 0, 0)",
+                            rusqlite::params![&txid[..], &pool_raw],
+                        )
+                        .unwrap();
+                }
+                s.apply_tx(&NET, &pool_tx, &pool_raw, &Mined::default(), &[]).unwrap();
+                assert_eq!(s.raw_tx(&txid).unwrap(), Some(pool_raw.clone()), "unmined: the copy seen");
+                // The block's copy, from the history pass.
+                enhance_with(&node, NET, Target::Held(&mut s)).await.unwrap();
+                let case = format!("raw_all={raw_all} own_send={own_send}");
+                let expect = (raw_all || own_send).then(|| mined_raw.clone());
+                assert_eq!(s.raw_tx(&txid).unwrap(), expect, "{case}: mined bytes, or the node's");
+                assert_eq!(s.raw_tx_of(0, &txid).unwrap(), expect, "{case}");
+                // A late unmined copy (the mempool scan racing the pass)
+                // leaves the mined row as it is.
+                s.apply_tx(&NET, &pool_tx, &pool_raw, &Mined::default(), &[]).unwrap();
+                assert_eq!(s.raw_tx(&txid).unwrap(), expect, "{case}: still the mined bytes");
+                let h: Option<u32> =
+                    s.conn.query_row("SELECT height FROM txs WHERE txid = ?1", [&txid[..]], |r| r.get(0)).unwrap();
+                assert_eq!(h, mined.height, "{case}: still mined");
+                // Reorged into another block: rewound, then the new block's copy.
+                s.rewind_history(mined.height.unwrap() - 1).unwrap();
+                let third = resigned(&mined_raw, 0xA5);
+                let third_tx = Transaction::read(&third[..], branch).unwrap();
+                assert_eq!(*third_tx.txid().as_ref(), txid);
+                let moved = Mined { height: mined.height.map(|h| h + 1), ..mined.clone() };
+                s.apply_tx(&NET, &third_tx, &third, &moved, &[]).unwrap();
+                let expect = (raw_all || own_send).then(|| third.clone());
+                assert_eq!(s.raw_tx(&txid).unwrap(), expect, "{case}: the new block's bytes");
+            }
         }
     }
 

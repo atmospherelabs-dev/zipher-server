@@ -89,6 +89,11 @@ pub trait WalletOps {
     fn total_balance(&self, _minconf: u32) -> Result<Option<(u64, u64)>> {
         Ok(None)
     }
+    /// Transactions recorded for this wallet (`getwalletinfo.txcount`): one
+    /// indexed count, never a walk of the history.
+    fn tx_count(&self) -> Result<u64> {
+        Ok(0)
+    }
     /// The node's chain tip, for ZIP 219's decision on Sapling receivers in
     /// the addresses this call hands out while the store has no tip yet.
     fn set_node_tip(&mut self, tip: u32);
@@ -116,6 +121,16 @@ pub trait WalletOps {
     }
     /// A post-quantum (Bonsai) address, issued from the unlocked seed (node store).
     fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String>;
+    /// The post-quantum mining address (Bonsai key 0, reused by consent;
+    /// node store): `z_getaddressforaccount 0 ["pq"]`.
+    fn pq_mining_address(
+        &mut self,
+        _seed: Option<&SecretVec<u8>>,
+        _profile: Option<zakura_pq_keys::PqProfile>,
+        _allow_reuse: bool,
+    ) -> Result<String> {
+        anyhow::bail!("post-quantum addresses need the node store")
+    }
     /// `z_getaddressforaccount`: an address of `kind` at `index` (or the next
     /// valid one), or the next unused one; with its index and receiver types.
     fn address_for_account(
@@ -125,6 +140,25 @@ pub trait WalletOps {
     ) -> Result<(String, u128, Vec<&'static str>)>;
     /// Shielded/Unified Addresses handed out (encoded).
     fn handed_out_addresses(&self) -> Result<Vec<String>>;
+    /// Whether the shielded or Unified Address `address` is this wallet's,
+    /// and in which scope: made of the account's receivers at one
+    /// diversifier index ([`crate::lean_addr::own_index`], so an address
+    /// another wallet issued from the same seed counts without an import),
+    /// or one of [`Self::handed_out_addresses`] (post-quantum addresses).
+    /// Transparent addresses are [`Self::transparent_receivers`]'s.
+    fn owns_shielded(&self, network: &Network, address: &str) -> Result<Option<zip32::Scope>> {
+        if let Some(parsed) = wallet::decode_address(network, address) {
+            if matches!(parsed, zcash_keys::address::Address::Transparent(_)) {
+                return Ok(None);
+            }
+            if let Some(ufvk) = self.ufvk()?
+                && let Some((_, scope)) = crate::lean_addr::own_index(&ufvk, &parsed)
+            {
+                return Ok(Some(scope));
+            }
+        }
+        Ok(self.handed_out_addresses()?.iter().any(|a| a == address).then_some(zip32::Scope::External))
+    }
     /// Record Unified Addresses another wallet handed out for this wallet's
     /// key (`zipherd_importaddresses`, node store).
     fn import_addresses(&mut self, _addresses: &[String]) -> Result<crate::lean_addr::ImportedAddresses> {
@@ -241,6 +275,19 @@ pub trait WalletOps {
     fn unspent_notes(&mut self, _filter: &crate::lean_n::NoteFilter) -> Result<(u32, Vec<crate::lean_n::NoteRow>)> {
         Err(anyhow!("listing shielded notes needs the node store (wallet_store = \"sdk\" does not list them)"))
     }
+    /// Outputs to the wallet in transactions not mined yet that can still
+    /// be (`listunspent` with `minconf` 0, node store; the SDK store lists
+    /// none). Shielded ones at the address the note listings would give.
+    fn unmined_outputs(&mut self) -> Result<Vec<crate::lean_m::UnminedOutput>> {
+        Ok(vec![])
+    }
+    /// The key the received-by-address RPCs match `address` by, when it is
+    /// made of this wallet's shielded receivers at one diversifier index (any
+    /// form of it maps to one string, see `lean_addr`); `None` for any other
+    /// address, which is its own key. The SDK store matches strings exactly.
+    fn receipt_key(&self, _address: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
     /// Aggregates over the unspent notes (`zipherd_notesummary`, node store).
     fn note_summary(&mut self, _policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         Err(anyhow!("the note summary needs the node store (wallet_store = \"sdk\" does not keep it)"))
@@ -250,6 +297,38 @@ pub trait WalletOps {
     /// its witness, for casting a vote (node store).
     fn voting_notes(&mut self, _snapshot: u32, _size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
         Err(anyhow!("coinholder voting needs the node store (wallet_store = \"sdk\" is not supported)"))
+    }
+    /// `z_listreceivedbyaddress`: what was received at `address` (any form
+    /// of it), spent or not; `None` when it is not this wallet's (node store).
+    fn received_at(&mut self, _address: &str, _minconf: u32) -> Result<Option<Vec<crate::lean_v::Received>>> {
+        Err(anyhow!("z_listreceivedbyaddress needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_viewtransaction`: this wallet's spends and readable shielded
+    /// outputs of `txid`; `None` when it is not this wallet's (node store).
+    fn view_transaction(&mut self, _txid: &TxId) -> Result<Option<crate::lean_v::TxView>> {
+        Err(anyhow!("z_viewtransaction needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_getnotescount`: notes per pool (Sapling, Orchard, Ironwood) in
+    /// transactions with `minconf` confirmations, spent or not (node store).
+    fn notes_count(&mut self, _minconf: u32) -> Result<[u64; 3]> {
+        Err(anyhow!("z_getnotescount needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `z_getbalanceforaccount`: spendable value per pool (node store).
+    fn spendable_totals(&mut self, _minconf: u32) -> Result<crate::lean_v::PoolTotals> {
+        Err(anyhow!("z_getbalanceforaccount needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `listaddresses` (node store).
+    fn address_inventory(&mut self) -> Result<crate::lean_v::Inventory> {
+        Err(anyhow!("listaddresses needs the node store (wallet_store = \"sdk\" does not keep it)"))
+    }
+    /// `lockunspent`: lock or unlock transparent outputs for input selection
+    /// (`None`: unlock every one), in memory (node store).
+    fn lock_utxos(&mut self, _outpoints: Option<&[(crate::lean::Bytes32, u32)]>, _unlock: bool) -> Result<()> {
+        Err(anyhow!("lockunspent needs the node store (wallet_store = \"sdk\" does not support it)"))
+    }
+    /// `listlockunspent` (node store).
+    fn locked_utxos(&mut self) -> Result<Vec<(crate::lean::Bytes32, u32)>> {
+        Err(anyhow!("listlockunspent needs the node store (wallet_store = \"sdk\" does not support it)"))
     }
 }
 
@@ -614,6 +693,10 @@ impl WalletOps for SdkOps {
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(wallet::fully_scanned_height(&self.db)?.map(u32::from))
     }
+    /// The SDK store holds one wallet: every transaction it recorded.
+    fn tx_count(&self) -> Result<u64> {
+        Ok(self.history_conn()?.query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?)
+    }
     /// The chain tip the SDK store was last told about.
     fn node_tip(&self) -> Result<Option<u32>> {
         Ok(self.db.chain_height()?.map(u32::from))
@@ -851,6 +934,10 @@ impl WalletOps for LeanOps<'_> {
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
     }
+    fn tx_count(&self) -> Result<u64> {
+        let Some(id) = self.account else { return Ok(0) };
+        self.store.tx_count(id, self.store.accounts.len() <= 1)
+    }
     /// A random id kept in the store (made on first use), with the account.
     fn scan_token(&self) -> Result<i64> {
         let conn = &self.store.conn;
@@ -977,6 +1064,15 @@ impl WalletOps for LeanOps<'_> {
     fn new_pq_address(&mut self, seed: &SecretVec<u8>) -> Result<String> {
         self.ready()?;
         crate::lean_pq::new_address(self.store, self.network, seed, self.id()?)
+    }
+    fn pq_mining_address(
+        &mut self,
+        seed: Option<&SecretVec<u8>>,
+        profile: Option<zakura_pq_keys::PqProfile>,
+        allow_reuse: bool,
+    ) -> Result<String> {
+        self.ready()?;
+        crate::lean_pq::mining_address(self.store, self.network, seed, self.id()?, profile, allow_reuse)
     }
     fn address_for_account(
         &mut self,
@@ -1246,10 +1342,70 @@ impl WalletOps for LeanOps<'_> {
         }
         Ok((self.store.census_tip(), rows))
     }
+    fn unmined_outputs(&mut self) -> Result<Vec<crate::lean_m::UnminedOutput>> {
+        self.ready()?;
+        let id = self.id()?;
+        let mut rows = self.store.unmined_outputs(id)?;
+        // A transparent output locked with `lockunspent` is not listed (Bitcoin Core).
+        rows.retain(|r| r.pool != crate::lean_h::P_TRANSPARENT || !self.store.is_locked(id, &r.txid, r.index));
+        let mut listed: std::collections::HashMap<String, String> = Default::default();
+        for row in rows.iter_mut().filter(|r| r.pool != crate::lean_h::P_TRANSPARENT) {
+            if let Some(a) = &mut row.address {
+                if !listed.contains_key(a.as_str()) {
+                    listed.insert(a.clone(), self.store.listed_form(&self.network, id, a)?);
+                }
+                a.clone_from(&listed[a.as_str()]);
+            }
+        }
+        Ok(rows)
+    }
+    fn receipt_key(&self, address: &str) -> Result<Option<String>> {
+        self.store.receipt_key(&self.network, self.id()?, address)
+    }
     fn note_summary(&mut self, policy: ConfirmationsPolicy) -> Result<crate::lean_n::NoteSummary> {
         self.ready()?;
         let id = self.id()?;
         self.store.note_summary(id, policy)
+    }
+    fn received_at(&mut self, address: &str, minconf: u32) -> Result<Option<Vec<crate::lean_v::Received>>> {
+        self.ready()?;
+        let id = self.id()?;
+        match self.store.receipt_forms(&self.network, id, address)? {
+            Some(forms) => Ok(Some(self.store.received_at(id, &forms, minconf)?)),
+            None => Ok(None),
+        }
+    }
+    fn view_transaction(&mut self, txid: &TxId) -> Result<Option<crate::lean_v::TxView>> {
+        self.ready()?;
+        let id = self.id()?;
+        self.store.view_transaction(&self.network, id, txid.as_ref())
+    }
+    fn notes_count(&mut self, minconf: u32) -> Result<[u64; 3]> {
+        self.ready()?;
+        let id = self.id()?;
+        Ok(self.store.notes_count(id, minconf))
+    }
+    fn spendable_totals(&mut self, minconf: u32) -> Result<crate::lean_v::PoolTotals> {
+        self.ready()?;
+        let id = self.id()?;
+        Ok(self.store.spendable_totals(id, minconf))
+    }
+    fn address_inventory(&mut self) -> Result<crate::lean_v::Inventory> {
+        let id = self.id()?;
+        self.store.address_inventory(&self.network, id)
+    }
+    fn lock_utxos(&mut self, outpoints: Option<&[(crate::lean::Bytes32, u32)]>, unlock: bool) -> Result<()> {
+        let id = self.id()?;
+        match outpoints {
+            Some(list) => self.store.lock_utxos(id, list, unlock),
+            None if unlock => self.store.unlock_all_utxos(id),
+            None => {}
+        }
+        Ok(())
+    }
+    fn locked_utxos(&mut self) -> Result<Vec<(crate::lean::Bytes32, u32)>> {
+        let id = self.id()?;
+        Ok(self.store.locked_utxos_of(id))
     }
     fn voting_notes(&mut self, snapshot: u32, size: Option<u64>) -> Result<crate::vote_cast::SnapshotNotes> {
         self.ready()?;

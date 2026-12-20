@@ -175,14 +175,86 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `getblockcount`, `getbestblockhash`, `getwalletinfo`, `getnewaddress`,
   `z_getaddressforaccount` (receiver types, exact diversifier index),
   `getbalance`, `getbalances`, `waitforsync`, `waitfor*`, `ping`, `getrpcinfo`,
-  `help`, `uptime`, `stop`.
-- Health endpoints for probes (`health_port`): `/healthz`, `/readyz` (`readiness`
-  = `synced`, `scanned` or `connected`; `max_scan_lag`) and `/status`. They
-  report sync state only and never wait on the wallet.
+  `help`, `uptime`, `stop`. `getblockchaininfo` has zcashd's fields
+  (`estimatedheight`, `difficulty`, `size_on_disk`, `upgrades` keyed by
+  branch id, `consensus.chaintip`/`nextblock`, `initial_block_download_complete`);
+  `initialblockdownload` stays true until the wallet has scanned to the
+  node's tip and fetched every transaction the scan found, and
+  `bestblockhash` is `""`, never `null`, before the first scan. A wallet
+  does not check proof of work, so `difficulty` is 1 and `size_on_disk` 0.
+  `waitfornewblock`, `waitforblock` and `waitforblockheight` take Bitcoin
+  Core's millisecond timeout (omitted or 0: up to an hour, then the current
+  tip, as on any timeout); `waitfornewblock` also returns on a reorg to
+  another block at the same height, and a malformed hash, height or
+  negative timeout is refused before waiting. `waitforsync` also reports
+  `imported`, `pending_enhancements` and `enhanced_through`.
+  - `getwalletinfo` has zcashd's and Bitcoin Core's fields: `walletversion`
+    (169900), `format` (`"sqlite"`), `txcount` (transactions recorded for
+    the wallet; on the node store it grows as history is fetched),
+    `keypoolsize` 1 and `keypoolsize_hd_internal` 0 (addresses are derived
+    on demand), `enhanced_through` (history, memos included, is complete
+    through this height; the scanned height once every transaction is
+    fetched), `fetch_memos` (always `true`: zipherd fetches every full
+    transaction) and `scanning`: `false` when synced, else
+    `{"duration": seconds since the wallet fell behind, "progress": 0..1}`.
+  - `getbalance ( "*" minconf include_watchonly inZat )` returns the funds a
+    default send (`z_sendmany`, `sendtoaddress`) can spend: shielded funds
+    only. Transparent funds, such as coinbase not yet shielded, are not
+    included (zcashd counts only transparent funds here, zecd counts both);
+    read them from `getbalances`' `transparent` section or
+    `z_gettotalbalance`. `minconf` 0 adds the change of the wallet's own unmined
+    sends, as zcashd counts its trusted unconfirmed outputs (never payments
+    from others still in the mempool). `inZat` true answers in zatoshis, as
+    an integer (zcashd).
+  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.0/` and
+    `version` zipherd's version in zcashd's encoding (`major*1000000 +
+    minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.6.0
+    is 60050). On the node backend the node's other fields follow
+    (`connections`, `relayfee`, ...), its own version and user agent as
+    `node_version` and `node_subversion`.
+  - `zipherd_version` returns `{"version", "rev", "network"}`: `rev` is the
+    source commit (`zipherd.rev` next to a release binary, or `ZIPHERD_REV`
+    at build time), `null` when the build records none.
+- Health endpoints for probes and wallet pages: `/healthz`, `/readyz` and
+  `/status`. **They are off by default: set `health_port` (for example
+  `health_port = 8283` in `zipherd.toml`) to serve them** on `127.0.0.1`
+  (`health_bind` for another address; a non-loopback one needs
+  `rpcallowremote = true`). They need no credentials, report sync state
+  only and never wait on the wallet. `/status` (always 200) and `/readyz`
+  (200 when ready, else 503 with a `reason`) return `ready`, `locked`
+  (needs `walletpassphrase` to send) and per wallet under `wallets.<name>`
+  `scan_lag` (blocks behind the node's tip), `chain_tip`, `scanned` and
+  history progress, in the same shape as zecd's status listener.
+  `readiness` (`synced`, `scanned` or `connected`) and `max_scan_lag` decide
+  when a wallet counts as ready. Example: `curl -s
+  http://127.0.0.1:8283/status`.
 - Sends: `walletpassphrase`/`walletlock` (timed unlock, as in Bitcoin Core),
   `sendtoaddress`, `sendmany`, and `z_sendmany` (hex memos, zcashd privacy
   policy for transparent recipients) with `z_getoperationstatus`,
   `z_getoperationresult` and `z_listoperationids`. Fees follow ZIP-317.
+  Operations are listed oldest first; an operation's `params` is the call's
+  named context as zcashd builds it (`z_sendmany`: `fromaddress`, `amounts`,
+  `minconf`; `z_shieldcoinbase`: `fromaddress`, `toaddress`;
+  `z_mergetoaddress`: `fromaddresses`, `toaddress`) and `execution_secs`
+  whole seconds. An omitted, `null` or empty id list means every operation;
+  a malformed id is refused (-8). `z_waitforoperation "opid" ( timeout )`
+  waits up to `timeout` **seconds** (default 120, at most 3600, 0 answers at
+  once) and returns the status object plus `finished` (`false` when the
+  timeout passed first; not an error); it does not consume the result.
+  zcashd's explicit `fee` argument (`z_sendmany`, `z_mergetoaddress`,
+  `z_shieldcoinbase`) may be any non-negative number, as in zecd: it is
+  logged and the ZIP 317 fee is paid instead (a negative or non-numeric fee
+  is `-3`); Bitcoin Core's `fee_rate` (`sendtoaddress`, `sendmany`) is
+  refused. `sendtoaddress` takes
+  a hex memo for a shielded recipient at argument 11 (zecd's position, at most
+  512 bytes), and with `verbose` (`sendtoaddress` argument 10, `sendmany` 9)
+  both answer `{"txid", "fee_reason": "ZIP 317"}`. `minconf` 0 (`z_sendmany`,
+  `sendmany`) means the default depths (3 confirmations for the wallet's own
+  change, 10 for received funds), never unconfirmed notes. `privacyPolicy`
+  `"LegacyCompat"` (zcashd's default name) means `FullPrivacy`, zcashd's
+  meaning without the deprecated `legacy_privacy` option. `z_sendmany`
+  refuses unknown keys in an amount object and a repeated address (`-8`), and
+  takes a zero amount for a shielded recipient (a memo-only payment).
   Every send is built as a PCZT, proven, signed by a replaceable local signer,
   stored, then broadcast. Unmined transactions are rebroadcast until mined or
   expired. A transaction over `max_tx_bytes` (default 250,000, what nodes relay)
@@ -206,6 +278,25 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   send whose notes were spent or held in between is built again from the new
   state. `walletpassphrasechange` re-seals the seed
   atomically; `sendrawtransaction` relays a transaction built elsewhere.
+- Shielded sources: `ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_ZADDR` and the
+  wallet's own shielded or unified addresses spend Orchard and Ironwood notes
+  (from NU8 the Orchard protocol's notes are Ironwood, so `ANY_ORCHARD` keeps
+  finding them); `ANY_IRONWOOD` merges Ironwood notes only. Sapling notes are
+  spent only by `zipherd_sweepsapling`. `ANY_TADDR` spends transparent UTXOs.
+- `z_mergetoaddress ["fromaddress",..] "toaddress" ( fee transparent_limit
+  shielded_limit "memo" "privacyPolicy" )`: on the node store one call merges
+  at most `shielded_limit` notes (default 200) or `transparent_limit` UTXOs
+  (default 50), smallest first, and never more than one transaction under
+  `max_tx_bytes` holds; `0`, like a limit above that, means as many as fit
+  (about 74 notes at 250,000 bytes). It answers zcashd's `mergingNotes`,
+  `mergingShieldedValue`, `remainingNotes`, `remainingShieldedValue`,
+  `mergingUTXOs`, `mergingTransparentValue`, `remainingUTXOs`,
+  `remainingTransparentValue` and `opid`: call again while `remaining*` is
+  not zero. The counts are those at the time of the call (notes are picked
+  again when the transaction is built). Notes worth no more than the
+  5,000-zatoshi fee their spend adds are neither merged nor counted. With
+  nothing to merge it fails at once. The SDK store merges everything
+  spendable and answers only the `opid`.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from
   transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
   `z_sendmany` (privacy policy `AllowRevealedRecipients` or weaker), as the
@@ -396,13 +487,56 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
 
 - Transparent deposits: `getnewaddress "" "transparent"` hands out a fresh
   BIP-44 t-address each call (the SDK tracks the gap limit); `listunspent`
-  lists confirmed transparent outputs with depth and coinbase flag (`minconf`
-  0 is accepted and answers as 1: unmined outputs are never listed);
+  lists transparent outputs with depth and coinbase flag (with `minconf` 0
+  also the outputs of transactions not mined yet, see below);
   `getbalances` reports a `transparent` section; `validateaddress` reports type
   and `ismine`. `listunspent`'s address filter takes `"*"`, one address or an
   array; an empty array means every address, as in Bitcoin Core and zcashd.
   On a wallet without spending keys (watch-only, offline signing) its outputs
   are `spendable: false` and `solvable: true`.
+
+- Address checks: `validateaddress`, `getaddressinfo` and `z_validateaddress`
+  report `receiver_types`, the receivers an address carries (`pq` or
+  `transparent`, then `sapling`, `orchard`: a unified address lists each; a
+  bare address is its one receiver). For a unified address
+  `z_validateaddress` also lists them as `receivers` in the names
+  `z_getaddressforaccount` takes (`p2pkh` for transparent). `ismine` is true
+  for an address made of this wallet's receivers at one diversifier index,
+  whether or not this wallet handed it out: one issued from the same seed by
+  another wallet counts without `zipherd_importaddresses`, and so does a
+  change (internal) address (`getaddressinfo` reports `ischange: true`). A
+  transparent receiver in such an address must be the key's at that index.
+  An address that mixes this wallet's receivers with someone else's, or this
+  wallet's from two indices, is not the wallet's. Spending RPCs that need one
+  of the wallet's own addresses (a `fromaddress`, a shielding or merge
+  destination) accept these too.
+
+- Received by address: `getreceivedbyaddress "address" ( minconf
+  include_immature_coinbase )` and `listreceivedbyaddress ( minconf
+  include_empty include_watchonly "address_filter" include_immature_coinbase )`
+  count what the wallet received with at least `minconf` confirmations
+  (default 1); `minconf` 0 adds receipts not mined yet, so a deposit is seen
+  while it is in the mempool (seeing it is not crediting it). Expired
+  transactions never count. Immature transparent coinbase is left out unless
+  `include_immature_coinbase` is true; mature transparent coinbase and
+  shielded coinbase count (zecd's rule; zcashd leaves coinbase out
+  entirely). What arrives at the [miner address](#mining) is left out.
+  On the node store an address of this wallet matches in any form (the
+  address handed out, its receivers on their own, every receiver the key has
+  at that index) and receipts at one index are summed, as in zecd;
+  `listreceivedbyaddress` lists each address once, in the form `listunspent`
+  gives it, and also lists addresses that received but were not handed out
+  by this wallet (after a restore). A bare transparent address is its own.
+  `getreceivedbyaddress` refuses an address that is not the wallet's (-4), as
+  zecd does; zcashd answers 0 for someone else's transparent address.
+  `listreceivedbyaddress` takes `""` as no address filter (zcashd requires
+  it) and adds `amountZat`, the amount in zatoshis, as zcashd does.
+  **Argument 3 of `getreceivedbyaddress` is zecd's
+  `include_immature_coinbase`, not zcashd's `inZat`**: the two references
+  disagree there and zipherd follows zecd, so a zcashd client passing `true`
+  for `inZat` still gets ZEC; read `amountZat` from `listreceivedbyaddress`
+  for zatoshis. `getbalance` honours zcashd's
+  `inZat` (see above).
 
 - **`listunspent` lists shielded notes too** (node store), in the shape zecd
   uses: `listunspent ( minconf maxconf ["address",...] include_unsafe )`
@@ -415,7 +549,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   | `txid`, `vout` | the outpoint | the transaction and the index of the Sapling output or Orchard/Ironwood action that created the note |
   | `address` | the t-address | the address the note was paid to; `""` for change |
   | `scriptPubKey`, `generated` | present | absent |
-  | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same; `safe` is always true |
+  | `amount`, `confirmations`, `solvable`, `safe` | as in Bitcoin Core | the same |
   | `spendable` | false without spending keys | also false for Sapling notes (moved with `zipherd_sweepsapling`) and immature shielded coinbase |
   | `pool` | `"transparent"` | `"sapling"`, `"orchard"` or `"ironwood"` |
 
@@ -424,8 +558,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   outpoint and its entry is not a deposit to a t-address. To get transparent
   outputs only, without `pool`, as zcashd answers and as zipherd answered
   before it listed notes, set `listunspent_shielded = false` in
-  `zipherd.toml`. Only mined funds are listed (`minconf` 0 answers as 1), so
-  `include_unsafe` changes nothing. Notes held by an unmined send, an open
+  `zipherd.toml`. With `minconf` 0 (node store) the outputs to this wallet of
+  transactions not mined yet are listed too, after the mined ones of their
+  kind, with 0 confirmations and `spendable: false` (sends spend only mined
+  funds): those of our own transactions (change) are `safe: true`, a payment
+  from someone else is `safe: false`, and `include_unsafe` false (default
+  true, as in Bitcoin Core and zecd) leaves those out. Mined entries are
+  always safe; an expired transaction is never listed. The SDK store lists
+  mined funds only. Notes held by an unmined send, an open
   PCZT or a mempool spend are left out, as in `z_listunspent`, which still
   has the per-note detail (memo, change flag, held state). The address filter
   takes shielded addresses as well and matches a note by the address it was
@@ -454,8 +594,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     zipherd the addresses that were given to payers, once:
     `zipherd_importaddresses ["address", ...]` (extension) records each
     unified address made of this wallet's receivers as handed out by this
-    wallet. Notes there are then listed under those strings, the addresses
-    count as the wallet's own, and their indices are not handed out again.
+    wallet. Notes there are then listed under those strings and their
+    indices are not handed out again (they already count as the wallet's
+    own in `ismine`).
     Other kinds of address are skipped. The answer counts what was
     `imported`, `already_known` and `skipped`, and names the addresses that
     are `not_ours` or `kept` (this wallet had handed out another string at
@@ -464,8 +605,21 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     this wallet's addresses written with any set of its receivers.
 
 - Shielding: `zipherd_shield` (extension) shields all transparent funds into
-  the wallet; `z_shieldcoinbase` shields mature coinbase (zcashd shape, async
-  operation). Shielding is a PCZT too: transparent inputs are signed with keys
+  the wallet. `z_shieldcoinbase "fromaddress"|"*" "toaddress" ( fee limit
+  "memo" "privacyPolicy" )` shields mature coinbase as zcashd does (async
+  operation): the `limit` largest outputs (default 50; 0 takes as many as fit
+  one transaction under `max_tx_bytes`, at most 1,333) go into one shielded
+  payment to `toaddress` of their total less the ZIP 317 fee, with the hex
+  `memo` and no change. `toaddress` is `ANY_ORCHARD` (this wallet's own
+  internal Orchard address, so the coins arrive as change), a shielded or
+  Unified Address of this wallet, or another wallet's Unified Address with an
+  Orchard receiver. A numeric `fee` is accepted and ignored (the ZIP 317 fee
+  is paid). `privacyPolicy` defaults to `AllowRevealedSenders`; a policy that
+  does not allow revealed senders is refused. `shieldingUTXOs`/`shieldingValue`
+  are the selected outputs, `remainingUTXOs`/`remainingValue` the mature
+  coinbase left for the next call. Arguments are checked first, then the
+  unlock (-13), then the funds (-6 "Could not find any coinbase funds to
+  shield."). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
   outputs are never counted or shielded.
 
@@ -507,6 +661,45 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   sees the server's IP address. The snapshot must be within the
   Ironwood commitments the store still holds.
 
+- zcashd wallet views (node store; the SDK store answers that it needs it):
+  `z_listreceivedbyaddress "address" ( minconf )` lists every payment received
+  at one of the wallet's addresses, spent or not (`pool`, `txid`, `amount`,
+  `amountZat`, `memo`/`memoStr` for shielded pools, `outindex`,
+  `confirmations`, `blockheight`, `blocktime`, `change`); a Unified Address
+  covers its receivers. `z_viewtransaction "txid"` returns the notes of ours a
+  wallet transaction spends (`txidPrev`, `outputPrev`/`actionPrev`, `address`
+  unless change, `value`, `valueZat`; `spend`/`action` when the store still
+  has the raw transaction) and the shielded outputs the wallet can read
+  (`output`/`action`, `outgoing`, `walletInternal`, `address` unless change,
+  `value`, `valueZat`, `memo`, `memoStr`). `z_getbalanceforaccount 0 ( minconf )`
+  returns `{"pools": {"transparent"|"sapling"|"orchard": {"valueZat"}},
+  "minimum_confirmations"}` with what can be spent now (unspent, mature, not
+  held, not locked; pools at zero left out; Bonsai coins under
+  `transparent`, as in `z_gettotalbalance`, whose total the pools add up to).
+  `z_getnotescount ( minconf )` counts notes, spent or not, per pool
+  (`sprout` is 0). Ironwood is its own `pool` (`"ironwood"`, with Orchard's
+  index fields) in the first two; the balance and note count keep zcashd's
+  keys and count Ironwood under `orchard` (`zipherd_notesummary` has the
+  split). Receipts and outputs are known once the transaction's history row
+  is written after the scan; `blockindex` is not kept and not reported;
+  `asOfHeight` is not supported. `listaddresses` lists the wallet's
+  addresses in zcashd's groups (one source, `mnemonic_seed`, or
+  `imported_watchonly` for a viewing-key wallet: transparent `addresses` and
+  `changeAddresses`, `unified` with `diversifier_index` and
+  `receiver_types`, bare `sapling` addresses paid at, and Bonsai addresses
+  under `post_quantum`). `lockunspent unlock ( [{"txid","vout"},...] )` and
+  `listlockunspent` lock transparent outputs (Bonsai coins too) out of input
+  selection, `listunspent` and `z_getbalanceforaccount`; as in zcashd the
+  locks live in memory only (a restart clears them) and any outpoint may be
+  named. A zipherd wallet has one account: `z_getnewaccount` returns
+  `{"account": 0}` the first time and refuses after that (a separate
+  account is another wallet, `createwallet`). `getinfo` returns zcashd's
+  summary: `version` and `subversion` (as in `getnetworkinfo`), `build`,
+  `walletversion` (as in `getwalletinfo`), `balance` (as `getbalance`),
+  `blocks` (the scanned height), `keypoolsize` (the deposit gap limit),
+  `unlocked_until`, `paytxfee` 0, `errors`, and the node's
+  `protocolversion`, `connections`, `difficulty` and `relayfee` (0, or
+  zcashd's default relay fee, when the node does not answer).
 - Shielded notes (node store): `z_listunspent ( minconf maxconf
   includeWatchonly ["address",...] asOfHeight includeHeld )` lists unspent notes in zcashd's shape
   (`txid`, `pool`, `outindex`/`actionindex`, `confirmations`, `spendable`,
@@ -521,7 +714,9 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   missing until the full transaction has been fetched after the scan;
   `address` is omitted for change; a filter address that is not the
   wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is not
-  supported. A wallet without spending keys lists notes only with
+  supported. Zero-value notes (padding outputs that happen to be paid to the
+  wallet) are not listed, as in zcashd, nor counted by `zipherd_notesummary`
+  or `listunspent`, and sends never select them. A wallet without spending keys lists notes only with
   `includeWatchonly = true`, marked `spendable: false`.
   `zipherd_notesummary` (extension) gives the census without the list: counts
   and totals per pool, per size bucket (dust is below 0.01), the largest and
@@ -543,7 +738,40 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `pool` and, for shielded deposits, the `memo` (hex) and `memoStr`. Full
   transactions are fetched from the backend after each sync so memos and raw
   bytes are available. Payments between the wallet's own addresses are treated
-  as internal and not listed.
+  as internal and not listed. Every `send` entry (in `listtransactions` and
+  `listsinceblock`, and each `send` detail of `gettransaction`) carries
+  `abandoned`, as Bitcoin Core does: `true` once the send was never mined and
+  is past its expiry height (it is also `expired: true` and can no longer be
+  mined; its inputs are spendable again), otherwise `false`. A send the
+  wallet stopped rebroadcasting (`invalid`) stays `false` until it expires,
+  since a reorg can still make it valid.
+  Every entry (and `gettransaction` at its top level) also carries the
+  transaction fields zcashd and Bitcoin Core clients read: `time` and
+  `timereceived` (the block's time once mined, else when this wallet created
+  it, else 0), `walletconflicts` (`[]`), `bip125-replaceable` (`"no"`),
+  `amountZat`, `label` (`""`), an `address` string (`""` when the output has
+  none), and either `blockhash`, `blockheight`, `blockindex` and `blocktime`
+  (mined) or `trusted` (unmined: `true` for this wallet's own send that can
+  still be mined). `blockindex` is given where the store knows it: on the
+  node store only for coinbase transactions (index 0), on the SDK store
+  always. `gettransaction` adds `status` (`mined`, `waiting` or `expired`),
+  `expiryheight` (when the transaction expires) and `version` (when its raw
+  bytes are known). `z_listtransactions` entries report -1 confirmations
+  once expired, a numeric `time`, and `blockhash`, `blockindex` and
+  `expiryheight` where known. All of it comes from the wallet's store, with
+  no per-entry request to the node.
+  `listsinceblock` from a well-formed block hash the wallet does not know
+  (reorged away, older than the blocks it keeps, or from a rebuilt store)
+  replays all the history it keeps, as zcashd does, so a poller
+  restarting from an old cursor never fails at it (credit deposits once per
+  txid, pool and vout); a malformed hash is refused (-5). `lastblock` is
+  always a hash: the null hash (64 zeros) when no block can be named yet,
+  which replays all history when passed back. The history calls accept
+  zcashd's `include_watchonly` (a watch-only wallet's entries are marked
+  `involvesWatchonly`) and `asOfHeight` only as omitted, `null` or -1: a
+  past height is refused (-8) rather than answered with current data.
+  `listsinceblock` honours `include_removed` (`false` leaves out `removed`)
+  and refuses `include_change: true` (-8), as zcashd does.
   - Large histories (node store): after scanning new blocks, a sync pass
     fetches full transactions oldest first, in whole blocks, with fetching
     from the node, decrypting and applying overlapped. After 8 seconds
@@ -563,7 +791,7 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     at most once a minute (in batches), and `zipherd_listevents` shows
     them as they are recorded; `listsinceblock` and `listtransactions`
     answer as usual.
-    Meanwhile `getwalletinfo` reports `scanning: {"progress": 1.0,
+    Meanwhile `getwalletinfo` reports `scanning: {"duration": s, "progress": 1.0,
     "fetching_transactions": true, "remaining_transactions": n,
     "history_height": h}`, `/status` shows `history_remaining`, and
     `waitforsync` waits for it. History (and with it `listtransactions` and
@@ -907,7 +1135,11 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   the hex of the others, and adding an account to the store fetches again
   the transactions it may have outputs in. A busy wallet's store is then a
   fraction of its size (a 20,000-transaction history: about 10 MiB instead
-  of 250 MiB). `"all"` keeps every one, as before.
+  of 250 MiB). `"all"` keeps every one, as before. Once a transaction is
+  mined, the kept bytes are the mined ones: a copy seen in the mempool or
+  built here, signed differently (same txid: since v5 the txid does not
+  commit to signatures), is replaced by the block's copy, so
+  `gettransaction`'s hex matches the node's `getrawtransaction`.
 - A store written by an earlier build drops the raw bytes of its mined
   transactions when zipherd starts (in batches; it logs how many). SQLite
   reuses the freed space but does not give it back to the file system; to

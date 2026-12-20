@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::amount::parse_zec;
+use crate::amount::{parse_zec, parse_zec_or_zero};
 use crate::rpc::{AppState, RpcError, code};
 use crate::send::{self, BroadcastOutcome, Recipient, SendError};
 use crate::store::KeyState;
@@ -144,15 +144,127 @@ pub async fn walletlock(state: &Arc<AppState>) -> Result<Value, RpcError> {
     Ok(Value::Null)
 }
 
-fn no_fee_override(v: Option<&Value>) -> Result<(), RpcError> {
+/// Whether an optional argument asks for something (zecd's rule): `null`,
+/// `false` and `[]` are placeholders, anything else is a request.
+fn engaged(v: Option<&Value>) -> bool {
     match v {
-        None | Some(Value::Null) => Ok(()),
-        _ => Err(param_err("Fees follow ZIP 317 and cannot be set")),
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Array(a)) => !a.is_empty(),
+        Some(_) => true,
     }
 }
 
-/// `sendtoaddress "address" amount ( "comment" "comment_to" subtractfeefromamount replaceable conf_target "estimate_mode" avoid_reuse fee_rate verbose )`
-pub async fn sendtoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+/// Bitcoin Core's `fee_rate` (`sendtoaddress` argument 9, `sendmany` 8): a
+/// fee rate the wallet would not apply, so it is refused rather than ignored
+/// (as zecd does). Placeholders (`null`, `false`) are accepted.
+fn no_fee_rate(v: Option<&Value>) -> Result<(), RpcError> {
+    if engaged(v) {
+        return Err(param_err("fee_rate is not supported (fees follow ZIP 317, computed by the wallet)"));
+    }
+    Ok(())
+}
+
+/// zcashd's explicit `fee` argument (`z_sendmany` 3, `z_mergetoaddress` 2,
+/// `z_shieldcoinbase` 2). As in zecd, a non-negative amount (0 included) is
+/// accepted and logged, and the ZIP 317 fee is paid instead: refusing it would
+/// break pool software that passes a fixed fee on every payout, and paying it
+/// would leave a large transaction underpaid. It is not part of the request's
+/// identity (`Work::canonical_hash`). A negative, over-precise or
+/// non-numeric fee is refused (`-3`), as zcashd refuses it.
+pub(crate) fn requested_fee(method: &str, v: Option<&Value>) -> Result<(), RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(()),
+        Some(n @ Value::Number(_)) => {
+            let zats = parse_zec_or_zero(n).map_err(|m| RpcError::new(code::TYPE_ERROR, format!("fee: {m}")))?;
+            tracing::info!(
+                method,
+                requested_fee_zats = zats.into_u64(),
+                "ignoring the requested fee; the ZIP 317 fee is paid instead"
+            );
+            Ok(())
+        }
+        Some(_) => Err(RpcError::new(code::TYPE_ERROR, "fee must be a number")),
+    }
+}
+
+/// A hex memo argument (zcashd's `z_sendmany` convention, also zecd's
+/// `sendtoaddress` argument 11): `null` or `""` is no memo.
+pub(crate) fn parse_memo(v: Option<&Value>) -> Result<Option<Vec<u8>>, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(h)) if h.is_empty() => Ok(None),
+        Some(Value::String(h)) => {
+            let bytes = hex::decode(h)
+                .map_err(|_| param_err("Invalid parameter, expected memo data in hexadecimal format."))?;
+            if bytes.len() > 512 {
+                return Err(param_err("Invalid parameter, memo is longer than the maximum allowed 512 bytes."));
+            }
+            Ok(Some(bytes))
+        }
+        Some(_) => Err(RpcError::new(code::TYPE_ERROR, "memo must be a hex string")),
+    }
+}
+
+/// Bitcoin Core's `verbose` flag: a boolean or omitted, else `-3`.
+fn parse_verbose(v: Option<&Value>) -> Result<bool, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(RpcError::new(code::TYPE_ERROR, "verbose must be a boolean")),
+    }
+}
+
+/// A `sendtoaddress`/`sendmany` result: the txid, or with `verbose`
+/// Bitcoin Core's `{"txid", "fee_reason"}` (always ZIP 317, as zecd says).
+fn send_result(txid: String, verbose: bool) -> Value {
+    if verbose { json!({ "txid": txid, "fee_reason": "ZIP 317" }) } else { json!(txid) }
+}
+
+/// Checks on a send's recipients before anything is queued (zcashd's and
+/// zecd's): no address twice (compared decoded), a memo only for a shielded
+/// recipient, and a zero amount (`allow_zero`: `z_sendmany`'s memo-only
+/// output) only to a shielded recipient, since a zero-value transparent
+/// output is dust no node relays.
+/// Undecodable addresses are left to [`send::build_request`] (`-5`).
+pub(crate) fn check_recipients(
+    network: crate::net::Network,
+    recipients: &[Recipient],
+    allow_zero: bool,
+) -> Result<(), RpcError> {
+    let mut seen = std::collections::HashSet::new();
+    for r in recipients {
+        let decoded = crate::wallet::decode_address(&network, &r.address);
+        let key = decoded.as_ref().map_or_else(|| r.address.clone(), |a| a.encode(&network));
+        if !seen.insert(key) {
+            return Err(param_err(format!("Invalid parameter, duplicated recipient address: {}", r.address)));
+        }
+        let Some(_) = decoded else { continue };
+        let shielded = !is_transparent(network, &r.address);
+        if r.memo.is_some() && !shielded {
+            return Err(param_err(format!(
+                "A memo cannot be sent to a transparent or post-quantum recipient: {}",
+                r.address
+            )));
+        }
+        if r.amount == zcash_protocol::value::Zatoshis::ZERO {
+            if !allow_zero {
+                return Err(RpcError::new(code::TYPE_ERROR, "Amount must be greater than 0"));
+            }
+            if !shielded {
+                return Err(param_err(format!(
+                    "A zero-value output needs a shielded recipient (a memo-only payment): {}",
+                    r.address
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parse `sendtoaddress`'s arguments: the recipient (with zecd's hex memo
+/// at argument 11) and the `verbose` flag (argument 10).
+fn sendtoaddress_args(network: crate::net::Network, params: &[Value]) -> Result<(Recipient, bool), RpcError> {
     let address = params
         .first()
         .and_then(Value::as_str)
@@ -163,22 +275,34 @@ pub async fn sendtoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -
         Some(Value::Bool(true)) => return Err(param_err("subtractfeefromamount is not supported yet")),
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "subtractfeefromamount must be a boolean")),
     }
-    no_fee_override(params.get(9))?;
-    refuse_sapling_now(state, [address]).await?;
-    let recipients = vec![Recipient { address: address.to_string(), amount, memo: None }];
+    no_fee_rate(params.get(9))?;
+    let verbose = parse_verbose(params.get(10))?;
+    let memo = parse_memo(params.get(11))?;
+    let recipient = Recipient { address: address.to_string(), amount, memo };
+    check_recipients(network, std::slice::from_ref(&recipient), false)?;
+    Ok((recipient, verbose))
+}
+
+/// `sendtoaddress "address" amount ( "comment" "comment_to" subtractfeefromamount replaceable conf_target "estimate_mode" avoid_reuse fee_rate verbose "memo" )`
+pub async fn sendtoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+    let (recipient, verbose) = sendtoaddress_args(state.config.chain.network(), params)?;
+    refuse_sapling_now(state, [recipient.address.as_str()]).await?;
     let txid = execute(
         state,
         ctx,
         "sendtoaddress",
         params,
-        Work::Pay { recipients, minconf: None, source: send::Source::Shielded },
+        Work::Pay { recipients: vec![recipient], minconf: None, source: send::Source::Shielded },
     )
     .await?;
-    Ok(json!(txid))
+    Ok(send_result(txid, verbose))
 }
 
-/// `sendmany "" {"address":amount,...} ( minconf "comment" ["address",...] replaceable conf_target "estimate_mode" fee_rate verbose )`
-pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+/// Parse `sendmany`'s arguments: recipients, `minconf` and `verbose`.
+fn sendmany_args(
+    network: crate::net::Network,
+    params: &[Value],
+) -> Result<(Vec<Recipient>, Option<u32>, bool), RpcError> {
     match params.first() {
         None | Some(Value::Null) => {}
         Some(Value::String(s)) if s.is_empty() || s == "*" => {}
@@ -187,14 +311,15 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
     let Some(Value::Object(amounts)) = params.get(1) else {
         return Err(RpcError::new(code::TYPE_ERROR, "amounts must be an object of address: amount"));
     };
-    let minconf = opt_minconf(params.get(2))?;
+    let minconf = spend_minconf(params.get(2))?;
     match params.get(4) {
         None | Some(Value::Null) => {}
         Some(Value::Array(a)) if a.is_empty() => {}
         Some(Value::Array(_)) => return Err(param_err("subtractfeefrom is not supported yet")),
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "subtractfeefrom must be an array of addresses")),
     }
-    no_fee_override(params.get(8))?;
+    no_fee_rate(params.get(8))?;
+    let verbose = parse_verbose(params.get(9))?;
     let recipients = amounts
         .iter()
         .map(|(addr, v)| {
@@ -205,12 +330,19 @@ pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Res
             })
         })
         .collect::<Result<Vec<_>, RpcError>>()?;
+    check_recipients(network, &recipients, false)?;
+    Ok((recipients, minconf, verbose))
+}
+
+/// `sendmany "" {"address":amount,...} ( minconf "comment" ["address",...] replaceable conf_target "estimate_mode" fee_rate verbose )`
+pub async fn sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
+    let (recipients, minconf, verbose) = sendmany_args(state.config.chain.network(), params)?;
     refuse_sapling_now(state, recipients.iter().map(|r| r.address.as_str())).await?;
     fits_one_transaction(state, &recipients)?;
     let txid =
         execute(state, ctx, "sendmany", params, Work::Pay { recipients, minconf, source: send::Source::Shielded })
             .await?;
-    Ok(json!(txid))
+    Ok(send_result(txid, verbose))
 }
 
 /// Refuse recipients that no single transaction can pay under `max_tx_bytes`
@@ -235,6 +367,15 @@ pub(crate) fn fits_one_transaction(state: &Arc<AppState>, recipients: &[Recipien
         )));
     }
     Ok(())
+}
+
+/// `minconf` of `z_sendmany` and `sendmany`. Shielded notes cannot be spent
+/// unconfirmed, and zcashd clients often pass 0 as a placeholder: 0 means the
+/// wallet's default depths (ZIP 315: 3 confirmations for its own change, 10
+/// for received funds), never unconfirmed funds. (zecd serves 0 as 1; the
+/// default is the safer reading.) Any other value is used as given.
+pub(crate) fn spend_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
+    Ok(opt_minconf(v)?.filter(|&n| n > 0))
 }
 
 pub(crate) fn opt_minconf(v: Option<&Value>) -> Result<Option<u32>, RpcError> {
@@ -268,7 +409,12 @@ impl Privacy {
         Ok(match v {
             None | Some(Value::Null) => Self::FullPrivacy,
             Some(Value::String(s)) => match s.as_str() {
-                "FullPrivacy" => Self::FullPrivacy,
+                // zcashd's default name. It means FullPrivacy unless zcashd
+                // runs with the deprecated `-allowdeprecated=legacy_privacy`
+                // (then AllowFullyTransparent for calls without a unified
+                // address), so it is the omitted policy here, as in zecd: a
+                // call that needs more must say so.
+                "LegacyCompat" | "FullPrivacy" => Self::FullPrivacy,
                 "AllowRevealedAmounts" => Self::AllowRevealedAmounts,
                 "AllowRevealedRecipients" => Self::AllowRevealedRecipients,
                 "AllowRevealedSenders" => Self::AllowRevealedSenders,
@@ -303,7 +449,7 @@ impl Privacy {
         )
     }
 
-    fn allows_revealed_senders(self) -> bool {
+    pub(crate) fn allows_revealed_senders(self) -> bool {
         matches!(
             self,
             Self::AllowRevealedSenders
@@ -345,12 +491,13 @@ impl Privacy {
     }
 }
 
-/// Parse a `fromaddress`: `ANY_ORCHARD` or a wallet shielded/unified address
-/// spends shielded notes; `ANY_TADDR` or a wallet t-address spends
-/// transparent UTXOs.
+/// Parse a `fromaddress`: `ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_IRONWOOD`,
+/// `ANY_ZADDR` or a wallet shielded/unified address spends shielded notes
+/// (Orchard and Ironwood: from NU8 the Orchard protocol's notes are
+/// Ironwood); `ANY_TADDR` or a wallet t-address spends transparent UTXOs.
 pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<send::Source, RpcError> {
     match from {
-        "ANY_ORCHARD" | "ANY_IRONWOOD" | "ANY_ZADDR" => return Ok(send::Source::Shielded),
+        "ANY_SHIELDED" | "ANY_ORCHARD" | "ANY_IRONWOOD" | "ANY_ZADDR" => return Ok(send::Source::Shielded),
         "ANY_TADDR" => return Ok(send::Source::Transparent(None)),
         _ => {}
     }
@@ -369,7 +516,7 @@ pub(crate) async fn parse_source(state: &Arc<AppState>, from: &str) -> Result<se
     } else {
         Err(RpcError::new(
             code::INVALID_ADDRESS,
-            "fromaddress must be ANY_ORCHARD, ANY_TADDR or an address of this wallet",
+            "fromaddress must be ANY_SHIELDED, ANY_ORCHARD, ANY_IRONWOOD, ANY_TADDR or an address of this wallet",
         ))
     }
 }
@@ -438,7 +585,7 @@ pub(crate) fn refuse_sapling_after_nu8<'a>(
 }
 
 /// [`refuse_sapling_after_nu8`] at the node's current tip.
-async fn refuse_sapling_now<'a>(
+pub(crate) async fn refuse_sapling_now<'a>(
     state: &Arc<AppState>,
     addresses: impl IntoIterator<Item = &'a str>,
 ) -> Result<(), RpcError> {
@@ -469,6 +616,29 @@ pub(crate) fn is_transparent(network: crate::net::Network, address: &str) -> boo
     })
 }
 
+/// `z_sendmany`'s amounts array, checked as zcashd checks it: objects with
+/// only `address`, `amount` and `memo`, no address twice, amounts of at most
+/// 8 decimals, zero allowed for a shielded recipient (a memo-only payment).
+fn z_sendmany_recipients(network: crate::net::Network, entries: &[Value]) -> Result<Vec<Recipient>, RpcError> {
+    if entries.is_empty() {
+        return Err(param_err("Invalid parameter, amounts array is empty."));
+    }
+    let mut recipients = Vec::with_capacity(entries.len());
+    for e in entries {
+        let obj = e.as_object().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "each amount must be an object"))?;
+        if let Some(key) = obj.keys().find(|k| !matches!(k.as_str(), "address" | "amount" | "memo")) {
+            return Err(param_err(format!("Invalid parameter, unknown key: {key}")));
+        }
+        let address = obj.get("address").and_then(Value::as_str).ok_or_else(|| param_err("missing address"))?;
+        let amount = parse_zec_or_zero(obj.get("amount").unwrap_or(&Value::Null))
+            .map_err(|m| RpcError::new(code::TYPE_ERROR, m))?;
+        let memo = parse_memo(obj.get("memo"))?;
+        recipients.push(Recipient { address: address.to_string(), amount, memo });
+    }
+    check_recipients(network, &recipients, true)?;
+    Ok(recipients)
+}
+
 /// `z_sendmany "fromaddress" [{"address":..,"amount":..,"memo":"hex"},..] ( minconf fee "privacyPolicy" )` → operation id.
 pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     let from = params
@@ -479,23 +649,11 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
     let Some(Value::Array(entries)) = params.get(1) else {
         return Err(RpcError::new(code::TYPE_ERROR, "amounts must be an array"));
     };
-    let minconf = opt_minconf(params.get(2))?;
-    no_fee_override(params.get(3))?;
+    let minconf = spend_minconf(params.get(2))?;
+    requested_fee("z_sendmany", params.get(3))?;
     let policy = Privacy::parse(params.get(4))?;
     let network = state.config.chain.network();
-    let mut recipients = Vec::with_capacity(entries.len());
-    for e in entries {
-        let obj = e.as_object().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "each amount must be an object"))?;
-        let address = obj.get("address").and_then(Value::as_str).ok_or_else(|| param_err("missing address"))?;
-        let amount =
-            parse_zec(obj.get("amount").unwrap_or(&Value::Null)).map_err(|m| RpcError::new(code::TYPE_ERROR, m))?;
-        let memo = match obj.get("memo") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(h)) => Some(hex::decode(h).map_err(|_| param_err("memo must be hexadecimal"))?),
-            Some(_) => return Err(param_err("memo must be a hex string")),
-        };
-        recipients.push(Recipient { address: address.to_string(), amount, memo });
-    }
+    let recipients = z_sendmany_recipients(network, entries)?;
     refuse_sapling_now(state, recipients.iter().map(|r| r.address.as_str())).await?;
     let transparent = recipients.iter().filter(|r| is_transparent(network, &r.address)).count();
     policy.check(source != send::Source::Shielded, transparent, recipients.len())?;
@@ -506,19 +664,32 @@ pub async fn z_sendmany(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> R
     // Validate fully before queueing, as zcashd does.
     Work::Pay { recipients: recipients.clone(), minconf, source: source.clone() }.into_job(network)?;
 
-    let opid = spawn_operation(state, ctx, "z_sendmany", params, Work::Pay { recipients, minconf, source }).await;
+    // The call's context, named as zcashd and zecd echo it on the status object.
+    let context = json!({
+        "fromaddress": from,
+        "amounts": Value::Array(entries.clone()),
+        "minconf": params.get(2).filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!(1)),
+    });
+    let opid =
+        spawn_operation(state, ctx, "z_sendmany", params, context, Work::Pay { recipients, minconf, source }).await;
     Ok(json!(opid))
 }
 
 /// `z_mergetoaddress ["fromaddress",..] "toaddress" ( fee transparent_limit shielded_limit "memo" "privacyPolicy" )`
 /// → `{"opid": ..}` plus zcashd's merge counters where they are known.
 ///
-/// Shielded sources (`ANY_ORCHARD`, `ANY_IRONWOOD`, `ANY_ZADDR` or this
-/// wallet's addresses) send everything spendable, less the fee, to any
-/// address. Transparent sources (`ANY_TADDR` or this wallet's t-addresses)
-/// merge non-coinbase UTXOs into this wallet's shielded pool. Mixing both kinds
-/// in one call is refused; the limits are not applied (everything spendable is
-/// merged).
+/// Shielded sources (`ANY_SHIELDED`, `ANY_ORCHARD`, `ANY_ZADDR` or this
+/// wallet's addresses: Orchard and Ironwood notes; `ANY_IRONWOOD`: Ironwood
+/// notes only) merge notes, less the fee, to any address. Transparent sources
+/// (`ANY_TADDR` or this wallet's t-addresses) merge non-coinbase UTXOs into
+/// this wallet's shielded pool. Mixing both kinds in one call is refused.
+///
+/// On the node store a call merges at most `shielded_limit` notes (default
+/// 200) or `transparent_limit` UTXOs (default 50), smallest first, and never
+/// more than one transaction under `max_tx_bytes` holds (`0`: as many as
+/// fit); the answer counts what it merges and what is left for the next call.
+/// Notes worth no more than the fee their spend adds are neither merged nor
+/// counted. The SDK store merges everything spendable and answers the opid.
 pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     use zcash_protocol::ShieldedPool;
     let Some(Value::Array(froms)) = params.first() else {
@@ -532,15 +703,18 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         .and_then(Value::as_str)
         .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "toaddress must be a string"))?
         .to_string();
-    no_fee_override(params.get(2))?;
+    requested_fee("z_mergetoaddress", params.get(2))?;
     let memo = match params.get(5) {
         None | Some(Value::Null) => None,
         Some(Value::String(h)) if h.is_empty() => None,
         Some(Value::String(h)) => Some(hex::decode(h).map_err(|_| param_err("memo must be hexadecimal"))?),
         Some(_) => return Err(param_err("memo must be a hex string")),
     };
+    let transparent_limit = merge_limit(params.get(3), MERGE_DEFAULT_TRANSPARENT_LIMIT, "transparent")?;
+    let shielded_limit = merge_limit(params.get(4), MERGE_DEFAULT_SHIELDED_LIMIT, "shielded")?;
     let policy = Privacy::parse(params.get(6))?;
     let network = state.config.chain.network();
+    let context = json!({ "fromaddresses": Value::Array(froms.clone()), "toaddress": to });
     if crate::wallet::decode_address(&network, &to).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"));
     }
@@ -556,7 +730,12 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             }
         };
         match f {
-            "ANY_ORCHARD" => add(&mut pools, ShieldedPool::Orchard),
+            // From NU8 the Orchard protocol's notes are Ironwood notes: ANY_ORCHARD
+            // names both, so it keeps finding the wallet's funds after the upgrade.
+            "ANY_SHIELDED" | "ANY_ORCHARD" => {
+                add(&mut pools, ShieldedPool::Orchard);
+                add(&mut pools, ShieldedPool::Ironwood);
+            }
             "ANY_IRONWOOD" => add(&mut pools, ShieldedPool::Ironwood),
             "ANY_SPROUT" | "ANY_SAPLING" => {
                 return Err(param_err(format!("{f} is not supported; this wallet holds Orchard and Ironwood notes")));
@@ -599,15 +778,36 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             return Err(param_err("A memo cannot be attached when merging transparent funds"));
         }
         policy.check(true, 0, 1)?;
+        let filter = CoinbaseFilter::NonCoinbaseOnly;
+        let fit = crate::mining::max_utxo_inputs(crate::tx_size::max_tx_bytes());
+        let cap = if transparent_limit == 0 { fit } else { transparent_limit.min(fit) };
+        let counts = match state.backend.handle() {
+            None => None,
+            Some(h) => {
+                let mut store = h.store.lock().await;
+                let account = store
+                    .account_of(&h.owner)
+                    .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "This wallet has no account yet"))?;
+                let db = crate::lean_db::LeanDb::new(&mut store, network);
+                let (_, c) = crate::lean_db::merge_utxos(&db, account, taddrs.as_deref(), filter, cap)
+                    .map_err(|e| RpcError::new(e.code, e.message))?;
+                Some(c)
+            }
+        };
+        if counts.as_ref().is_some_and(|c| c.merging == 0) {
+            return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+        }
+        let max_utxos = counts.as_ref().map(|_| cap);
         let opid = spawn_operation(
             state,
             ctx,
             "z_mergetoaddress",
             params,
-            Work::Shield { from: taddrs, filter: CoinbaseFilter::NonCoinbaseOnly },
+            context,
+            Work::Shield { from: taddrs, filter, max_utxos },
         )
         .await;
-        return Ok(json!({ "opid": opid }));
+        return Ok(merge_result(opid, counts.as_ref(), None));
     }
 
     policy.check(false, usize::from(to_transparent), 1)?;
@@ -616,9 +816,80 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
     if to_transparent && memo.is_some() {
         return Err(param_err("A memo cannot be sent to a transparent address"));
     }
-    let opid =
-        spawn_operation(state, ctx, "z_mergetoaddress", params, Work::Merge { to, pools, memo, minconf: None }).await;
-    Ok(json!({ "opid": opid }))
+    let fit = crate::mining::max_note_inputs(crate::tx_size::max_tx_bytes());
+    let cap = if shielded_limit == 0 { fit } else { shielded_limit.min(fit) };
+    let counts = match state.backend.handle() {
+        None => None,
+        Some(h) => {
+            let mut store = h.store.lock().await;
+            let account = store
+                .account_of(&h.owner)
+                .ok_or_else(|| RpcError::new(code::WALLET_ERROR, "This wallet has no account yet"))?;
+            let db = crate::lean_db::LeanDb::new(&mut store, network);
+            let (_, c) =
+                crate::lean_db::merge_notes(&db, account, &pools, cap).map_err(|e| RpcError::new(e.code, e.message))?;
+            Some(c)
+        }
+    };
+    if counts.as_ref().is_some_and(|c| c.merging == 0) {
+        return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+    }
+    let max_notes = counts.as_ref().map(|_| cap);
+    let opid = spawn_operation(
+        state,
+        ctx,
+        "z_mergetoaddress",
+        params,
+        context,
+        Work::Merge { to, pools, memo, minconf: None, max_notes },
+    )
+    .await;
+    Ok(merge_result(opid, None, counts.as_ref()))
+}
+
+/// zcashd's default `transparent_limit`: UTXOs one `z_mergetoaddress` merges.
+const MERGE_DEFAULT_TRANSPARENT_LIMIT: usize = 50;
+/// zcashd's default `shielded_limit` (its Sapling default): notes one
+/// `z_mergetoaddress` merges.
+const MERGE_DEFAULT_SHIELDED_LIMIT: usize = 200;
+
+/// A `z_mergetoaddress` limit: `null` is `default`, `0` as many as fit.
+fn merge_limit(v: Option<&Value>, default: usize, what: &str) -> Result<usize, RpcError> {
+    match v {
+        None | Some(Value::Null) => Ok(default),
+        Some(v) => {
+            let n = v.as_i64().ok_or_else(|| param_err(format!("{what}_limit must be an integer")))?;
+            if n < 0 {
+                return Err(param_err(format!("Limit on maximum number of {what} inputs cannot be negative")));
+            }
+            Ok(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+    }
+}
+
+/// zcashd's `z_mergetoaddress` answer. Without counts (the SDK store) only the opid.
+fn merge_result(
+    opid: String,
+    transparent: Option<&crate::lean_db::MergeCounts>,
+    shielded: Option<&crate::lean_db::MergeCounts>,
+) -> Value {
+    if transparent.is_none() && shielded.is_none() {
+        return json!({ "opid": opid });
+    }
+    let zero = crate::lean_db::MergeCounts::default();
+    let (t, z) = (transparent.unwrap_or(&zero), shielded.unwrap_or(&zero));
+    let zec = |zat: u64| wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(zat));
+    json!({
+        "remainingUTXOs": t.remaining,
+        "remainingTransparentValue": zec(t.remaining_zat),
+        "remainingNotes": z.remaining,
+        "remainingShieldedValue": zec(z.remaining_zat),
+        "mergingUTXOs": t.merging,
+        "mergingTransparentValue": zec(t.merging_zat),
+        "mergingNotes": z.merging,
+        "mergingShieldedValue": zec(z.merging_zat),
+        "opid": opid,
+    })
 }
 
 pub async fn owns_address(state: &Arc<AppState>, address: &str) -> Result<bool, RpcError> {
@@ -627,7 +898,7 @@ pub async fn owns_address(state: &Arc<AppState>, address: &str) -> Result<bool, 
         return Ok(false);
     }
     let address = address.to_string();
-    crate::rpc::with_w(state, move |w| Ok(w.handed_out_addresses()?.contains(&address))).await
+    crate::rpc::with_w(state, move |w| Ok(w.owns_shielded(&network, &address)?.is_some())).await
 }
 
 /// What a spending RPC asks for, validated into a [`send::Job`] before anything is claimed.
@@ -637,16 +908,30 @@ pub enum Work {
         minconf: Option<u32>,
         source: send::Source,
     },
-    /// Everything spendable in `pools`, to one address (`z_mergetoaddress`).
+    /// Everything spendable in `pools`, to one address (`z_mergetoaddress`);
+    /// on the node store at most `max_notes` notes, picked when it is built.
     Merge {
         to: String,
         pools: Vec<zcash_protocol::ShieldedPool>,
         memo: Option<Vec<u8>>,
         minconf: Option<u32>,
+        max_notes: Option<usize>,
     },
+    /// Transparent funds into the wallet's shielded pool; on the node store
+    /// at most `max_utxos` outputs (`z_mergetoaddress`), picked when it is built.
     Shield {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
+        max_utxos: Option<usize>,
+    },
+    /// `z_shieldcoinbase` from transparent addresses: up to `limit` mature
+    /// coinbase outputs into one shielded payment to `to` (an encoded
+    /// address: `ANY_ORCHARD` already resolved to this wallet's own).
+    ShieldCoinbase {
+        from: Option<Vec<TransparentAddress>>,
+        to: String,
+        memo: Option<Vec<u8>>,
+        limit: usize,
     },
     /// A PCZT this wallet created, signed elsewhere (`sendpczt`): the wallet's
     /// copy with the signatures combined in.
@@ -674,6 +959,9 @@ pub enum Work {
         to: String,
         amount: Option<zcash_protocol::value::Zatoshis>,
         min_conf: u32,
+        /// Which Bonsai coins it may take (`z_shieldcoinbase` from a Bonsai
+        /// address: that key's mature coinbase outputs).
+        pick: crate::lean_pq::PqPick,
     },
     /// Up to `max_notes` Sapling notes into the wallet's own address `to`
     /// (`zipherd_sweepsapling`). The notes are picked when it is built, so a
@@ -714,7 +1002,7 @@ impl Work {
                     h.update(format!("|from-t|{}", addrs.join(";")).as_bytes());
                 }
             }
-            Work::Merge { to, pools, memo, minconf } => {
+            Work::Merge { to, pools, memo, minconf, max_notes } => {
                 h.update(
                     format!(
                         "merge|{minconf:?}|{to}|{pools:?}|{}",
@@ -722,12 +1010,31 @@ impl Work {
                     )
                     .as_bytes(),
                 );
+                if let Some(n) = max_notes {
+                    h.update(format!("|max-notes|{n}").as_bytes());
+                }
             }
-            Work::Shield { from, filter } => {
+            Work::Shield { from, filter, max_utxos } => {
                 let mut addrs: Vec<String> =
                     from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
                 addrs.sort();
                 h.update(format!("shield|{filter:?}|{}", addrs.join(";")).as_bytes());
+                if let Some(n) = max_utxos {
+                    h.update(format!("|max-utxos|{n}").as_bytes());
+                }
+            }
+            Work::ShieldCoinbase { from, to, memo, limit } => {
+                let mut addrs: Vec<String> =
+                    from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
+                addrs.sort();
+                h.update(
+                    format!(
+                        "shieldcoinbase|{to}|{limit}|{}|{}",
+                        memo.as_deref().map(hex::encode).unwrap_or_default(),
+                        addrs.join(";")
+                    )
+                    .as_bytes(),
+                );
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
@@ -751,9 +1058,12 @@ impl Work {
                 ids.sort();
                 h.update(format!("notes|{to}|{}", ids.join(";")).as_bytes());
             }
-            Work::PqSend { source, to, amount, min_conf } => {
+            Work::PqSend { source, to, amount, min_conf, pick } => {
                 let amount = amount.map_or_else(|| "max".to_string(), |a| a.into_u64().to_string());
                 h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
+                if *pick != crate::lean_pq::PqPick::default() {
+                    h.update(format!("|{pick:?}").as_bytes());
+                }
             }
             Work::SweepSapling { max_notes, to } => h.update(format!("sweepsapling|{to}|{max_notes}").as_bytes()),
         }
@@ -796,7 +1106,7 @@ impl Work {
                     Some(tex) => send::Job::PayTex { tex, amount: recipients[0].amount, policy },
                 }
             }
-            Work::Merge { to, pools, memo, minconf } => send::Job::SendMax {
+            Work::Merge { to, pools, memo, minconf, max_notes } => send::Job::SendMax {
                 to: crate::wallet::decode_address(&network, &to)
                     .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
                 pools,
@@ -805,19 +1115,33 @@ impl Work {
                     .transpose()
                     .map_err(|_| param_err("memo is longer than 512 bytes"))?,
                 policy: wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?,
+                max_notes,
             },
             // Shield anything above dust; the fee is paid from the shielded value.
-            Work::Shield { from, filter } => {
-                send::Job::Shield { from, filter, threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000) }
-            }
+            Work::Shield { from, filter, max_utxos } => send::Job::Shield {
+                from,
+                filter,
+                threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000),
+                max_utxos,
+            },
+            Work::ShieldCoinbase { from, to, memo, limit } => send::Job::ShieldCoinbase {
+                from,
+                to: crate::wallet::decode_address(&network, &to)
+                    .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
+                memo: memo
+                    .map(|m| zcash_protocol::memo::MemoBytes::from_bytes(&m))
+                    .transpose()
+                    .map_err(|_| param_err("memo is longer than 512 bytes"))?,
+                limit,
+            },
             Work::Presigned { pczt, .. } => send::Job::Presigned(pczt),
             Work::Payout { recipients, max_fee_zat } => send::Job::Payout {
                 request: send::build_request(network, &recipients)?,
                 policy: wallet::default_policy(),
                 max_fee_zat,
             },
-            Work::PqSend { source, to, amount, min_conf } => {
-                send::Job::PqSend { source, to, amount, min_conf, coins: vec![], funding: vec![] }
+            Work::PqSend { source, to, amount, min_conf, pick } => {
+                send::Job::PqSend { source, to, amount, min_conf, pick, coins: vec![], funding: vec![] }
             }
             Work::SweepSapling { max_notes, to } => send::Job::SweepSapling {
                 max_notes,
@@ -845,9 +1169,10 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
         | send::Job::PayTex { policy, .. }
         | send::Job::PayPq { policy, .. }
         | send::Job::Payout { policy, .. } => Some(policy.trusted().get()),
-        send::Job::Shield { .. } | send::Job::SpendNotes { .. } | send::Job::SweepSapling { .. } => {
-            Some(wallet::default_policy().trusted().get())
-        }
+        send::Job::Shield { .. }
+        | send::Job::ShieldCoinbase { .. }
+        | send::Job::SpendNotes { .. }
+        | send::Job::SweepSapling { .. } => Some(wallet::default_policy().trusted().get()),
         // No shielded spend, so no anchor.
         send::Job::Presigned(_) | send::Job::PqSend { .. } => None,
     }
@@ -860,7 +1185,11 @@ fn anchor_depth(job: &send::Job) -> Option<u32> {
 fn rebuildable(job: &send::Job) -> bool {
     matches!(
         job,
-        send::Job::Pay { .. } | send::Job::SendMax { .. } | send::Job::Shield { .. } | send::Job::Payout { .. }
+        send::Job::Pay { .. }
+            | send::Job::SendMax { .. }
+            | send::Job::Shield { .. }
+            | send::Job::ShieldCoinbase { .. }
+            | send::Job::Payout { .. }
     )
 }
 
@@ -1498,7 +1827,7 @@ async fn discard_refused(state: &Arc<AppState>, txid: &str, reason: &str) -> any
 /// under the store's lock and fetched from the node without it (the build
 /// checks again, under the lock, that every coin is still unspent and free).
 async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, RpcError> {
-    let send::Job::PqSend { source, to, amount, min_conf, .. } = job else { return Ok(job) };
+    let send::Job::PqSend { source, to, amount, min_conf, pick, .. } = job else { return Ok(job) };
     let err = |e: String| RpcError::new(code::WALLET_ERROR, e);
     let network = state.config.chain.network();
     let h = state.backend.handle().ok_or_else(|| err("post-quantum payments need the node store".into()))?;
@@ -1508,7 +1837,7 @@ async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, Rp
     let coins = {
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| err("this wallet has no account in the store".into()))?;
-        crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64()))
+        crate::lean_pq::select(&s, &network, account, source, min_conf, amount.map(|a| a.into_u64()), pick)
             .map_err(|e| err(format!("{e:#}")))?
     };
     let funding = futures_util::future::try_join_all(crate::lean_pq::funding_txids(&coins).into_iter().map(|id| {
@@ -1523,7 +1852,7 @@ async fn pq_coins(state: &Arc<AppState>, job: send::Job) -> Result<send::Job, Rp
         }
     }))
     .await?;
-    Ok(send::Job::PqSend { source, to, amount, min_conf, coins, funding })
+    Ok(send::Job::PqSend { source, to, amount, min_conf, pick, coins, funding })
 }
 
 /// Broadcasts in a row the node must refuse for an unknown anchor, on separate
@@ -1918,11 +2247,14 @@ fn new_opid() -> String {
 }
 
 /// Queue `work` as a zcashd-style async operation and return its id.
+/// `context` is the named `params` object the status reports (zcashd and
+/// zecd build one per method, e.g. `{"fromaddress", "amounts", "minconf"}`).
 pub async fn spawn_operation(
     state: &Arc<AppState>,
     ctx: &Ctx,
     method: &'static str,
     params: &[Value],
+    context: Value,
     work: Work,
 ) -> String {
     let opid = new_opid();
@@ -1931,13 +2263,13 @@ pub async fn spawn_operation(
         // Bound memory: forget the oldest finished operations past the cap.
         if ops.len() >= MAX_OPERATIONS {
             let mut finished: Vec<(u64, String)> =
-                ops.values().filter(|o| o.finished()).map(|o| (o.creation_time, o.id.clone())).collect();
+                ops.values().filter(|o| o.finished()).map(|o| (o.seq, o.id.clone())).collect();
             finished.sort();
             for (_, id) in finished.into_iter().take(ops.len() + 1 - MAX_OPERATIONS) {
                 ops.remove(&id);
             }
         }
-        ops.insert(opid.clone(), Operation::new(&opid, method, params));
+        ops.insert(opid.clone(), Operation::new(&opid, method, context));
     }
     let (st, ctx, params_owned, id) = (Arc::clone(state), ctx.clone(), params.to_vec(), opid.clone());
     tokio::spawn(async move {
@@ -1945,7 +2277,7 @@ pub async fn spawn_operation(
         let started = std::time::Instant::now();
         let result = execute(&st, &ctx, method, &params_owned, work).await;
         set_status(&st, &id, |o| {
-            o.secs = started.elapsed().as_secs_f64();
+            o.secs = started.elapsed().as_secs();
             match result {
                 Ok(txid) => {
                     o.status = "success";
@@ -1971,24 +2303,31 @@ pub struct Operation {
     id: String,
     status: &'static str,
     creation_time: u64,
+    /// Creation order: `creation_time` has one-second resolution, so ties
+    /// are broken by this to list operations oldest first.
+    seq: u64,
     method: &'static str,
-    params: Vec<Value>,
+    params: Value,
     result: Option<Value>,
     error: Option<Value>,
-    secs: f64,
+    /// Whole seconds, as zecd reports `execution_secs`.
+    secs: u64,
 }
 
+static NEXT_OPERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Operation {
-    fn new(id: &str, method: &'static str, params: &[Value]) -> Self {
+    fn new(id: &str, method: &'static str, params: Value) -> Self {
         Self {
             id: id.to_string(),
             status: "queued",
             creation_time: unix_now(),
+            seq: NEXT_OPERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             method,
-            params: params.to_vec(),
+            params,
             result: None,
             error: None,
-            secs: 0.0,
+            secs: 0,
         }
     }
 
@@ -1996,13 +2335,13 @@ impl Operation {
         matches!(self.status, "success" | "failed")
     }
 
-    fn to_json(&self) -> Value {
+    pub(crate) fn to_json(&self) -> Value {
         let mut m = Map::new();
         m.insert("id".into(), json!(self.id));
         m.insert("status".into(), json!(self.status));
         m.insert("creation_time".into(), json!(self.creation_time));
         m.insert("method".into(), json!(self.method));
-        m.insert("params".into(), Value::Array(self.params.clone()));
+        m.insert("params".into(), self.params.clone());
         if let Some(r) = &self.result {
             m.insert("result".into(), r.clone());
             m.insert("execution_secs".into(), json!(self.secs));
@@ -2022,46 +2361,89 @@ async fn set_status(state: &Arc<AppState>, id: &str, f: impl FnOnce(&mut Operati
     }
 }
 
+/// Whether `id` is an operation id as zcashd and zecd issue them:
+/// `opid-` and a UUID (hyphenated, or 32 bare hex digits).
+pub(crate) fn is_opid(id: &str) -> bool {
+    let Some(u) = id.strip_prefix("opid-") else { return false };
+    let hex = |s: &str| s.bytes().all(|b| b.is_ascii_hexdigit());
+    match u.len() {
+        32 => hex(u),
+        36 => {
+            u.char_indices().all(|(i, c)| if matches!(i, 8 | 13 | 18 | 23) { c == '-' } else { c.is_ascii_hexdigit() })
+        }
+        _ => false,
+    }
+}
+
+/// The operation ids a tracking call names: `None` for all of them. Absent,
+/// `null` and `[]` all mean every operation (zcashd: an empty list is no
+/// filter). A malformed id or a non-string element is `-8`, as in zecd; a
+/// well-formed id that is not known is skipped.
 fn opid_filter(params: &[Value]) -> Result<Option<Vec<String>>, RpcError> {
     match params.first() {
         None | Some(Value::Null) => Ok(None),
+        Some(Value::Array(a)) if a.is_empty() => Ok(None),
         Some(Value::Array(a)) => a
             .iter()
-            .map(|v| {
-                v.as_str()
-                    .map(str::to_string)
-                    .ok_or_else(|| RpcError::new(code::TYPE_ERROR, "operation ids must be strings"))
+            .map(|v| match v.as_str() {
+                Some(s) if is_opid(s) => Ok(s.to_string()),
+                Some(_) => Err(param_err("Invalid operation ID")),
+                None => Err(param_err("Invalid operation ID, expected a string")),
             })
             .collect::<Result<Vec<_>, _>>()
             .map(Some),
-        _ => Err(RpcError::new(code::TYPE_ERROR, "operationid must be an array")),
+        _ => Err(param_err("Invalid parameter, expected an array of operation ids")),
     }
+}
+
+/// The operations `keep` selects, oldest first (zcashd and zecd order).
+fn oldest_first(ops: &BTreeMap<String, Operation>, keep: impl Fn(&Operation) -> bool) -> Vec<&Operation> {
+    let mut v: Vec<&Operation> = ops.values().filter(|o| keep(o)).collect();
+    v.sort_by_key(|o| o.seq);
+    v
 }
 
 pub async fn z_getoperationstatus(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let filter = opid_filter(params)?;
     let ops = state.operations.lock().await;
-    Ok(Value::Array(
-        ops.values().filter(|o| filter.as_ref().is_none_or(|f| f.contains(&o.id))).map(Operation::to_json).collect(),
-    ))
+    let selected = oldest_first(&ops, |o| filter.as_ref().is_none_or(|f| f.contains(&o.id)));
+    Ok(Value::Array(selected.into_iter().map(Operation::to_json).collect()))
 }
 
-/// Returns finished operations and forgets them.
+/// Returns finished operations, oldest first, and forgets them.
 pub async fn z_getoperationresult(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let filter = opid_filter(params)?;
     let mut ops = state.operations.lock().await;
-    let ids: Vec<String> = ops
-        .values()
-        .filter(|o| o.finished() && filter.as_ref().is_none_or(|f| f.contains(&o.id)))
+    let ids: Vec<String> = oldest_first(&ops, |o| o.finished() && filter.as_ref().is_none_or(|f| f.contains(&o.id)))
+        .into_iter()
         .map(|o| o.id.clone())
         .collect();
     Ok(Value::Array(ids.iter().filter_map(|id| ops.remove(id)).map(|o| o.to_json()).collect()))
 }
 
+/// Operation ids, oldest first, optionally those in one state.
 pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Result<Value, RpcError> {
     let status = params.first().and_then(Value::as_str);
     let ops = state.operations.lock().await;
-    Ok(Value::Array(ops.values().filter(|o| status.is_none_or(|s| o.status == s)).map(|o| json!(o.id)).collect()))
+    let selected = oldest_first(&ops, |o| status.is_none_or(|s| o.status == s));
+    Ok(Value::Array(selected.into_iter().map(|o| json!(o.id)).collect()))
+}
+
+/// Record an operation in `status` (tests): `secs` is its run time when it succeeded.
+#[cfg(test)]
+pub(crate) async fn insert_test_operation(state: &Arc<AppState>, id: &str, status: &'static str, secs: u64) {
+    let mut op = Operation::new(id, "z_sendmany", json!({}));
+    op.status = status;
+    op.secs = secs;
+    if status == "success" {
+        op.result = Some(json!({ "txid": "00" }));
+    }
+    state.operations.lock().await.insert(id.to_string(), op);
+}
+
+/// One operation's status (non-destructive), if it is known.
+pub(crate) async fn operation_status(state: &Arc<AppState>, id: &str) -> Option<Value> {
+    state.operations.lock().await.get(id).map(Operation::to_json)
 }
 
 #[cfg(test)]
@@ -2345,6 +2727,174 @@ mod tests {
         let one_str = crate::amount::parse_zec(&json!("1")).unwrap();
         assert_eq!(one, one_dot);
         assert_eq!(one, one_str);
+    }
+
+    const UA: &str = "utest1ql5ajapd9hj4y3hp3tp2m4r353a7d2nz76ju5rrk879f7ryxekqjlu7x8r3k368ls3jq5wvwmd4xnyh8h5jaekhv447uf92h6ur2r0m5";
+    const TADDR: &str = "tmEZhbWHTpdKMw5it8YDspUXSMGQyFwovpU";
+    const T: crate::net::Network = crate::net::Network::TestNetwork;
+
+    fn num(text: &str) -> Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn code_of<T: std::fmt::Debug>(r: Result<T, RpcError>) -> i64 {
+        r.unwrap_err().code
+    }
+
+    /// zecd's `sendtoaddress` memo (argument 11) reaches the recipient; it
+    /// used to be dropped, so an exchange deposit went out without its memo.
+    #[test]
+    fn sendtoaddress_memo_reaches_the_recipient() {
+        let args = |memo: Value| {
+            let mut p = vec![json!(UA), json!(1), json!(""), json!(""), json!(false)];
+            p.extend(std::iter::repeat_n(Value::Null, 6));
+            p.push(memo);
+            p
+        };
+        let (r, verbose) = sendtoaddress_args(T, &args(json!("68656c6c6f"))).unwrap();
+        assert_eq!(r.memo.as_deref(), Some(&b"hello"[..]));
+        assert_eq!(r.amount.into_u64(), 100_000_000);
+        assert!(!verbose);
+        // It is part of the request's identity: a retry with another memo is another payment.
+        let work = |r: Recipient| Work::Pay { recipients: vec![r], minconf: None, source: send::Source::Shielded };
+        let (plain, _) = sendtoaddress_args(T, &[json!(UA), json!(1)]).unwrap();
+        assert!(plain.memo.is_none());
+        assert_ne!(work(r).canonical_hash("sendtoaddress"), work(plain).canonical_hash("sendtoaddress"));
+        // Empty and null are no memo; 512 bytes is the most.
+        assert!(sendtoaddress_args(T, &args(json!(""))).unwrap().0.memo.is_none());
+        assert!(sendtoaddress_args(T, &args(Value::Null)).unwrap().0.memo.is_none());
+        assert_eq!(sendtoaddress_args(T, &args(json!("ab".repeat(512)))).unwrap().0.memo.unwrap().len(), 512);
+        assert_eq!(code_of(sendtoaddress_args(T, &args(json!("ab".repeat(513))))), code::INVALID_PARAMETER);
+        assert_eq!(code_of(sendtoaddress_args(T, &args(json!("zz")))), code::INVALID_PARAMETER);
+        assert_eq!(code_of(sendtoaddress_args(T, &args(json!(42)))), code::TYPE_ERROR);
+        // Only a shielded recipient can read a memo.
+        let mut to_t = args(json!("00"));
+        to_t[0] = json!(TADDR);
+        let e = sendtoaddress_args(T, &to_t).unwrap_err();
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        assert!(e.message.contains("memo"), "{}", e.message);
+    }
+
+    /// `verbose` (sendtoaddress 10, sendmany 9) returns `{"txid","fee_reason"}`.
+    #[test]
+    fn verbose_sends_answer_like_zecd() {
+        let mut p = vec![json!(UA), json!(1)];
+        p.extend(std::iter::repeat_n(Value::Null, 8));
+        p.push(json!(true));
+        assert!(sendtoaddress_args(T, &p).unwrap().1);
+        p[10] = json!("yes");
+        assert_eq!(code_of(sendtoaddress_args(T, &p)), code::TYPE_ERROR);
+        let mut m = vec![json!(""), json!({ UA: 1 })];
+        m.extend(std::iter::repeat_n(Value::Null, 7));
+        m.push(json!(true));
+        assert!(sendmany_args(T, &m).unwrap().2);
+        m[9] = json!(1);
+        assert_eq!(code_of(sendmany_args(T, &m)), code::TYPE_ERROR);
+        assert!(!sendmany_args(T, &[json!(""), json!({ UA: 1 })]).unwrap().2);
+
+        assert_eq!(send_result("ab".into(), false), json!("ab"));
+        assert_eq!(send_result("ab".into(), true), json!({"txid": "ab", "fee_reason": "ZIP 317"}));
+    }
+
+    /// zcashd's `fee` argument: a non-negative number is accepted and the
+    /// ZIP 317 fee paid; Bitcoin Core's `fee_rate` stays refused.
+    #[test]
+    fn explicit_fees_are_accepted_and_ignored() {
+        for ok in [None, Some(Value::Null), Some(num("0")), Some(num("0.0001")), Some(num("1e-4")), Some(num("10"))] {
+            assert!(requested_fee("z_sendmany", ok.as_ref()).is_ok(), "{ok:?}");
+        }
+        for bad in [json!("0.0001"), num("-0.0001"), num("0.000000001"), json!(true), num("21000001")] {
+            assert_eq!(code_of(requested_fee("z_sendmany", Some(&bad))), code::TYPE_ERROR, "{bad}");
+        }
+
+        for ok in [None, Some(Value::Null), Some(json!(false))] {
+            assert!(no_fee_rate(ok.as_ref()).is_ok(), "{ok:?}");
+        }
+        assert_eq!(code_of(no_fee_rate(Some(&num("0.0001")))), code::INVALID_PARAMETER);
+        let mut st = vec![json!(UA), json!(1)];
+        st.extend(std::iter::repeat_n(Value::Null, 7));
+        st.push(num("0.0001"));
+        assert_eq!(code_of(sendtoaddress_args(T, &st)), code::INVALID_PARAMETER);
+    }
+
+    /// zcashd's default policy name is accepted, with its default meaning.
+    #[test]
+    fn legacy_compat_is_full_privacy() {
+        assert_eq!(Privacy::parse(Some(&json!("LegacyCompat"))).unwrap(), Privacy::FullPrivacy);
+        assert_eq!(Privacy::parse(None).unwrap(), Privacy::FullPrivacy);
+        // As FullPrivacy: a transparent recipient still needs a revealing policy.
+        let legacy = Privacy::parse(Some(&json!("LegacyCompat"))).unwrap();
+        assert!(legacy.check(false, 0, 1).is_ok());
+        assert_eq!(legacy.check(false, 1, 1).unwrap_err().code, code::INVALID_PARAMETER);
+        assert_eq!(code_of(Privacy::parse(Some(&json!("Legacy")))), code::INVALID_PARAMETER);
+    }
+
+    /// `z_sendmany`'s amounts, checked as zcashd checks them.
+    #[test]
+    fn z_sendmany_recipients_follow_zcashd() {
+        let r = |v: Value| z_sendmany_recipients(T, v.as_array().unwrap());
+        // A zero-value output to a shielded address, with or without a memo.
+        let ok = r(json!([{"address": UA, "amount": 0, "memo": "00"}])).unwrap();
+        assert_eq!(ok[0].amount, zcash_protocol::value::Zatoshis::ZERO);
+        assert!(r(json!([{"address": UA, "amount": 0.0}])).is_ok());
+        let e = r(json!([{"address": TADDR, "amount": 0}])).unwrap_err();
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        assert!(e.message.contains("zero-value"), "{}", e.message);
+        // Unknown keys and duplicates are refused.
+        let e = r(json!([{"address": UA, "amount": 1, "amout": 2}])).unwrap_err();
+        assert_eq!((e.code, e.message.as_str()), (code::INVALID_PARAMETER, "Invalid parameter, unknown key: amout"));
+        let e = r(json!([{"address": UA, "amount": 1}, {"address": UA, "amount": 2}])).unwrap_err();
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        assert!(e.message.contains("duplicated recipient address"), "{}", e.message);
+        assert_eq!(
+            code_of(r(json!([{"address": TADDR, "amount": 1}, {"address": TADDR, "amount": 1}]))),
+            code::INVALID_PARAMETER
+        );
+        // Amounts: at most 8 decimals, never negative; an empty array is refused.
+        assert_eq!(code_of(r(json!([{"address": UA, "amount": num("0.123456789")}]))), code::TYPE_ERROR);
+        assert_eq!(code_of(r(json!([{"address": UA, "amount": -1}]))), code::TYPE_ERROR);
+        assert_eq!(code_of(r(json!([]))), code::INVALID_PARAMETER);
+        // Memo: hex, at most 512 bytes, only to a shielded recipient.
+        assert_eq!(code_of(r(json!([{"address": UA, "amount": 1, "memo": "xyz"}]))), code::INVALID_PARAMETER);
+        assert_eq!(
+            code_of(r(json!([{"address": UA, "amount": 1, "memo": "00".repeat(513)}]))),
+            code::INVALID_PARAMETER
+        );
+        assert_eq!(code_of(r(json!([{"address": TADDR, "amount": 1, "memo": "00"}]))), code::INVALID_PARAMETER);
+        assert!(r(json!([{"address": TADDR, "amount": 1, "memo": ""}])).unwrap()[0].memo.is_none());
+        assert!(r(json!([{"address": UA, "amount": 1}, {"address": TADDR, "amount": 1}])).is_ok());
+    }
+
+    /// `sendmany` keeps refusing a zero amount, as Bitcoin Core does.
+    #[test]
+    fn sendmany_refuses_zero() {
+        assert_eq!(code_of(sendmany_args(T, &[json!(""), json!({ UA: 0 })])), code::TYPE_ERROR);
+        assert!(sendmany_args(T, &[json!(""), json!({ UA: 1, TADDR: 1 })]).is_ok());
+    }
+
+    /// `minconf` 0 is a placeholder for the default depths, never unconfirmed funds.
+    #[test]
+    fn minconf_zero_means_the_default_depths() {
+        assert_eq!(spend_minconf(Some(&json!(0))).unwrap(), None);
+        assert_eq!(spend_minconf(None).unwrap(), None);
+        assert_eq!(spend_minconf(Some(&Value::Null)).unwrap(), None);
+        assert_eq!(spend_minconf(Some(&json!(1))).unwrap(), Some(1));
+        assert_eq!(spend_minconf(Some(&json!(12))).unwrap(), Some(12));
+        assert_eq!(code_of(spend_minconf(Some(&json!(-1)))), code::TYPE_ERROR);
+        // It builds a job with the default policy, where 0 used to be refused.
+        let pay = |minconf| Work::Pay {
+            recipients: vec![Recipient {
+                address: UA.into(),
+                amount: zcash_protocol::value::Zatoshis::const_from_u64(1),
+                memo: None,
+            }],
+            minconf,
+            source: send::Source::Shielded,
+        };
+        assert!(pay(Some(0)).into_job(T).is_err(), "the job itself still refuses 0");
+        assert!(pay(spend_minconf(Some(&json!(0))).unwrap()).into_job(T).is_ok());
+        let (_, minconf, _) = sendmany_args(T, &[json!(""), json!({ UA: 1 }), json!(0)]).unwrap();
+        assert_eq!(minconf, None);
     }
 
     #[test]

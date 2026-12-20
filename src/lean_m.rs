@@ -64,6 +64,24 @@ pub struct LeanBalances {
     pub held: HeldBy,
 }
 
+/// An output to the wallet in a transaction not mined yet
+/// ([`Store::unmined_outputs`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnminedOutput {
+    /// Pool code, as `tx_outputs` numbers it (0 transparent, 2 Sapling,
+    /// 3 Orchard, 4 Ironwood).
+    pub pool: u8,
+    pub txid: Bytes32,
+    /// The output or action index.
+    pub index: u32,
+    pub value_zat: u64,
+    pub is_change: bool,
+    /// The address history recorded it at.
+    pub address: Option<String>,
+    /// The transaction is ours (Bitcoin Core's `safe`).
+    pub trusted: bool,
+}
+
 /// Why an unspent note or coin may not be spent now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeldReason {
@@ -399,6 +417,68 @@ impl Store {
             }
         }
         Ok((transparent, private))
+    }
+
+    /// `account`'s outputs in transactions not mined yet that can still be
+    /// (`listunspent` with `minconf` 0), as `balances` counts them in
+    /// `pending` and `incoming`: transparent and shielded outputs to us (not
+    /// Bonsai), leaving out those of a transaction already seen mined, of a
+    /// dropped send of ours, and those a live transaction of ours already
+    /// spends. `trusted` when the transaction is ours (our send, or one
+    /// spending our notes or coins): Bitcoin Core's `safe`. Nothing here is
+    /// spendable: sends only spend mined notes and coins.
+    pub fn unmined_outputs(&self, account: u32) -> Result<Vec<UnminedOutput>> {
+        let target = self.verified_tip() + 1;
+        // (pool, idx, kind, address, value, sent by us, txid)
+        type Row = (u8, u32, u8, Option<String>, i64, bool, Vec<u8>);
+        let rows: Vec<Row> = self
+            .conn
+            .prepare_cached(&format!(
+                "SELECT o.pool, o.idx, o.kind, o.address, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
+                 FROM tx_outputs o JOIN txs t ON t.txid = o.txid
+                 WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2
+                   AND o.kind IN (?3, ?4) AND o.pool IN (0, 2, 3, 4)
+                   AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)
+                   AND {HOP_SPENDER} IS NULL
+                 ORDER BY t.txid, o.pool, o.idx"
+            ))?
+            .query_map(rusqlite::params![target, account, RECEIVE, CHANGE], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mined: HashSet<&[u8]> =
+            self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+        // As in `balances`: a transaction spending this account's notes or
+        // coins is ours even when another program built it.
+        let funded: HashSet<&[u8]> = self
+            .notes
+            .iter()
+            .filter(|n| n.account == account && n.spent.is_none())
+            .filter_map(|n| n.pending.as_ref().map(|p| &p.0[..]))
+            .chain(
+                self.utxos
+                    .iter()
+                    .filter(|u| self.taddrs[u.addr].account == account)
+                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
+            )
+            .collect();
+        let mut out = Vec::new();
+        for (pool, index, kind, address, value, ours, txid) in rows {
+            if mined.contains(&txid[..]) {
+                continue;
+            }
+            let trusted = ours || funded.contains(&txid[..]);
+            out.push(UnminedOutput {
+                pool,
+                txid: arr(&txid)?,
+                index,
+                value_zat: u64::try_from(value)?,
+                is_change: kind == CHANGE,
+                address,
+                trusted,
+            });
+        }
+        Ok(out)
     }
 
     /// Hold back our notes and UTXOs that `tx` (not ours) spends.
@@ -948,6 +1028,59 @@ mod tests {
         let to = zcash_keys::address::Address::Unified(Box::new(ua));
         let e = crate::lean_db::propose_notes(&mut db, 0, &mixed, &to).unwrap_err();
         assert!(e.message.contains("Sapling notes are spent on their own"), "{}", e.message);
+    }
+
+    /// A merge picks the smallest spendable notes of the named pools first,
+    /// up to its cap, counts the rest, and never picks or counts dust, held,
+    /// spent or Sapling notes.
+    #[test]
+    fn a_merge_picks_the_smallest_spendable_notes() {
+        use zcash_protocol::ShieldedPool;
+        let (_d, mut s) = store_with_account();
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        s.chain_tip = Some(1_000);
+        s.notes = vec![
+            plain_note(1, Pool::Orchard, 900, 70_000, None),
+            plain_note(2, Pool::Ironwood, 900, 30_000, None),
+            plain_note(3, Pool::Ironwood, 900, 5_000, None), // dust
+            plain_note(4, Pool::Ironwood, 999, 6_000, None), // not deep enough yet
+            plain_note(5, Pool::Ironwood, 900, 50_000, None),
+            plain_note(6, Pool::Orchard, 900, 10_000, Some(([0xa1; 32], 1_040))), // held
+            crate::lean::Note { spent: Some((950, [0xa2; 32])), ..plain_note(7, Pool::Orchard, 900, 8_000, None) },
+            sapling_note(8, 900, 9_000, false),
+        ];
+        let db = crate::lean_db::LeanDb::new(&mut s, Network::TestNetwork);
+        let both = [ShieldedPool::Orchard, ShieldedPool::Ironwood];
+        let (picked, c) = crate::lean_db::merge_notes(&db, 0, &both, 2).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2, 5], "smallest first");
+        assert_eq!((c.merging, c.merging_zat, c.remaining, c.remaining_zat), (2, 80_000, 1, 70_000));
+        let (picked, c) = crate::lean_db::merge_notes(&db, 0, &[ShieldedPool::Ironwood], usize::MAX).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![2, 5]);
+        assert_eq!((c.merging, c.remaining), (2, 0));
+        let (picked, _) = crate::lean_db::merge_notes(&db, 0, &[ShieldedPool::Orchard], usize::MAX).unwrap();
+        assert_eq!(picked.iter().map(|r| r.position).collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// A merge's limits are part of the request's identity.
+    #[test]
+    fn a_merge_request_hashes_by_its_limit() {
+        use crate::send_rpc::Work;
+        let merge = |max_notes| {
+            Work::Merge { to: "u1".into(), pools: vec![], memo: None, minconf: None, max_notes }
+                .canonical_hash("z_mergetoaddress")
+        };
+        assert_ne!(merge(Some(10)), merge(Some(20)));
+        assert_ne!(merge(Some(10)), merge(None));
+        let shield = |max_utxos| {
+            Work::Shield {
+                from: None,
+                filter: zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+                max_utxos,
+            }
+            .canonical_hash("z_mergetoaddress")
+        };
+        assert_ne!(shield(Some(1)), shield(Some(2)));
+        assert_ne!(shield(Some(1)), shield(None));
     }
 
     /// A retried sweep under the same Idempotency-Key is the same request,
