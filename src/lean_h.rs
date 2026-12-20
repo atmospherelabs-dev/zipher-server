@@ -736,10 +736,15 @@ impl Store {
                 ("o.txid = ?2", Some(rusqlite::types::Value::Blob(id.to_vec())), "tx_outputs o JOIN txs t")
             }
         };
+        // An unmined transaction is from us (`trusted`) when it is this
+        // account's send or spends this account's funds (its send or change
+        // rows). Not when its fee is merely known: the fee is the
+        // transaction's, known whichever account sharing the store funded it,
+        // so another wallet's payment to this one is not ours.
         let sql = format!(
             "SELECT o.txid, t.height, t.block_time, t.coinbase, t.expiry, t.fee_zat, o.pool, o.idx, o.kind,
                     o.address, o.value_zat, o.memo, t.block_hash, s.created_unix,
-                    CASE WHEN t.height IS NULL THEN s.txid IS NOT NULL OR t.fee_zat IS NOT NULL OR EXISTS (
+                    CASE WHEN t.height IS NULL THEN s.txid IS NOT NULL OR EXISTS (
                       SELECT 1 FROM tx_outputs x WHERE x.txid = o.txid AND x.account = o.account AND x.kind != {RECEIVE})
                     ELSE 0 END
              FROM {join} ON t.txid = o.txid
@@ -2535,6 +2540,29 @@ mod tests {
         assert_eq!((meta(3).created, meta(3).from_me, meta(3).block_hash), (Some(1_700_000_500), true, None));
         assert!(meta(4).from_me, "funded by us: it has change");
         assert!(!meta(5).from_me);
+    }
+
+    /// Regression (0.6.1 review): two wallets share one node store. Wallet
+    /// B's (account 1) unmined payment to wallet A (account 0) has a known
+    /// fee, since B's funds are in the store; it is still not from A, so A's
+    /// `listtransactions` does not mark it trusted.
+    #[test]
+    fn another_accounts_unmined_payment_is_not_from_us() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        put(&s, 6, None, false, Some(10_000), &[(4, 0, RECEIVE, "utest1a", 30_000, None)]);
+        s.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, address, value_zat) VALUES (?1, 4, 0, 1, ?2, 'utest1a', 30000)",
+                rusqlite::params![vec![6u8; 32], SEND],
+            )
+            .unwrap();
+        s.conn.execute("INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 1, 0)", [vec![6u8; 32]]).unwrap();
+        let a = s.history(0, Filter::All).unwrap();
+        assert_eq!(a.len(), 1);
+        assert!(!a[0].meta.from_me, "B's payment is not A's");
+        let b = s.history(1, Filter::All).unwrap();
+        assert!(b[0].meta.from_me, "B's own send");
     }
 
     // -----------------------------------------------------------------------

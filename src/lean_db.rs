@@ -268,6 +268,172 @@ pub(crate) fn cover_first(masks: &[usize]) -> Vec<usize> {
 
 /// A proposal's error, or the size error when selection stopped because
 /// one transaction cannot spend that many notes.
+/// Shield `account`'s transparent funds (of `from`, or every address) to its
+/// internal address; with `max_utxos` only the outputs one merge picks
+/// (`merge_utxos`). Returns the proposal and the source addresses.
+pub(crate) fn propose_shield(
+    db: &mut LeanDb<'_>,
+    account: u32,
+    from: Option<Vec<TransparentAddress>>,
+    filter: CoinbaseFilter,
+    threshold: zcash_protocol::value::Zatoshis,
+    max_utxos: Option<usize>,
+) -> Result<
+    (
+        zcash_client_backend::proposal::Proposal<zcash_client_backend::fees::StandardFeeRule, Infallible>,
+        Vec<TransparentAddress>,
+    ),
+    crate::send::SendError,
+> {
+    use crate::rpc::code;
+    use crate::send::{SendError, classify};
+    use zcash_client_backend::data_api::wallet::input_selection::GreedyInputSelector;
+    use zcash_client_backend::data_api::wallet::propose_shielding;
+    let network = db.network;
+    let id = LeanAccountId(account);
+    let change = crate::send::change_strategy();
+    let saved = match max_utxos {
+        None => db.only_utxos.clone(),
+        Some(max) => {
+            let (picked, _) = merge_utxos(db, account, from.as_deref(), filter, max)?;
+            if picked.is_empty() {
+                return Err(SendError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+            }
+            db.only_utxos.replace(picked)
+        }
+    };
+    let from = match from {
+        Some(addrs) => addrs,
+        None => db.store.taddrs.iter().filter(|a| a.account == account).map(|a| a.address).collect(),
+    };
+    let proposal = propose_shielding::<_, _, _, _, Infallible>(
+        db,
+        &network,
+        &GreedyInputSelector::new(),
+        &change,
+        threshold,
+        &from,
+        id,
+        crate::wallet::default_policy(),
+        filter,
+        None,
+    )
+    .map_err(|e| {
+        let text = e.to_string();
+        if text.contains("but only 0 zatoshis were available") {
+            SendError::new(
+                code::INSUFFICIENT_FUNDS,
+                "No transparent funds are deep enough to shield yet (ZIP 315: 10 confirmations)",
+            )
+        } else {
+            classify(text)
+        }
+    });
+    db.only_utxos = saved;
+    Ok((proposal?, from))
+}
+
+/// `z_mergetoaddress` from transparent funds: `shield` is the shielding
+/// proposal for the picked UTXOs (to the wallet's internal address). Pay
+/// its inputs, less its fee, to `to` instead, spending exactly those UTXOs
+/// and nothing else. If paying `to` costs a different fee (another pool),
+/// the amount is adjusted to that fee; there is never change.
+pub(crate) fn merge_to<N>(
+    db: &mut LeanDb<'_>,
+    id: LeanAccountId,
+    from: &[TransparentAddress],
+    shield: &zcash_client_backend::proposal::Proposal<zcash_client_backend::fees::StandardFeeRule, N>,
+    to: &zcash_keys::address::Address,
+) -> Result<LeanProposal, crate::send::SendError> {
+    use crate::send::{SendError, wallet_err};
+    use zcash_client_backend::data_api::wallet::input_selection::{
+        GreedyInputSelector, SpendPolicy, TransparentSpendPolicy,
+    };
+    use zcash_client_backend::data_api::wallet::propose_transfer;
+    let network = db.network;
+    let step = shield.steps().first();
+    let inputs: HashSet<(Bytes32, u32)> =
+        step.transparent_inputs().iter().map(|u| (*u.outpoint().hash(), u.outpoint().n())).collect();
+    let total: u64 = step.transparent_inputs().iter().map(|u| u.value().into_u64()).sum();
+    let mut fee = step.balance().fee_required().into_u64();
+    let addrs = nonempty::NonEmpty::from_vec(from.to_vec()).ok_or_else(|| wallet_err("No source addresses"))?;
+    let saved = db.only_utxos.replace(inputs.clone());
+    let mut last = None;
+    for _ in 0..3 {
+        let amount = total
+            .checked_sub(fee)
+            .and_then(|v| zcash_protocol::value::Zatoshis::from_u64(v).ok())
+            .filter(|v| v.into_u64() > 0)
+            .ok_or_else(|| {
+                SendError::new(crate::rpc::code::INSUFFICIENT_FUNDS, "The merged funds do not cover the fee.")
+            });
+        let amount = match amount {
+            Ok(a) => a,
+            Err(e) => {
+                last = Some(Err(e));
+                break;
+            }
+        };
+        let request =
+            zip321::TransactionRequest::new(vec![zip321::Payment::without_memo(to.to_zcash_address(&network), amount)])
+                .map_err(|e| SendError::new(crate::rpc::code::INVALID_PARAMETER, format!("Invalid request: {e}")))?;
+        let change = crate::send::change_strategy_with(false);
+        let r = propose_transfer::<_, _, _, _, std::convert::Infallible>(
+            db,
+            &network,
+            id,
+            &GreedyInputSelector::new(),
+            &change,
+            request,
+            crate::wallet::default_policy(),
+            &SpendPolicy::shielded_pools([]).with_transparent(TransparentSpendPolicy::from_addresses(addrs.clone())),
+            None,
+            None,
+        );
+        match r {
+            Ok(p) => {
+                let s = p.steps().first();
+                let spent: HashSet<(Bytes32, u32)> =
+                    s.transparent_inputs().iter().map(|u| (*u.outpoint().hash(), u.outpoint().n())).collect();
+                let paid_fee = s.balance().fee_required().into_u64();
+                let change: u64 = s.balance().proposed_change().iter().map(|c| c.value().into_u64()).sum();
+                if spent == inputs && change == 0 && s.shielded_inputs().is_none() {
+                    last = Some(Ok(p));
+                    break;
+                }
+                // Another fee for this shape: pay the inputs less that fee.
+                if paid_fee != fee && change + paid_fee == fee {
+                    fee = paid_fee;
+                    continue;
+                }
+                last = Some(Err(wallet_err("the merge to that address did not spend exactly the picked outputs")));
+                break;
+            }
+            Err(e) => {
+                let text = e.to_string();
+                // "have A, need B": B is amount + this shape's fee.
+                let need = text
+                    .split("need ")
+                    .nth(1)
+                    .and_then(|t| t.split(|c: char| !c.is_ascii_digit()).next())
+                    .and_then(|n| n.parse::<u64>().ok());
+                match need {
+                    Some(need) if need > total && need - total < 100_000 => {
+                        fee += need - total;
+                        continue;
+                    }
+                    _ => {
+                        last = Some(Err(proposal_err(db, text)));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    db.only_utxos = saved;
+    last.unwrap_or_else(|| Err(wallet_err("the merge to that address could not settle its fee")))
+}
+
 fn proposal_err(db: &LeanDb<'_>, e: impl std::fmt::Display) -> crate::send::SendError {
     match db.too_many.take() {
         Some(t) => {
@@ -1837,12 +2003,12 @@ pub(crate) fn propose_pczt(
     expiry: Option<BlockHeight>,
 ) -> Result<pczt::Pczt, crate::send::SendError> {
     use crate::rpc::code;
-    use crate::send::{Job, SendError, Source, classify, wallet_err};
+    use crate::send::{Job, SendError, Source, wallet_err};
     use zcash_client_backend::data_api::MaxSpendMode;
     use zcash_client_backend::data_api::wallet::input_selection::{
         GreedyInputSelector, LockedInputPolicy, SpendPolicy, TransparentSpendPolicy,
     };
-    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_shielding, propose_transfer};
+    use zcash_client_backend::data_api::wallet::{propose_send_max_transfer, propose_transfer};
     use zcash_client_backend::fees::{StandardFeeRule, TransparentChangePolicy};
     let network = db.network;
     let id = LeanAccountId(account);
@@ -1929,46 +2095,17 @@ pub(crate) fn propose_pczt(
         )
         .map_err(|e| proposal_err(db, e))
         .and_then(|p| lean_pczt(db, id, &p, expiry))?,
-        Job::Shield { from, filter, threshold, max_utxos } => {
-            let saved = match max_utxos {
-                None => db.only_utxos.clone(),
-                Some(max) => {
-                    let (picked, _) = merge_utxos(db, account, from.as_deref(), filter, max)?;
-                    if picked.is_empty() {
-                        return Err(SendError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
-                    }
-                    db.only_utxos.replace(picked)
+        Job::Shield { from, filter, threshold, max_utxos, to } => {
+            let (p, from) = propose_shield(db, account, from, filter, threshold, max_utxos)?;
+            // `z_mergetoaddress` names the address: pay exactly what the
+            // shielding would have spent (its inputs, less its fee) to it.
+            match to {
+                Some(to) => {
+                    let merged = merge_to(db, id, &from, &p, &to)?;
+                    lean_pczt(db, id, &merged, expiry)?
                 }
-            };
-            let from = match from {
-                Some(addrs) => addrs,
-                None => db.store.taddrs.iter().filter(|a| a.account == account).map(|a| a.address).collect(),
-            };
-            let proposal = propose_shielding::<_, _, _, _, Infallible>(
-                db,
-                &network,
-                &GreedyInputSelector::new(),
-                &change,
-                threshold,
-                &from,
-                id,
-                crate::wallet::default_policy(),
-                filter,
-                None,
-            )
-            .map_err(|e| {
-                let text = e.to_string();
-                if text.contains("but only 0 zatoshis were available") {
-                    SendError::new(
-                        code::INSUFFICIENT_FUNDS,
-                        "No transparent funds are deep enough to shield yet (ZIP 315: 10 confirmations)",
-                    )
-                } else {
-                    classify(text)
-                }
-            });
-            db.only_utxos = saved;
-            proposal.and_then(|p| lean_pczt(db, id, &p, expiry))?
+                None => lean_pczt(db, id, &p, expiry)?,
+            }
         }
         Job::ShieldCoinbase { from, to, memo, limit } => {
             let p = propose_coinbase_shield(db, account, from, &to, memo, limit)?;
@@ -2139,6 +2276,9 @@ pub(crate) struct MergeCounts {
     pub merging_zat: u64,
     pub remaining: usize,
     pub remaining_zat: u64,
+    /// Outputs that would be merged but are not yet deep enough to shield
+    /// (ZIP 315), counted only when nothing can be merged.
+    pub shallow: usize,
 }
 
 /// Pick the notes of `account` in `pools` one merge spends: spendable now
@@ -2203,6 +2343,11 @@ pub(crate) fn merge_utxos(
             counts.remaining += 1;
             counts.remaining_zat += u.value_zat;
         }
+    }
+    if picked.is_empty() {
+        counts.shallow = db
+            .spendable_utxos(target, 1, filter, |a| a.account == account && from.is_none_or(|l| l.contains(&a.address)))
+            .len();
     }
     Ok((picked, counts))
 }

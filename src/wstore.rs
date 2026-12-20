@@ -1005,10 +1005,9 @@ impl WalletOps for LeanOps<'_> {
         let id = self.id()?;
         let (transparent, private) = self.store.total_balance(id, minconf)?;
         let target = self.store.verified_tip() + 1;
-        let (pq_spendable, pq_pending) = self.store.pq_balance(id, target);
-        // Bonsai coins are counted as transparent (from NU8); their
-        // depth rule is the store's own.
-        let pq = if minconf == 0 { pq_spendable + pq_pending } else { pq_spendable };
+        // Bonsai coins are counted as transparent (from NU8), at the same
+        // `minconf` as everything else.
+        let pq = self.store.pq_total(id, target, minconf);
         Ok(Some((transparent + pq, private)))
     }
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
@@ -1026,7 +1025,9 @@ impl WalletOps for LeanOps<'_> {
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
             pq_spendable: z(pq.0)?,
-            pq_pending: z(pq.1)?,
+            // Mined Bonsai coins not deep enough yet, plus Bonsai outputs to
+            // us of our own unmined transactions.
+            pq_pending: z(pq.1 + b.pq_pending)?,
             pq_profile: Some(crate::lean_pq::profile_name(self.store.pq_profile(self.id()?)?)),
             pq_discovery: self.store.pq_discovery.get(&self.id()?).map(|d| d.name()),
             pq_other_profile_funded: self.store.pq_other_profile_funded(self.id()?)?,

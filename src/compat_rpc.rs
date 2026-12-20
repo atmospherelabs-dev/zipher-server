@@ -14,7 +14,8 @@
 //! - receipts and outputs are known once the transaction's history row is
 //!   written (after the scan); `blockindex` (the transaction's position in
 //!   its block) is not kept and is not reported;
-//! - `asOfHeight` is not supported;
+//! - `asOfHeight` is accepted only as omitted, `null` or -1 (the current
+//!   chain), as by the history calls; a past height is refused;
 //! - a zipherd wallet has one account, 0: `z_getnewaccount` returns it the
 //!   first time and refuses after that (another account is another wallet,
 //!   `createwallet`);
@@ -47,13 +48,6 @@ fn opt_u32(v: Option<&Value>, default: u32, name: &str) -> Result<u32, RpcError>
     }
 }
 
-fn no_as_of_height(v: Option<&Value>) -> Result<(), RpcError> {
-    if v.is_some_and(|v| !v.is_null()) {
-        return Err(RpcError::new(code::INVALID_PARAMETER, "asOfHeight is not supported"));
-    }
-    Ok(())
-}
-
 /// A display-order txid, as Bitcoin Core's `ParseHashV` reads it.
 fn parse_txid(v: Option<&Value>, name: &str) -> Result<Bytes32, RpcError> {
     let s =
@@ -73,6 +67,7 @@ fn pool_name(code: u8) -> &'static str {
         2 => "sapling",
         3 => "orchard",
         4 => "ironwood",
+        5 => "post_quantum",
         _ => "unknown",
     }
 }
@@ -100,12 +95,15 @@ fn account_zero(v: Option<&Value>, method: &str) -> Result<(), RpcError> {
 /// shape. A Unified Address covers its receivers (and its transparent one).
 pub async fn z_listreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     if params.is_empty() || params.len() > 3 {
-        return Err(RpcError::new(code::INVALID_PARAMETER, "z_listreceivedbyaddress \"address\" ( minconf )"));
+        return Err(RpcError::new(
+            code::INVALID_PARAMETER,
+            "z_listreceivedbyaddress \"address\" ( minconf asOfHeight )",
+        ));
     }
     let address =
         params[0].as_str().ok_or_else(|| RpcError::new(code::TYPE_ERROR, "address must be a string"))?.to_string();
     let minconf = opt_u32(params.get(1), 1, "minconf")?;
-    no_as_of_height(params.get(2))?;
+    crate::history_rpc::as_of_height_arg(params.get(2))?;
     if crate::wallet::decode_address(&state.config.chain.network(), &address).is_none() {
         return Err(RpcError::new(code::INVALID_ADDRESS, "Invalid zaddr."));
     }
@@ -123,7 +121,8 @@ pub async fn z_listreceivedbyaddress(state: &Arc<AppState>, params: &[Value]) ->
                 o.insert("txid".into(), json!(display(&r.txid)));
                 o.insert("amount".into(), json!(zec(r.value_zat)));
                 o.insert("amountZat".into(), json!(r.value_zat));
-                if r.pool != 0 {
+                // Shielded pools only: transparent and Bonsai outputs carry no memo.
+                if !matches!(r.pool, crate::lean_h::P_TRANSPARENT | crate::lean_h::P_PQ) {
                     crate::notes_rpc::memo_fields(&mut o, &r.memo);
                 }
                 o.insert("outindex".into(), json!(r.index));
@@ -207,11 +206,11 @@ pub async fn z_viewtransaction(state: &Arc<AppState>, params: &[Value]) -> RpcRe
 /// zcashd). Ironwood counts under `orchard`.
 pub async fn z_getbalanceforaccount(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     if params.is_empty() || params.len() > 3 {
-        return Err(RpcError::new(code::INVALID_PARAMETER, "z_getbalanceforaccount account ( minconf )"));
+        return Err(RpcError::new(code::INVALID_PARAMETER, "z_getbalanceforaccount account ( minconf asOfHeight )"));
     }
     account_zero(params.first(), "z_getbalanceforaccount")?;
     let minconf = opt_u32(params.get(1), 1, "minconf")?;
-    no_as_of_height(params.get(2))?;
+    crate::history_rpc::as_of_height_arg(params.get(2))?;
     let t = with_w(state, move |w| w.spendable_totals(minconf)).await?;
     let mut pools = Map::new();
     for (name, v) in [("transparent", t.transparent), ("sapling", t.sapling), ("orchard", t.orchard + t.ironwood)] {
@@ -227,10 +226,10 @@ pub async fn z_getbalanceforaccount(state: &Arc<AppState>, params: &[Value]) -> 
 /// zcashd). Ironwood notes count under `orchard`.
 pub async fn z_getnotescount(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     if params.len() > 2 {
-        return Err(RpcError::new(code::INVALID_PARAMETER, "z_getnotescount ( minconf )"));
+        return Err(RpcError::new(code::INVALID_PARAMETER, "z_getnotescount ( minconf asOfHeight )"));
     }
     let minconf = opt_u32(params.first(), 1, "minconf")?;
-    no_as_of_height(params.get(1))?;
+    crate::history_rpc::as_of_height_arg(params.get(1))?;
     let [sapling, orchard, ironwood] = with_w(state, move |w| w.notes_count(minconf)).await?;
     Ok(json!({"sprout": 0, "sapling": sapling, "orchard": orchard + ironwood}))
 }
@@ -657,6 +656,104 @@ mod tests {
         assert_eq!(n["result"], json!({"sprout": 0, "sapling": 3, "orchard": 3}));
         let n = call(r#"{"method":"z_getnotescount","params":[3],"id":1}"#.into()).await;
         assert_eq!(n["result"], json!({"sprout": 0, "sapling": 3, "orchard": 2}));
+    }
+
+    /// Regression (0.6.1 review): `z_getbalanceforaccount` reports what a
+    /// send can spend now, by selection's rules: a transparent output of
+    /// no more than its spend's fee (5,000 zat) is never selected, nor is a
+    /// note mined in the tip block (above every send's anchor); both were
+    /// counted, at any minconf.
+    #[tokio::test]
+    async fn balance_for_account_follows_selection() {
+        let (_dir, s, call, _, _) = paid_wallet().await;
+        let before = call(r#"{"method":"z_getbalanceforaccount","params":[0],"id":1}"#.into()).await["result"].clone();
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            let addr = lean.utxos[0].addr;
+            lean.utxos.push(crate::lean_t::TUtxo {
+                txid: [0x51; 32],
+                index: 0,
+                value_zat: crate::lean_t::MIN_VALUE_ZAT,
+                height: 900,
+                coinbase: false,
+                addr,
+                pending: None,
+            });
+            lean.notes.push(note(Pool::Orchard, 0x52, 0, 1_000, 7_000, 0));
+        }
+        for minconf in [1, 0] {
+            let b = call(format!(r#"{{"method":"z_getbalanceforaccount","params":[0,{minconf}],"id":1}}"#)).await;
+            assert_eq!(b["result"]["pools"], before["pools"], "minconf {minconf}: {b}");
+        }
+        // Selection agrees: neither is an input a send can take.
+        let lean = s.backend.lean().unwrap().lock().await;
+        assert!(!lean.utxos.last().unwrap().spendable(
+            1_001,
+            0,
+            zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs
+        ));
+        assert!(lean.notes.last().unwrap().height > crate::lean_db::anchor_height(1_001, 1));
+    }
+
+    /// Regression (0.6.1 review): zcashd clients pass asOfHeight -1 for the
+    /// current chain; these calls refused it. A past height is still refused.
+    #[tokio::test]
+    async fn as_of_height_minus_one_is_the_current_chain() {
+        let (_dir, _s, call, ua, _) = paid_wallet().await;
+        let cases = [
+            ("z_listreceivedbyaddress", format!(r#"["{ua}",1,-1]"#), format!(r#"["{ua}",1]"#)),
+            ("z_getbalanceforaccount", "[0,1,-1]".into(), "[0,1]".into()),
+            ("z_getnotescount", "[1,-1]".into(), "[1]".into()),
+            ("z_listunspent", "[1,9999999,false,[],-1]".into(), "[1,9999999,false,[]]".into()),
+        ];
+        for (method, current, omitted) in cases {
+            let a = call(format!(r#"{{"method":"{method}","params":{current},"id":1}}"#)).await;
+            let b = call(format!(r#"{{"method":"{method}","params":{omitted},"id":1}}"#)).await;
+            assert!(a["error"].is_null(), "{method}: {a}");
+            assert_eq!(a["result"], b["result"], "{method}");
+            let past = current.replace("-1", "5");
+            let e = call(format!(r#"{{"method":"{method}","params":{past},"id":1}}"#)).await;
+            assert_eq!(e["error"]["code"], json!(code::INVALID_PARAMETER), "{method}: {e}");
+        }
+    }
+
+    /// Regression (0.6.1 review): `z_listreceivedbyaddress` refused the
+    /// wallet's own Bonsai (post-quantum) address (-5); its receipts are
+    /// listed, as transparent ones, without memo fields.
+    #[tokio::test]
+    async fn z_listreceivedbyaddress_lists_bonsai_receipts() {
+        let (_dir, s, call, _, _) = paid_wallet().await;
+        let network = s.config.chain.network();
+        let pq = |c: u8| {
+            zcash_client_backend::pq_transparent::PqTransparentReceiver::from_commitment(
+                zcash_protocol::consensus::Parameters::network_type(&network),
+                zcash_address::unified::PqScheme::Bonsai,
+                [c; 32],
+            )
+            .address()
+        };
+        let (ours, theirs) = (pq(3), pq(4));
+        {
+            let mut lean = s.backend.lean().unwrap().lock().await;
+            lean.pq_keys.push(crate::lean_pq::PqKey {
+                account: 0,
+                index: 0,
+                public_key: vec![],
+                commitment: [3; 32],
+                address: ours.clone(),
+                exposed_at: Some(900),
+                used: true,
+            });
+            put_tx(&lean, 0x61, Some(980), None);
+            put_out(&lean, 0x61, crate::lean_h::P_PQ, 0, crate::lean_h::RECEIVE, Some(&ours), 25_000, None);
+        }
+        let l = call(format!(r#"{{"method":"z_listreceivedbyaddress","params":["{ours}"],"id":1}}"#)).await;
+        let rows = l["result"].as_array().unwrap_or_else(|| panic!("{l}"));
+        assert_eq!(rows.len(), 1, "{l}");
+        assert_eq!((&rows[0]["pool"], &rows[0]["amountZat"]), (&json!("post_quantum"), &json!(25_000)));
+        assert!(rows[0].get("memo").is_none(), "{l}");
+        let e = call(format!(r#"{{"method":"z_listreceivedbyaddress","params":["{theirs}"],"id":1}}"#)).await;
+        assert_eq!(e["error"]["code"], json!(code::INVALID_ADDRESS), "{e}");
     }
 
     #[tokio::test]

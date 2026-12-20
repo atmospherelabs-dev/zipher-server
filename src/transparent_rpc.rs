@@ -371,10 +371,15 @@ pub const SHIELD_COINBASE_DEFAULT_LIMIT: usize = 50;
 /// - `privacyPolicy`: default `AllowRevealedSenders`; a policy that does not
 ///   allow revealed senders is refused (shielding reveals the inputs).
 ///
-/// The selection and the four summary values are fixed here, before the
-/// operation starts; the build selects the same outputs. Arguments are
-/// checked first, then the unlock (-13), then the funds (-6, "Could not find
-/// any coinbase funds to shield."), as zecd orders them.
+/// The four summary values come from the selection made here, before the
+/// operation starts; the build takes the same `limit` largest outputs.
+/// Arguments are checked first, then the unlock (-13), then the funds (-6,
+/// "Could not find any coinbase funds to shield."), as zecd orders them.
+///
+/// With an `Idempotency-Key` the request is identified by its arguments
+/// (source, destination, memo and `limit`), not by what it found to shield:
+/// a retry of a request the key already holds skips the funds check and
+/// answers `{"opid"}` alone, whose operation reports the first call's txid.
 pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     let network = state.config.chain.network();
     if let Some(from) = params.first().and_then(Value::as_str).filter(|s| crate::pq_mining_rpc::is_bonsai(&network, s))
@@ -399,19 +404,23 @@ pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             "Error: Please enter the wallet passphrase with walletpassphrase first.",
         ));
     }
+    let context = json!({ "fromaddress": params.first().cloned().unwrap_or(Value::Null), "toaddress": params.get(1).cloned().unwrap_or(Value::Null) });
+    let work = |limit| Work::ShieldCoinbase { from: from.clone(), to: to.clone(), memo: memo.clone(), limit };
+    // A retry under the same Idempotency-Key is answered from the key before
+    // the funds are checked (the first call may have spent them): its
+    // operation reports the first call's transaction. A 0.6.0 key hashed the
+    // count it shielded (at most `limit`).
+    let candidates =
+        std::iter::once(work(limit)).chain((1..=limit).rev().map(|n| work(n).keyed_as_060("z_shieldcoinbase")));
+    if let Some(retry) = send_rpc::key_replays(state, ctx, "z_shieldcoinbase", candidates)? {
+        let opid = send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, retry).await;
+        return Ok(json!({ "opid": opid }));
+    }
     let plan = coinbase_plan(state, from.clone(), limit).await?;
     if plan.shielding.0 == 0 {
         return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any coinbase funds to shield."));
     }
-    let opid = send_rpc::spawn_operation(
-        state,
-        ctx,
-        "z_shieldcoinbase",
-        params,
-        json!({ "fromaddress": params.first().cloned().unwrap_or(Value::Null), "toaddress": params.get(1).cloned().unwrap_or(Value::Null) }),
-        Work::ShieldCoinbase { from, to, memo, limit: plan.shielding.0 },
-    )
-    .await;
+    let opid = send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, work(limit)).await;
     Ok(json!({
         "remainingUTXOs": plan.remaining.0,
         "remainingValue": wallet::zec_amount(plan.remaining.1),
@@ -437,7 +446,7 @@ fn shield_limit(v: Option<&Value>) -> Result<Option<usize>, RpcError> {
 /// `privacyPolicy`: shielding coinbase reveals the source addresses and
 /// amounts, so the policy must allow revealed senders; omitted, it does
 /// (zcashd's default for this call).
-fn shield_privacy(v: Option<&Value>) -> Result<(), RpcError> {
+pub(crate) fn shield_privacy(v: Option<&Value>) -> Result<(), RpcError> {
     if matches!(v, None | Some(Value::Null)) {
         return Ok(());
     }
@@ -547,7 +556,7 @@ pub async fn zipherd_shield(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         ctx,
         "zipherd_shield",
         params,
-        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs, max_utxos: None },
+        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs, max_utxos: None, to: None },
     )
     .await?;
     Ok(json!(txid))
@@ -654,6 +663,62 @@ mod tests {
         let coinbase = reported.iter().map(|u| ((u.txid, u.index), true)).collect();
         store.replace_utxos(&reported, &coinbase).unwrap();
         (store, keys, tip)
+    }
+
+    /// A transparent `z_mergetoaddress` pays the address it names (one of
+    /// this wallet's): exactly the picked outputs, less the fee, to that
+    /// receiver, with no change (it went to the internal address in 0.6.0).
+    #[test]
+    fn a_transparent_merge_pays_the_named_address() {
+        use crate::difftest::NET;
+        use crate::lean_db::{LeanAccountId, LeanDb, merge_to, propose_shield};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, tip) = coinbase_store(dir.path());
+        // The same outputs, as ordinary (non-coinbase) deposits, 200 deep.
+        let a = store.taddrs.iter().find(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap().clone();
+        let reported: Vec<_> = (1..=3u8)
+            .map(|n| crate::node_rpc::Utxo {
+                address: a.encoded.clone(),
+                txid: [0x40 + n; 32],
+                index: 0,
+                script: a.script.clone(),
+                value_zat: u64::from(n) * 1_000_000,
+                height: tip - 200,
+            })
+            .collect();
+        let coinbase = reported.iter().map(|u| ((u.txid, u.index), false)).collect();
+        store.replace_utxos(&reported, &coinbase).unwrap();
+        let own = crate::mining::consolidation_ua(&keys[0], NET).unwrap();
+        let to = wallet::decode_address(&NET, &own).unwrap();
+        let mut db = LeanDb::new(&mut store, NET);
+        let (shield, from) = propose_shield(
+            &mut db,
+            0,
+            None,
+            zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+            zcash_protocol::value::Zatoshis::const_from_u64(10_000),
+            Some(2),
+        )
+        .unwrap();
+        let picked: Vec<u64> =
+            shield.steps().first().transparent_inputs().iter().map(|i| u64::from(i.txout().value())).collect();
+        let mut sorted = picked.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1_000_000, 2_000_000], "the two smallest (transparent_limit 2)");
+        let p = merge_to(&mut db, LeanAccountId(0), &from, &shield, &to).unwrap();
+        let step = p.steps().first();
+        let mut spent: Vec<u64> = step.transparent_inputs().iter().map(|i| u64::from(i.txout().value())).collect();
+        spent.sort_unstable();
+        assert_eq!(spent, sorted, "exactly the picked outputs");
+        assert!(step.shielded_inputs().is_none(), "no notes");
+        let payments = step.transaction_request().payments();
+        assert_eq!(payments.len(), 1);
+        let pay = &payments[&0];
+        assert_eq!(pay.recipient_address().encode(), own, "paid to the named address");
+        let fee = u64::from(step.balance().fee_required());
+        assert_eq!(u64::from(pay.amount().unwrap()), 3_000_000 - fee, "the inputs less the fee");
+        let change: u64 = step.balance().proposed_change().iter().map(|c| u64::from(c.value())).sum();
+        assert_eq!(change, 0, "no change value");
     }
 
     /// The destination, limit and memo reach the transaction: the largest

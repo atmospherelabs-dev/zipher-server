@@ -354,11 +354,14 @@ if [ "$SYSTEMD" = 1 ]; then
 
 Next steps (you run these; zipherd asks for the wallet passphrase itself):
 
-  # 1. Create (or --restore) the wallet as the service user. It writes a
-  #    commented $DATADIR/zipherd.toml; set chain and node_rpc there.
+  # 1. Write $DATADIR/zipherd.toml first (owner $SERVICE_USER, mode 600)
+  #    with at least chain and node_rpc, plus the node's cookie or login if
+  #    it needs one: init contacts the node. README: "Configure and connect".
+
+  # 2. Create (or --restore) the wallet as the service user.
   sudo -u $SERVICE_USER -H $PREFIX/zipherd --datadir $DATADIR init
 
-  # 2. Check the settings, then start zipherd and follow its log.
+  # 3. Check the settings, then start zipherd and follow its log.
   sudo -u $SERVICE_USER -H $PREFIX/zipherd --datadir $DATADIR config
   sudo systemctl enable --now zipherd
   journalctl -u zipherd -f

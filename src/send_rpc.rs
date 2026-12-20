@@ -779,7 +779,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         }
         policy.check(true, 0, 1)?;
         let filter = CoinbaseFilter::NonCoinbaseOnly;
-        let fit = crate::mining::max_utxo_inputs(crate::tx_size::max_tx_bytes());
+        let fit = transparent_merge_fit(crate::tx_size::max_tx_bytes());
         let cap = if transparent_limit == 0 { fit } else { transparent_limit.min(fit) };
         let counts = match state.backend.handle() {
             None => None,
@@ -794,8 +794,16 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
                 Some(c)
             }
         };
-        if counts.as_ref().is_some_and(|c| c.merging == 0) {
-            return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+        if let Some(c) = counts.as_ref().filter(|c| c.merging == 0) {
+            return Err(RpcError::new(
+                code::INSUFFICIENT_FUNDS,
+                if c.shallow > 0 {
+                    "Could not find any funds to merge: the transparent funds are not deep enough to shield yet \
+                     (ZIP 315: 10 confirmations)."
+                } else {
+                    "Could not find any funds to merge."
+                },
+            ));
         }
         let max_utxos = counts.as_ref().map(|_| cap);
         let opid = spawn_operation(
@@ -804,7 +812,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             "z_mergetoaddress",
             params,
             context,
-            Work::Shield { from: taddrs, filter, max_utxos },
+            Work::Shield { from: taddrs, filter, max_utxos, to: Some(to.clone()) },
         )
         .await;
         return Ok(merge_result(opid, counts.as_ref(), None));
@@ -852,6 +860,15 @@ const MERGE_DEFAULT_TRANSPARENT_LIMIT: usize = 50;
 /// zcashd's default `shielded_limit` (its Sapling default): notes one
 /// `z_mergetoaddress` merges.
 const MERGE_DEFAULT_SHIELDED_LIMIT: usize = 200;
+
+/// The most UTXOs one transparent `z_mergetoaddress` takes under `max_tx_bytes`:
+/// what fits the transaction, and never more than the shielding selection
+/// of the wallet libraries takes ([`crate::tx_size::shield_inputs_under`],
+/// the cap `z_shieldcoinbase` applies too), so the counts it reports are
+/// the UTXOs the build spends.
+fn transparent_merge_fit(max_tx_bytes: usize) -> usize {
+    crate::mining::max_utxo_inputs(max_tx_bytes).min(crate::tx_size::shield_inputs_under(max_tx_bytes))
+}
 
 /// A `z_mergetoaddress` limit: `null` is `default`, `0` as many as fit.
 fn merge_limit(v: Option<&Value>, default: usize, what: &str) -> Result<usize, RpcError> {
@@ -923,6 +940,8 @@ pub enum Work {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
         max_utxos: Option<usize>,
+        /// `z_mergetoaddress`'s `toaddress` (encoded), paid the merged funds.
+        to: Option<String>,
     },
     /// `z_shieldcoinbase` from transparent addresses: up to `limit` mature
     /// coinbase outputs into one shielded payment to `to` (an encoded
@@ -970,12 +989,32 @@ pub enum Work {
         max_notes: usize,
         to: String,
     },
+    /// `work`, retried under an idempotency key that an earlier release
+    /// claimed with `hash` (see [`Work::keyed_as_060`]).
+    Retry {
+        hash: String,
+        work: Box<Work>,
+    },
 }
 
 impl Work {
     /// Identity of the request for idempotency: what it pays, not how the JSON
     /// was written (`1`, `1.0` and `"1"` are the same amount).
     pub fn canonical_hash(&self, method: &str) -> String {
+        self.hash_with(method, false)
+    }
+
+    /// `self` as 0.6.0 identified it: `z_shieldcoinbase` hashed the number of
+    /// outputs it found to shield, not the `limit` asked for, so a retry of
+    /// such a request matches the hash of the count the first call took.
+    pub(crate) fn keyed_as_060(self, method: &str) -> Work {
+        Work::Retry { hash: self.hash_with(method, true), work: Box::new(self) }
+    }
+
+    fn hash_with(&self, method: &str, v060: bool) -> String {
+        if let Work::Retry { hash, .. } = self {
+            return hash.clone();
+        }
         let mut h = Sha256::new();
         h.update(method.as_bytes());
         h.update([0]);
@@ -1014,13 +1053,16 @@ impl Work {
                     h.update(format!("|max-notes|{n}").as_bytes());
                 }
             }
-            Work::Shield { from, filter, max_utxos } => {
+            Work::Shield { from, filter, max_utxos, to } => {
                 let mut addrs: Vec<String> =
                     from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
                 addrs.sort();
                 h.update(format!("shield|{filter:?}|{}", addrs.join(";")).as_bytes());
                 if let Some(n) = max_utxos {
                     h.update(format!("|max-utxos|{n}").as_bytes());
+                }
+                if let Some(to) = to {
+                    h.update(format!("|to|{to}").as_bytes());
                 }
             }
             Work::ShieldCoinbase { from, to, memo, limit } => {
@@ -1035,6 +1077,11 @@ impl Work {
                     )
                     .as_bytes(),
                 );
+                // From 0.6.1 `limit` is the caller's (a 0.6.0 key hashed the
+                // count found): marked, so neither is mistaken for the other.
+                if !v060 {
+                    h.update(b"|limit-asked");
+                }
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
@@ -1063,15 +1110,22 @@ impl Work {
                 h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
                 if *pick != crate::lean_pq::PqPick::default() {
                     h.update(format!("|{pick:?}").as_bytes());
+                    // `z_shieldcoinbase` from a Bonsai address: as for the
+                    // transparent one, the limit asked for from 0.6.1.
+                    if !v060 {
+                        h.update(b"|limit-asked");
+                    }
                 }
             }
             Work::SweepSapling { max_notes, to } => h.update(format!("sweepsapling|{to}|{max_notes}").as_bytes()),
+            Work::Retry { .. } => unreachable!("answered above"),
         }
         hex::encode(h.finalize())
     }
 
     pub(crate) fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
+            Work::Retry { work, .. } => return work.into_job(network),
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
                 let tex = recipients.iter().find_map(|r| match crate::wallet::decode_address(&network, &r.address) {
@@ -1118,11 +1172,18 @@ impl Work {
                 max_notes,
             },
             // Shield anything above dust; the fee is paid from the shielded value.
-            Work::Shield { from, filter, max_utxos } => send::Job::Shield {
+            Work::Shield { from, filter, max_utxos, to } => send::Job::Shield {
                 from,
                 filter,
                 threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000),
                 max_utxos,
+                to: match to {
+                    None => None,
+                    Some(to) => Some(
+                        crate::wallet::decode_address(&network, &to)
+                            .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
+                    ),
+                },
             },
             Work::ShieldCoinbase { from, to, memo, limit } => send::Job::ShieldCoinbase {
                 from,
@@ -1618,6 +1679,35 @@ fn after_failed_commit(w: &dyn crate::wstore::WalletOps, txid: &zcash_protocol::
             None
         }
     }
+}
+
+/// A retry of a request whose `Idempotency-Key` the wallet already holds:
+/// the first of `candidates` (ways of writing this request, see
+/// [`Work::keyed_as_060`]) whose [`Work::canonical_hash`] for `method` the key was
+/// claimed with. `None` without a key, for a key never used (or released:
+/// nothing was signed), and for a key of another request (the send then
+/// reports the conflict). A call that checks the funds before it queues the
+/// send answers a retry from the key first, since the first call may have
+/// spent them. The candidates are hashed only when the key is `method`'s.
+pub(crate) fn key_replays(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    method: &str,
+    candidates: impl IntoIterator<Item = Work>,
+) -> Result<Option<Work>, RpcError> {
+    let Some(key) = &ctx.idempotency_key else { return Ok(None) };
+    let identity = state.store.lock().map_err(poisoned)?.key_identity(key).map_err(RpcError::from)?;
+    Ok(replay_of(identity, method, candidates))
+}
+
+/// [`key_replays`] given the key's (method, request hash).
+fn replay_of(
+    identity: Option<(String, String)>,
+    method: &str,
+    candidates: impl IntoIterator<Item = Work>,
+) -> Option<Work> {
+    let (_, hash) = identity.filter(|(m, _)| m == method)?;
+    candidates.into_iter().find(|w| w.canonical_hash(method) == hash)
 }
 
 /// Build, sign, record, commit and broadcast one transaction, honouring the
@@ -2344,10 +2434,13 @@ impl Operation {
         m.insert("params".into(), self.params.clone());
         if let Some(r) = &self.result {
             m.insert("result".into(), r.clone());
-            m.insert("execution_secs".into(), json!(self.secs));
         }
         if let Some(e) = &self.error {
             m.insert("error".into(), e.clone());
+        }
+        // Every finished operation reports how long it ran, failed ones too.
+        if self.finished() {
+            m.insert("execution_secs".into(), json!(self.secs));
         }
         Value::Object(m)
     }
@@ -2429,14 +2522,16 @@ pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Resu
     Ok(Value::Array(selected.into_iter().map(|o| json!(o.id)).collect()))
 }
 
-/// Record an operation in `status` (tests): `secs` is its run time when it succeeded.
+/// Record an operation in `status` (tests): `secs` is its run time once it finished.
 #[cfg(test)]
 pub(crate) async fn insert_test_operation(state: &Arc<AppState>, id: &str, status: &'static str, secs: u64) {
     let mut op = Operation::new(id, "z_sendmany", json!({}));
     op.status = status;
     op.secs = secs;
-    if status == "success" {
-        op.result = Some(json!({ "txid": "00" }));
+    match status {
+        "success" => op.result = Some(json!({ "txid": "00" })),
+        "failed" => op.error = Some(json!({ "code": code::WALLET_ERROR, "message": "test failure" })),
+        _ => {}
     }
     state.operations.lock().await.insert(id.to_string(), op);
 }
@@ -2449,6 +2544,20 @@ pub(crate) async fn operation_status(state: &Arc<AppState>, id: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transparent merge never counts more UTXOs than the shielding
+    /// selection of the wallet libraries spends (1,333), whatever fits.
+    #[test]
+    fn a_transparent_merge_takes_what_the_shielding_selection_spends() {
+        use crate::tx_size::{DEFAULT_MAX_TX_BYTES, LIBRARY_SHIELD_INPUTS, shield_inputs_under};
+        assert!(crate::mining::max_utxo_inputs(DEFAULT_MAX_TX_BYTES) > LIBRARY_SHIELD_INPUTS);
+        assert_eq!(transparent_merge_fit(DEFAULT_MAX_TX_BYTES), LIBRARY_SHIELD_INPUTS);
+        assert_eq!(transparent_merge_fit(0), LIBRARY_SHIELD_INPUTS);
+        // Under a lower size limit the transaction's size binds first.
+        let n = transparent_merge_fit(100_000);
+        assert_eq!(n, crate::mining::max_utxo_inputs(100_000));
+        assert!(n <= shield_inputs_under(100_000));
+    }
 
     /// ZIP 219 on Mainnet: a Sapling-only recipient can be paid into the last
     /// block before NU8, not into NU8's first; an unknown height leaves the

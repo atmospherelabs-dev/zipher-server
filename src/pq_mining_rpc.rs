@@ -6,8 +6,9 @@
 //! - `z_listunspent minconf maxconf false ["<bonsai address>"]`: that
 //!   address's coins, coinbase rewards with `generated` and `category`.
 //! - `z_shieldcoinbase "<bonsai address>" "<Ironwood address>"|"ANY_ORCHARD"
-//!   ( fee limit )`: its mature coinbase rewards into Ironwood, this wallet's
-//!   or another's (a pool's payout wallet), as an async operation.
+//!   ( fee limit "memo" "privacyPolicy" )`: its mature coinbase rewards into
+//!   Ironwood, this wallet's or another's (a pool's payout wallet), as an
+//!   async operation (no memo: one is refused).
 //! - `z_getbalance "address" ( minconf )`: a Bonsai, transparent or shielded
 //!   address of this wallet.
 
@@ -20,8 +21,11 @@ use crate::rpc::{AppState, RpcError, RpcResult, code};
 use crate::send_rpc::Ctx;
 
 /// Coins one `z_shieldcoinbase` from a Bonsai address takes when no limit
-/// is given (the wallet libraries' and zecd's default).
-pub const SHIELD_DEFAULT_LIMIT: usize = 20;
+/// is given: the wallet libraries' cap on one post-quantum shielding
+/// (`MAX_SHIELDED_COINS`), as zecd. Each input carries a 7,812-byte
+/// signature, so 20 inputs are about 158 KB; up to what fits under
+/// `max_tx_bytes` (30 at the default 250,000) can be asked for.
+pub const SHIELD_DEFAULT_LIMIT: usize = zcash_client_sqlite::wallet::pq_transparent::MAX_SHIELDED_COINS;
 
 fn wallet_err(e: impl std::fmt::Display) -> RpcError {
     RpcError::new(code::WALLET_ERROR, e.to_string())
@@ -173,9 +177,22 @@ pub async fn listunspent(
     Ok(Value::Array(rows))
 }
 
-/// `z_shieldcoinbase "<bonsai address>" "toaddress"|"ANY_ORCHARD" ( fee limit )`.
-pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], from: &str) -> RpcResult {
-    let network = state.config.chain.network();
+/// The checked arguments of `z_shieldcoinbase` from a Bonsai address.
+#[derive(Debug, PartialEq, Eq)]
+struct ShieldArgs {
+    /// `"shield"` (this wallet's own Ironwood pool) or a Unified Address
+    /// with an Orchard receiver, paid in Ironwood.
+    destination: String,
+    /// At most this many coins (the caller's `limit`, within what fits).
+    limit: usize,
+}
+
+/// `z_shieldcoinbase "<bonsai address>" "toaddress"|"ANY_ORCHARD" ( fee limit "memo" "privacyPolicy" )`'s
+/// arguments, checked in order as the transparent call checks them: `fee`
+/// accepted and ignored, `limit` (default 20, 0 as many as fit), `memo`
+/// (hex; refused when given: the shielded output cannot carry one) and
+/// `privacyPolicy` (must allow revealed senders).
+fn shield_args(network: &crate::net::Network, params: &[Value]) -> Result<ShieldArgs, RpcError> {
     let to = params
         .get(1)
         .and_then(Value::as_str)
@@ -183,7 +200,7 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
     let destination = if to == "ANY_ORCHARD" {
         "shield".to_string()
     } else {
-        match crate::lean_pq::ironwood_receiver(&network, to) {
+        match crate::lean_pq::ironwood_receiver(network, to) {
             Ok(Some(_)) => to.to_string(),
             Ok(None) => {
                 return Err(RpcError::new(
@@ -210,6 +227,64 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
             None => return Err(param_err("Invalid parameter, limit must be an integer")),
         },
     };
+    // The post-quantum payment builder pays the Ironwood output with an
+    // empty memo: a memo is refused rather than dropped.
+    if crate::send_rpc::parse_memo(params.get(4))?.is_some() {
+        return Err(param_err("A memo cannot be attached when shielding post-quantum coins"));
+    }
+    crate::transparent_rpc::shield_privacy(params.get(5))?;
+    Ok(ShieldArgs { destination, limit })
+}
+
+/// The send of a shielding from Bonsai key `key`: the request is identified
+/// by its arguments, not by the coins found to shield.
+fn shield_work(key: u32, args: &ShieldArgs) -> crate::send_rpc::Work {
+    shield_work_of(key, &args.destination, args.limit)
+}
+
+fn shield_work_of(key: u32, destination: &str, limit: usize) -> crate::send_rpc::Work {
+    crate::send_rpc::Work::PqSend {
+        source: PqSource::Bonsai,
+        to: destination.to_string(),
+        amount: None,
+        min_conf: 1,
+        pick: PqPick { key: Some(key), coinbase_only: true, limit: Some(limit) },
+    }
+}
+
+/// The ways a retry of this shielding was claimed: as 0.6.1 hashes it, then
+/// as 0.6.0 did (the count it found, at most `limit`).
+fn shield_candidates(key: u32, args: &ShieldArgs) -> impl Iterator<Item = crate::send_rpc::Work> + '_ {
+    std::iter::once(shield_work(key, args)).chain(
+        (1..=args.limit).rev().map(move |n| shield_work_of(key, &args.destination, n).keyed_as_060("z_shieldcoinbase")),
+    )
+}
+
+/// Coins counted and their total in zatoshis.
+type Coins = (usize, u64);
+
+/// What one shielding takes and leaves of the mature coins `mature`
+/// (shielding, remaining), the `limit` largest first. None is -6, as for
+/// transparent coinbase.
+fn shield_plan(mut mature: Vec<u64>, limit: usize) -> Result<(Coins, Coins), RpcError> {
+    if mature.is_empty() {
+        return Err(RpcError::new(
+            code::INSUFFICIENT_FUNDS,
+            "Could not find any mature post-quantum coinbase funds to shield.",
+        ));
+    }
+    mature.sort_unstable_by(|a, b| b.cmp(a));
+    let (taken, rest) = mature.split_at(limit.min(mature.len()));
+    Ok(((taken.len(), taken.iter().sum()), (rest.len(), rest.iter().sum())))
+}
+
+/// `z_shieldcoinbase "<bonsai address>" "toaddress"|"ANY_ORCHARD" ( fee limit "memo" "privacyPolicy" )`.
+/// Arguments first, then the unlock (-13), then the funds (-6); a retry
+/// under an `Idempotency-Key` the first call used is answered from the key
+/// before the funds (`{"opid"}` alone, its operation the first call's txid).
+pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], from: &str) -> RpcResult {
+    let network = state.config.chain.network();
+    let args = shield_args(&network, params)?;
     let Some(h) = state.backend.handle() else {
         return Err(wallet_err("post-quantum coins need the node store"));
     };
@@ -221,7 +296,12 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
         ));
     }
     let (account, key) = own_key(h, from).await?;
-    let mut mature: Vec<u64> = {
+    let context = json!({ "fromaddress": from, "toaddress": params.get(1).cloned().unwrap_or(Value::Null) });
+    if let Some(retry) = crate::send_rpc::key_replays(state, ctx, "z_shieldcoinbase", shield_candidates(key, &args))? {
+        let opid = crate::send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, retry).await;
+        return Ok(json!({ "opid": opid }));
+    }
+    let mature: Vec<u64> = {
         let s = h.store.lock().await;
         let target = s.pq_next_height();
         s.pq_utxos
@@ -236,27 +316,15 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
             .map(|u| u.value_zat)
             .collect()
     };
-    if mature.is_empty() {
-        return Err(wallet_err("Could not find any mature post-quantum coinbase funds to shield."));
-    }
-    mature.sort_unstable_by(|a, b| b.cmp(a));
-    let n = limit.min(mature.len());
-    let (taken, rest) = mature.split_at(n);
+    let (shielding, remaining) = shield_plan(mature, args.limit)?;
     let zec = |v: u64| crate::wallet::zec_amount(zcash_protocol::value::Zatoshis::const_from_u64(v));
-    let work = crate::send_rpc::Work::PqSend {
-        source: PqSource::Bonsai,
-        to: destination,
-        amount: None,
-        min_conf: 1,
-        pick: PqPick { key: Some(key), coinbase_only: true, limit: Some(n) },
-    };
-    let context = json!({ "fromaddress": from, "toaddress": params.get(1).cloned().unwrap_or(Value::Null) });
+    let work = shield_work(key, &args);
     let opid = crate::send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, work).await;
     Ok(json!({
-        "remainingUTXOs": rest.len(),
-        "remainingValue": zec(rest.iter().sum()),
-        "shieldingUTXOs": n,
-        "shieldingValue": zec(taken.iter().sum()),
+        "remainingUTXOs": remaining.0,
+        "remainingValue": zec(remaining.1),
+        "shieldingUTXOs": shielding.0,
+        "shieldingValue": zec(shielding.1),
         "opid": opid,
     }))
 }
@@ -329,4 +397,91 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         _ => b.spendable,
     };
     Ok(json!(crate::wallet::zec_amount(value)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NET: crate::net::Network = crate::net::Network::TestNetwork;
+
+    fn args(params: Value) -> Result<ShieldArgs, RpcError> {
+        shield_args(&NET, params.as_array().unwrap())
+    }
+
+    /// From a Bonsai address the call takes the transparent call's
+    /// arguments, checked the same way: `memo` and `privacyPolicy` are not
+    /// ignored. A memo is refused (the Ironwood output is paid without one)
+    /// rather than dropped; a policy that hides senders is refused.
+    #[test]
+    fn memo_and_privacy_policy_are_checked_as_for_transparent_coinbase() {
+        let ok = |p: Value| args(p.clone()).unwrap_or_else(|e| panic!("{p}: {}", e.message));
+        let max = crate::lean_pq::max_inputs(PqSource::Bonsai);
+        assert_eq!(ok(json!(["b", "ANY_ORCHARD"])), ShieldArgs { destination: "shield".into(), limit: 20.min(max) });
+        assert_eq!(ok(json!(["b", "ANY_ORCHARD", null, 0])).limit, max);
+        assert_eq!(ok(json!(["b", "ANY_ORCHARD", null, 3])).limit, 3);
+        for p in [
+            json!(["b", "ANY_ORCHARD", null, null, null]),
+            json!(["b", "ANY_ORCHARD", null, null, ""]),
+            json!(["b", "ANY_ORCHARD", 0.0001, 5, null, "AllowRevealedSenders"]),
+            json!(["b", "ANY_ORCHARD", null, null, "", "NoPrivacy"]),
+            json!(["b", "ANY_ORCHARD", null, null, null, "AllowFullyTransparent"]),
+        ] {
+            ok(p);
+        }
+        let refused = |p: Value| args(p).unwrap_err();
+        let e = refused(json!(["b", "ANY_ORCHARD", null, null, "cafe"]));
+        assert_eq!(e.code, code::INVALID_PARAMETER);
+        assert_eq!(e.message, "A memo cannot be attached when shielding post-quantum coins");
+        // A malformed memo is the shared memo error, as for transparent coinbase.
+        assert_eq!(refused(json!(["b", "ANY_ORCHARD", null, null, "zz"])).code, code::INVALID_PARAMETER);
+        assert_eq!(refused(json!(["b", "ANY_ORCHARD", null, null, 5])).code, code::TYPE_ERROR);
+        for policy in ["FullPrivacy", "AllowRevealedAmounts", "AllowRevealedRecipients", "LegacyCompat", "Bogus"] {
+            let e = refused(json!(["b", "ANY_ORCHARD", null, null, null, policy]));
+            assert_eq!(e.code, code::INVALID_PARAMETER, "{policy}");
+        }
+        // In order: fee, then limit, then memo, then the policy.
+        assert_eq!(refused(json!(["b", "ANY_ORCHARD", "1", -1, "cafe", "FullPrivacy"])).code, code::TYPE_ERROR);
+        let e = refused(json!(["b", "ANY_ORCHARD", null, -1, "cafe", "FullPrivacy"]));
+        assert!(e.message.contains("negative"), "{}", e.message);
+        let e = refused(json!(["b", "ANY_ORCHARD", null, null, "cafe", "FullPrivacy"]));
+        assert!(e.message.contains("memo"), "{}", e.message);
+    }
+
+    /// No mature coinbase is -6 (as for transparent coinbase), not -4.
+    #[test]
+    fn no_mature_coinbase_is_insufficient_funds() {
+        let e = shield_plan(vec![], 20).unwrap_err();
+        assert_eq!(e.code, code::INSUFFICIENT_FUNDS);
+        assert_eq!(shield_plan(vec![3, 9, 5, 1], 2).unwrap(), ((2, 14), (2, 4)));
+        assert_eq!(shield_plan(vec![3, 9], 20).unwrap(), ((2, 12), (0, 0)));
+    }
+
+    /// The request's identity is its arguments: a retry hashes the same
+    /// whatever coins are there, and a key claimed by 0.6.0 (which hashed
+    /// the count it found) is still recognised, never a different request.
+    #[test]
+    fn a_retry_is_recognised_by_its_arguments() {
+        let a = ShieldArgs { destination: "shield".into(), limit: 20 };
+        let first = shield_work(7, &a).canonical_hash("z_shieldcoinbase");
+        assert_eq!(shield_candidates(7, &a).next().unwrap().canonical_hash("z_shieldcoinbase"), first);
+        // As 0.6.0 hashed a shielding of 3 coins found.
+        let v060 = {
+            use sha2::{Digest, Sha256};
+            let pick = PqPick { key: Some(7), coinbase_only: true, limit: Some(3) };
+            let mut h = Sha256::new();
+            h.update(b"z_shieldcoinbase\0");
+            h.update(format!("pqsend|Bonsai|shield|max|1|{pick:?}").as_bytes());
+            hex::encode(h.finalize())
+        };
+        let hashes: Vec<String> = shield_candidates(7, &a).map(|w| w.canonical_hash("z_shieldcoinbase")).collect();
+        assert_eq!(hashes.len(), 21);
+        assert_eq!(hashes.iter().filter(|h| **h == v060).count(), 1, "the 0.6.0 key is found");
+        assert!(!hashes[1..].contains(&first), "a 0.6.1 key is never taken for a 0.6.0 one");
+        // Another key, destination or a smaller limit is another request.
+        let other = ShieldArgs { destination: "shield".into(), limit: 2 };
+        let theirs: Vec<String> = shield_candidates(7, &other).map(|w| w.canonical_hash("z_shieldcoinbase")).collect();
+        assert!(!theirs.contains(&first) && !theirs.contains(&v060));
+        assert_ne!(shield_work(8, &a).canonical_hash("z_shieldcoinbase"), first);
+    }
 }

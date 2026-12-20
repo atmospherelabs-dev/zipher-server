@@ -498,6 +498,18 @@ impl Store {
     }
 
     /// PQ coins of `account` at `target`: (spendable, not deep enough or held).
+    /// Bonsai coins `z_gettotalbalance minconf` counts: mature, not held by
+    /// an unmined spend, and at least `minconf` deep (mined coins have at
+    /// least 1). Unmined Bonsai outputs to us are counted by the store's
+    /// own `total_balance` at minconf 0.
+    pub fn pq_total(&self, account: u32, target: u32, minconf: u32) -> u64 {
+        self.pq_utxos
+            .iter()
+            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)))
+            .map(|u| u.value_zat)
+            .sum()
+    }
+
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
         self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
             if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
@@ -1893,6 +1905,11 @@ mod tests {
         assert!(s.pq_keys[0].used, "a coin marks its key used");
         assert_eq!(s.pq_balance(0, 160), (1_000_000, 0), "10 confirmations at 160");
         assert_eq!(s.pq_balance(0, 155), (0, 1_000_000));
+        // z_gettotalbalance follows its minconf (it counted only coins 10 deep).
+        assert_eq!(s.pq_total(0, 155, 1), 1_000_000, "5 confirmations, minconf 1");
+        assert_eq!(s.pq_total(0, 155, 0), 1_000_000, "minconf 0 counts mined coins");
+        assert_eq!(s.pq_total(0, 155, 6), 0, "not 6 deep");
+        assert_eq!(s.pq_total(0, 160, 10), 1_000_000);
         s.pq_utxos[0].pending = Some(([8; 32], 300));
         s.replace_pq_utxos(&reported).unwrap();
         assert_eq!(s.pq_utxos[0].pending, Some(([8; 32], 300)), "a hold survives a refresh");
@@ -1990,6 +2007,67 @@ mod tests {
         let changed = [json!("bonsai"), json!(to), json!(0.31)];
         let e = crate::pq_rpc::zipherd_pqsend(&state, &ctx, &changed).await.unwrap_err();
         assert!(e.message.contains("different request"), "{}", e.message);
+    }
+
+    /// `z_shieldcoinbase` from a Bonsai address with no mature coinbase is
+    /// -6; a retry under the Idempotency-Key of a shielding already sent
+    /// (its coins spent) answers from the key, for a key of this release and
+    /// one of 0.6.0 (which hashed the count found), and reports its txid.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_bonsai_shieldcoinbase_retry_answers_from_its_key() {
+        use serde_json::{Value, json};
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let addr = new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let key = s.pq_key_by_address(&addr).unwrap().index;
+        let state = crate::send_scale::test_wallet(dir.path(), s, "http://127.0.0.1:1", fixture_seed()).await;
+        let call = |k: Option<&str>, params: Value| {
+            let state = std::sync::Arc::clone(&state);
+            let ctx = crate::send_rpc::Ctx { idempotency_key: k.map(str::to_string), principal: None };
+            async move { crate::transparent_rpc::z_shieldcoinbase(&state, &ctx, params.as_array().unwrap()).await }
+        };
+        let params = json!([addr, "ANY_ORCHARD"]);
+        for k in [None, Some("k-new")] {
+            let e = call(k, params.clone()).await.unwrap_err();
+            assert_eq!(e.code, crate::rpc::code::INSUFFICIENT_FUNDS, "{k:?}: {}", e.message);
+        }
+        let hash = |pick: PqPick, marked: bool| {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(format!("z_shieldcoinbase\0pqsend|Bonsai|shield|max|1|{pick:?}").as_bytes());
+            if marked {
+                h.update(b"|limit-asked");
+            }
+            hex::encode(h.finalize())
+        };
+        let limit = 20.min(max_inputs(PqSource::Bonsai));
+        let sent = [
+            ("k-061", hash(PqPick { key: Some(key), coinbase_only: true, limit: Some(limit) }, true), "c3"),
+            ("k-060", hash(PqPick { key: Some(key), coinbase_only: true, limit: Some(3) }, false), "d4"),
+        ];
+        {
+            let mut store = state.store.lock().unwrap();
+            for (k, h, txid) in &sent {
+                assert_eq!(store.claim(k, "z_shieldcoinbase", h).unwrap(), crate::store::KeyState::New);
+                store.record_prepared(Some(k), &txid.repeat(32), b"raw", 5_000_000).unwrap();
+            }
+        }
+        for (k, _, txid) in sent {
+            let v = call(Some(k), params.clone()).await.unwrap_or_else(|e| panic!("{k}: {}", e.message));
+            let opid = v["opid"].as_str().unwrap().to_string();
+            let mut status = Value::Null;
+            for _ in 0..300 {
+                status = crate::send_rpc::operation_status(&state, &opid).await.unwrap();
+                if status["status"] == json!("success") || status["status"] == json!("failed") {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            assert_eq!(status["result"]["txid"], json!(txid.repeat(32)), "{k}: {status}");
+        }
+        // The key with another limit is another request: not a retry.
+        let e = call(Some("k-061"), json!([addr, "ANY_ORCHARD", null, 2])).await.unwrap_err();
+        assert_eq!(e.code, crate::rpc::code::INSUFFICIENT_FUNDS, "{}", e.message);
     }
 
     /// The libraries' public fixture seed (bytes 00..1f), not a wallet's.
