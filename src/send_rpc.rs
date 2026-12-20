@@ -779,7 +779,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
         }
         policy.check(true, 0, 1)?;
         let filter = CoinbaseFilter::NonCoinbaseOnly;
-        let fit = crate::mining::max_utxo_inputs(crate::tx_size::max_tx_bytes());
+        let fit = transparent_merge_fit(crate::tx_size::max_tx_bytes());
         let cap = if transparent_limit == 0 { fit } else { transparent_limit.min(fit) };
         let counts = match state.backend.handle() {
             None => None,
@@ -852,6 +852,15 @@ const MERGE_DEFAULT_TRANSPARENT_LIMIT: usize = 50;
 /// zcashd's default `shielded_limit` (its Sapling default): notes one
 /// `z_mergetoaddress` merges.
 const MERGE_DEFAULT_SHIELDED_LIMIT: usize = 200;
+
+/// The most UTXOs one transparent `z_mergetoaddress` takes under `max_tx_bytes`:
+/// what fits the transaction, and never more than the shielding selection
+/// of the wallet libraries takes ([`crate::tx_size::shield_inputs_under`],
+/// the cap `z_shieldcoinbase` applies too), so the counts it reports are
+/// the UTXOs the build spends.
+fn transparent_merge_fit(max_tx_bytes: usize) -> usize {
+    crate::mining::max_utxo_inputs(max_tx_bytes).min(crate::tx_size::shield_inputs_under(max_tx_bytes))
+}
 
 /// A `z_mergetoaddress` limit: `null` is `default`, `0` as many as fit.
 fn merge_limit(v: Option<&Value>, default: usize, what: &str) -> Result<usize, RpcError> {
@@ -2454,6 +2463,20 @@ pub(crate) async fn operation_status(state: &Arc<AppState>, id: &str) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transparent merge never counts more UTXOs than the shielding
+    /// selection of the wallet libraries spends (1,333), whatever fits.
+    #[test]
+    fn a_transparent_merge_takes_what_the_shielding_selection_spends() {
+        use crate::tx_size::{DEFAULT_MAX_TX_BYTES, LIBRARY_SHIELD_INPUTS, shield_inputs_under};
+        assert!(crate::mining::max_utxo_inputs(DEFAULT_MAX_TX_BYTES) > LIBRARY_SHIELD_INPUTS);
+        assert_eq!(transparent_merge_fit(DEFAULT_MAX_TX_BYTES), LIBRARY_SHIELD_INPUTS);
+        assert_eq!(transparent_merge_fit(0), LIBRARY_SHIELD_INPUTS);
+        // Under a lower size limit the transaction's size binds first.
+        let n = transparent_merge_fit(100_000);
+        assert_eq!(n, crate::mining::max_utxo_inputs(100_000));
+        assert!(n <= shield_inputs_under(100_000));
+    }
 
     /// ZIP 219 on Mainnet: a Sapling-only recipient can be paid into the last
     /// block before NU8, not into NU8's first; an unknown height leaves the

@@ -162,7 +162,7 @@ pub fn max_shield_inputs() -> usize {
 }
 
 /// [`max_shield_inputs`] under `max` bytes (0: no limit).
-fn shield_inputs_under(max: usize) -> usize {
+pub(crate) fn shield_inputs_under(max: usize) -> usize {
     let fits_n = |n: usize| {
         max == 0 || Shape { transparent_inputs: n, ironwood_actions: 2, ..Default::default() }.bytes() <= max
     };

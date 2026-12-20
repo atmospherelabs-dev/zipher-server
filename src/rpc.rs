@@ -4144,6 +4144,39 @@ pub(crate) mod tests {
         assert_eq!((r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()), (json!(1), json!(0)), "{v}");
         assert_eq!(r["mergingTransparentValue"], zec(50_000), "{v}");
         assert_eq!(r["mergingNotes"], json!(0), "{v}");
+
+        // More UTXOs than the wallet libraries' shielding selection takes
+        // (1,333): 0 and a limit over that count only what the build spends.
+        {
+            let mut lean = s.backend.handle().unwrap().store.lock().await;
+            let a0 = lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
+            let reported: Vec<_> = (0..1_500u32)
+                .map(|i| crate::node_rpc::Utxo {
+                    address: a0.encoded.clone(),
+                    txid: {
+                        let mut t = [0x70u8; 32];
+                        t[..4].copy_from_slice(&i.to_le_bytes());
+                        t
+                    },
+                    index: 0,
+                    script: a0.script.clone(),
+                    value_zat: 100_000,
+                    height: 950,
+                })
+                .collect();
+            let coinbase = reported.iter().map(|u| ((u.txid, u.index), false)).collect();
+            lean.replace_utxos(&reported, &coinbase).unwrap();
+        }
+        assert!(crate::mining::max_utxo_inputs(crate::tx_size::max_tx_bytes()) > crate::tx_size::LIBRARY_SHIELD_INPUTS);
+        for limit in ["0", "5000"] {
+            let v = call(format!(r#"[["ANY_TADDR"],"{ua}",null,{limit},null,null,"AllowRevealedSenders"]"#)).await;
+            let r = &v["result"];
+            assert_eq!(
+                (r["mergingUTXOs"].clone(), r["remainingUTXOs"].clone()),
+                (json!(crate::tx_size::LIBRARY_SHIELD_INPUTS), json!(1_500 - crate::tx_size::LIBRARY_SHIELD_INPUTS)),
+                "{limit}: {v}"
+            );
+        }
     }
 
     #[tokio::test]
