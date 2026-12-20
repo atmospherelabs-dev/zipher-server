@@ -32,6 +32,12 @@ Versioning](https://semver.org/).
   libraries' shielding cap, as `z_shieldcoinbase` applies), not the 1,554
   that fit at the default `max_tx_bytes`. With only too-recent transparent
   funds it says they are not deep enough to shield yet (ZIP 315).
+- A transparent `z_mergetoaddress` pays the address it names (one of this
+  wallet's shielded addresses): exactly the merged outputs, less the fee,
+  with no change. It shielded to the wallet's internal address instead, so
+  the funds did not show as received at the named address.
+- `z_gettotalbalance` counts post-quantum (Bonsai) coins at the requested
+  `minconf`, like every other output; it counted only coins 10 blocks deep.
 - `z_getoperationstatus` and `z_getoperationresult` report `execution_secs`
   for failed operations too.
 - An unmined payment to the wallet's own Bonsai address is reported as

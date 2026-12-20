@@ -812,7 +812,7 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             "z_mergetoaddress",
             params,
             context,
-            Work::Shield { from: taddrs, filter, max_utxos },
+            Work::Shield { from: taddrs, filter, max_utxos, to: Some(to.clone()) },
         )
         .await;
         return Ok(merge_result(opid, counts.as_ref(), None));
@@ -940,6 +940,8 @@ pub enum Work {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
         max_utxos: Option<usize>,
+        /// `z_mergetoaddress`'s `toaddress` (encoded), paid the merged funds.
+        to: Option<String>,
     },
     /// `z_shieldcoinbase` from transparent addresses: up to `limit` mature
     /// coinbase outputs into one shielded payment to `to` (an encoded
@@ -1051,13 +1053,16 @@ impl Work {
                     h.update(format!("|max-notes|{n}").as_bytes());
                 }
             }
-            Work::Shield { from, filter, max_utxos } => {
+            Work::Shield { from, filter, max_utxos, to } => {
                 let mut addrs: Vec<String> =
                     from.iter().flatten().map(|a| hex::encode(crate::wallet::script_bytes(a))).collect();
                 addrs.sort();
                 h.update(format!("shield|{filter:?}|{}", addrs.join(";")).as_bytes());
                 if let Some(n) = max_utxos {
                     h.update(format!("|max-utxos|{n}").as_bytes());
+                }
+                if let Some(to) = to {
+                    h.update(format!("|to|{to}").as_bytes());
                 }
             }
             Work::ShieldCoinbase { from, to, memo, limit } => {
@@ -1167,11 +1172,18 @@ impl Work {
                 max_notes,
             },
             // Shield anything above dust; the fee is paid from the shielded value.
-            Work::Shield { from, filter, max_utxos } => send::Job::Shield {
+            Work::Shield { from, filter, max_utxos, to } => send::Job::Shield {
                 from,
                 filter,
                 threshold: zcash_protocol::value::Zatoshis::const_from_u64(10_000),
                 max_utxos,
+                to: match to {
+                    None => None,
+                    Some(to) => Some(
+                        crate::wallet::decode_address(&network, &to)
+                            .ok_or_else(|| RpcError::new(code::INVALID_ADDRESS, "Invalid toaddress"))?,
+                    ),
+                },
             },
             Work::ShieldCoinbase { from, to, memo, limit } => send::Job::ShieldCoinbase {
                 from,

@@ -1217,6 +1217,7 @@ mod tests {
                 from: None,
                 filter: zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
                 max_utxos,
+                to: None,
             }
             .canonical_hash("z_mergetoaddress")
         };

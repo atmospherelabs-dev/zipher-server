@@ -556,7 +556,7 @@ pub async fn zipherd_shield(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
         ctx,
         "zipherd_shield",
         params,
-        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs, max_utxos: None },
+        Work::Shield { from, filter: CoinbaseFilter::AllTransparentOutputs, max_utxos: None, to: None },
     )
     .await?;
     Ok(json!(txid))
@@ -663,6 +663,62 @@ mod tests {
         let coinbase = reported.iter().map(|u| ((u.txid, u.index), true)).collect();
         store.replace_utxos(&reported, &coinbase).unwrap();
         (store, keys, tip)
+    }
+
+    /// A transparent `z_mergetoaddress` pays the address it names (one of
+    /// this wallet's): exactly the picked outputs, less the fee, to that
+    /// receiver, with no change (it went to the internal address in 0.6.0).
+    #[test]
+    fn a_transparent_merge_pays_the_named_address() {
+        use crate::difftest::NET;
+        use crate::lean_db::{LeanAccountId, LeanDb, merge_to, propose_shield};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, tip) = coinbase_store(dir.path());
+        // The same outputs, as ordinary (non-coinbase) deposits, 200 deep.
+        let a = store.taddrs.iter().find(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap().clone();
+        let reported: Vec<_> = (1..=3u8)
+            .map(|n| crate::node_rpc::Utxo {
+                address: a.encoded.clone(),
+                txid: [0x40 + n; 32],
+                index: 0,
+                script: a.script.clone(),
+                value_zat: u64::from(n) * 1_000_000,
+                height: tip - 200,
+            })
+            .collect();
+        let coinbase = reported.iter().map(|u| ((u.txid, u.index), false)).collect();
+        store.replace_utxos(&reported, &coinbase).unwrap();
+        let own = crate::mining::consolidation_ua(&keys[0], NET).unwrap();
+        let to = wallet::decode_address(&NET, &own).unwrap();
+        let mut db = LeanDb::new(&mut store, NET);
+        let (shield, from) = propose_shield(
+            &mut db,
+            0,
+            None,
+            zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+            zcash_protocol::value::Zatoshis::const_from_u64(10_000),
+            Some(2),
+        )
+        .unwrap();
+        let picked: Vec<u64> =
+            shield.steps().first().transparent_inputs().iter().map(|i| u64::from(i.txout().value())).collect();
+        let mut sorted = picked.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![1_000_000, 2_000_000], "the two smallest (transparent_limit 2)");
+        let p = merge_to(&mut db, LeanAccountId(0), &from, &shield, &to).unwrap();
+        let step = p.steps().first();
+        let mut spent: Vec<u64> = step.transparent_inputs().iter().map(|i| u64::from(i.txout().value())).collect();
+        spent.sort_unstable();
+        assert_eq!(spent, sorted, "exactly the picked outputs");
+        assert!(step.shielded_inputs().is_none(), "no notes");
+        let payments = step.transaction_request().payments();
+        assert_eq!(payments.len(), 1);
+        let pay = &payments[&0];
+        assert_eq!(pay.recipient_address().encode(), own, "paid to the named address");
+        let fee = u64::from(step.balance().fee_required());
+        assert_eq!(u64::from(pay.amount().unwrap()), 3_000_000 - fee, "the inputs less the fee");
+        let change: u64 = step.balance().proposed_change().iter().map(|c| u64::from(c.value())).sum();
+        assert_eq!(change, 0, "no change value");
     }
 
     /// The destination, limit and memo reach the transaction: the largest

@@ -153,11 +153,15 @@ pub enum Job {
     /// `from = None` means every transparent address of the account.
     /// `max_utxos` (node store, `z_mergetoaddress`): only that many outputs,
     /// smallest first (`lean_db::merge_utxos`), picked when it is built.
+    /// `to` (node store, `z_mergetoaddress`): the wallet's own shielded
+    /// address the merged funds are paid to; `None` shields to the wallet's
+    /// internal address.
     Shield {
         from: Option<Vec<TransparentAddress>>,
         filter: CoinbaseFilter,
         threshold: Zatoshis,
         max_utxos: Option<usize>,
+        to: Option<Address>,
     },
     /// `z_shieldcoinbase`: up to `limit` mature coinbase outputs of `from`
     /// (`None`: every transparent address of the account), largest first,
