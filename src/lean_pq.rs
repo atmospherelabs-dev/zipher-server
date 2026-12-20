@@ -498,6 +498,18 @@ impl Store {
     }
 
     /// PQ coins of `account` at `target`: (spendable, not deep enough or held).
+    /// Bonsai coins `z_gettotalbalance minconf` counts: mature, not held by
+    /// an unmined spend, and at least `minconf` deep (mined coins have at
+    /// least 1). Unmined Bonsai outputs to us are counted by the store's
+    /// own `total_balance` at minconf 0.
+    pub fn pq_total(&self, account: u32, target: u32, minconf: u32) -> u64 {
+        self.pq_utxos
+            .iter()
+            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)))
+            .map(|u| u.value_zat)
+            .sum()
+    }
+
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
         self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
             if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
@@ -1893,6 +1905,11 @@ mod tests {
         assert!(s.pq_keys[0].used, "a coin marks its key used");
         assert_eq!(s.pq_balance(0, 160), (1_000_000, 0), "10 confirmations at 160");
         assert_eq!(s.pq_balance(0, 155), (0, 1_000_000));
+        // z_gettotalbalance follows its minconf (it counted only coins 10 deep).
+        assert_eq!(s.pq_total(0, 155, 1), 1_000_000, "5 confirmations, minconf 1");
+        assert_eq!(s.pq_total(0, 155, 0), 1_000_000, "minconf 0 counts mined coins");
+        assert_eq!(s.pq_total(0, 155, 6), 0, "not 6 deep");
+        assert_eq!(s.pq_total(0, 160, 10), 1_000_000);
         s.pq_utxos[0].pending = Some(([8; 32], 300));
         s.replace_pq_utxos(&reported).unwrap();
         assert_eq!(s.pq_utxos[0].pending, Some(([8; 32], 300)), "a hold survives a refresh");

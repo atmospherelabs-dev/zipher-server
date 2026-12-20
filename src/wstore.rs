@@ -1005,10 +1005,9 @@ impl WalletOps for LeanOps<'_> {
         let id = self.id()?;
         let (transparent, private) = self.store.total_balance(id, minconf)?;
         let target = self.store.verified_tip() + 1;
-        let (pq_spendable, pq_pending) = self.store.pq_balance(id, target);
-        // Bonsai coins are counted as transparent (from NU8); their
-        // depth rule is the store's own.
-        let pq = if minconf == 0 { pq_spendable + pq_pending } else { pq_spendable };
+        // Bonsai coins are counted as transparent (from NU8), at the same
+        // `minconf` as everything else.
+        let pq = self.store.pq_total(id, target, minconf);
         Ok(Some((transparent + pq, private)))
     }
     fn balances(&self, policy: ConfirmationsPolicy) -> Result<wallet::Balances> {
