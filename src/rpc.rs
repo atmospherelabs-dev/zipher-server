@@ -379,202 +379,480 @@ fn envelope_error(id: Value, e: RpcError, v2: bool) -> Response {
     (status, axum::Json(body)).into_response()
 }
 
+/// Every method zipherd serves, with its help text. The first line is the
+/// call's signature (what `help` lists); `help "method"` prints all of it:
+/// arguments by position with their defaults and units, then notable errors.
+/// Keep it in step with the method's argument parsing.
 const METHODS: &[(&str, &str)] = &[
-    ("sendmany", "sendmany \"\" {\"address\":amount,...} ( minconf )"),
-    ("sendtoaddress", "sendtoaddress \"address\" amount"),
-    ("walletlock", "walletlock"),
-    ("walletpassphrase", "walletpassphrase \"passphrase\" timeout"),
-    ("z_getoperationresult", "z_getoperationresult ( [\"operationid\",...] )"),
-    ("z_getoperationstatus", "z_getoperationstatus ( [\"operationid\",...] )"),
-    ("z_listoperationids", "z_listoperationids ( \"status\" )"),
+    (
+        "sendmany",
+        "sendmany \"\" {\"address\":amount,...} ( minconf \"comment\" [\"address\",...] replaceable conf_target \"estimate_mode\" fee_rate verbose )\n\
+         Pays several recipients in one transaction from the wallet's shielded (Orchard/Ironwood) notes; returns the txid.\n\
+         1. \"\" (string) dummy: \"\", \"*\" or null.\n\
+         2. amounts (object) address: amount in ZEC (at most 8 decimals). Each address once.\n\
+         3. minconf (numeric, optional) confirmations the spent notes need; omitted or 0: the defaults (3 for the wallet's own change, 10 for received funds).\n\
+         4. comment: ignored. 5. subtractfeefrom: only [] or null (fee subtraction is not supported).\n\
+         6.-8. replaceable, conf_target, estimate_mode: ignored.\n\
+         9. fee_rate: refused unless null or false (fees follow ZIP 317).\n\
+         10. verbose (boolean, default false) answer {\"txid\", \"fee_reason\": \"ZIP 317\"}.\n\
+         Honours the Idempotency-Key header. Recipients that cannot fit one transaction are refused (use zipherd_payout).\n\
+         Errors: -13 locked, -6 insufficient funds, -5 bad address, -8 bad argument.",
+    ),
+    (
+        "sendtoaddress",
+        "sendtoaddress \"address\" amount ( \"comment\" \"comment_to\" subtractfeefromamount replaceable conf_target \"estimate_mode\" avoid_reuse fee_rate verbose \"memo\" )\n\
+         Pays one recipient from the wallet's shielded (Orchard/Ironwood) notes; returns the txid.\n\
+         1. address (string) a Unified, transparent, TEX or Bonsai address. 2. amount (numeric) ZEC, at most 8 decimals, above 0.\n\
+         3.-4. comment, comment_to: ignored. 5. subtractfeefromamount: only false or null.\n\
+         6.-9. replaceable, conf_target, estimate_mode, avoid_reuse: ignored.\n\
+         10. fee_rate: refused unless null or false (fees follow ZIP 317).\n\
+         11. verbose (boolean, default false) answer {\"txid\", \"fee_reason\": \"ZIP 317\"}.\n\
+         12. memo (hex string, optional) at most 512 bytes, shielded recipients only.\n\
+         Honours the Idempotency-Key header.\n\
+         Errors: -13 locked, -6 insufficient funds, -5 bad address, -8 memo for a transparent recipient or bad argument.",
+    ),
+    ("walletlock", "walletlock\nForgets the decrypted seed now; sends need walletpassphrase again."),
+    (
+        "walletpassphrase",
+        "walletpassphrase \"passphrase\" timeout\n\
+         Unlocks the wallet's seed for sends for timeout seconds (at most 100,000,000), then locks it again.\n\
+         Also starts post-quantum key discovery in the background (from NU8). One call at a time.\n\
+         Errors: -14 wrong passphrase, -3 missing timeout, -4 another passphrase call is running.",
+    ),
+    (
+        "z_getoperationresult",
+        "z_getoperationresult ( [\"operationid\",...] )\n\
+         Finished operations (success or failed), oldest first, and forgets them. Omitted, null or [] is every operation.\n\
+         A successful send's result is {\"txid\"}. Operations live in memory: a restart forgets them (zipherd_sendstatus by Idempotency-Key does not).\n\
+         Errors: -8 malformed operation id.",
+    ),
+    (
+        "z_getoperationstatus",
+        "z_getoperationstatus ( [\"operationid\",...] )\n\
+         Status objects of operations, oldest first, without consuming them: id, status (queued, executing, success, failed), creation_time,\n\
+         method, params (the call's named context), result or error, and execution_secs once finished. Omitted, null or [] is every operation.\n\
+         Errors: -8 malformed operation id.",
+    ),
+    (
+        "z_listoperationids",
+        "z_listoperationids ( \"status\" )\nOperation ids, oldest first, optionally only those in one status.",
+    ),
     (
         "z_sendmany",
-        "z_sendmany \"fromaddress\"|\"ANY_ORCHARD\"|\"ANY_TADDR\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf fee \"privacyPolicy\" )",
+        "z_sendmany \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf fee \"privacyPolicy\" )\n\
+         Pays the recipients as an async operation; returns the operation id (poll z_waitforoperation or z_getoperationstatus).\n\
+         1. fromaddress (string) ANY_SHIELDED, ANY_ORCHARD, ANY_IRONWOOD or ANY_ZADDR (Orchard and Ironwood notes), or one of this\n\
+            wallet's shielded/Unified addresses; ANY_TADDR or one of its transparent addresses spends transparent outputs.\n\
+         2. amounts (array) objects with only address, amount (ZEC; 0 allowed for a shielded recipient: a memo-only payment) and memo (hex, at most 512 bytes, shielded only). Each address once.\n\
+         3. minconf (numeric, optional) omitted or 0: the default depths (3 for change, 10 for received funds).\n\
+         4. fee (numeric, optional) accepted and ignored (logged); the ZIP 317 fee is paid. Negative or non-numeric: -3.\n\
+         5. privacyPolicy (string, default FullPrivacy; LegacyCompat means FullPrivacy) AllowRevealedAmounts, AllowRevealedRecipients\n\
+            (to pay transparent, TEX or Bonsai addresses), AllowRevealedSenders (to spend transparent funds), AllowFullyTransparent,\n\
+            AllowLinkingAccountAddresses or NoPrivacy.\n\
+         Honours the Idempotency-Key header. Errors: -8 unknown key, repeated address, policy too strict; -5 bad or foreign fromaddress.",
     ),
-    ("gettransaction", "gettransaction \"txid\" ( include_watchonly verbose asOfHeight )"),
+    (
+        "gettransaction",
+        "gettransaction \"txid\" ( include_watchonly verbose asOfHeight )\n\
+         A wallet transaction in Bitcoin Core's shape (details, hex, status mined/waiting/expired, expiryheight, confirmations).\n\
+         2. include_watchonly (boolean) accepted. 3. verbose (boolean) accepted. 4. asOfHeight: only omitted, null or -1.\n\
+         Errors: -8 malformed txid or a past asOfHeight; -5 not a wallet transaction; -28 while the wallet loads.",
+    ),
     (
         "listsinceblock",
-        "listsinceblock ( \"blockhash\" target_confirmations include_watchonly include_removed include_change asOfHeight )  (an unknown well-formed hash replays all history; asOfHeight only -1)",
+        "listsinceblock ( \"blockhash\" target_confirmations include_watchonly include_removed include_change asOfHeight )\n\
+         Wallet entries in blocks after blockhash (omitted or \"\": all history) and unmined ones, plus lastblock (always a hash; 64 zeros\n\
+         when none can be named yet). An unknown well-formed hash replays all history: credit once per txid, pool and vout.\n\
+         2. target_confirmations (numeric, default 1, at least 1). 3. include_watchonly (boolean) accepted.\n\
+         4. include_removed (boolean, default true). 5. include_change: only false. 6. asOfHeight: only omitted, null or -1.\n\
+         Errors: -5 malformed hash, -8 include_change true or a past asOfHeight.",
     ),
-    ("listtransactions", "listtransactions ( \"*\" count skip include_watchonly asOfHeight )"),
-    ("zipherd_listevents", "zipherd_listevents ( after_id limit )  (event log, oldest first)"),
+    (
+        "listtransactions",
+        "listtransactions ( \"*\" count skip include_watchonly asOfHeight )\n\
+         The most recent count entries (default 10) after skipping skip (default 0), oldest first.\n\
+         1. \"*\" or null (labels are not supported). 4. include_watchonly (boolean) accepted. 5. asOfHeight: only omitted, null or -1.",
+    ),
+    (
+        "zipherd_listevents",
+        "zipherd_listevents ( after_id limit )\n\
+         The event log (deposit.*, withdrawal.*, coinbase.*), oldest first, with delivery status and last_id.\n\
+         1. after_id (numeric, default 0) events after this id. 2. limit (numeric, 1 to 1000, default 100).",
+    ),
     (
         "listunspent",
-        "listunspent ( minconf maxconf [\"address\",...] include_unsafe )  (transparent outputs, then unspent shielded notes as txid/vout entries with address \"\" for change; each entry names its pool; only mined funds, minconf 0 answers as 1; held notes left out; transparent only with listunspent_shielded = false)",
+        "listunspent ( minconf maxconf [\"address\",...] include_unsafe )\n\
+         Transparent outputs, then (node store) one entry per unspent shielded note; every entry names its pool\n\
+         (transparent, sapling, orchard or ironwood). Credit transparent deposits only from pool == \"transparent\" entries.\n\
+         1. minconf (numeric, default 1); 0 also lists outputs of unmined transactions (0 confirmations, never spendable).\n\
+         2. maxconf (numeric, default 9999999). 3. addresses: \"*\", one address or an array; [] is every address.\n\
+         4. include_unsafe (boolean, default true) false leaves out someone else's unmined payments.\n\
+         Notes held by an unmined send, an open PCZT or a mempool spend are left out. listunspent_shielded = false: transparent only, no pool.",
     ),
     (
         "z_listunspent",
-        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] asOfHeight includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; asOfHeight only -1)",
+        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] asOfHeight includeHeld )\n\
+         Unspent shielded notes in zcashd's shape (node store); only mined notes. With one Bonsai address of this wallet: its coins.\n\
+         1. minconf (default 1). 2. maxconf (default 9999999). 3. includeWatchonly (boolean, default false; needed on a watch-only wallet).\n\
+         4. addresses (array) filter. 5. asOfHeight: only omitted, null or -1.\n\
+         6. includeHeld (boolean, default false) also list notes held by an unmined send, an open PCZT or a mempool spend, with heldBy.\n\
+         Errors: -8 a past asOfHeight; -4 on the SDK store.",
     ),
     (
         "zipherd_listpolls",
-        "zipherd_listpolls  (open coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot; node store)",
+        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).",
     ),
     (
         "zipherd_vote",
-        "zipherd_vote \"round_id\" {\"proposal_id\": option_index|\"skip\", ...}  (cast this wallet's coinholder votes in an open poll from zipherd_listpolls: delegates its Ironwood notes held at the snapshot, then votes, in the background; again to resume or add choices; needs the unlocked wallet; node store)",
+        "zipherd_vote \"round_id\" {\"proposal_id\": option_index|\"skip\", ...}\n\
+         Casts this wallet's coinholder votes in an open poll from zipherd_listpolls: delegates its Ironwood notes held at the snapshot,\n\
+         then votes, in the background (follow with zipherd_votestatus). Call again to resume or add choices. Needs the unlocked wallet;\n\
+         spends nothing. Node store.",
     ),
     (
         "zipherd_votestatus",
-        "zipherd_votestatus ( \"round_id\" )  (progress of zipherd_vote in this process: running, the last run report and helper share tracking)",
+        "zipherd_votestatus ( \"round_id\" )\nProgress of zipherd_vote runs this process started: running, the last run's report and helper share tracking.",
     ),
     (
         "zipherd_notesummary",
-        "zipherd_notesummary  (unspent notes by pool, size and state: spendable, pending, immature, held, and held_by reason; node store)",
+        "zipherd_notesummary\nUnspent notes by pool, size bucket and state (spendable, pending, immature, held, and held_by reason), plus transparent outputs. Node store.",
     ),
     (
         "zipherd_importaddresses",
-        "zipherd_importaddresses [\"address\",...]  (record Unified Addresses another wallet, such as zecd, handed out for this wallet's key as handed out by this one, so listunspent lists notes there under those exact strings; other kinds of address are skipped; node store)",
+        "zipherd_importaddresses [\"address\",...]\n\
+         Records Unified Addresses another wallet (such as zecd) handed out for this wallet's key as handed out by this one, so\n\
+         listunspent lists notes there under those exact strings and their indices are not handed out again. Other kinds of address\n\
+         are skipped. Answers imported, already_known, skipped, not_ours and kept. Node store.",
     ),
-    ("validateaddress", "validateaddress \"address\""),
+    (
+        "validateaddress",
+        "validateaddress \"address\"\nisvalid, address, address_type (p2pkh, p2sh, sapling, unified, tex or post_quantum), receiver_types, isscript and ismine (an address made of this wallet's receivers at one diversifier index).",
+    ),
     (
         "z_mergetoaddress",
-        "z_mergetoaddress [\"fromaddress\",..] \"toaddress\" ( fee transparent_limit shielded_limit \"memo\" \"privacyPolicy\" )",
+        "z_mergetoaddress [\"fromaddress\",..] \"toaddress\" ( fee transparent_limit shielded_limit \"memo\" \"privacyPolicy\" )\n\
+         Merges many notes or UTXOs into one output as an async operation; answers mergingNotes, mergingShieldedValue, remainingNotes,\n\
+         remainingShieldedValue, mergingUTXOs, mergingTransparentValue, remainingUTXOs, remainingTransparentValue and opid\n\
+         (the SDK store answers only opid). Call again while remaining* is not 0.\n\
+         1. fromaddresses (array) ANY_SHIELDED or ANY_ORCHARD (Orchard and Ironwood notes), ANY_IRONWOOD (Ironwood only), this wallet's\n\
+            shielded addresses; or ANY_TADDR / this wallet's transparent addresses (non-coinbase UTXOs; coinbase: z_shieldcoinbase).\n\
+            Shielded and transparent sources go in separate calls. ANY_SPROUT and ANY_SAPLING are refused.\n\
+         2. toaddress (string) for transparent sources a shielded address of this wallet; a TEX address is refused.\n\
+         3. fee (numeric) accepted and ignored; the ZIP 317 fee is paid.\n\
+         4. transparent_limit (numeric, default 50) 5. shielded_limit (numeric, default 200): inputs one call merges, smallest first,\n\
+            never more than one transaction under max_tx_bytes holds; 0 means as many as fit. At most 1,333 UTXOs per call.\n\
+         6. memo (hex, optional) not with transparent sources. 7. privacyPolicy (default FullPrivacy) transparent sources need AllowRevealedSenders.\n\
+         Honours the Idempotency-Key header. Errors: -6 nothing to merge (or transparent funds not 10 confirmations deep yet), -8 bad argument.",
     ),
     (
         "z_shieldcoinbase",
-        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )  (mature coinbase, the limit largest outputs (default 50, 0 = as many as fit), into one shielded payment to toaddress: ANY_ORCHARD, a shielded address of this wallet or another wallet's Unified Address with an Orchard receiver; the fee is ZIP 317; a post-quantum mining address as fromaddress: its mature coinbase into Ironwood (default limit 20, no memo); \"*\" spans legacy transparent addresses only)",
+        "z_shieldcoinbase \"fromaddress\"|\"*\" \"toaddress\"|\"ANY_ORCHARD\" ( fee limit \"memo\" \"privacyPolicy\" )\n\
+         Shields mature coinbase, the limit largest outputs, into one shielded payment of their total less the ZIP 317 fee, as an async\n\
+         operation; answers shieldingUTXOs, shieldingValue, remainingUTXOs, remainingValue and opid.\n\
+         1. fromaddress \"*\" (every legacy transparent address of this wallet), one transparent address or an array of them; or one of\n\
+            this wallet's post-quantum (Bonsai) mining addresses: its mature coinbase into Ironwood.\n\
+         2. toaddress ANY_ORCHARD (this wallet's internal address), a shielded or Unified Address of this wallet, or another wallet's\n\
+            Unified Address with an Orchard receiver.\n\
+         3. fee (numeric) accepted and ignored. 4. limit (numeric, default 50; 0 = as many as fit one transaction, at most 1,333).\n\
+            From a Bonsai address: default 20, at most what fits max_tx_bytes (30 at 250,000).\n\
+         5. memo (hex, optional) refused from a Bonsai address. 6. privacyPolicy (default AllowRevealedSenders) must allow revealed senders.\n\
+         Honours the Idempotency-Key header (a retry answers {\"opid\"} alone).\n\
+         Errors in this order: arguments (-8, -5), locked (-13), no mature coinbase (-6 \"Could not find any coinbase funds to shield.\").",
     ),
     (
         "z_getbalance",
-        "z_getbalance \"address\" ( minconf )  (one of this wallet's addresses: transparent or post-quantum coins at it, immature coinbase excluded; for a Unified Address with an Orchard receiver the wallet's spendable shielded funds)",
+        "z_getbalance \"address\" ( minconf )\n\
+         What one of this wallet's addresses holds at minconf confirmations (default 1): a transparent or Bonsai address its spendable\n\
+         coins (immature coinbase excluded); a Unified Address with an Orchard receiver the wallet's spendable shielded funds.\n\
+         Errors: -5 invalid or not this wallet's address.",
     ),
-    ("zipherd_sendstatus", "zipherd_sendstatus \"txid\"|\"idempotency-key\""),
-    ("zipherd_shield", "zipherd_shield ( \"fromaddress\"|\"*\" )  (shield all transparent funds)"),
+    (
+        "zipherd_sendstatus",
+        "zipherd_sendstatus \"txid\"|\"idempotency-key\"\n\
+         A recorded send's state and outcome: unresolved, final_paid (10 confirmations) or final_not_paid (expired; safe to retry with a\n\
+         new key), with the backend's last rejection. By txid also key_outcome, paid_txid and replaced_by.",
+    ),
+    (
+        "zipherd_shield",
+        "zipherd_shield ( \"fromaddress\"|\"*\" )\nShields every spendable transparent output (deposits and mature coinbase) into this wallet's shielded pool; returns the txid. Honours the Idempotency-Key header.",
+    ),
     (
         "zipherd_pqsend",
-        "zipherd_pqsend \"transparent\"|\"bonsai\" \"toaddress\"|\"shield\" amount|\"max\" ( minconf )  (pay from legacy transparent or post-quantum Bonsai coins, from NU8; \"shield\" moves Bonsai coins into the shielded pool; returns {txid, fee})",
+        "zipherd_pqsend \"transparent\"|\"bonsai\" \"toaddress\"|\"shield\" amount|\"max\" ( minconf )\n\
+         Pays from legacy transparent or post-quantum Bonsai coins, from NU8; returns {\"txid\", \"fee\"}.\n\
+         2. toaddress, or \"shield\" to move the coins into this wallet's Ironwood pool. 3. amount in ZEC, or \"max\" (as many inputs as fit).\n\
+         4. minconf (numeric, default 1, at least 1). Node store. Honours the Idempotency-Key header. Errors: -13 locked, -8 bad argument.",
     ),
     (
         "zipherd_sweepsapling",
-        "zipherd_sweepsapling ( maxnotes )  (move up to maxnotes Sapling notes, default 50, largest first, into this wallet's Ironwood pool; repeat until remaining_notes is 0; node store, needs zipherd fetch-params)",
+        "zipherd_sweepsapling ( maxnotes )\n\
+         Moves up to maxnotes (1 to 300, default 50) Sapling notes, largest first, into this wallet's Ironwood pool; returns txid, fee,\n\
+         notes, amount, remaining_notes, remaining, dust_notes and dust. Repeat until remaining_notes is 0. Node store; needs zipherd fetch-params.",
     ),
     (
         "zipherd_payout",
-        "zipherd_payout [{\"address\":..,\"amount_zat\":n},..] ( {\"idempotency_key\":..,\"dry_run\":bool,\"max_fee_zat\":n,\"max_recipients_per_tx\":n} )  (batched payout across transactions)",
+        "zipherd_payout [{\"address\":..,\"amount_zat\":n},..] ( {\"idempotency_key\":..,\"dry_run\":bool,\"max_fee_zat\":n,\"max_recipients_per_tx\":n} )\n\
+         Pays a batch of recipients across as many transactions as max_tx_bytes needs; returns the batch.\n\
+         Recipients: a Unified Address with an Orchard receiver or a transparent address, amount_zat (integer) or amount (ZEC string),\n\
+         optional hex memo (shielded only); each address once, up to 10,000. Sapling and TEX recipients are refused.\n\
+         idempotency_key (or the Idempotency-Key header) is required; a retry returns the existing batch. dry_run plans without storing.\n\
+         max_fee_zat caps the batch's total fees. Node store.",
     ),
-    ("zipherd_getpayout", "zipherd_getpayout \"batch_id\"|\"idempotency_key\""),
-    ("zipherd_cancelpayout", "zipherd_cancelpayout \"batch_id\"|\"idempotency_key\"  (cancel what is not built yet)"),
-    ("zipherd_mineraddress", "zipherd_mineraddress  (the shielded address to set as the node's miner address)"),
+    (
+        "zipherd_getpayout",
+        "zipherd_getpayout \"batch_id\"|\"idempotency_key\"\nA payout batch: its transactions (txid, fee, confirmations), recipients (pending, broadcast, mined, failed, cancelled) and state.",
+    ),
+    (
+        "zipherd_cancelpayout",
+        "zipherd_cancelpayout \"batch_id\"|\"idempotency_key\"\nCancels the transactions of a payout batch that were not built yet.",
+    ),
+    (
+        "zipherd_mineraddress",
+        "zipherd_mineraddress\nThe wallet's shielded miner address (Orchard-only, at a reserved diversifier index) to set as the node's miner_address. Node store.",
+    ),
     (
         "zipherd_miningreport",
-        "zipherd_miningreport ( from to )  (heights or YYYY-MM-DD dates: rewards, payouts, totals)",
+        "zipherd_miningreport ( from to )\nBlock rewards, payouts and totals between two heights or YYYY-MM-DD dates (UTC, whole days); omitted bounds are open.",
     ),
     (
         "walletcreatefundedpczt",
-        "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks {\"dryrun\":true} )  (unsigned, for an offline signer; its inputs stay held until sendpczt, abandonpczt or expiry; dryrun holds nothing)",
+        "walletcreatefundedpczt \"fromaddress\" [{\"address\":..,\"amount\":..,\"memo\":\"hex\"},..] ( minconf \"privacyPolicy\" expiryblocks {\"dryrun\":true} )\n\
+         An unsigned PCZT for an offline signer (zipherd signpczt); fromaddress and privacyPolicy work as in z_sendmany.\n\
+         Its inputs stay held until sendpczt, abandonpczt or expiry. 4. expiryblocks (numeric, 20 to 8064, default 1152).\n\
+         5. {\"dryrun\": true} returns inputs, fee, expiry_height and size_estimate, and holds nothing.",
     ),
-    ("decodepczt", "decodepczt \"pczt\""),
-    ("sendpczt", "sendpczt \"signed-pczt\""),
-    ("listpczts", "listpczts"),
-    ("getpczt", "getpczt \"txid\"  (an open PCZT's signer copy, as walletcreatefundedpczt returns it)"),
-    ("abandonpczt", "abandonpczt \"txid\""),
+    ("decodepczt", "decodepczt \"pczt\"\nWhat a PCZT pays, read against this wallet's keys."),
+    (
+        "sendpczt",
+        "sendpczt \"signed-pczt\"\nBroadcasts a PCZT this wallet created, once signed; returns the txid. A send like any other (Idempotency-Key, rebroadcast, zipherd_sendstatus).",
+    ),
+    ("listpczts", "listpczts\nThe PCZTs this wallet created, newest first."),
+    ("getpczt", "getpczt \"txid\"\nAn open PCZT's signer copy, as walletcreatefundedpczt returned it."),
+    ("abandonpczt", "abandonpczt \"txid\"\nReleases the inputs of a PCZT that will not be sent."),
     (
         "createwallet",
-        "createwallet \"wallet_name\" ( disable_private_keys blank \"passphrase\" avoid_reuse descriptors load_on_startup )",
+        "createwallet \"wallet_name\" ( disable_private_keys blank \"passphrase\" avoid_reuse descriptors load_on_startup )\n\
+         Creates a named wallet, served at /wallet/<name>. With a seed it needs a passphrase of at least 12 characters (argument 4);\n\
+         the recovery phrase is not returned: back up its seed.json. disable_private_keys: watch-only, import a key with z_importviewingkey.\n\
+         blank is refused.",
     ),
-    ("loadwallet", "loadwallet \"filename\" ( load_on_startup )"),
-    ("unloadwallet", "unloadwallet ( \"wallet_name\" load_on_startup )"),
-    ("listwallets", "listwallets"),
-    ("listwalletdir", "listwalletdir"),
-    ("z_exportviewingkey", "z_exportviewingkey ( \"address\" )  (the wallet's Unified Full Viewing Key)"),
+    ("loadwallet", "loadwallet \"filename\" ( load_on_startup )\nLoads a named wallet from the data directory."),
+    (
+        "unloadwallet",
+        "unloadwallet ( \"wallet_name\" load_on_startup )\nUnloads the named wallet, or the one this request's /wallet/<name> path names.",
+    ),
+    ("listwallets", "listwallets\nNames of the loaded wallets."),
+    ("listwalletdir", "listwalletdir\nEvery wallet on disk, loaded or not."),
+    (
+        "z_exportviewingkey",
+        "z_exportviewingkey ( \"address\" )\nThe wallet's Unified Full Viewing Key; with an address, it must be this wallet's (-5 otherwise).",
+    ),
     (
         "z_importviewingkey",
-        "z_importviewingkey \"vkey\" ( \"whenkeyisnew\"|\"yes\"|\"no\" startHeight )  (watch-only wallets)",
+        "z_importviewingkey \"vkey\" ( \"whenkeyisnew\"|\"yes\"|\"no\" startHeight )\n\
+         Tracks a Unified Full Viewing Key in an empty watch-only wallet (createwallet with disable_private_keys).\n\
+         2. rescan: whenkeyisnew (default) or yes scans from startHeight (default 0, raised to Sapling activation); no starts at the tip.",
     ),
-    ("getaddressinfo", "getaddressinfo \"address\""),
-    ("getreceivedbyaddress", "getreceivedbyaddress \"address\" ( minconf include_immature_coinbase )"),
+    (
+        "getaddressinfo",
+        "getaddressinfo \"address\"\nBitcoin Core's address details with receiver_types, ismine and ischange (a change address of this wallet).",
+    ),
+    (
+        "getreceivedbyaddress",
+        "getreceivedbyaddress \"address\" ( minconf include_immature_coinbase )\n\
+         ZEC received at one of this wallet's addresses with at least minconf confirmations (default 1; 0 adds unmined receipts).\n\
+         3. include_immature_coinbase (boolean, default false). This is zecd's third argument, not zcashd's inZat: the answer is ZEC.\n\
+         What arrives at the miner address is left out. Errors: -5 invalid address, -4 not this wallet's address.",
+    ),
     (
         "listreceivedbyaddress",
-        "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" include_immature_coinbase asOfHeight )",
+        "listreceivedbyaddress ( minconf include_empty include_watchonly \"address_filter\" include_immature_coinbase asOfHeight )\n\
+         Per address of this wallet: amount, amountZat, confirmations and txids. 1. minconf (default 1; 0 adds unmined receipts).\n\
+         2. include_empty (default false). 3. include_watchonly accepted. 4. address_filter (\"\" is no filter).\n\
+         5. include_immature_coinbase (default false). 6. asOfHeight: only omitted, null or -1.",
     ),
-    ("z_validateaddress", "z_validateaddress \"address\""),
-    ("signmessage", "signmessage \"t-address\" \"message\""),
-    ("verifymessage", "verifymessage \"t-address\" \"signature\" \"message\""),
-    ("z_listunifiedreceivers", "z_listunifiedreceivers \"unified_address\""),
-    ("getunconfirmedbalance", "getunconfirmedbalance"),
-    ("estimatesmartfee", "estimatesmartfee ( conf_target )  (ZIP 317; conventional rate)"),
-    ("estimatefee", "estimatefee  (ZIP 317; conventional rate)"),
-    ("settxfee", "settxfee amount  (refused: fees follow ZIP 317)"),
-    ("waitfornewblock", "waitfornewblock ( timeout_ms )"),
-    ("waitforblockheight", "waitforblockheight height ( timeout_ms )"),
-    ("waitforblock", "waitforblock \"blockhash\" ( timeout_ms )"),
-    ("waitforsync", "waitforsync ( timeout_ms )"),
-    ("ping", "ping"),
-    ("walletpassphrasechange", "walletpassphrasechange \"oldpassphrase\" \"newpassphrase\""),
-    ("encryptwallet", "encryptwallet \"passphrase\""),
-    ("getrpcinfo", "getrpcinfo"),
-    ("sendrawtransaction", "sendrawtransaction \"hexstring\" ( maxfeerate )"),
-    ("z_getaddressforaccount", "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index )"),
-    ("z_listtransactions", "z_listtransactions ( count from includeWatchonly start_height end_height )"),
-    ("z_waitforoperation", "z_waitforoperation \"operationid\" ( timeout_secs )"),
-    ("getblockhash", "getblockhash height  (forwarded to the node)"),
-    ("getblockheader", "getblockheader \"hash\" ( verbose )  (forwarded to the node)"),
-    ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )  (forwarded to the node)"),
-    ("getrawmempool", "getrawmempool ( verbose )  (forwarded to the node)"),
-    ("getmempoolinfo", "getmempoolinfo  (forwarded to the node)"),
+    (
+        "z_validateaddress",
+        "z_validateaddress \"address\"\nzcashd's address details: type, receiver_types, and for a Unified Address its receivers (p2pkh, sapling, orchard); ismine.",
+    ),
+    (
+        "signmessage",
+        "signmessage \"t-address\" \"message\"\nSigns with a transparent key of this wallet, Bitcoin Core's message format. Needs the unlocked wallet (-13).",
+    ),
+    (
+        "verifymessage",
+        "verifymessage \"t-address\" \"signature\" \"message\"\nWhether signature is that address's signature of message.",
+    ),
+    (
+        "z_listunifiedreceivers",
+        "z_listunifiedreceivers \"unified_address\"\nThe receivers a Unified Address carries, each encoded on its own.",
+    ),
+    (
+        "getunconfirmedbalance",
+        "getunconfirmedbalance\nShielded funds mined but not yet at the default depth (getbalances' mine.untrusted_pending).",
+    ),
+    (
+        "estimatesmartfee",
+        "estimatesmartfee ( conf_target )\nAlways {\"feerate\": 0.00001, \"blocks\": conf_target (default 6)}: fees follow ZIP 317, computed when a transaction is built.",
+    ),
+    ("estimatefee", "estimatefee\nAlways 0.00001 (the conventional rate); fees follow ZIP 317."),
+    ("settxfee", "settxfee amount\nRefused (-8): fees follow ZIP 317 and cannot be set."),
+    (
+        "waitfornewblock",
+        "waitfornewblock ( timeout_ms )\n\
+         Waits until the wallet has scanned another block (or a reorg to another block at the same height), then returns {hash, height}.\n\
+         timeout in milliseconds; omitted or 0: up to an hour; on timeout the current tip. Negative: -1.",
+    ),
+    (
+        "waitforblockheight",
+        "waitforblockheight height ( timeout_ms )\nWaits until the wallet has scanned to height, then returns {hash, height}. Missing height -1, out of range -8. Timeout as waitfornewblock.",
+    ),
+    (
+        "waitforblock",
+        "waitforblock \"blockhash\" ( timeout_ms )\nWaits until the wallet's scanned tip is that block, then returns {hash, height}. A hash not 64 hex digits is -8. Timeout as waitfornewblock.",
+    ),
+    (
+        "waitforsync",
+        "waitforsync ( timeout_ms )\n\
+         Waits (milliseconds; omitted or 0: up to an hour) until the wallet has scanned to the node's tip and fetched every transaction,\n\
+         then reports synced, the heights, imported, pending_enhancements and enhanced_through.",
+    ),
+    ("ping", "ping\nReturns null."),
+    (
+        "walletpassphrasechange",
+        "walletpassphrasechange \"oldpassphrase\" \"newpassphrase\"\nRe-seals the seed under a new passphrase (at least 12 characters), atomically. Errors: -14 wrong passphrase.",
+    ),
+    ("encryptwallet", "encryptwallet \"passphrase\"\nRefused (-15): zipherd wallets are encrypted when created."),
+    ("getrpcinfo", "getrpcinfo\nThe RPC calls running now, with elapsed microseconds."),
+    (
+        "sendrawtransaction",
+        "sendrawtransaction \"hexstring\" ( maxfeerate )\nRelays a transaction built elsewhere through the node; returns its txid. maxfeerate is ignored. -22 if it does not decode.",
+    ),
+    (
+        "z_getaddressforaccount",
+        "z_getaddressforaccount account ( [\"receiver_type\", ...] diversifier_index \"mode\" allow_reuse )\n\
+         1. account: 0 (a zipherd wallet has one account; another number is -4).\n\
+         2. receiver_types: any of \"orchard\", \"sapling\", \"p2pkh\" (default: shielded receivers; from NU8 no Sapling receiver).\n\
+         3. diversifier_index (numeric, optional, below 2^88) that index or the next valid one; omitted: the next unused.\n\
+         Answers {account, diversifier_index, receiver_types, address}.\n\
+         [\"pq\"] alone: the wallet's post-quantum mining address, its Bonsai key 0, the same for every block (from NU8, node store):\n\
+            3. diversifier_index 0 or omitted. 4. mode \"regular\" or \"high-volume\" (\"custody\"; must match the wallet's keys).\n\
+            5. allow_reuse (boolean) must be true the first time (payments to it are publicly linked). Needs the unlocked wallet the first time.\n\
+         mode and allow_reuse are refused without [\"pq\"].",
+    ),
+    (
+        "z_listtransactions",
+        "z_listtransactions ( count from includeWatchonly start_height end_height )\n\
+         Per-output history with pool, output index and memo: the most recent count (default 10) after skipping from (default 0),\n\
+         mined in [start_height, end_height) (unmined ones only without end_height). start_height must be below end_height (-8).",
+    ),
+    (
+        "z_waitforoperation",
+        "z_waitforoperation \"operationid\" ( timeout )\n\
+         Waits up to timeout seconds (default 120, at most 3600; 0 answers at once) for an operation to finish; returns its status object\n\
+         plus finished (false when the timeout passed first; not an error). Does not consume the result.\n\
+         Errors: -1 missing id, -8 malformed or unknown id, negative or non-integer timeout.",
+    ),
+    ("getblockhash", "getblockhash height\nForwarded to the node."),
+    ("getblockheader", "getblockheader \"hash\" ( verbose )\nForwarded to the node."),
+    ("getrawtransaction", "getrawtransaction \"txid\" ( verbose )\nForwarded to the node."),
+    ("getrawmempool", "getrawmempool ( verbose )\nForwarded to the node."),
+    ("getmempoolinfo", "getmempoolinfo\nForwarded to the node."),
     (
         "getnetworkinfo",
-        "getnetworkinfo  (zipherd's version and subversion; the node's other fields, its own as node_version and node_subversion)",
+        "getnetworkinfo\nzipherd's version (zcashd encoding) and subversion (/zipherd:X.Y.Z/); the node's other fields, its own as node_version and node_subversion.",
     ),
     (
         "zipherd_version",
-        "zipherd_version  (returns {version, rev, network}: rev is the source commit, null if the build has none)",
+        "zipherd_version\nReturns {version, rev, network}: rev is the source commit, null if the build has none.",
     ),
-    ("getpeerinfo", "getpeerinfo  (forwarded to the node)"),
-    ("getconnectioncount", "getconnectioncount  (forwarded to the node)"),
-    ("getdifficulty", "getdifficulty  (forwarded to the node)"),
-    ("getmininginfo", "getmininginfo  (forwarded to the node)"),
+    ("getpeerinfo", "getpeerinfo\nForwarded to the node."),
+    ("getconnectioncount", "getconnectioncount\nForwarded to the node."),
+    ("getdifficulty", "getdifficulty\nForwarded to the node."),
+    ("getmininginfo", "getmininginfo\nForwarded to the node."),
     (
         "getbalance",
-        "getbalance ( \"*\" minconf include_watchonly inZat )  (spendable shielded funds; minconf 0 adds the change of this wallet's unmined sends; inZat: integer zatoshis)",
+        "getbalance ( \"*\" minconf include_watchonly inZat )\n\
+         What a default send can spend: shielded (Orchard/Ironwood) funds only. Transparent and Bonsai funds are in getbalances.\n\
+         1. \"*\" or null. 2. minconf (numeric, default: the send depths); 0 adds the change of this wallet's unmined sends.\n\
+         3. include_watchonly accepted. 4. inZat (boolean, default false) answer integer zatoshis.",
     ),
     (
         "getbalances",
-        "getbalances  (node store: \"held\" is what unmined sends, open PCZTs and mempool spends hold, in no other bucket)",
+        "getbalances\n\
+         mine (shielded: trusted, untrusted_pending, immature, unspendable_sapling), transparent (trusted, untrusted_pending, immature),\n\
+         post_quantum (trusted, untrusted_pending, key_profile, discovery) and, on the node store, held: what unmined sends,\n\
+         open PCZTs and mempool spends hold, in no other bucket. Amounts in ZEC.",
     ),
     (
         "z_gettotalbalance",
-        "z_gettotalbalance ( minconf includeWatchonly )  (zcashd's: transparent, private and total as decimal strings)",
+        "z_gettotalbalance ( minconf includeWatchonly )\n\
+         zcashd's {transparent, private, total} as decimal strings: every unspent output with at least minconf confirmations (default 1;\n\
+         0 adds unmined ones), change and small outputs included; immature coinbase and Sapling notes left out. transparent includes Bonsai.\n\
+         A watch-only wallet reports 0 unless includeWatchonly is true.",
     ),
-    ("getbestblockhash", "getbestblockhash"),
-    ("getblockchaininfo", "getblockchaininfo"),
-    ("getblockcount", "getblockcount"),
-    ("getnewaddress", "getnewaddress ( \"label\" \"unified\"|\"transparent\"|\"bonsai\" )"),
-    ("getwalletinfo", "getwalletinfo"),
+    ("getbestblockhash", "getbestblockhash\nHash of the wallet's scanned tip (-28 before the first scan)."),
+    (
+        "getblockchaininfo",
+        "getblockchaininfo\nThe wallet's view of the chain in zcashd's shape; initialblockdownload stays true until the wallet has scanned to the node's tip and fetched every transaction.",
+    ),
+    ("getblockcount", "getblockcount\nThe wallet's scanned height."),
+    (
+        "getnewaddress",
+        "getnewaddress ( \"label\" \"address_type\" )\n\
+         A fresh deposit address. label is ignored. address_type: \"unified\" (default),\n\
+         \"transparent\" (also \"legacy\", \"p2pkh\"), or \"bonsai\" (also \"pq\"; a post-quantum address, from NU8, needs the unlocked wallet: -13).",
+    ),
+    (
+        "getwalletinfo",
+        "getwalletinfo\nzcashd's and Bitcoin Core's wallet fields: balances, txcount, unlocked_until, enhanced_through and scanning (false, or {duration, progress}).",
+    ),
     (
         "getinfo",
-        "getinfo  (zcashd's summary: version, balance, blocks as getblockcount; protocolversion, connections, difficulty and relayfee from the node)",
+        "getinfo\nzcashd's summary: version, build, subversion, walletversion, balance (as getbalance), blocks (scanned height), keypoolsize, unlocked_until;\nprotocolversion, connections, difficulty and relayfee from the node. Takes no arguments.",
     ),
     (
         "z_listreceivedbyaddress",
-        "z_listreceivedbyaddress \"address\" ( minconf asOfHeight )  (every payment received at one of this wallet's addresses, spent or not; node store)",
+        "z_listreceivedbyaddress \"address\" ( minconf asOfHeight )\n\
+         Every payment received at one of this wallet's addresses, spent or not (pool, txid, amount, amountZat, memo, outindex,\n\
+         confirmations, blockheight, change). minconf default 1. asOfHeight only omitted, null or -1. Node store.\n\
+         Errors: -5 not this wallet's address (or one mixing its receivers with others').",
     ),
     (
         "z_viewtransaction",
-        "z_viewtransaction \"txid\"  (the notes of ours a wallet transaction spends and the shielded outputs this wallet can read; node store)",
+        "z_viewtransaction \"txid\"\nThe notes of ours a wallet transaction spends and the shielded outputs this wallet can read (value, valueZat, memo, outgoing). Node store.",
     ),
     (
         "z_getbalanceforaccount",
-        "z_getbalanceforaccount account ( minconf asOfHeight )  (spendable zatoshis per pool, Ironwood under orchard; account 0; asOfHeight only -1; node store)",
+        "z_getbalanceforaccount account ( minconf asOfHeight )\n\
+         Spendable zatoshis per pool ({\"pools\": {transparent, sapling, orchard: {valueZat}}, \"minimum_confirmations\"}); Ironwood counts\n\
+         under orchard, Bonsai under transparent. account must be 0. minconf default 1. asOfHeight only omitted, null or -1. Node store.",
     ),
     (
         "z_getnotescount",
-        "z_getnotescount ( minconf asOfHeight )  (notes per pool, spent or not, Ironwood under orchard; asOfHeight only -1; node store)",
+        "z_getnotescount ( minconf asOfHeight )\nNotes per pool, spent or not, Ironwood under orchard (sprout is 0). minconf default 1. asOfHeight only omitted, null or -1. Node store.",
     ),
     (
         "z_getnewaccount",
-        "z_getnewaccount  (returns account 0 once: a zipherd wallet has one account; createwallet for another)",
+        "z_getnewaccount\nReturns {\"account\": 0} once: a zipherd wallet has one account; later calls are refused (-4). Use createwallet for separate funds.",
     ),
-    ("listaddresses", "listaddresses  (this wallet's addresses, grouped as zcashd groups them; node store)"),
+    (
+        "listaddresses",
+        "listaddresses\nThis wallet's addresses, grouped as zcashd groups them, Bonsai addresses under post_quantum. Node store.",
+    ),
     (
         "lockunspent",
-        "lockunspent unlock ( [{\"txid\":\"txid\",\"vout\":n},...] )  (transparent outputs left out of input selection and listunspent, in memory only; node store)",
+        "lockunspent unlock ( [{\"txid\":\"txid\",\"vout\":n},...] )\n\
+         Locks (unlock false) or unlocks (true) transparent outputs, Bonsai coins included, so input selection, listunspent and\n\
+         z_getbalanceforaccount leave them alone. In memory only: a restart clears them. lockunspent true alone unlocks every output.",
     ),
-    ("listlockunspent", "listlockunspent  (the outputs lockunspent locked)"),
-    ("help", "help ( \"command\" )"),
-    ("stop", "stop"),
-    ("uptime", "uptime"),
+    ("listlockunspent", "listlockunspent\nThe outputs lockunspent locked, as [{txid, vout}]."),
+    (
+        "help",
+        "help ( \"command\" )\nWithout an argument, one line per method; with one, that method's arguments, defaults and errors.",
+    ),
+    ("stop", "stop\nShuts zipherd down cleanly."),
+    ("uptime", "uptime\nSeconds since zipherd started."),
 ];
 
 async fn call(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: &[Value]) -> RpcResult {
@@ -901,7 +1179,8 @@ pub(crate) fn is_known_method(m: &str) -> bool {
 
 fn help(params: &[Value]) -> RpcResult {
     match params.first().and_then(Value::as_str) {
-        None => Ok(json!(METHODS.iter().map(|(_, h)| *h).collect::<Vec<_>>().join("\n"))),
+        // One line per method: its signature; `help "method"` has the rest.
+        None => Ok(json!(METHODS.iter().map(|(_, h)| h.lines().next().unwrap_or(h)).collect::<Vec<_>>().join("\n"))),
         Some(m) => METHODS
             .iter()
             .find(|(name, _)| *name == m)
@@ -1253,6 +1532,35 @@ pub(crate) mod tests {
         assert!(seen > 50, "found only {seen} dispatched methods");
         let all = help(&[]).unwrap();
         assert!(all.as_str().unwrap().contains("zipherd_pqsend \"transparent\"|\"bonsai\""), "{all}");
+    }
+
+    /// Every method in METHODS has help of its own that starts with its
+    /// signature and explains it, and `help` lists each one, once, by its
+    /// signature line.
+    #[test]
+    fn help_covers_every_method() {
+        let listing = help(&[]).unwrap();
+        let lines: Vec<&str> = listing.as_str().unwrap().lines().collect();
+        assert_eq!(lines.len(), METHODS.len(), "help lists one line per method");
+        let mut names = std::collections::HashSet::new();
+        for (name, text) in METHODS {
+            assert!(names.insert(*name), "{name} is in METHODS twice");
+            let own = help(&[json!(name)]).unwrap();
+            let own = own.as_str().unwrap();
+            assert_eq!(own, *text);
+            let first = own.lines().next().unwrap_or_default();
+            assert!(
+                first == *name || first.starts_with(&format!("{name} ")),
+                "help for {name} must start with its signature: {first:?}"
+            );
+            assert!(own.lines().count() >= 2, "help for {name} has no description");
+            assert!(own.lines().all(|l| !l.trim().is_empty()), "help for {name} has an empty line");
+            assert_eq!(lines.iter().filter(|l| **l == first).count(), 1, "help does not list {name} once");
+        }
+        for m in extra_rpc::NODE_METHODS {
+            assert!(names.contains(m), "forwarded method {m} has no help");
+        }
+        assert_eq!(help(&[json!("nosuchmethod")]).unwrap_err().code, code::MISC_ERROR);
     }
     use axum::body::Body;
     use axum::http::Request;

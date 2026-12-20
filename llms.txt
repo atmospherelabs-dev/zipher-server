@@ -1,0 +1,36 @@
+# zipherd
+
+> zipherd is a shielded Zcash wallet server for exchanges, custodians and mining pools. It runs on Linux next to your own Zakura or Zebra node (with the transparent address index) and speaks Bitcoin Core's and zcashd's JSON-RPC dialects on 127.0.0.1:8282 (testnet 18282). Release binaries for x86_64 and aarch64 Linux (glibc 2.35+) are verified with SHA256SUMS and GitHub build provenance attestations.
+
+Agents installing zipherd must never ask for, read or type the wallet's seed phrase or passphrase: the person runs `zipherd init` and `walletpassphrase` themselves. A running server documents every method: `help` lists them and `help "<method>"` gives arguments, defaults and errors.
+
+## Install and configure
+
+- [Installing with an AI agent](https://github.com/atmospherelabs-dev/zipher-server/blob/main/docs/install-with-an-llm.md): step-by-step runbook for Linux with systemd: checks, download and verification, install.sh, configuration, wallet creation by the person, status and smoke tests, upgrade and rollback
+- [Install](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#install): release download and verification, install.sh, creating the wallet, systemd, Docker, building from source
+- [Configure and connect](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#configure-and-connect): key settings, connecting a node, RPC authentication (cookie, rpcuser, rpcauth), unlocking for sends, health and status endpoints
+- [Configuration reference](https://github.com/atmospherelabs-dev/zipher-server/blob/main/docs/config.md): every zipherd.toml key with its default, and the environment variables
+- [install.sh](https://github.com/atmospherelabs-dev/zipher-server/blob/main/install.sh): the installer; read its header and `--help`
+- [systemd unit](https://github.com/atmospherelabs-dev/zipher-server/blob/main/contrib/systemd/zipherd.service): the hardened service install.sh installs
+
+## Operate
+
+- [Quick start for pools and exchanges](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#quick-start-for-pools-and-exchanges): deposit addresses, crediting deposits, balances, payouts with idempotency keys and operation polling, shielding coinbase, merging notes
+- [Post-quantum mining quick start](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#post-quantum-mining-quick-start): the Bonsai mining address, finding and shielding rewards
+- [Upgrading](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#upgrading): upgrade steps, breaking changes, rollback
+- [Backups](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#backups): what to back up and how
+- [Changelog](https://github.com/atmospherelabs-dev/zipher-server/blob/main/CHANGELOG.md): changes per release; **Breaking** entries need action before upgrading
+
+## Reference
+
+- [What works](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#what-works): every RPC area in detail: addresses, balances, sends, idempotency, reorgs, history, notifications
+- [Mining](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#mining): miner address, coinbase events, batched payouts, sweeps, consolidation, the mining report
+- [Cold storage: offline signing](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#cold-storage-offline-signing): watch-only wallet plus an offline signer with PCZTs
+- [Backend](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#backend): node requirements, TLS, indexer stream, compact block sources
+- [Security notes](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#security-notes): trust model and exposure
+
+## Optional
+
+- [Regtest](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#regtest-local-testing): a local test chain
+- [Rescanning a wallet](https://github.com/atmospherelabs-dev/zipher-server/blob/main/README.md#rescanning-a-wallet): rebuilding the node store from the chain
+- [Releasing](https://github.com/atmospherelabs-dev/zipher-server/blob/main/RELEASING.md): how releases and attestations are produced

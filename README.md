@@ -6,8 +6,33 @@ work with few changes, and it is built directly on the
 [Zakura](https://github.com/zakura-core/wallet-libraries) wallet libraries
 (Common 7.0), the same foundation as Zakura nodes.
 
-**Status: early (0.1.0). Built and tested on testnet, not audited. Sends work from Orchard/Ironwood funds.**
+**Status: early (0.6). Built and tested on testnet, not audited. Sends spend Orchard/Ironwood funds (and transparent funds when asked to).**
 **The default chain is mainnet: pass `--testnet` (or set `chain = "test"` in `zipherd.toml`) to use testnet.**
+
+## Contents
+
+- [Install](#install): [download and verify](#download-and-verify-a-release),
+  [install.sh](#or-with-installsh), [create the wallet](#create-the-wallet),
+  [systemd](#run-it-with-systemd), [Docker](#run-it-with-docker),
+  [build from source](#build-from-source)
+- [Configure and connect](#configure-and-connect): [key settings](#key-settings),
+  [connecting a node](#connecting-a-node), [RPC authentication](#rpc-authentication),
+  [unlocking for sends](#unlocking-for-sends), [health and status](#health-and-status)
+- [Quick start for pools and exchanges](#quick-start-for-pools-and-exchanges)
+- [Post-quantum mining quick start](#post-quantum-mining-quick-start)
+- [Upgrading](#upgrading) and [backups](#backups)
+- [What works](#what-works) (the full RPC reference; `help "<method>"` on a
+  running server gives each method's arguments, defaults and errors)
+- [Cold storage: offline signing](#cold-storage-offline-signing),
+  [Quick start (testnet)](#quick-start-testnet), [Regtest](#regtest-local-testing),
+  [Rescanning a wallet](#rescanning-a-wallet), [Store size](#store-size),
+  [Security notes](#security-notes), [Mainnet NU8](#mainnet-nu8),
+  [Backend](#backend), [Withdrawal bursts](#sending-withdrawal-bursts),
+  [Mining](#mining), [Sync tuning](#sync-tuning), [Roadmap](#roadmap),
+  [Development](#development)
+- Every configuration key: [docs/config.md](docs/config.md). Installing with
+  an AI agent: [docs/install-with-an-llm.md](docs/install-with-an-llm.md) and
+  [llms.txt](llms.txt).
 
 ## Install
 
@@ -66,18 +91,45 @@ To upgrade, run it again with the new `--version` and restart the service.
 ### Create the wallet
 
 `zipherd init` creates a wallet (or `--restore`s one), asks for the wallet
-passphrase, shows the 24-word phrase once and writes a commented
-`zipherd.toml` in the data directory. As the service user (from
+passphrase (at least 12 characters, typed twice; or read from
+`ZIPHERD_PASSPHRASE`), shows the 24-word phrase once and, when there is no
+`zipherd.toml` yet, writes a commented one in the data directory. **`init`
+asks the node for the birthday block's tree state (and, without
+`--birthday`, for the chain tip), so the node
+must be reachable with the settings in effect.** When it is not at the
+default address (`http://127.0.0.1:8232`, testnet `18232`) or needs a login
+or cookie, write `zipherd.toml` first. As the service user (from
 `install.sh --systemd` or the manual steps in the next section):
 
 ```sh
+# 1. Settings first: chain ("main" or "test"), node_rpc and the node's login.
+sudo -u zipherd sh -c 'umask 077; zipherd example-config > /var/lib/zipherd/zipherd.toml'
+sudoedit /var/lib/zipherd/zipherd.toml
+sudo -u zipherd -H zipherd --datadir /var/lib/zipherd config   # what is in effect, and from where
+
+# 2. The wallet. Type the passphrase yourself; write the 24 words down offline.
 sudo -u zipherd -H zipherd --datadir /var/lib/zipherd init
-sudoedit /var/lib/zipherd/zipherd.toml    # chain ("main" or "test"), node_rpc, RPC logins
-sudo -u zipherd -H zipherd --datadir /var/lib/zipherd config
 ```
 
-If the node uses cookie authentication, `node_rpc_cookie` must point at a
-file the `zipherd` user can read.
+`zipherd --testnet example-config` prints a testnet file. If the node uses
+cookie authentication, `node_rpc_cookie` must point at a file the `zipherd`
+user can read.
+
+The ways to create a wallet:
+
+| Command | What it does |
+|---|---|
+| `zipherd init` | A new 24-word seed. The birthday is the node's current tip, so nothing older is scanned. |
+| `zipherd init --restore --birthday <height>` | Reads an existing 24-word phrase from standard input and scans from `<height>` (required; the first block that can hold the wallet's funds, or an earlier one). |
+| `zipherd init --viewing-key --birthday <height>` | A watch-only wallet: reads a Unified Full Viewing Key (`uview…`) from standard input. It sees deposits and balances and cannot send. Add `--seed-fingerprint <hex> --account 0` (from `zipherd export-watch`) to pay through an offline signer ([cold storage](#cold-storage-offline-signing)). |
+| `zipherd init --offline` | An offline signer: the sealed seed only, no node and no wallet database. |
+
+The seed is sealed in `<datadir>/<chain>/seed.json` (scrypt and
+ChaCha20-Poly1305) under the passphrase. The daemon never needs the
+passphrase to sync or hand out addresses; sends need the wallet unlocked
+over RPC ([unlocking for sends](#unlocking-for-sends)). A wrong passphrase
+cannot be recovered: keep the 24 words, which restore everything but the
+service records ([backups](#backups)).
 
 ### Run it with systemd
 
@@ -120,9 +172,11 @@ stays on the host's loopback.
 ```sh
 gh attestation verify oci://ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z --repo atmospherelabs-dev/zipher-server
 sudo install -d -m 0700 -o 65532 -g 65532 /srv/zipherd
+docker run --rm ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z example-config \
+  | sudo install -m 0600 -o 65532 -g 65532 /dev/stdin /srv/zipherd/zipherd.toml
+sudoedit /srv/zipherd/zipherd.toml                   # chain, node_rpc, node login
 docker run --rm -it --network host -v /srv/zipherd:/data \
   ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z init      # asks for the passphrase
-sudoedit /srv/zipherd/zipherd.toml
 docker run -d --name zipherd --restart unless-stopped --stop-timeout 120 --network host \
   -v /srv/zipherd:/data ghcr.io/atmospherelabs-dev/zipherd:X.Y.Z
 docker logs -f zipherd
@@ -137,9 +191,320 @@ gives a large store time to close, as the systemd unit does.
 git clone https://github.com/atmospherelabs-dev/zipher-server.git
 cd zipher-server
 git checkout vX.Y.Z
-cargo build --locked --release    # Rust 1.97
+cargo build --locked --release    # Rust 1.97 and a C compiler (build-essential)
 sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
 ```
+
+Then create the service user and data directory as in
+[Run it with systemd](#run-it-with-systemd), or run
+`sh install.sh --systemd` once for them and replace the binary afterwards.
+
+## Configure and connect
+
+Settings live in `zipherd.toml` at the top of the data directory
+(`/var/lib/zipherd/zipherd.toml` for the service, `~/.zipherd/zipherd.toml`
+by default). Every key is optional; command-line flags (`--testnet`,
+`--regtest`, `--node-rpc`, `--datadir`) override the file.
+`zipherd example-config` prints a commented file with every key and its
+default, `zipherd config` prints what is in effect and where each value came
+from (secrets show as `(set)`), and [docs/config.md](docs/config.md)
+describes every key. A file holding a password or secret must be mode 600.
+Each chain keeps its wallet in its own subdirectory: `<datadir>/main/`,
+`<datadir>/test/` or `<datadir>/regtest/`.
+
+### Key settings
+
+| Key | Default | What it is for |
+|---|---|---|
+| `chain` | `"main"` | `"main"`, `"test"` or `"regtest"`. |
+| `node_rpc` | `http://127.0.0.1:8232` (testnet `:18232`) | The node's JSON-RPC. |
+| `node_rpc_cookie`, or `node_rpc_user` and `node_rpc_password` | unset | The node's login: the path of its `.cookie` file, or a fixed user and password. |
+| `rpcbind`, `rpcport` | `127.0.0.1`, `8282` (testnet `18282`, regtest `18382`) | Where zipherd's JSON-RPC listens. A non-loopback `rpcbind` also needs `rpcallowremote = true`; RPC is plain HTTP, so put TLS in front. |
+| `rpcuser`, `rpcpassword` / `rpcpassword_file`, `rpcauth` | unset (cookie) | RPC logins, see [RPC authentication](#rpc-authentication). |
+| `health_port` | unset (off) | Serves `/healthz`, `/readyz` and `/status`, see [health and status](#health-and-status). |
+| `max_tx_bytes` | `250000` | The largest transaction a send builds. Zakura from v1.9.2 relays up to 320,000 bytes; raise it only if your node relays more. |
+| `deposit_gap_limit` | `1000` | Unfunded deposit addresses handed out past the last funded one; use the same or larger when restoring. |
+| `deposit_confirmations` | `10` | Depth at which `deposit.confirmed` is reported. |
+| `webhook_url`, `webhook_secret`, `walletnotify` | unset | Event delivery ([notifications](#what-works)). Testnet and regtest deliver only with `notify_networks`. |
+| `listunspent_shielded` | `true` | `listunspent` also lists shielded notes; `false` for transparent outputs only. |
+
+### Connecting a node
+
+zipherd needs your own **Zakura (v1.10.0 or newer for mainnet NU8) or Zebra
+node with its transparent address index**, synced, on the same host or a
+trusted network. Point `node_rpc` at its JSON-RPC and give the node's login:
+
+```toml
+chain = "main"
+node_rpc = "http://127.0.0.1:8232"
+node_rpc_cookie = "/var/lib/zakura/.cookie"   # or node_rpc_user / node_rpc_password
+```
+
+The `zipherd` user must be able to read the cookie file (a group the node
+shares, for example), and the systemd unit's sandbox hides `/home`, so the
+node's cookie must not live there. If the node runs on the same host under
+systemd, order zipherd after it with a drop-in (`sudo systemctl edit zipherd`:
+`[Unit]` `After=zakurad.service`). In a container the cookie must be mounted
+into it too. zipherd checks the node at start; `zipherd config` shows the
+backend in effect. [Backend](#backend) covers TLS with a private CA, the
+optional Zakura indexer stream and compact block sources.
+
+### RPC authentication
+
+Every RPC request needs HTTP Basic credentials, checked before the body is
+read. Three kinds, usable together:
+
+- **Cookie** (the default, when `rpcuser` is not set): at each start zipherd
+  writes a fresh random `user:password` pair to `<datadir>/<chain>/.cookie`
+  (owner-only) and removes it on a clean stop. Local tools read it:
+  `curl -u "$(cat ~/.zipherd/main/.cookie)" …`, or as the service user
+  `sudo cat /var/lib/zipherd/main/.cookie`.
+- **`rpcuser` and a password** of 16 or more characters: `rpcpassword` in
+  `zipherd.toml`, or better `rpcpassword_file`, `ZIPHERD_RPC_PASSWORD` in
+  `/etc/zipherd/zipherd.env`, or the unit's `LoadCredential`. No cookie is
+  written then.
+- **`rpcauth`**: salted logins for each client. `zipherd rpcauth payouts`
+  prints a line to add to `zipherd.toml` (and generates a password unless you
+  give one); only the salted hash is stored.
+
+`rpcallowedmethods` limits every login to a list of methods, and
+`[rpcauth_methods]` narrows named `rpcauth` users further, for example a
+read-only monitoring login:
+
+```toml
+rpcauth = ["payouts:…", "watch:…"]
+rpcauth_methods = { watch = ["getbalances", "listtransactions", "getwalletinfo"] }
+```
+
+Requests are Bitcoin Core's JSON-RPC (1.0 or 2.0 envelopes, batches, its
+HTTP status and error codes) on `http://127.0.0.1:8282/`; a named wallet is
+at `/wallet/<name>`. A send that carries an `Idempotency-Key` header (1 to
+128 visible ASCII characters) is made at most once, however often it is
+retried. The examples below use this helper, which keeps the request body
+(and so a passphrase) off the command line:
+
+```sh
+COOKIE=$(sudo cat /var/lib/zipherd/main/.cookie)     # changes at each restart
+rpc() {  # rpc METHOD ['JSON params'] ['Idempotency-Key']
+  body=$(printf '{"jsonrpc":"1.0","id":1,"method":"%s","params":%s}' "$1" "${2:-[]}")
+  if [ -n "${3-}" ]; then set -- -H "Idempotency-Key: $3"; else set --; fi
+  printf '%s' "$body" | curl -s -u "$COOKIE" "$@" --data-binary @- http://127.0.0.1:8282/
+}
+rpc getwalletinfo
+rpc help                       # one line per method
+rpc help '["z_sendmany"]'      # arguments, defaults and errors of one method
+```
+
+### Unlocking for sends
+
+The daemon starts locked: it syncs, hands out addresses and reports balances
+without the passphrase, and refuses to sign (-13) until it is unlocked.
+After every start, a person (or your secrets tooling) unlocks it for a time
+in seconds:
+
+```sh
+read -rs PASS && rpc walletpassphrase "[\"$PASS\", 86400]"; unset PASS
+```
+
+(A passphrase containing `"` or `\` needs JSON escaping.) `walletlock` locks
+it again at once. `/status` and `getwalletinfo.unlocked_until` show whether
+it is unlocked. Never put the passphrase in `zipherd.toml`, the unit or its
+environment file.
+
+### Health and status
+
+Set `health_port` (for example `health_port = 8283`) to serve these on
+`127.0.0.1` without credentials; they report sync state only:
+
+- `/healthz`: 200 `ok` while the process answers.
+- `/readyz`: 200 when every wallet is ready, else 503 with a `reason`
+  (`syncing`, `fetching_transactions`, `sync_stalled`, `upstream_down`,
+  `sync_stopped`). `readiness` (`synced`, `scanned` or `connected`) and
+  `max_scan_lag` (default 2 blocks) decide what ready means.
+- `/status`: always 200, the same information as JSON.
+
+```sh
+curl -s http://127.0.0.1:8283/status
+# {"ready":true,"locked":true,"network":"main","wallets":{"default":{"ready":true,
+#  "connected":true,"chain_tip":…,"scanned":…,"scan_lag":0,"fetching_transactions":false,
+#  "history_remaining":…,"locked":true,"last_error":null,"last_pass_age_secs":4,…}}}
+```
+
+`locked: true` means sends need `walletpassphrase`. Alert on `ready` false
+for more than a few minutes, on `last_error`, and on `locked` if your
+payouts should be running.
+
+## Quick start for pools and exchanges
+
+The calls a pool's or exchange's back end needs, with the `rpc` helper above.
+Amounts are ZEC unless a field or argument says zatoshis.
+
+1. **Deposit addresses.** `rpc getnewaddress` hands out a fresh Unified
+   Address (Orchard) per call; `rpc getnewaddress '["", "transparent"]'` a
+   transparent one. Record which customer got which address: zipherd keeps
+   the addresses, not the customers.
+
+2. **Receiving.** Credit a deposit once it is `deposit.confirmed` (webhook,
+   `walletnotify` or `rpc zipherd_listevents '[<last id>]'`), or poll
+   `rpc listsinceblock '["<lastblock>", 10]'` and credit entries with
+   `category: "receive"` and enough confirmations, once per txid, pool and
+   vout. Shielded deposits carry their memo (`memo`, `memoStr`).
+
+3. **Balances.** `getbalance` is what a send can spend now: **shielded funds
+   only**. Transparent funds (deposits to t-addresses, transparent coinbase)
+   are in `rpc getbalances` under `transparent`, post-quantum coins under
+   `post_quantum`, coinbase under 100 blocks deep under `immature`, and what
+   unmined sends hold under `held`. `z_gettotalbalance` gives zcashd's
+   all-pools total.
+
+4. **Payouts.** Unlock the wallet ([above](#unlocking-for-sends)), then send
+   each payout under an idempotency key your database stores with it:
+
+   ```sh
+   rpc z_sendmany '["ANY_SHIELDED", [{"address": "u1…", "amount": 1.25},
+       {"address": "t1…", "amount": 0.5}], null, null, "AllowRevealedRecipients"]' payout-2026-12-20-0001
+   # {"result":"opid-…","error":null,"id":1}
+   rpc z_waitforoperation '["opid-…", 120]'      # timeout in seconds
+   # {"result":{"id":"opid-…","status":"success","result":{"txid":"…"},…,"finished":true},…}
+   ```
+
+   `AllowRevealedRecipients` is needed when any recipient is transparent; an
+   all-shielded payout needs no policy. If the call or the wait fails in a
+   way you cannot read (a timeout, a restart: operations live in memory),
+   **send the same request with the same key again**: it never pays twice
+   and answers with the first transaction. `rpc zipherd_sendstatus
+   '["payout-2026-12-20-0001"]'` reports `final_paid` at 10 confirmations, or
+   `final_not_paid` once the transaction expired unmined: only then pay again,
+   under a new key. `sendtoaddress` and `sendmany` pay synchronously and
+   return the txid; a batch too large for one transaction is refused there:
+   use `zipherd_payout`, which splits it ([Mining](#mining)).
+
+5. **Coinbase.** Prefer shielded coinbase: set the node's `miner_address` to
+   `rpc zipherd_mineraddress`, and rewards arrive as notes, spendable after
+   100 blocks, with `coinbase.*` events. Transparent coinbase must be
+   shielded before sends can spend it: `rpc z_shieldcoinbase '["*",
+   "ANY_ORCHARD"]'` shields up to 50 mature outputs per call (answering
+   `shieldingUTXOs` and `remainingUTXOs`); repeat while `remainingUTXOs` is
+   not 0. `zipherd_shield` shields every spendable transparent output,
+   deposits included.
+
+6. **Many small notes.** Thousands of small notes make payouts large and
+   slow. `rpc z_mergetoaddress '[["ANY_SHIELDED"], "<one of your Unified
+   Addresses>"]'` merges up to 200 notes per call, smallest first (about 74
+   fit one transaction at the default `max_tx_bytes`), answering
+   `remainingNotes`; repeat while it is not 0. `consolidate_min_notes` does
+   this automatically while the wallet is idle ([Mining](#mining)).
+
+7. **Watch it.** `/readyz` or `rpc waitforsync` before trusting balances
+   after a start; `zipherd_listevents` for the event log; `journalctl -u
+   zipherd` for errors.
+
+## Post-quantum mining quick start
+
+From NU8 (Mainnet height 3,685,000) block rewards can be paid to a
+post-quantum (Bonsai) transparent address. zipherd gives the wallet one
+such mining address, finds the rewards paid to it and shields them into
+Ironwood. It needs the node store (the default next to a node).
+
+```sh
+rpc walletpassphrase …                                    # see "Unlocking for sends"
+rpc z_getaddressforaccount '[0, ["pq"], 0, null, true]'   # the mining address
+# {"account":0,"diversifier_index":0,"receiver_types":["pq"],"address":"tu…"}
+```
+
+The address is the wallet's Bonsai key 0, the same on every call and after a
+restore. `allow_reuse` (`true`, the last argument) must be given the first
+time, since every reward to it is publicly linked to the others; the fourth
+argument, the key profile (`"regular"` or `"high-volume"`), may stay `null`
+and must match the wallet's keys when given. Have your node or pool software
+pay block rewards to that address. Then:
+
+```sh
+rpc z_listunspent '[1, 9999999, false, ["tu…"]]'   # rewards: category immature, then generate
+rpc z_getbalance '["tu…"]'                         # mature, spendable rewards only
+rpc z_shieldcoinbase '["tu…", "ANY_ORCHARD"]'      # or a payout wallet's Unified Address
+rpc z_waitforoperation '["opid-…", 300]'
+```
+
+Rewards mature after 100 blocks. One `z_shieldcoinbase` from a Bonsai
+address shields up to 20 rewards (the wallet libraries' cap; `limit` up to
+30 at the default `max_tx_bytes`, `0` for as many as fit), with no memo
+(refused, -8), into this wallet's Ironwood pool (`ANY_ORCHARD`) or another
+wallet's Unified Address with an Orchard receiver; repeat while
+`remainingUTXOs` is not 0. Post-quantum signatures are large (a single-key
+input is 7,903 bytes) and each takes a key rebuild of about 3.5 CPU-seconds
+on the default `custody` profile, so a shielding of 20 rewards takes a
+while; follow it with `z_waitforoperation`. Bonsai addresses for payments
+from others (`getnewaddress "" "bonsai"`) and paying from Bonsai coins
+(`zipherd_pqsend`) are described under [What works](#what-works).
+
+## Upgrading
+
+Read the release's [CHANGELOG](CHANGELOG.md) section first; **Breaking**
+entries need action before the upgrade. Then, for a systemd install:
+
+```sh
+curl -fsSLO https://github.com/atmospherelabs-dev/zipher-server/releases/download/vX.Y.Z/install.sh
+sh install.sh --systemd --version X.Y.Z   # verifies, then replaces the binary and unit
+sudo systemctl restart zipherd
+journalctl -u zipherd -f                  # it may migrate its stores on the first start
+rpc zipherd_version                       # then unlock again: a restart locks the wallet
+```
+
+A running zipherd keeps its binary until restarted. With Docker, verify and
+pull the new tag, then `docker stop zipherd`, `docker rm zipherd` and the
+same `docker run -d …` with the new tag. From source, check out the new tag
+and build as before.
+
+Breaking changes in 0.6.0 (see the changelog for all changes):
+
+- `z_waitforoperation`'s timeout is in **seconds** (default 120, at most
+  3600, 0 answers at once); it was milliseconds. Callers that passed
+  milliseconds must divide by 1,000.
+- Operation status objects carry zcashd's named `params` (`fromaddress`,
+  `amounts`, `minconf`, `toaddress`, ...) instead of the positional
+  arguments, and an integer `execution_secs`.
+- `getnetworkinfo` describes zipherd (`subversion` `/zipherd:X.Y.Z/`,
+  `version` in zcashd's encoding); the node's own are `node_version` and
+  `node_subversion`.
+- `z_shieldcoinbase` checks arguments first (-8), then the unlock (-13),
+  then the funds (-6, was -4).
+
+Earlier: from 0.4.0 `listunspent` also lists shielded notes, each entry
+with a `pool`; code that credits transparent deposits from it must keep only
+`pool == "transparent"` entries (or set `listunspent_shielded = false`).
+
+**Rolling back** is the same with the older `--version`. Keep the data
+directory as it is: never put back an older copy of `zipherd.sqlite`, which
+holds the send log and Idempotency-Keys, since a retried payout key it no
+longer knows would be paid again. An older build does not know states a
+newer one may have written (see the downgrade note under
+[What works](#what-works), sends that became `invalid`), so prefer rolling
+forward to a fixed release.
+
+## Backups
+
+- **The 24-word phrase**, written down offline when the wallet was created.
+  With the passphrase it is in the sealed `seed.json`. It restores the funds
+  and keys (`zipherd init --restore --birthday <height>`), not the records
+  below.
+- **The data directory** (`/var/lib/zipherd` or `~/.zipherd`):
+  `zipherd.toml` and, per chain, `seed.json`, `zipherd.sqlite` (send log,
+  Idempotency-Keys, payout batches, events and delivery cursors: these exist
+  nowhere else), `lean.sqlite` (the node store: notes, history and the addresses
+  handed out; all but which addresses were handed out can be read from the
+  chain again), `wallet.sqlite` and `wallets/` (named wallets). Also
+  `/etc/zipherd/zipherd.env` if you use it.
+
+Copy the databases consistently: stop zipherd and archive the directory
+(`sudo systemctl stop zipherd && sudo tar -C /var/lib -czf
+zipherd-$(date +%F).tar.gz zipherd && sudo systemctl start zipherd`), or
+copy each live database with `sqlite3 <file> ".backup '<copy>'"`. Back up
+after each payout run, or continuously, rather than daily: a restore from an
+old `zipherd.sqlite` has the replay risk described under rolling back. The
+backups hold wallet history and addresses: encrypt them. A restore from the
+phrase alone may hand out again addresses that were handed out but never
+paid, so keep your own address-to-customer records.
 
 ## What works
 
@@ -913,9 +1278,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   unchanged. Read `immature` if you tracked coinbase through the pending
   fields. The SDK store (`wallet_store = "sdk"`) still reports 0 there.
 
-Current send limits: shielded inputs are Orchard/Ironwood notes only;
-Sapling-only and TEX recipients and fee overrides are refused with clear errors.
-Sends never spend transparent funds directly; shield them first.
+Current send limits: shielded inputs are Orchard/Ironwood notes only (Sapling
+notes are moved with `zipherd_sweepsapling`); from NU8, Sapling-only
+recipients are refused. A fee cannot be chosen: zcashd's `fee` argument is
+accepted and ignored, Bitcoin Core's `fee_rate`, `subtractfeefromamount` and
+`settxfee` are refused. Default sends (`sendtoaddress`, `sendmany`,
+`z_sendmany` from a shielded source) never spend transparent funds:
+`z_sendmany` from `ANY_TADDR` or a t-address does (with
+`AllowRevealedSenders`), or shield them first.
 
 ## Cold storage: offline signing
 
@@ -973,8 +1343,8 @@ are not yet.
 ## Quick start (testnet)
 
 ```sh
-cargo build --release
-export ZIPHERD_PASSPHRASE='a long operator passphrase'
+cargo build --locked --release
+export ZIPHERD_PASSPHRASE='a long operator passphrase'   # testnet only: it stays in the environment
 ./target/release/zipherd --testnet init            # next to a local testnet node
 ./target/release/zipherd --testnet
 curl -s -u "$(cat ~/.zipherd/test/.cookie)" --data-binary \
@@ -1446,8 +1816,8 @@ without a rebuild; they are listed with their defaults and accepted ranges in
 
 ## Roadmap
 
-1. Send coverage: Sapling outputs and inputs, TEX recipients,
-   `subtractfeefromamount`, optional auto-shielding of deposits.
+1. Send coverage: `subtractfeefromamount`, TEX recipients in payout batches
+   and offline-signed PCZTs, optional auto-shielding of deposits.
 2. Multiple accounts over RPC (the store already scans several in one pass),
    event scanning that scales to very large histories.
 3. Mining pools: node passthrough (`getblocktemplate`, `submitblock`).
@@ -1464,8 +1834,8 @@ unchanged.
 ## Development
 
 ```sh
-cargo test
-cargo clippy --all-targets
+cargo test --locked
+cargo clippy --locked --all-targets -- -D warnings   # as CI runs it
 ```
 
 Besides unit and RPC tests, `cargo test` runs a differential test (the node
