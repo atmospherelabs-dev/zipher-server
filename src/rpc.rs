@@ -4304,6 +4304,27 @@ pub(crate) mod tests {
                 "{limit}: {v}"
             );
         }
+
+        // Only a deposit mined in the last block: nothing to merge yet, and
+        // the error says why (ZIP 315 depth) instead of "no funds".
+        {
+            let mut lean = s.backend.handle().unwrap().store.lock().await;
+            let a0 = lean.taddrs.iter().find(|a| a.scope == 0 && a.index == 0).unwrap().clone();
+            let tip = lean.scanned_height().unwrap();
+            let reported = vec![crate::node_rpc::Utxo {
+                address: a0.encoded.clone(),
+                txid: [0x71; 32],
+                index: 0,
+                script: a0.script.clone(),
+                value_zat: 100_000,
+                height: tip,
+            }];
+            let coinbase = reported.iter().map(|u| ((u.txid, u.index), false)).collect();
+            lean.replace_utxos(&reported, &coinbase).unwrap();
+        }
+        let v = call(format!(r#"[["ANY_TADDR"],"{ua}",null,0,null,null,"AllowRevealedSenders"]"#)).await;
+        assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("not deep enough"), "{v}");
     }
 
     #[tokio::test]

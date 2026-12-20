@@ -6,6 +6,55 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Fixed
+
+- Wallets sharing one node store no longer treat another wallet's
+  unconfirmed payment as their own: `getbalance "*" 0` no longer counts it,
+  `listunspent 0` marks it `safe: false`, and `listtransactions` no longer
+  marks it `trusted`.
+- `listunspent 0` no longer lists zero-value (memo-only) outputs of unmined
+  transactions.
+- `z_shieldcoinbase` from a post-quantum (Bonsai) mining address checks
+  `memo` and `privacyPolicy` instead of ignoring them: a policy that does not
+  allow revealed senders is refused (-8), and a memo is refused (-8) because
+  the Ironwood output cannot carry one; both before the unlock. With no
+  mature coinbase it answers -6, as for transparent coinbase (was -4).
+- `z_shieldcoinbase` retried with the same `Idempotency-Key` after the first
+  call's transaction was sent answers with an operation reporting that
+  transaction, instead of -6 or an idempotency conflict. The request is
+  identified by its arguments (source, destination, memo, `limit`), not by
+  the outputs found; keys from 0.6.0 still match. A retry answers
+  `{"opid"}` without the counts.
+- A transparent `z_mergetoaddress` no longer reports more UTXOs in
+  `mergingUTXOs` than it spends: one call merges at most 1,333 (the wallet
+  libraries' shielding cap, as `z_shieldcoinbase` applies), not the 1,554
+  that fit at the default `max_tx_bytes`. With only too-recent transparent
+  funds it says they are not deep enough to shield yet (ZIP 315).
+- `z_getoperationstatus` and `z_getoperationresult` report `execution_secs`
+  for failed operations too.
+- An unmined payment to the wallet's own Bonsai address is reported as
+  post-quantum pending (`getbalances.post_quantum`), not shielded pending,
+  and `z_gettotalbalance 0` counts it as transparent.
+- `getreceivedbyaddress` leaves out immature Bonsai coinbase rewards unless
+  `include_immature_coinbase`, as for transparent coinbase.
+- `z_listreceivedbyaddress` accepts the wallet's Bonsai addresses
+  (`pool: "post_quantum"`); it returned -5.
+- `getreceivedbyaddress` and `z_listreceivedbyaddress` refuse a Unified
+  Address that combines this wallet's shielded receivers with someone else's
+  transparent receiver, as `validateaddress` does (`ismine: false`).
+- `z_getbalanceforaccount` counts only what a send can spend now:
+  transparent outputs of 5,000 zatoshis or less, and notes mined in the tip
+  block, are left out.
+- `z_validateaddress` reports `receiver_types` for bare transparent and
+  Sapling addresses.
+- `getwalletinfo.scanning` reports `{duration, progress: 0}` while the first
+  scan has not finished a block; it said `false`.
+- `z_getbalanceforaccount`, `z_getnotescount`, `z_listreceivedbyaddress` and
+  `z_listunspent` accept `asOfHeight` -1 (the current chain), as the history
+  calls do.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added

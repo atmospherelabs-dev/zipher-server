@@ -794,8 +794,16 @@ pub async fn z_mergetoaddress(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
                 Some(c)
             }
         };
-        if counts.as_ref().is_some_and(|c| c.merging == 0) {
-            return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any funds to merge."));
+        if let Some(c) = counts.as_ref().filter(|c| c.merging == 0) {
+            return Err(RpcError::new(
+                code::INSUFFICIENT_FUNDS,
+                if c.shallow > 0 {
+                    "Could not find any funds to merge: the transparent funds are not deep enough to shield yet \
+                     (ZIP 315: 10 confirmations)."
+                } else {
+                    "Could not find any funds to merge."
+                },
+            ));
         }
         let max_utxos = counts.as_ref().map(|_| cap);
         let opid = spawn_operation(

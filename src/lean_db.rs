@@ -2139,6 +2139,9 @@ pub(crate) struct MergeCounts {
     pub merging_zat: u64,
     pub remaining: usize,
     pub remaining_zat: u64,
+    /// Outputs that would be merged but are not yet deep enough to shield
+    /// (ZIP 315), counted only when nothing can be merged.
+    pub shallow: usize,
 }
 
 /// Pick the notes of `account` in `pools` one merge spends: spendable now
@@ -2203,6 +2206,11 @@ pub(crate) fn merge_utxos(
             counts.remaining += 1;
             counts.remaining_zat += u.value_zat;
         }
+    }
+    if picked.is_empty() {
+        counts.shallow = db
+            .spendable_utxos(target, 1, filter, |a| a.account == account && from.is_none_or(|l| l.contains(&a.address)))
+            .len();
     }
     Ok((picked, counts))
 }

@@ -206,10 +206,10 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
     sends, as zcashd counts its trusted unconfirmed outputs (never payments
     from others still in the mempool). `inZat` true answers in zatoshis, as
     an integer (zcashd).
-  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.0/` and
+  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.1/` and
     `version` zipherd's version in zcashd's encoding (`major*1000000 +
-    minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.6.0
-    is 60050). On the node backend the node's other fields follow
+    minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.6.1
+    is 60150). On the node backend the node's other fields follow
     (`connections`, `relayfee`, ...), its own version and user agent as
     `node_version` and `node_subversion`.
   - `zipherd_version` returns `{"version", "rev", "network"}`: `rev` is the
@@ -235,8 +235,8 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   Operations are listed oldest first; an operation's `params` is the call's
   named context as zcashd builds it (`z_sendmany`: `fromaddress`, `amounts`,
   `minconf`; `z_shieldcoinbase`: `fromaddress`, `toaddress`;
-  `z_mergetoaddress`: `fromaddresses`, `toaddress`) and `execution_secs`
-  whole seconds. An omitted, `null` or empty id list means every operation;
+  `z_mergetoaddress`: `fromaddresses`, `toaddress`) and `execution_secs`,
+  the whole seconds a finished (successful or failed) operation ran. An omitted, `null` or empty id list means every operation;
   a malformed id is refused (-8). `z_waitforoperation "opid" ( timeout )`
   waits up to `timeout` **seconds** (default 120, at most 3600, 0 answers at
   once) and returns the status object plus `finished` (`false` when the
@@ -295,8 +295,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   not zero. The counts are those at the time of the call (notes are picked
   again when the transaction is built). Notes worth no more than the
   5,000-zatoshi fee their spend adds are neither merged nor counted. With
-  nothing to merge it fails at once. The SDK store merges everything
-  spendable and answers only the `opid`.
+  nothing to merge it fails at once (-6; when the only transparent funds are
+  too recent, the message says they are not deep enough to shield yet: ZIP
+  315 asks for 10 confirmations). Transparent funds merge into this wallet's
+  shielded pool: `toaddress` must be one of this wallet's shielded addresses,
+  but the funds arrive at the wallet's internal (change) address, not at the
+  receiver named. One call merges at most 1,333 UTXOs (the wallet libraries'
+  shielding cap). The SDK store merges everything spendable and answers only
+  the `opid`.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from
   transparent inputs) can be paid with `sendtoaddress`, `sendmany` or
   `z_sendmany` (privacy policy `AllowRevealedRecipients` or weaker), as the
@@ -621,7 +627,13 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   unlock (-13), then the funds (-6 "Could not find any coinbase funds to
   shield."). Shielding is a PCZT too: transparent inputs are signed with keys
   matched by script against the wallet's own addresses. Zero-confirmation
-  outputs are never counted or shielded.
+  outputs are never counted or shielded. With an `Idempotency-Key`, a retry
+  of a request already sent answers `{"opid"}` alone, and that operation
+  reports the first call's txid. From a post-quantum mining address the
+  default `limit` is 20 (the wallet libraries' cap on one post-quantum
+  shielding; up to 30 fit under the default `max_tx_bytes`, and 0 asks for as
+  many as fit), a memo is refused (-8: the Ironwood output cannot carry one),
+  and `privacyPolicy` must allow revealed senders.
 
 - Sapling sweep (node store, extension): `zipherd_sweepsapling ( maxnotes )`
   moves up to `maxnotes` (default 50, at most 300) of the wallet's Sapling
@@ -666,23 +678,31 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   at one of the wallet's addresses, spent or not (`pool`, `txid`, `amount`,
   `amountZat`, `memo`/`memoStr` for shielded pools, `outindex`,
   `confirmations`, `blockheight`, `blocktime`, `change`); a Unified Address
-  covers its receivers. `z_viewtransaction "txid"` returns the notes of ours a
+  covers its receivers; a Bonsai address of the wallet lists its receipts
+  with `pool: "post_quantum"` and no memo fields; an address that mixes the
+  wallet's receivers with someone else's is refused (-5), as
+  `validateaddress` refuses it. `z_viewtransaction "txid"` returns the notes of ours a
   wallet transaction spends (`txidPrev`, `outputPrev`/`actionPrev`, `address`
   unless change, `value`, `valueZat`; `spend`/`action` when the store still
   has the raw transaction) and the shielded outputs the wallet can read
   (`output`/`action`, `outgoing`, `walletInternal`, `address` unless change,
   `value`, `valueZat`, `memo`, `memoStr`). `z_getbalanceforaccount 0 ( minconf )`
   returns `{"pools": {"transparent"|"sapling"|"orchard": {"valueZat"}},
-  "minimum_confirmations"}` with what can be spent now (unspent, mature, not
-  held, not locked; pools at zero left out; Bonsai coins under
-  `transparent`, as in `z_gettotalbalance`, whose total the pools add up to).
+  "minimum_confirmations"}` with what a send can spend now, by input
+  selection's rules (unspent, mature, not held, not locked; a note at least
+  one block below the tip; a transparent output worth more than 5,000
+  zatoshis; Bonsai coins under `transparent`); pools at zero are left out.
+  Sapling notes count, as in zcashd. `z_gettotalbalance` counts every unspent
+  output at `minconf` (small, locked and just-mined ones too), so its total
+  can be higher.
   `z_getnotescount ( minconf )` counts notes, spent or not, per pool
   (`sprout` is 0). Ironwood is its own `pool` (`"ironwood"`, with Orchard's
   index fields) in the first two; the balance and note count keep zcashd's
   keys and count Ironwood under `orchard` (`zipherd_notesummary` has the
   split). Receipts and outputs are known once the transaction's history row
   is written after the scan; `blockindex` is not kept and not reported;
-  `asOfHeight` is not supported. `listaddresses` lists the wallet's
+  `asOfHeight` is accepted only as omitted, `null` or -1 (the current
+  chain); a past height is refused (-8). `listaddresses` lists the wallet's
   addresses in zcashd's groups (one source, `mnemonic_seed`, or
   `imported_watchonly` for a viewing-key wallet: transparent `addresses` and
   `changeAddresses`, `unified` with `diversifier_index` and
@@ -707,14 +727,14 @@ sudo install -m 0755 target/release/zipherd /usr/local/bin/zipherd
   `generated` (coinbase) and `blockheight`. Differences from zcashd: only mined
   notes are listed (`minconf` 0 does not add mempool notes); notes held by an
   unmined spend are left out, unless `includeHeld` (extension, sixth argument;
-  `asOfHeight` must be null) is true: then they are listed with `spendable`
+  `asOfHeight` must be null or -1) is true: then they are listed with `spendable`
   false, `held` true, `heldBy` (`unmined_send`, `pczt` or `mempool`),
   `heldTxid` and `heldUntil` (that transaction's expiry height); `change` means paid to the wallet's change key;
   `address` and `memo` come from the transaction's history row, so they are
   missing until the full transaction has been fetched after the scan;
   `address` is omitted for change; a filter address that is not the
-  wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is not
-  supported. Zero-value notes (padding outputs that happen to be paid to the
+  wallet's matches nothing; `pool` can also be `ironwood`; `asOfHeight` is accepted
+  only as omitted, `null` or -1. Zero-value notes (padding outputs that happen to be paid to the
   wallet) are not listed, as in zcashd, nor counted by `zipherd_notesummary`
   or `listunspent`, and sends never select them. A wallet without spending keys lists notes only with
   `includeWatchonly = true`, marked `spendable: false`.
