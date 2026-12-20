@@ -2344,10 +2344,13 @@ impl Operation {
         m.insert("params".into(), self.params.clone());
         if let Some(r) = &self.result {
             m.insert("result".into(), r.clone());
-            m.insert("execution_secs".into(), json!(self.secs));
         }
         if let Some(e) = &self.error {
             m.insert("error".into(), e.clone());
+        }
+        // Every finished operation reports how long it ran, failed ones too.
+        if self.finished() {
+            m.insert("execution_secs".into(), json!(self.secs));
         }
         Value::Object(m)
     }
@@ -2429,14 +2432,16 @@ pub async fn z_listoperationids(state: &Arc<AppState>, params: &[Value]) -> Resu
     Ok(Value::Array(selected.into_iter().map(|o| json!(o.id)).collect()))
 }
 
-/// Record an operation in `status` (tests): `secs` is its run time when it succeeded.
+/// Record an operation in `status` (tests): `secs` is its run time once it finished.
 #[cfg(test)]
 pub(crate) async fn insert_test_operation(state: &Arc<AppState>, id: &str, status: &'static str, secs: u64) {
     let mut op = Operation::new(id, "z_sendmany", json!({}));
     op.status = status;
     op.secs = secs;
-    if status == "success" {
-        op.result = Some(json!({ "txid": "00" }));
+    match status {
+        "success" => op.result = Some(json!({ "txid": "00" })),
+        "failed" => op.error = Some(json!({ "code": code::WALLET_ERROR, "message": "test failure" })),
+        _ => {}
     }
     state.operations.lock().await.insert(id.to_string(), op);
 }

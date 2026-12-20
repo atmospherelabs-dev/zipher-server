@@ -4595,6 +4595,28 @@ pub(crate) mod tests {
         assert!(r["result"][0]["execution_secs"].is_u64(), "{r}");
     }
 
+    /// A failed operation reports how long it ran, as a successful one does;
+    /// one still queued or executing has no `execution_secs` yet.
+    #[tokio::test]
+    async fn failed_operations_report_execution_secs() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        crate::send_rpc::insert_test_operation(&s, OP_A, "failed", 3).await;
+        crate::send_rpc::insert_test_operation(&s, OP_B, "queued", 0).await;
+        let call = |body: String| {
+            let s = Arc::clone(&s);
+            async move { post_with(s, None, &body).await.1 }
+        };
+        let r = call(format!(r#"{{"method":"z_getoperationstatus","params":[["{OP_A}","{OP_B}"]],"id":1}}"#)).await;
+        let failed = &r["result"][0];
+        assert_eq!(failed["status"], json!("failed"), "{r}");
+        assert!(failed["error"]["message"].is_string(), "{r}");
+        assert_eq!(failed["execution_secs"], json!(3), "{r}");
+        assert!(r["result"][1].get("execution_secs").is_none(), "{r}");
+        let r = call(format!(r#"{{"method":"z_getoperationresult","params":[["{OP_A}"]],"id":1}}"#)).await;
+        assert_eq!(r["result"][0]["execution_secs"], json!(3), "{r}");
+    }
+
     /// Operations are listed oldest first, not by id; `[]` is no filter
     /// (zcashd); a malformed id is -8 and an unknown well-formed one skipped.
     #[tokio::test]
