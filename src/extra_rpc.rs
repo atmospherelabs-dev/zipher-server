@@ -233,18 +233,17 @@ pub async fn z_validateaddress(state: &Arc<AppState>, params: &[Value]) -> RpcRe
         return Ok(json!({ "isvalid": false }));
     };
     let kind = transparent_rpc::address_type(&parsed);
-    // zcashd says nothing more about a unified address; list its receivers
-    // as getaddressinfo does (`receiver_types`) and in zcashd's
-    // `z_getaddressforaccount` names, where transparent is `p2pkh` (`receivers`).
-    let receivers = matches!(parsed, Address::Unified(_)).then(|| {
-        let ours = crate::parity_rpc::receiver_types_of(&parsed);
-        let zcashd: Vec<&str> = ours.iter().map(|t| if *t == "transparent" { "p2pkh" } else { t }).collect();
-        (ours, zcashd)
-    });
+    // zcashd says nothing more; list the receivers as getaddressinfo does
+    // (`receiver_types`: a bare address is its one receiver) and, for a
+    // unified address, in zcashd's `z_getaddressforaccount` names, where
+    // transparent is `p2pkh` (`receivers`).
+    let ours = crate::parity_rpc::receiver_types_of(&parsed);
+    let zcashd = matches!(parsed, Address::Unified(_))
+        .then(|| ours.iter().map(|t| if *t == "transparent" { "p2pkh" } else { t }).collect::<Vec<&str>>());
     let (ismine, _) = ownership(state, parsed, addr.to_string()).await?;
     let mut out = json!({ "isvalid": true, "address": addr, "address_type": kind, "ismine": ismine });
-    if let Some((ours, zcashd)) = receivers {
-        out["receiver_types"] = json!(ours);
+    out["receiver_types"] = json!(ours);
+    if let Some(zcashd) = zcashd {
         out["receivers"] = json!(zcashd);
     }
     Ok(out)

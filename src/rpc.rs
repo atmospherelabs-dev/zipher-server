@@ -404,7 +404,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "z_listunspent",
-        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] null includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; no asOfHeight)",
+        "z_listunspent ( minconf maxconf includeWatchonly [\"address\",...] asOfHeight includeHeld )  (unspent shielded notes, node store; only mined notes; notes held by an unmined send, an open PCZT or a mempool spend are left out unless includeHeld, then listed with heldBy; asOfHeight only -1)",
     ),
     (
         "zipherd_listpolls",
@@ -548,7 +548,7 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "z_listreceivedbyaddress",
-        "z_listreceivedbyaddress \"address\" ( minconf )  (every payment received at one of this wallet's addresses, spent or not; node store)",
+        "z_listreceivedbyaddress \"address\" ( minconf asOfHeight )  (every payment received at one of this wallet's addresses, spent or not; node store)",
     ),
     (
         "z_viewtransaction",
@@ -556,11 +556,11 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "z_getbalanceforaccount",
-        "z_getbalanceforaccount account ( minconf )  (spendable zatoshis per pool, Ironwood under orchard; account 0; node store)",
+        "z_getbalanceforaccount account ( minconf asOfHeight )  (spendable zatoshis per pool, Ironwood under orchard; account 0; asOfHeight only -1; node store)",
     ),
     (
         "z_getnotescount",
-        "z_getnotescount ( minconf )  (notes per pool, spent or not, Ironwood under orchard; node store)",
+        "z_getnotescount ( minconf asOfHeight )  (notes per pool, spent or not, Ironwood under orchard; asOfHeight only -1; node store)",
     ),
     (
         "z_getnewaccount",
@@ -1176,6 +1176,9 @@ async fn wallet_info(state: &Arc<AppState>) -> RpcResult {
         (Some(s), Some(t)) if s < t => {
             json!({"duration": duration, "progress": u32::from(s) as f64 / u32::from(t) as f64})
         }
+        // The first scan has started (the node's tip is known, sync's clock
+        // runs) but no block is scanned yet.
+        (None, Some(_)) => json!({"duration": duration, "progress": 0.0}),
         // Blocks are scanned; full transactions found in them are still being
         // fetched (on the node store, a backlog fetched over several passes).
         _ if fetching => {
@@ -2222,6 +2225,22 @@ pub(crate) mod tests {
         let s = wallet_state(dir.path());
         let (_, v) = post_with(s, None, r#"{"method":"getwalletinfo","id":1}"#).await;
         assert_eq!(v["result"]["txcount"], json!(0), "{v}");
+    }
+
+    /// Regression (0.6.1 review): before the first block is scanned (no
+    /// scanned height, the node's tip known) the wallet is scanning, and
+    /// sync's clock runs; `getwalletinfo.scanning` said `false`.
+    #[tokio::test]
+    async fn wallet_info_is_scanning_before_the_first_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = wallet_state(dir.path());
+        assert_eq!(with_w(&s, |w| w.scanned_height()).await.unwrap(), None);
+        s.status.write().await.set_tip(BlockHeight::from_u32(280_100));
+        assert!(s.status.read().await.scan_started.is_some(), "sync counts it as scanning");
+        let (_, v) = post_with(s, None, r#"{"method":"getwalletinfo","id":1}"#).await;
+        let scanning = &v["result"]["scanning"];
+        assert_eq!(scanning["progress"], json!(0.0), "{v}");
+        assert!(scanning["duration"].is_u64(), "{v}");
     }
 
     /// `z_listunspent` and `zipherd_notesummary` on the node store.
@@ -3676,6 +3695,15 @@ pub(crate) mod tests {
             let [_, info, z] = address_views(&s, &sapling).await;
             assert_eq!(info["receiver_types"], json!(["sapling"]));
             assert!(z.get("receivers").is_none(), "{z}");
+            // Regression (0.6.1 review): z_validateaddress gave no
+            // receiver_types for a bare address; it is its one receiver.
+            assert_eq!(z["receiver_types"], json!(["sapling"]), "{z}");
+            let taddr = Address::Transparent(*with_t.transparent().unwrap()).encode(&network);
+            let [v, info, z] = address_views(&s, &taddr).await;
+            for r in [&v, &info, &z] {
+                assert_eq!(r["receiver_types"], json!(["transparent"]), "{r}");
+            }
+            assert!(z.get("receivers").is_none(), "{z}");
             // A post-quantum receiver is `pq` (and, not issued here, not ours).
             let pq = zcash_client_backend::pq_transparent::PqTransparentReceiver::from_commitment(
                 zcash_protocol::consensus::Parameters::network_type(&network),
@@ -3719,6 +3747,25 @@ pub(crate) mod tests {
                 )
                 .await;
                 assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{v}");
+                // Regression (0.6.1 review): receipts are refused for an
+                // address ownership refuses (one of ours with someone else's
+                // transparent receiver was matched by its Orchard receiver).
+                let (_, v) = post_with(
+                    s.clone(),
+                    None,
+                    &format!(r#"{{"method":"getreceivedbyaddress","params":["{a}"],"id":1}}"#),
+                )
+                .await;
+                assert_eq!(v["error"]["code"], json!(code::WALLET_ERROR), "{a}: {v}");
+                if s.backend.lean().is_some() {
+                    let (_, v) = post_with(
+                        s.clone(),
+                        None,
+                        &format!(r#"{{"method":"z_listreceivedbyaddress","params":["{a}"],"id":1}}"#),
+                    )
+                    .await;
+                    assert_eq!(v["error"]["code"], json!(code::INVALID_ADDRESS), "{a}: {v}");
+                }
             }
         }
     }

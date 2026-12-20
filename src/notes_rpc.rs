@@ -17,7 +17,8 @@
 //!   and so is `memo`; an address in the filter that is not the wallet's
 //!   matches nothing instead of failing;
 //! - `pool` is also `"ironwood"`, with `actionindex`;
-//! - `asOfHeight` (zcashd's fifth argument) is not supported.
+//! - `asOfHeight` (zcashd's fifth argument) is accepted only as omitted,
+//!   `null` or -1 (the current chain); a past height is refused.
 
 use std::sync::Arc;
 
@@ -130,6 +131,8 @@ pub async fn z_listunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResult
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(RpcError::new(code::TYPE_ERROR, "includeWatchonly must be a boolean")),
     };
+    // zcashd clients pass -1 for the current chain.
+    crate::history_rpc::as_of_height_arg(params.get(4))?;
     let network = state.config.chain.network();
     if let Some(Value::Array(list)) = params.get(3)
         && list.iter().any(|v| v.as_str().is_some_and(|s| crate::pq_mining_rpc::is_bonsai(&network, s)))
@@ -144,9 +147,6 @@ pub async fn z_listunspent(state: &Arc<AppState>, params: &[Value]) -> RpcResult
         return crate::pq_mining_rpc::listunspent(state, address, minconf, maxconf, include_held).await;
     }
     let addresses = parse_addresses(state, params.get(3))?;
-    if params.get(4).is_some_and(|v| !v.is_null()) {
-        return Err(RpcError::new(code::INVALID_PARAMETER, "asOfHeight is not supported"));
-    }
     let include_held = match params.get(5) {
         None | Some(Value::Null) => false,
         Some(Value::Bool(b)) => *b,

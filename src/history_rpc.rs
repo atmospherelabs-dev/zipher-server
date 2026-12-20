@@ -321,8 +321,8 @@ const COINBASE_MATURITY: i64 = 100;
 /// those with at least `minconf` confirmations: with 0, receives still in the
 /// mempool count too (as in zcashd and zecd; seeing a deposit is not
 /// crediting it). Expired transactions never count. Immature transparent
-/// coinbase is left out unless `include_immature_coinbase` (zecd's rule);
-/// shielded coinbase has no maturity rule and always counts.
+/// and Bonsai coinbase is left out unless `include_immature_coinbase`
+/// (zecd's rule); shielded coinbase has no maturity rule and always counts.
 pub fn received_by_address(
     entries: &[history::Entry],
     tip: u32,
@@ -336,7 +336,9 @@ pub fn received_by_address(
         if conf < i64::from(minconf) || conf < 0 {
             continue;
         }
-        if e.coinbase && e.pool == "transparent" && conf < COINBASE_MATURITY && !include_immature_coinbase {
+        // A Bonsai (post-quantum) coinbase output matures as a transparent one.
+        let matures = matches!(e.pool, "transparent" | "post_quantum");
+        if e.coinbase && matures && conf < COINBASE_MATURITY && !include_immature_coinbase {
             continue;
         }
         let r = out.entry(addr.clone()).or_default();
@@ -572,5 +574,11 @@ mod received_tests {
         assert_eq!(r["Z"].amount_zat, 7);
         let r = received_by_address(&entries, 200, 1, true);
         assert_eq!((r["T"].amount_zat, r["T"].confirmations), (6, 51));
+        // Regression (0.6.1 review): a Bonsai coinbase reward matures as a
+        // transparent one; it was counted at once.
+        let pq = |txid: &str, mined: u32| Entry { pool: "post_quantum", ..e(txid, "P", "generate", Some(mined), 4) };
+        let entries = [pq("young", 150), pq("old", 11)];
+        assert_eq!(received_by_address(&entries, 200, 1, false)["P"].txids, ["old"]);
+        assert_eq!(received_by_address(&entries, 200, 1, true)["P"].amount_zat, 8);
     }
 }

@@ -1026,7 +1026,9 @@ impl WalletOps for LeanOps<'_> {
             transparent_spendable: z(b.transparent_spendable)?,
             transparent_pending: z(b.transparent_pending)?,
             pq_spendable: z(pq.0)?,
-            pq_pending: z(pq.1)?,
+            // Mined Bonsai coins not deep enough yet, plus Bonsai outputs to
+            // us of our own unmined transactions.
+            pq_pending: z(pq.1 + b.pq_pending)?,
             pq_profile: Some(crate::lean_pq::profile_name(self.store.pq_profile(self.id()?)?)),
             pq_discovery: self.store.pq_discovery.get(&self.id()?).map(|d| d.name()),
             pq_other_profile_funded: self.store.pq_other_profile_funded(self.id()?)?,

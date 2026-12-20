@@ -96,21 +96,34 @@ impl AddrKeys {
         Some(DiversifierIndex::from(*j.as_bytes()))
     }
 
-    /// The diversifier index `address` sits at, when every shielded receiver
-    /// in it is this account's and they share one index. An address mixing
-    /// our receivers from two indices, or ours with someone else's, is not
-    /// one of ours.
+    /// The diversifier index `address` sits at, when it is made of this
+    /// account's external receivers at one index: every shielded receiver
+    /// decrypts there and a transparent receiver is the key's at that index
+    /// (as [`own_index`] decides ownership). An address mixing our receivers
+    /// from two indices, or ours with someone else's (a transparent one
+    /// included), or with a post-quantum receiver, is not one of ours.
     pub fn index_of(&self, network: &Network, address: &str) -> Option<DiversifierIndex> {
         match Address::decode(network, address)? {
             Address::Sapling(pa) => self.sapling_index(&pa),
             Address::Unified(ua) => {
+                if ua.pq_transparent().is_some() {
+                    return None;
+                }
                 let sapling = ua.sapling().map(|r| self.sapling_index(r));
                 let orchard = ua.orchard().map(|r| self.orchard_index(r));
-                match (sapling, orchard) {
+                let j = match (sapling, orchard) {
                     (None, None) => None,
                     (Some(j), None) | (None, Some(j)) => j,
                     (Some(a), Some(b)) => a.filter(|a| Some(*a) == b),
+                }?;
+                if let Some(t) = ua.transparent() {
+                    let full = self.full_address(network, &j)?;
+                    let Some(Address::Unified(full)) = Address::decode(network, &full) else { return None };
+                    if full.transparent() != Some(t) {
+                        return None;
+                    }
                 }
+                Some(j)
             }
             _ => None,
         }

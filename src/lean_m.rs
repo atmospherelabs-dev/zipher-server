@@ -32,7 +32,7 @@ use zcash_protocol::PoolType;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{Bytes32, Pool, Store, arr};
-use crate::lean_h::{CHANGE, Mined, P_TRANSPARENT, RECEIVE};
+use crate::lean_h::{CHANGE, Mined, P_PQ, P_TRANSPARENT, RECEIVE};
 use crate::node_rpc::NodeClient;
 
 /// An account's balances in zatoshis.
@@ -58,6 +58,11 @@ pub struct LeanBalances {
     pub transparent_immature: u64,
     /// Transparent payments to us still in the mempool.
     pub transparent_incoming: u64,
+    /// Post-quantum (Bonsai) outputs to us of our own unmined transactions
+    /// (mined Bonsai coins are `Store::pq_balance`'s).
+    pub pq_pending: u64,
+    /// Post-quantum (Bonsai) payments to us still in the mempool.
+    pub pq_incoming: u64,
     /// Notes and coins spent by a transaction that is not mined yet and can
     /// still be: in none of the buckets above (an unmined send's change is
     /// in `pending`).
@@ -69,7 +74,7 @@ pub struct LeanBalances {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnminedOutput {
     /// Pool code, as `tx_outputs` numbers it (0 transparent, 2 Sapling,
-    /// 3 Orchard, 4 Ironwood).
+    /// 3 Orchard, 4 Ironwood; never 5, Bonsai).
     pub pool: u8,
     pub txid: Bytes32,
     /// The output or action index.
@@ -157,6 +162,8 @@ impl LeanBalances {
             + self.transparent_pending
             + self.transparent_immature
             + self.transparent_incoming
+            + self.pq_pending
+            + self.pq_incoming
     }
 }
 
@@ -226,6 +233,43 @@ impl Store {
             .prepare("SELECT txid FROM pczt_holds")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
+            .collect()
+    }
+
+    /// Transactions already seen mined (their notes, UTXOs or Bonsai coins
+    /// are in the store) while an unmined copy may still be around: the node
+    /// reports the block's UTXOs before it evicts the transaction from its
+    /// mempool, so its outputs must not be counted twice.
+    fn mined_txids(&self) -> HashSet<&[u8]> {
+        self.notes
+            .iter()
+            .map(|n| &n.txid[..])
+            .chain(self.utxos.iter().map(|u| &u.txid[..]))
+            .chain(self.pq_utxos.iter().map(|u| &u.txid[..]))
+            .collect()
+    }
+
+    /// Unmined transactions spending `account`'s notes, UTXOs or Bonsai
+    /// coins: ours even when another program built them (a restored copy, a
+    /// signer elsewhere), so their outputs back to us replace what they
+    /// spend.
+    fn funded_by(&self, account: u32) -> HashSet<&[u8]> {
+        self.notes
+            .iter()
+            .filter(|n| n.account == account && n.spent.is_none())
+            .filter_map(|n| n.pending.as_ref().map(|p| &p.0[..]))
+            .chain(
+                self.utxos
+                    .iter()
+                    .filter(|u| self.taddrs[u.addr].account == account)
+                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
+            )
+            .chain(
+                self.pq_utxos
+                    .iter()
+                    .filter(|u| u.account == account)
+                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
+            )
             .collect()
     }
 
@@ -302,7 +346,8 @@ impl Store {
         // of a TEX payment, spent by the payment) is held by that spender,
         // as it is once mined: it is not ours to spend again.
         let mut q = self.conn.prepare_cached(&format!(
-            "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid, {HOP_SPENDER}
+            "SELECT o.pool, o.kind, o.value_zat, t.txid IN (SELECT txid FROM sent_txs WHERE account = ?2), t.txid,
+                    {HOP_SPENDER}
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
              WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2 AND o.kind IN (?3, ?4)
                AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)"
@@ -323,24 +368,12 @@ impl Store {
         // store) while its unmined copy is still around: the node reports the
         // block's UTXOs before it evicts the transaction from its mempool.
         // Counting both would show the payment twice.
-        let mined: HashSet<&[u8]> =
-            self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+        let mined = self.mined_txids();
         // A transaction spending this account's notes or UTXOs is ours even
         // when another program built it (a restored copy, a signer elsewhere):
         // its outputs back to us replace what it spends, so they are pending
         // like our own sends' change, not someone else's unconfirmed payment.
-        let funded: HashSet<&[u8]> = self
-            .notes
-            .iter()
-            .filter(|n| n.account == account && n.spent.is_none())
-            .filter_map(|n| n.pending.as_ref().map(|p| &p.0[..]))
-            .chain(
-                self.utxos
-                    .iter()
-                    .filter(|u| self.taddrs[u.addr].account == account)
-                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
-            )
-            .collect();
+        let funded = self.funded_by(account);
         for (pool, _kind, value, ours, txid, spender) in rows {
             if mined.contains(&txid[..]) {
                 continue;
@@ -351,11 +384,15 @@ impl Store {
                 continue;
             }
             let ours = ours || funded.contains(&txid[..]);
-            match (pool == P_TRANSPARENT, ours) {
-                (false, true) => b.pending += v,
-                (false, false) => b.incoming += v,
-                (true, true) => b.transparent_pending += v,
-                (true, false) => b.transparent_incoming += v,
+            match (pool, ours) {
+                (P_TRANSPARENT, true) => b.transparent_pending += v,
+                (P_TRANSPARENT, false) => b.transparent_incoming += v,
+                // A Bonsai output is a transparent-like coin, reported with
+                // the mined Bonsai coins once mined: not shielded funds.
+                (P_PQ, true) => b.pq_pending += v,
+                (P_PQ, false) => b.pq_incoming += v,
+                (_, true) => b.pending += v,
+                (_, false) => b.incoming += v,
             }
         }
         Ok(b)
@@ -392,8 +429,7 @@ impl Store {
             .sum();
         let mut private = private;
         if minconf == 0 {
-            let mined: HashSet<&[u8]> =
-                self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+            let mined = self.mined_txids();
             // As in `balances`: an output a live send of ours spends (a TEX
             // hop) is not the wallet's any more.
             let rows: Vec<(u8, i64, Vec<u8>)> = self
@@ -413,7 +449,8 @@ impl Store {
                     continue;
                 }
                 let v = u64::try_from(value)?;
-                if pool == P_TRANSPARENT { transparent += v } else { private += v }
+                // Bonsai coins count as transparent, as once mined.
+                if pool == P_TRANSPARENT || pool == P_PQ { transparent += v } else { private += v }
             }
         }
         Ok((transparent, private))
@@ -424,8 +461,10 @@ impl Store {
     /// `pending` and `incoming`: transparent and shielded outputs to us (not
     /// Bonsai), leaving out those of a transaction already seen mined, of a
     /// dropped send of ours, and those a live transaction of ours already
-    /// spends. `trusted` when the transaction is ours (our send, or one
-    /// spending our notes or coins): Bitcoin Core's `safe`. Nothing here is
+    /// spends, and zero-value outputs (as mined notes are not listed).
+    /// `trusted` when the transaction is this account's (its send, or one
+    /// spending its notes or coins; another account sharing the store does
+    /// not count): Bitcoin Core's `safe`. Nothing here is
     /// spendable: sends only spend mined notes and coins.
     pub fn unmined_outputs(&self, account: u32) -> Result<Vec<UnminedOutput>> {
         let target = self.verified_tip() + 1;
@@ -434,10 +473,11 @@ impl Store {
         let rows: Vec<Row> = self
             .conn
             .prepare_cached(&format!(
-                "SELECT o.pool, o.idx, o.kind, o.address, o.value_zat, t.txid IN (SELECT txid FROM sent_txs), t.txid
+                "SELECT o.pool, o.idx, o.kind, o.address, o.value_zat,
+                        t.txid IN (SELECT txid FROM sent_txs WHERE account = ?2), t.txid
                  FROM tx_outputs o JOIN txs t ON t.txid = o.txid
                  WHERE t.height IS NULL AND (t.expiry = 0 OR t.expiry >= ?1) AND o.account = ?2
-                   AND o.kind IN (?3, ?4) AND o.pool IN (0, 2, 3, 4)
+                   AND o.kind IN (?3, ?4) AND o.pool IN (0, 2, 3, 4) AND o.value_zat > 0
                    AND t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1)
                    AND {HOP_SPENDER} IS NULL
                  ORDER BY t.txid, o.pool, o.idx"
@@ -446,22 +486,10 @@ impl Store {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
             })?
             .collect::<rusqlite::Result<_>>()?;
-        let mined: HashSet<&[u8]> =
-            self.notes.iter().map(|n| &n.txid[..]).chain(self.utxos.iter().map(|u| &u.txid[..])).collect();
+        let mined = self.mined_txids();
         // As in `balances`: a transaction spending this account's notes or
         // coins is ours even when another program built it.
-        let funded: HashSet<&[u8]> = self
-            .notes
-            .iter()
-            .filter(|n| n.account == account && n.spent.is_none())
-            .filter_map(|n| n.pending.as_ref().map(|p| &p.0[..]))
-            .chain(
-                self.utxos
-                    .iter()
-                    .filter(|u| self.taddrs[u.addr].account == account)
-                    .filter_map(|u| u.pending.as_ref().map(|p| &p.0[..])),
-            )
-            .collect();
+        let funded = self.funded_by(account);
         let mut out = Vec::new();
         for (pool, index, kind, address, value, ours, txid) in rows {
             if mined.contains(&txid[..]) {
@@ -890,6 +918,8 @@ mod tests {
                 transparent_pending: 0,
                 transparent_immature: 0,
                 transparent_incoming: 2_500,
+                pq_pending: 0,
+                pq_incoming: 0,
                 held: HeldBy { unmined_sends: s.notes[4].value_zat, ..Default::default() },
             }
         );
@@ -941,6 +971,117 @@ mod tests {
         assert_eq!(b.pending, before.pending + 85_000);
         assert_eq!(b.incoming, before.incoming);
         assert_eq!(b.total(), before.total() - 15_000, "only the fee leaves the wallet");
+    }
+
+    /// Regression (0.6.1 review): wallets sharing one node store each have
+    /// their own account. Wallet A's unmined payment to wallet B is A's
+    /// send, not B's: for B it is someone else's unconfirmed payment
+    /// (`incoming`, `safe: false`), never trusted pending change that
+    /// `getbalance "*" 0` would count. A zero-value output (a memo-only
+    /// note) is not listed before it is mined, as it is not after.
+    #[test]
+    fn another_accounts_unmined_send_is_not_trusted() {
+        let (_d, mut s) = store_with_account();
+        let usk =
+            zcash_keys::keys::UnifiedSpendingKey::from_seed(&Network::TestNetwork, &[8u8; 32], zip32::AccountId::ZERO)
+                .unwrap();
+        s.add_account(AccountRow {
+            id: 1,
+            name: None,
+            ufvk: usk.to_unified_full_viewing_key().encode(&Network::TestNetwork).unwrap(),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: Some(0),
+        })
+        .unwrap();
+        s.chain_tip = Some(1_000);
+        let send = [0xc1u8; 32];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                [&send[..]],
+            )
+            .unwrap();
+        // (pool, idx, account, kind, value): A's change, and to B Ironwood,
+        // transparent and a memo-only Orchard note.
+        for (pool, idx, account, kind, value) in [
+            (4u8, 0u32, 0u32, CHANGE, 50_000i64),
+            (4, 1, 1, RECEIVE, 30_000),
+            (0, 2, 1, RECEIVE, 20_000),
+            (3, 3, 1, RECEIVE, 0),
+        ] {
+            s.conn
+                .execute(
+                    "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    rusqlite::params![&send[..], pool, idx, account, kind, value],
+                )
+                .unwrap();
+        }
+        let policy = crate::wallet::default_policy();
+        let a = s.balances(0, policy).unwrap();
+        assert_eq!((a.pending, a.incoming), (50_000, 0), "A's own change");
+        let b = s.balances(1, policy).unwrap();
+        assert_eq!((b.pending, b.incoming), (0, 30_000), "A's payment is incoming for B");
+        assert_eq!((b.transparent_pending, b.transparent_incoming), (0, 20_000));
+        let listed = s.unmined_outputs(1).unwrap();
+        assert_eq!(
+            listed.iter().map(|o| (o.pool, o.value_zat, o.trusted)).collect::<Vec<_>>(),
+            vec![(0, 20_000, false), (4, 30_000, false)],
+            "not safe for B, and no zero-value output"
+        );
+        assert!(s.unmined_outputs(0).unwrap().iter().all(|o| o.trusted), "A's change is safe for A");
+    }
+
+    /// Regression (0.6.1 review): an unmined payment of ours to our own
+    /// Bonsai address is a Bonsai coin to come, not shielded pending funds
+    /// (which `getbalance "*" 0` counts); `z_gettotalbalance 0` counts it as
+    /// transparent, as it counts mined Bonsai coins. Once the node reports
+    /// the coin mined, the unmined copy is not counted twice.
+    #[test]
+    fn an_unmined_bonsai_output_is_not_shielded_pending() {
+        let (_d, mut s) = store_with_account();
+        s.chain_tip = Some(1_000);
+        let send = [0xd1u8; 32];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 10000, 0, 0)",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, 5, 0, 0, ?2, 40000)",
+                rusqlite::params![&send[..], RECEIVE],
+            )
+            .unwrap();
+        let b = s.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!((b.pending, b.incoming, b.transparent_pending), (0, 0, 0));
+        assert_eq!(b.pq_pending, 40_000);
+        assert_eq!(s.total_balance(0, 0).unwrap(), (40_000, 0));
+        s.pq_utxos.push(crate::lean_pq::PqUtxo {
+            txid: send,
+            index: 0,
+            value_zat: 40_000,
+            height: 1_000,
+            account: 0,
+            key: 0,
+            pending: None,
+            coinbase: false,
+        });
+        assert_eq!(s.balances(0, crate::wallet::default_policy()).unwrap().pq_pending, 0, "mined: pq_balance's");
+        assert_eq!(s.total_balance(0, 0).unwrap(), (0, 0), "counted by the caller from pq_balance");
     }
 
     /// A real Sapling note of the test account (so it rebuilds and checks
