@@ -664,8 +664,8 @@ paid, so keep your own address-to-customer records.
   too recent, the message says they are not deep enough to shield yet: ZIP
   315 asks for 10 confirmations). Transparent funds merge into this wallet's
   shielded pool: `toaddress` must be one of this wallet's shielded addresses,
-  but the funds arrive at the wallet's internal (change) address, not at the
-  receiver named. One call merges at most 1,333 UTXOs (the wallet libraries'
+  and it is paid exactly the merged outputs less the fee, with no change (it
+  shows as received at that address). One call merges at most 1,333 UTXOs (the wallet libraries'
   shielding cap). The SDK store merges everything spendable and answers only
   the `opid`.
 - TEX addresses (ZIP 320, used by exchanges that only accept funds from

@@ -537,7 +537,8 @@ const METHODS: &[(&str, &str)] = &[
          1. fromaddresses (array) ANY_SHIELDED or ANY_ORCHARD (Orchard and Ironwood notes), ANY_IRONWOOD (Ironwood only), this wallet's\n\
             shielded addresses; or ANY_TADDR / this wallet's transparent addresses (non-coinbase UTXOs; coinbase: z_shieldcoinbase).\n\
             Shielded and transparent sources go in separate calls. ANY_SPROUT and ANY_SAPLING are refused.\n\
-         2. toaddress (string) for transparent sources a shielded address of this wallet; a TEX address is refused.\n\
+         2. toaddress (string) for transparent sources a shielded address of this wallet, paid the merged outputs less the fee\n\
+            (no change); a TEX address is refused.\n\
          3. fee (numeric) accepted and ignored; the ZIP 317 fee is paid.\n\
          4. transparent_limit (numeric, default 50) 5. shielded_limit (numeric, default 200): inputs one call merges, smallest first,\n\
             never more than one transaction under max_tx_bytes holds; 0 means as many as fit. At most 1,333 UTXOs per call.\n\
