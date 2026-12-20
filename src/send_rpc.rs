@@ -979,12 +979,32 @@ pub enum Work {
         max_notes: usize,
         to: String,
     },
+    /// `work`, retried under an idempotency key that an earlier release
+    /// claimed with `hash` (see [`Work::keyed_as_060`]).
+    Retry {
+        hash: String,
+        work: Box<Work>,
+    },
 }
 
 impl Work {
     /// Identity of the request for idempotency: what it pays, not how the JSON
     /// was written (`1`, `1.0` and `"1"` are the same amount).
     pub fn canonical_hash(&self, method: &str) -> String {
+        self.hash_with(method, false)
+    }
+
+    /// `self` as 0.6.0 identified it: `z_shieldcoinbase` hashed the number of
+    /// outputs it found to shield, not the `limit` asked for, so a retry of
+    /// such a request matches the hash of the count the first call took.
+    pub(crate) fn keyed_as_060(self, method: &str) -> Work {
+        Work::Retry { hash: self.hash_with(method, true), work: Box::new(self) }
+    }
+
+    fn hash_with(&self, method: &str, v060: bool) -> String {
+        if let Work::Retry { hash, .. } = self {
+            return hash.clone();
+        }
         let mut h = Sha256::new();
         h.update(method.as_bytes());
         h.update([0]);
@@ -1044,6 +1064,11 @@ impl Work {
                     )
                     .as_bytes(),
                 );
+                // From 0.6.1 `limit` is the caller's (a 0.6.0 key hashed the
+                // count found): marked, so neither is mistaken for the other.
+                if !v060 {
+                    h.update(b"|limit-asked");
+                }
             }
             // The transaction itself identifies the request.
             Work::Presigned { txid, .. } => h.update(format!("pczt|{txid}").as_bytes()),
@@ -1072,15 +1097,22 @@ impl Work {
                 h.update(format!("pqsend|{source:?}|{to}|{amount}|{min_conf}").as_bytes());
                 if *pick != crate::lean_pq::PqPick::default() {
                     h.update(format!("|{pick:?}").as_bytes());
+                    // `z_shieldcoinbase` from a Bonsai address: as for the
+                    // transparent one, the limit asked for from 0.6.1.
+                    if !v060 {
+                        h.update(b"|limit-asked");
+                    }
                 }
             }
             Work::SweepSapling { max_notes, to } => h.update(format!("sweepsapling|{to}|{max_notes}").as_bytes()),
+            Work::Retry { .. } => unreachable!("answered above"),
         }
         hex::encode(h.finalize())
     }
 
     pub(crate) fn into_job(self, network: crate::net::Network) -> Result<send::Job, RpcError> {
         Ok(match self {
+            Work::Retry { work, .. } => return work.into_job(network),
             Work::Pay { recipients, minconf, source } => {
                 let policy = wallet::confirmations_policy(minconf).map_err(|e| param_err(e.to_string()))?;
                 let tex = recipients.iter().find_map(|r| match crate::wallet::decode_address(&network, &r.address) {
@@ -1627,6 +1659,35 @@ fn after_failed_commit(w: &dyn crate::wstore::WalletOps, txid: &zcash_protocol::
             None
         }
     }
+}
+
+/// A retry of a request whose `Idempotency-Key` the wallet already holds:
+/// the first of `candidates` (ways of writing this request, see
+/// [`Work::keyed_as_060`]) whose [`Work::canonical_hash`] for `method` the key was
+/// claimed with. `None` without a key, for a key never used (or released:
+/// nothing was signed), and for a key of another request (the send then
+/// reports the conflict). A call that checks the funds before it queues the
+/// send answers a retry from the key first, since the first call may have
+/// spent them. The candidates are hashed only when the key is `method`'s.
+pub(crate) fn key_replays(
+    state: &Arc<AppState>,
+    ctx: &Ctx,
+    method: &str,
+    candidates: impl IntoIterator<Item = Work>,
+) -> Result<Option<Work>, RpcError> {
+    let Some(key) = &ctx.idempotency_key else { return Ok(None) };
+    let identity = state.store.lock().map_err(poisoned)?.key_identity(key).map_err(RpcError::from)?;
+    Ok(replay_of(identity, method, candidates))
+}
+
+/// [`key_replays`] given the key's (method, request hash).
+fn replay_of(
+    identity: Option<(String, String)>,
+    method: &str,
+    candidates: impl IntoIterator<Item = Work>,
+) -> Option<Work> {
+    let (_, hash) = identity.filter(|(m, _)| m == method)?;
+    candidates.into_iter().find(|w| w.canonical_hash(method) == hash)
 }
 
 /// Build, sign, record, commit and broadcast one transaction, honouring the

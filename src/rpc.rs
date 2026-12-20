@@ -3810,6 +3810,22 @@ pub(crate) mod tests {
         .await;
         assert_ne!(v["error"]["code"], json!(code::TYPE_ERROR), "{v}");
         assert_ne!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{v}");
+        // Its memo and privacyPolicy are checked as for transparent coinbase,
+        // before anything else: a memo is refused, not dropped.
+        for (args, want) in [
+            (r#""ANY_ORCHARD",null,null,"cafe""#, "A memo cannot be attached when shielding post-quantum coins"),
+            (r#""ANY_ORCHARD",null,null,null,"FullPrivacy""#, "does not permit shielding coinbase funds"),
+            (r#""ANY_ORCHARD",null,null,null,"AllowRevealedRecipients""#, "does not permit shielding coinbase funds"),
+        ] {
+            let (_, v) = post_with(
+                s.clone(),
+                None,
+                &format!(r#"{{"method":"z_shieldcoinbase","params":["{pq}",{args}],"id":1}}"#),
+            )
+            .await;
+            assert_eq!(v["error"]["code"], json!(code::INVALID_PARAMETER), "{args}: {v}");
+            assert!(v["error"]["message"].as_str().unwrap().contains(want), "{args}: {v}");
+        }
         let body =
             format!(r#"{{"method":"z_sendmany","params":["{pq}",[{{"address":"{TADDR}","amount":0.001}}]],"id":1}}"#);
         let (_, v) = post_with(s.clone(), None, &body).await;
@@ -3870,6 +3886,70 @@ pub(crate) mod tests {
         assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
         let v = shield(r#"["*","ANY_ORCHARD",0.0001,0]"#).await;
         assert_eq!(summary(&v), (json!(5), json!(0.015), json!(0), json!(0.0)));
+    }
+
+    /// A retry of `z_shieldcoinbase` under the Idempotency-Key of a send
+    /// already made answers from the key before the funds are checked (the
+    /// first call spent them): its operation reports the first call's txid,
+    /// for keys claimed by this release (the request's `limit`) and by 0.6.0
+    /// (the count it found). Another request under the key is not a retry.
+    #[tokio::test]
+    async fn shieldcoinbase_retries_answer_from_their_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        std::fs::write(s.config.seed_path(), "{}").unwrap();
+        let seed = bip0039::Mnemonic::<bip0039::English>::from_phrase(PHRASE).unwrap().to_seed("").to_vec();
+        s.keystore.unlock_with_seed(secrecy::SecretVec::new(seed)).await;
+        let network = s.config.chain.network();
+        let ufvk = zcash_keys::keys::UnifiedSpendingKey::from_seed(&network, &[7u8; 32], zip32::AccountId::ZERO)
+            .unwrap()
+            .to_unified_full_viewing_key();
+        let to = crate::mining::consolidation_ua(&ufvk, network).unwrap();
+        // First calls already sent (the coins they spent are gone): one keyed
+        // as this release keys `["*","ANY_ORCHARD"]` (limit 50), one as 0.6.0
+        // keyed it after finding 5 coins.
+        let v060 = {
+            use sha2::{Digest, Sha256};
+            let mut h = Sha256::new();
+            h.update(format!("z_shieldcoinbase\0shieldcoinbase|{to}|5||").as_bytes());
+            hex::encode(h.finalize())
+        };
+        let work = crate::send_rpc::Work::ShieldCoinbase { from: None, to: to.clone(), memo: None, limit: 50 };
+        let sent = [("k-061", work.canonical_hash("z_shieldcoinbase"), "a1"), ("k-060", v060, "b2")];
+        {
+            let mut store = s.store.lock().unwrap();
+            for (key, hash, txid) in &sent {
+                assert_eq!(store.claim(key, "z_shieldcoinbase", hash).unwrap(), crate::store::KeyState::New);
+                store.record_prepared(Some(key), &txid.repeat(32), b"raw", 2_000).unwrap();
+            }
+        }
+        let shield = |key: Option<&'static str>, params: &'static str| {
+            let s = s.clone();
+            let body = format!(r#"{{"method":"z_shieldcoinbase","params":{params},"id":1}}"#);
+            async move { post_with(s, key, &body).await.1 }
+        };
+        // No coinbase left: a new request is -6.
+        for key in [None, Some("k-new")] {
+            let v = shield(key, r#"["*","ANY_ORCHARD"]"#).await;
+            assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{key:?}: {v}");
+        }
+        for (key, _, txid) in sent {
+            let v = shield(Some(key), r#"["*","ANY_ORCHARD"]"#).await;
+            let opid = v["result"]["opid"].as_str().unwrap_or_else(|| panic!("{key}: {v}")).to_string();
+            let (_, r) = post_with(
+                s.clone(),
+                None,
+                &format!(r#"{{"method":"z_waitforoperation","params":["{opid}",30],"id":1}}"#),
+            )
+            .await;
+            assert_eq!(r["result"]["status"], json!("success"), "{key}: {r}");
+            assert_eq!(r["result"]["result"]["txid"], json!(txid.repeat(32)), "{key}: {r}");
+        }
+        // The key with another limit or memo is another request, not a retry.
+        for params in [r#"["*","ANY_ORCHARD",null,2]"#, r#"["*","ANY_ORCHARD",null,null,"cafe"]"#] {
+            let v = shield(Some("k-061"), params).await;
+            assert_eq!(v["error"]["code"], json!(code::INSUFFICIENT_FUNDS), "{params}: {v}");
+        }
     }
 
     #[tokio::test]

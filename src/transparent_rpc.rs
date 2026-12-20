@@ -371,10 +371,15 @@ pub const SHIELD_COINBASE_DEFAULT_LIMIT: usize = 50;
 /// - `privacyPolicy`: default `AllowRevealedSenders`; a policy that does not
 ///   allow revealed senders is refused (shielding reveals the inputs).
 ///
-/// The selection and the four summary values are fixed here, before the
-/// operation starts; the build selects the same outputs. Arguments are
-/// checked first, then the unlock (-13), then the funds (-6, "Could not find
-/// any coinbase funds to shield."), as zecd orders them.
+/// The four summary values come from the selection made here, before the
+/// operation starts; the build takes the same `limit` largest outputs.
+/// Arguments are checked first, then the unlock (-13), then the funds (-6,
+/// "Could not find any coinbase funds to shield."), as zecd orders them.
+///
+/// With an `Idempotency-Key` the request is identified by its arguments
+/// (source, destination, memo and `limit`), not by what it found to shield:
+/// a retry of a request the key already holds skips the funds check and
+/// answers `{"opid"}` alone, whose operation reports the first call's txid.
 pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) -> Result<Value, RpcError> {
     let network = state.config.chain.network();
     if let Some(from) = params.first().and_then(Value::as_str).filter(|s| crate::pq_mining_rpc::is_bonsai(&network, s))
@@ -399,19 +404,23 @@ pub async fn z_shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]
             "Error: Please enter the wallet passphrase with walletpassphrase first.",
         ));
     }
+    let context = json!({ "fromaddress": params.first().cloned().unwrap_or(Value::Null), "toaddress": params.get(1).cloned().unwrap_or(Value::Null) });
+    let work = |limit| Work::ShieldCoinbase { from: from.clone(), to: to.clone(), memo: memo.clone(), limit };
+    // A retry under the same Idempotency-Key is answered from the key before
+    // the funds are checked (the first call may have spent them): its
+    // operation reports the first call's transaction. A 0.6.0 key hashed the
+    // count it shielded (at most `limit`).
+    let candidates =
+        std::iter::once(work(limit)).chain((1..=limit).rev().map(|n| work(n).keyed_as_060("z_shieldcoinbase")));
+    if let Some(retry) = send_rpc::key_replays(state, ctx, "z_shieldcoinbase", candidates)? {
+        let opid = send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, retry).await;
+        return Ok(json!({ "opid": opid }));
+    }
     let plan = coinbase_plan(state, from.clone(), limit).await?;
     if plan.shielding.0 == 0 {
         return Err(RpcError::new(code::INSUFFICIENT_FUNDS, "Could not find any coinbase funds to shield."));
     }
-    let opid = send_rpc::spawn_operation(
-        state,
-        ctx,
-        "z_shieldcoinbase",
-        params,
-        json!({ "fromaddress": params.first().cloned().unwrap_or(Value::Null), "toaddress": params.get(1).cloned().unwrap_or(Value::Null) }),
-        Work::ShieldCoinbase { from, to, memo, limit: plan.shielding.0 },
-    )
-    .await;
+    let opid = send_rpc::spawn_operation(state, ctx, "z_shieldcoinbase", params, context, work(limit)).await;
     Ok(json!({
         "remainingUTXOs": plan.remaining.0,
         "remainingValue": wallet::zec_amount(plan.remaining.1),
@@ -437,7 +446,7 @@ fn shield_limit(v: Option<&Value>) -> Result<Option<usize>, RpcError> {
 /// `privacyPolicy`: shielding coinbase reveals the source addresses and
 /// amounts, so the policy must allow revealed senders; omitted, it does
 /// (zcashd's default for this call).
-fn shield_privacy(v: Option<&Value>) -> Result<(), RpcError> {
+pub(crate) fn shield_privacy(v: Option<&Value>) -> Result<(), RpcError> {
     if matches!(v, None | Some(Value::Null)) {
         return Ok(());
     }
