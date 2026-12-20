@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-20
+
 ### Added
 
 - zcashd wallet RPCs (node store): `z_listreceivedbyaddress` (every payment
