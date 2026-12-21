@@ -67,7 +67,10 @@ fn note_json(n: &NoteRow, tip: u32, spendable: bool) -> Value {
     let index_name = if n.pool == Pool::Sapling { "outindex" } else { "actionindex" };
     obj.insert(index_name.into(), json!(n.index));
     obj.insert("confirmations".into(), json!(tip.saturating_sub(n.height) + 1));
-    obj.insert("spendable".into(), json!(spendable && n.held.is_none()));
+    // Shielded coinbase spends only after 100 confirmations (ZIP 213), as
+    // `listunspent` and note selection already require.
+    let mature = !n.coinbase || tip.saturating_add(1) >= n.height.saturating_add(crate::lean::COINBASE_MATURITY);
+    obj.insert("spendable".into(), json!(spendable && n.held.is_none() && mature));
     if let Some((reason, txid, expiry)) = n.held {
         obj.insert("held".into(), json!(true));
         obj.insert("heldBy".into(), json!(reason.name()));
@@ -271,6 +274,28 @@ mod tests {
         assert_eq!(held["heldBy"], json!("pczt"));
         assert!(held["heldTxid"].as_str().unwrap().starts_with("ab00"), "displayed byte order: {held}");
         assert_eq!(held["heldUntil"], json!(2_152));
+    }
+
+    /// Regression: 0.6.1 marked shielded coinbase spendable at any depth.
+    #[test]
+    fn shielded_coinbase_is_spendable_after_100_confirmations() {
+        let n = |height| NoteRow {
+            pool: Pool::Orchard,
+            txid: [2; 32],
+            index: 0,
+            height,
+            value_zat: 312_500_000,
+            is_change: false,
+            coinbase: true,
+            address: None,
+            memo: None,
+            held: None,
+        };
+        let at_99 = note_json(&n(902), 1_000, true);
+        assert_eq!((at_99["confirmations"].clone(), at_99["spendable"].clone()), (json!(99), json!(false)));
+        let at_100 = note_json(&n(901), 1_000, true);
+        assert_eq!((at_100["confirmations"].clone(), at_100["spendable"].clone()), (json!(100), json!(true)));
+        assert_eq!(note_json(&n(901), 1_000, false)["spendable"], json!(false), "watch-only");
     }
 
     #[test]
