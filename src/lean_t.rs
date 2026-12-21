@@ -620,10 +620,16 @@ impl Store {
         Ok(())
     }
 
-    /// Holds on outputs not reported yet, by outpoint (expired ones are dropped).
+    /// Holds on outputs not reported (yet, or any more), by outpoint. An
+    /// expired one is kept for the reorg window: on a shorter chain the coin
+    /// may be back and its spender mineable again. Whether a hold still
+    /// counts is judged where it is used ([`Store::utxo_held`]).
     pub(crate) fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
-        self.conn.execute("DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1", [tip])?;
+        self.conn.execute(
+            "DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1",
+            [tip.saturating_sub(crate::lean::REORG_DEPTH)],
+        )?;
         // Spent by a mined transaction that is not one of our sends: the
         // output is gone for good (a reorg that brings it back finds the
         // spender in the mempool again, or not at all).
@@ -870,11 +876,16 @@ mod tests {
         let reported = vec![utxo(&s, EPHEMERAL, 0, 7, 60_000, 1_001)];
         s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
         assert_eq!(s.utxos[0].pending, Some(([9; 32], 1_040)));
-        // Expired holds are dropped.
+        // An expired hold holds nothing. Its record is kept for the reorg
+        // window (the spender may be mineable again on a shorter chain), then
+        // dropped.
         s.mark_utxos_pending([8; 32], 900, &[([6; 32], 0)]).unwrap();
-        let reported = vec![utxo(&s, EPHEMERAL, 1, 6, 60_000, 1_001)];
+        s.mark_utxos_pending([8; 32], 899, &[([5; 32], 0)]).unwrap();
+        let reported = vec![utxo(&s, EPHEMERAL, 1, 6, 60_000, 1_001), utxo(&s, EPHEMERAL, 2, 5, 60_000, 1_001)];
         s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
-        assert_eq!(s.utxos.iter().find(|u| u.txid == [6; 32]).unwrap().pending, None);
+        let pending = |t: u8| s.utxos.iter().find(|u| u.txid == [t; 32]).unwrap().pending;
+        assert_eq!((pending(6), pending(5)), (Some(([8; 32], 900)), None));
+        assert!(!s.utxo_held(pending(6), 1_001), "spendable");
     }
 
     #[test]

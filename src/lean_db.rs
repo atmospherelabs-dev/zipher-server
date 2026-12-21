@@ -1244,6 +1244,8 @@ impl LeanDb<'_> {
         filter: CoinbaseFilter,
         keep: impl Fn(&lean_t::TAddr) -> bool,
     ) -> Vec<&lean_t::TUtxo> {
+        // Never deeper than the node's own chain: it may be behind the scan.
+        let target = u32::from(target).min(self.store.verified_tip() + 1);
         let mut v: Vec<_> = self
             .store
             .utxos
@@ -1251,8 +1253,8 @@ impl LeanDb<'_> {
             .filter(|u| {
                 let a = &self.store.taddrs[u.addr];
                 keep(a)
-                    && u.spendable(u32::from(target), min_conf, filter)
-                    && !self.store.utxo_held(u.pending, u32::from(target))
+                    && u.spendable(target, min_conf, filter)
+                    && !self.store.utxo_held(u.pending, target)
                     && !self.store.is_locked(a.account, &u.txid, u.index)
             })
             .filter(|u| self.only_utxos.as_ref().is_none_or(|o| o.contains(&(u.txid, u.index))))

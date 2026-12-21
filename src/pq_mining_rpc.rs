@@ -131,7 +131,10 @@ fn entry(address: &str, u: &PqUtxo, target: u32, held: bool, include_held: bool)
         "confirmations": confs,
         "spendable": u.spendable(target, min_conf) && !held,
     });
-    if include_held && let Some((txid, _)) = u.pending {
+    if include_held
+        && held
+        && let Some((txid, _)) = u.pending
+    {
         v["heldBy"] = json!({ "reason": "unmined_send", "txid": crate::history::display_hex(&txid) });
     }
     v

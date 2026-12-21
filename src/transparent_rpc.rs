@@ -723,9 +723,29 @@ mod tests {
         store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
         assert_eq!(listed(&mut store), 1);
         assert_eq!(store.balances(0, crate::wallet::default_policy()).unwrap().transparent_spendable, 2_000_000);
+        // A node far behind the scan: depth counts from its chain (the coin
+        // is 50 blocks below `tip`, so 6 confirmations at tip - 45).
+        store.chain_tip = Some(tip - 45);
+        store.utxos[0].pending = None;
+        let depth = |store: &mut crate::lean::Store, minconf| {
+            let db = LeanDb::new(store, NET);
+            let all = zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs;
+            let policy = ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(minconf).unwrap(), false);
+            let target = TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 21));
+            db.get_spendable_transparent_outputs(&a.address, target, policy, all, LockFilter::Unfiltered).unwrap().len()
+        };
+        assert_eq!((depth(&mut store, 6), depth(&mut store, 7)), (1, 0));
+        store.chain_tip = Some(tip + 20);
+        store.mark_utxos_pending([0x71; 32], tip + 5, &[([0x70; 32], 0)]).unwrap();
         // Had it been mined, the listing drops the coin instead.
         store.replace_utxos(&[], &Default::default()).unwrap();
         assert_eq!(listed(&mut store), 0);
+        // Listings past the expiry keep the hold for the reorg window: on a
+        // shorter chain that has the coin back, the send may be mined again.
+        store.replace_utxos(&[], &Default::default()).unwrap();
+        store.chain_tip = Some(tip + 2);
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(listed(&mut store), 0, "held again on the shorter chain");
     }
 
     /// The one-pass listing (`listunspent`) returns exactly what asking per
