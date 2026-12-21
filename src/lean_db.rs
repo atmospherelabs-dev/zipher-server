@@ -1139,7 +1139,7 @@ impl WalletRead for LeanDb<'_> {
         let mut out: zcash_client_backend::data_api::TransparentBalances = HashMap::new();
         for u in &self.store.utxos {
             let a = &self.store.taddrs[u.addr];
-            if a.account != account.0 || u.pending.is_some() {
+            if a.account != account.0 || self.store.utxo_held(u.pending, u32::from(target)) {
                 continue;
             }
             let (_, bal) = out.entry(a.address).or_insert_with(|| {

@@ -557,12 +557,16 @@ impl Store {
             .map(|r| arr(&r?))
             .collect::<Result<Vec<_>>>()?;
         ours.extend(pczts);
-        let held_by_other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
+        let other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
+        // An expired send keeps nothing: its record may outlive its hold (for
+        // a reorg), and this transaction is the live spender now.
+        let target = self.verified_tip() + 1;
+        let live = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= target);
         let mut held = 0;
         for k in keys {
             if let Some(&i) = self.by_nf.get(&k)
                 && self.notes[i].spent.is_none()
-                && !held_by_other_send(self.notes[i].pending)
+                && !(other_send(self.notes[i].pending) && live(self.notes[i].pending))
             {
                 self.set_note_pending(i, Some((txid, expiry)));
                 held += 1;
@@ -573,7 +577,12 @@ impl Store {
             .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
             .unwrap_or_default()
             .into_iter()
-            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == *p && held_by_other_send(u.pending)))
+            .filter(|p| {
+                !self
+                    .utxos
+                    .iter()
+                    .any(|u| (u.txid, u.index) == *p && other_send(u.pending) && self.utxo_held(u.pending, target))
+            })
             .collect();
         held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
         self.mark_utxos_pending(txid, expiry, &prevouts)?;
@@ -584,7 +593,7 @@ impl Store {
             .unwrap_or_default();
         for i in 0..self.pq_utxos.len() {
             let u = &self.pq_utxos[i];
-            if pq.contains(&(u.txid, u.index)) && !held_by_other_send(u.pending) {
+            if pq.contains(&(u.txid, u.index)) && !(other_send(u.pending) && self.pq_held(u.pending, target)) {
                 let (t, idx) = (u.txid, u.index);
                 self.pq_utxos[i].pending = Some((txid, expiry));
                 self.conn.execute(

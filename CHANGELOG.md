@@ -25,12 +25,16 @@ Versioning](https://semver.org/).
   unspent for the moment between a new block and the next read of the
   node's coin listing (once the send's hold had expired by height): a hold is
   released only after a listing at or above its expiry still reports the
-  coin. Sending to a post-quantum address picks notes at the scanned height,
+  coin. The hold also survives a restart, an upgrade and a reorg that brings
+  the coin back. Sending to a post-quantum address picks notes at the scanned height,
   as other sends do.
 - When the node is behind the wallet's scanned height (a reorg onto a shorter
   chain, or a switch to another node), confirmations and coinbase maturity
   count from the node's height; a sync pass raised them back to the scanned
   height.
+- A coin or note whose earlier send expired is held again when another
+  transaction spending it (a copy of the wallet elsewhere) is in the mempool.
+- `heldBy` of a post-quantum coin is shown only while the coin is held.
 
 ### Changed
 

@@ -781,6 +781,22 @@ mod tests {
         let empty = std::collections::HashSet::new();
         store.drop_gone(&empty, &empty).unwrap();
         assert_eq!(held_by(&store, &u.txid), held, "still held once the other transaction is gone");
+
+        // An expired send of ours keeps nothing from a live spender.
+        let expired = [0xa7; 32];
+        store
+            .conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1, 10000, 0, 0)",
+                [&expired[..]],
+            )
+            .unwrap();
+        let tip = store.verified_tip();
+        for n in store.notes.iter_mut().filter(|n| conflicting.contains(&n.position)) {
+            n.pending = Some((expired, tip));
+        }
+        store.hold_spent_by(&tx).unwrap();
+        assert_eq!(held_by(&store, &other.txid), conflicting, "the mempool spender holds the notes now");
     }
 
     /// At start, holds no kept PCZT claims (the process stopped between

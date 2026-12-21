@@ -2282,6 +2282,22 @@ mod tests {
         assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
         let held = Some((*tx.txid().as_ref(), u32::from(tx.expiry_height())));
         assert_eq!(s.pq_utxos[0].pending, held);
+        // Another send of ours holds the coin: a live one keeps it, an
+        // expired one (its record outlives the hold, for a reorg) does not.
+        let other = [0xa7; 32];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1, 10000, 0, 0)",
+                [&other[..]],
+            )
+            .unwrap();
+        s.pq_utxos[0].pending = Some((other, TIP + 20));
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 0);
+        assert_eq!(s.pq_utxos[0].pending, Some((other, TIP + 20)));
+        s.pq_utxos[0].pending = Some((other, TIP - 1));
+        assert!(!s.pq_held(s.pq_utxos[0].pending, TIP + 1), "expired, and listed since");
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
+        assert_eq!(s.pq_utxos[0].pending, held, "the live spender holds it");
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
