@@ -47,7 +47,7 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
     // holds against the scanned one, so a send of ours mined in a block not
     // scanned yet still holds its inputs.
     let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
-    let held_at = store.hold_height();
+    let held_at = store.verified_tip() + 1;
     let parent = signed.parent.as_deref();
     let ours: Vec<Bytes32> = std::iter::once(signed).chain(parent).map(|s| *s.txid.as_ref()).collect();
     for s in std::iter::once(signed).chain(parent) {
@@ -81,8 +81,7 @@ fn unspent_in(
     ours: &[Bytes32],
     target: u32,
 ) -> Result<(), SendError> {
-    let held_elsewhere =
-        |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, exp)| !ours.contains(&t) && (exp == 0 || exp >= target));
+    let elsewhere = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| !ours.contains(&t));
     // Dummy spends (padding) have nullifiers of no note of ours: skipped.
     for key in nfs {
         let Some(&i) = store.by_nf.get(&key) else { continue };
@@ -90,7 +89,7 @@ fn unspent_in(
         if n.spent.is_some() {
             return Err(changed(format!("{} note {} was spent", key.0.name(), n.position)));
         }
-        if held_elsewhere(n.pending) {
+        if elsewhere(n.pending) && n.pending.is_some_and(|(_, exp)| exp == 0 || exp >= target) {
             return Err(changed(format!("{} note {} is held by another transaction", key.0.name(), n.position)));
         }
     }
@@ -103,11 +102,14 @@ fn unspent_in(
             .utxos
             .iter()
             .find(|u| u.txid == txid && u.index == index)
-            .map(|u| u.pending)
-            .or_else(|| store.pq_utxos.iter().find(|u| u.txid == txid && u.index == index).map(|u| u.pending));
+            .map(|u| (u.pending, store.utxo_held(u.pending, target)))
+            .or_else(|| {
+                let u = store.pq_utxos.iter().find(|u| u.txid == txid && u.index == index)?;
+                Some((u.pending, store.pq_held(u.pending, target)))
+            });
         match coin {
             None => return Err(changed(format!("transparent coin {}:{index} was spent", TxId::from_bytes(txid)))),
-            Some(pending) if held_elsewhere(pending) => {
+            Some((pending, true)) if elsewhere(pending) => {
                 return Err(changed(format!(
                     "transparent coin {}:{index} is held by another transaction",
                     TxId::from_bytes(txid)

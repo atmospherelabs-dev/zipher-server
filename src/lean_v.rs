@@ -376,13 +376,17 @@ impl Store {
         for u in &self.utxos {
             if self.taddrs[u.addr].account == account
                 && u.spendable(target, minconf, zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs)
+                && !self.utxo_held(u.pending, target)
                 && !self.is_locked(account, &u.txid, u.index)
             {
                 t.transparent += u.value_zat;
             }
         }
         for u in self.pq_utxos.iter().filter(|u| u.account == account) {
-            if u.spendable(target, minconf.max(1)) && !self.is_locked(account, &u.txid, u.index) {
+            if u.spendable(target, minconf.max(1))
+                && !self.pq_held(u.pending, target)
+                && !self.is_locked(account, &u.txid, u.index)
+            {
                 t.transparent += u.value_zat;
             }
         }

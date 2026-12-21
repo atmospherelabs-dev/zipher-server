@@ -1149,7 +1149,7 @@ impl WalletRead for LeanDb<'_> {
                 )
             });
             let v = zat(u.value_zat)?;
-            if u.spendable(self.store.coin_target(u32::from(target)), min_conf, CoinbaseFilter::AllTransparentOutputs) {
+            if u.spendable(u32::from(target), min_conf, CoinbaseFilter::AllTransparentOutputs) {
                 bal.add_spendable_value(v)
             } else {
                 bal.add_pending_spendable_value(v)
@@ -1251,7 +1251,8 @@ impl LeanDb<'_> {
             .filter(|u| {
                 let a = &self.store.taddrs[u.addr];
                 keep(a)
-                    && u.spendable(self.store.coin_target(u32::from(target)), min_conf, filter)
+                    && u.spendable(u32::from(target), min_conf, filter)
+                    && !self.store.utxo_held(u.pending, u32::from(target))
                     && !self.store.is_locked(a.account, &u.txid, u.index)
             })
             .filter(|u| self.only_utxos.as_ref().is_none_or(|o| o.contains(&(u.txid, u.index))))
@@ -1311,7 +1312,8 @@ impl InputSource for LeanDb<'_> {
             .iter()
             .find(|u| u.txid == *outpoint.hash() && u.index == outpoint.n())
             .filter(|u| {
-                u.spendable(self.store.coin_target(u32::from(target)), 0, CoinbaseFilter::AllTransparentOutputs)
+                u.spendable(u32::from(target), 0, CoinbaseFilter::AllTransparentOutputs)
+                    && !self.store.utxo_held(u.pending, u32::from(target))
             })
             .map(|u| self.wallet_output(u))
             .transpose()
@@ -2498,11 +2500,10 @@ fn pay_pq(
     let scanned = db.store.scanned_height().ok_or_else(|| wallet_err("the wallet has not scanned yet"))?;
     let target_u = db.store.chain_tip.unwrap_or(scanned).max(scanned) + 1;
     let target = BlockHeight::from_u32(target_u);
-    // Notes are chosen as every other send chooses them: at the scanned
-    // height, holds judged there too (`still_valid` checks them there), the
-    // anchor `trusted` blocks below it. The transaction itself (branch,
-    // expiry) is built for the node's next block.
-    let select_u = db.store.hold_height();
+    // Notes and the anchor as every other send chooses them (and as
+    // `send_rpc` records the anchor): at the scanned height. The transaction
+    // itself (branch, expiry) is built for the node's next block.
+    let select_u = scanned + 1;
     let anchor = anchor_height(select_u, policy.trusted().get());
     let destination = Destination::from_payment_address(&network, target, to)
         .map_err(|e| SendError::new(code::INVALID_ADDRESS, format!("{to}: {e:?}")))?

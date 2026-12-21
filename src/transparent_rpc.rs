@@ -709,7 +709,15 @@ mod tests {
         let b = store.balances(0, crate::wallet::default_policy()).unwrap();
         assert_eq!(b.transparent_spendable, 0);
         assert_eq!(store.total_balance(0, 1).unwrap().0, 0);
-        assert_eq!(store.hold_height(), tip + 1);
+        assert_eq!(store.spendable_totals(0, 1).transparent, 0);
+        // Confirmations do not wait for the listing, only the hold does.
+        assert!(store.utxo_held(store.utxos[0].pending, tip + 21));
+        // A store from 0.6.1 has no listing height: held until the first one.
+        store.utxos_checked_at = None;
+        assert_eq!(listed(&mut store), 0, "no listing recorded yet");
+        // One below the expiry is not enough either.
+        store.utxos_checked_at = Some(tip + 4);
+        assert_eq!(listed(&mut store), 0);
         // The node lists the coin again at the new tip: the send was not
         // mined by its expiry, so the hold is released.
         store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();

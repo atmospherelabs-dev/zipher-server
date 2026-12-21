@@ -469,9 +469,8 @@ impl Store {
     /// Mirror the node's UTXO set for our addresses. `coinbase` says, for each
     /// outpoint not yet in the store, whether it came from a coinbase.
     /// Returns whether an address received funds for the first time (the
-    /// caller then extends the gap and asks again).
-    /// Replace the transparent coins with the node's listing (`reported`),
-    /// and record the height the listing is good to (`utxos_checked_at`).
+    /// caller then extends the gap and asks again). Records the height the
+    /// listing is good to (`utxos_checked_at`).
     pub fn replace_utxos(
         &mut self,
         reported: &[crate::node_rpc::Utxo],
@@ -1085,6 +1084,7 @@ mod tests {
                 ("getaddressutxos", _) => json!([utxo.clone()]),
                 ("getrawtransaction", _) => json!({"vin": [{"txid": "00", "vout": 0}]}),
                 ("getaddresstxids", _) => json!([]),
+                ("getrawmempool", _) => json!([]),
                 ("getblockchaininfo", _) => json!({"blocks": 1001}),
                 _ => Value::Null,
             };
@@ -1122,6 +1122,18 @@ mod tests {
         );
         let called = methods.lock().unwrap().clone();
         assert!(called.iter().any(|m| m == "getaddresstxids"), "history ran: {called:?}");
+        drop(g);
+
+        // A node behind the wallet (nothing to scan): the recorded tip stays
+        // the node's, and its coin listing counts as made there, not at the
+        // wallet's scanned height.
+        shared.lock().await.set_chain_tip(990);
+        crate::lean::scan_shared(&client, NET, 1_001, 1_000, &shared).await.unwrap();
+        let g = shared.lock().await;
+        assert_eq!((g.chain_tip, g.scanned_height()), (Some(990), Some(1_000)));
+        assert_eq!(g.utxos_checked_at, Some(990));
+        let saved: u32 = g.conn.query_row("SELECT value FROM meta WHERE key = 'chain_tip'", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved, 990, "on disk too");
     }
 
     /// A `refresh_shared` answer older than a refresh that ran meanwhile

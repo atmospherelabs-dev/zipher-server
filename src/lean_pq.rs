@@ -227,7 +227,7 @@ impl Store {
     /// selection judge confirmations and holds: one past `verified_tip`, so a
     /// coin a send of ours spent in a block not scanned yet stays held.
     pub(crate) fn pq_spend_height(&self) -> u32 {
-        self.hold_height()
+        self.verified_tip() + 1
     }
 
     pub(crate) fn load_pq(&mut self) -> Result<()> {
@@ -525,14 +525,18 @@ impl Store {
     pub fn pq_total(&self, account: u32, target: u32, minconf: u32) -> u64 {
         self.pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.spendable(self.pq_coin_target(target), minconf.max(1)))
+            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)) && !self.pq_held(u.pending, target))
             .map(|u| u.value_zat)
             .sum()
     }
 
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
         self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
-            if u.spendable(self.pq_coin_target(target), MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
+            if u.spendable(target, MIN_CONF) && !self.pq_held(u.pending, target) {
+                (s + u.value_zat, p)
+            } else {
+                (s, p + u.value_zat)
+            }
         })
     }
 }
@@ -1278,6 +1282,7 @@ pub fn select(
                 a.account == account
                     && a.scope != crate::lean_t::EPHEMERAL
                     && u.spendable(target, min_conf, zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly)
+                    && !store.utxo_held(u.pending, target)
                     && !store.is_locked(account, &u.txid, u.index)
             })
             .map(|u| (u.value_zat, CoinRef::Legacy { txid: u.txid, index: u.index, addr: u.addr }))
@@ -1289,6 +1294,7 @@ pub fn select(
                 u.account == account
                     && pick.takes(u)
                     && u.spendable(target, min_conf)
+                    && !store.pq_held(u.pending, target)
                     && !store.is_locked(account, &u.txid, u.index)
             })
             .map(|u| (u.value_zat, CoinRef::Pq { txid: u.txid, index: u.index, key: u.key }))

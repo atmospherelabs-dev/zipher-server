@@ -223,7 +223,9 @@ impl Store {
         }
         t.execute("UPDATE taddrs SET used = 0", [])?;
         // A new store id: event scans do not trust a cursor of the old store.
-        for key in ["store_id", "chain_tip", "hist_height", "warmup_until", "scan_from"] {
+        for key in
+            ["store_id", "chain_tip", "hist_height", "warmup_until", "scan_from", "utxos_checked_at", "pq_checked_at"]
+        {
             t.execute("DELETE FROM meta WHERE key = ?1", [key])?;
         }
         let set = |key: &str, value: u32| {

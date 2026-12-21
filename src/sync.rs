@@ -622,13 +622,6 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             };
             let stats =
                 crate::lean::scan_shared(&client, config.chain.network(), from, tip.max(from - 1), shared).await?;
-            // A node behind what the wallet scanned (a reorg onto a shorter
-            // chain, or another node): the scan raised the recorded tip to
-            // the scanned height; put the node's back, so confirmations and
-            // maturity count from the chain the node has now.
-            if tip < from - 1 {
-                shared.lock().await.set_chain_tip(tip);
-            }
             record_scanned(status, shared).await;
             if stats.blocks > 0 {
                 tracing::debug!(

@@ -176,24 +176,24 @@ const HOP_SPENDER: &str = "(SELECT h.spender FROM held_outpoints h
         WHERE o.pool = 0 AND h.txid = o.txid AND h.idx = o.idx AND (h.expiry = 0 OR h.expiry >= ?1)
           AND h.spender NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))";
 
+fn coin_held(pending: Option<(Bytes32, u32)>, target: u32, listed: Option<u32>) -> bool {
+    pending.is_some_and(|(_, exp)| exp == 0 || exp >= target || listed.is_none_or(|h| h < exp))
+}
+
 impl Store {
-    /// `target` (a next block's height) as transparent coins are judged at:
-    /// no later than one past where the node last listed them, so the hold
-    /// of a send of ours mined in a block the listing has not seen yet is not
-    /// released by expiry (the coin would look unspent until the listing).
-    pub(crate) fn coin_target(&self, target: u32) -> u32 {
-        self.utxos_checked_at.map_or(target, |c| target.min(c + 1))
+    /// Whether a transparent coin with this `pending` spend is held at
+    /// `target` (a next block's height). The scan passing the spend's expiry
+    /// is not enough to release it: the spend may be mined in a block the
+    /// node's coin listing has not covered yet, so a listing good to the
+    /// expiry must still report the coin. No listing recorded (a store from
+    /// before 0.6.2, until its first refresh): held.
+    pub(crate) fn utxo_held(&self, pending: Option<(Bytes32, u32)>, target: u32) -> bool {
+        coin_held(pending, target, self.utxos_checked_at)
     }
 
-    /// As [`Store::coin_target`], for post-quantum (Bonsai) coins.
-    pub(crate) fn pq_coin_target(&self, target: u32) -> u32 {
-        self.pq_checked_at.map_or(target, |c| target.min(c + 1))
-    }
-
-    /// The next block's height holds on notes and coins are judged at before
-    /// a send is recorded: past the scanned height and both coin listings.
-    pub(crate) fn hold_height(&self) -> u32 {
-        self.pq_coin_target(self.coin_target(self.verified_tip() + 1))
+    /// As [`Store::utxo_held`], for post-quantum (Bonsai) coins.
+    pub(crate) fn pq_held(&self, pending: Option<(Bytes32, u32)>, target: u32) -> bool {
+        coin_held(pending, target, self.pq_checked_at)
     }
 
     /// The height balances and holds are judged at (the next block is one
@@ -344,11 +344,9 @@ impl Store {
             }
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
-        // Coins are judged no later than where the node last listed them.
-        let target_h = self.coin_target(target_h);
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
-            if let Some((t, exp)) = u.pending
-                && (exp == 0 || exp >= target_h)
+            if let Some((t, _)) = u.pending
+                && self.utxo_held(u.pending, target_h)
             {
                 b.held.add(reason(&t), u.value_zat);
                 continue;
@@ -440,12 +438,10 @@ impl Store {
             .filter(|n| n.mature_at(target) && deep(n.height))
             .map(|n| n.value_zat)
             .sum();
-        let coin_target = self.coin_target(target);
-        let coin_held = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= coin_target);
         let mut transparent: u64 = self
             .utxos
             .iter()
-            .filter(|u| self.taddrs[u.addr].account == account && !coin_held(u.pending))
+            .filter(|u| self.taddrs[u.addr].account == account && !self.utxo_held(u.pending, target))
             .filter(|u| !u.coinbase || target.saturating_sub(u.height) >= crate::lean_t::COINBASE_MATURITY)
             .filter(|u| deep(u.height))
             .map(|u| u.value_zat)
@@ -1340,10 +1336,16 @@ mod tests {
         assert_eq!(s.unspent_notes(0, &f(102)).unwrap().len(), 0, "not 121 confirmations");
         assert_eq!(s.census_tip(), 1_000);
         assert_eq!(s.pq_spend_height(), 1_001, "post-quantum selection judges holds at the scanned height");
-        // The scan passes the send's expiry without finding it mined: released.
+        // The scan passes the send's expiry without finding it mined: released,
+        // also while the node's coin listings are behind (they say nothing
+        // about shielded notes).
+        s.utxos_checked_at = Some(1_000);
+        s.pq_checked_at = Some(1_000);
         s.blocks.push_back((1_010, vec![0; 32], [0; 3]));
+        assert_eq!(s.pq_spend_height(), 1_011, "confirmations do not wait for a listing");
+        assert!(s.utxo_held(Some((send, 1_005)), 1_011) && s.pq_held(Some((send, 1_005)), 1_011));
         let b = s.balances(0, crate::wallet::default_policy()).unwrap();
-        assert_eq!((b.spendable, b.held.unmined_sends), (140_000, 0));
+        assert_eq!((b.spendable, b.held.unmined_sends, b.pending), (140_000, 0, 0));
         assert_eq!(s.total_balance(0, 1).unwrap().1, 140_000);
     }
 
