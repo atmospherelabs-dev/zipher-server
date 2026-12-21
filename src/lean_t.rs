@@ -470,7 +470,33 @@ impl Store {
     /// outpoint not yet in the store, whether it came from a coinbase.
     /// Returns whether an address received funds for the first time (the
     /// caller then extends the gap and asks again).
+    /// Replace the transparent coins with the node's listing (`reported`),
+    /// and record the height the listing is good to (`utxos_checked_at`).
     pub fn replace_utxos(
+        &mut self,
+        reported: &[crate::node_rpc::Utxo],
+        coinbase: &HashMap<(Bytes32, u32), bool>,
+    ) -> Result<bool> {
+        let changed = self.replace_utxos_inner(reported, coinbase)?;
+        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
+            self.record_checked_at("utxos_checked_at", at)?;
+            self.utxos_checked_at = Some(at);
+        }
+        Ok(changed)
+    }
+
+    /// The node answered from its address index at its tip, which the sync
+    /// pass recorded (`chain_tip`) before asking: coins spent at or below it
+    /// are gone from the listing.
+    pub(crate) fn record_checked_at(&self, key: &str, at: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, at],
+        )?;
+        Ok(())
+    }
+
+    fn replace_utxos_inner(
         &mut self,
         reported: &[crate::node_rpc::Utxo],
         coinbase: &HashMap<(Bytes32, u32), bool>,

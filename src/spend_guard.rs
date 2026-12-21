@@ -47,7 +47,7 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
     // holds against the scanned one, so a send of ours mined in a block not
     // scanned yet still holds its inputs.
     let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
-    let held_at = store.verified_tip() + 1;
+    let held_at = store.hold_height();
     let parent = signed.parent.as_deref();
     let ours: Vec<Bytes32> = std::iter::once(signed).chain(parent).map(|s| *s.txid.as_ref()).collect();
     for s in std::iter::once(signed).chain(parent) {

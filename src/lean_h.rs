@@ -2437,8 +2437,8 @@ mod tests {
     }
 
     /// Received amounts while the wallet catches up: confirmations from the
-    /// scanned height, but an unmined payment drops out once the node's chain
-    /// passed its expiry (0.6.2 review).
+    /// scanned height, and an unmined payment drops out once the scan passed
+    /// its expiry (0.6.2 review).
     #[test]
     fn received_counts_from_the_scanned_height_and_expires_by_the_node() {
         let dir = tempfile::tempdir().unwrap();
@@ -2452,7 +2452,9 @@ mod tests {
         assert_eq!(r.iter().map(|x| x.confirmations).collect::<Vec<_>>(), vec![101, 0], "101 scanned, not 131");
         s.chain_tip = Some(1_050);
         let r = s.received_at(0, &forms, 0).unwrap();
-        assert_eq!(r.len(), 1, "the node passed 1,040: the unmined payment expired");
+        assert_eq!(r.len(), 2, "the node passed 1,040, but it may be mined in a block not scanned yet");
+        s.blocks.push_back((1_040, vec![0; 32], [0; 3]));
+        assert_eq!(s.received_at(0, &forms, 0).unwrap().len(), 1, "scanned past 1,040 without it: expired");
     }
 
     /// Regression (mainnet run 2026-12-07): a payment to one of our own

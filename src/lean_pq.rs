@@ -227,7 +227,7 @@ impl Store {
     /// selection judge confirmations and holds: one past `verified_tip`, so a
     /// coin a send of ours spent in a block not scanned yet stays held.
     pub(crate) fn pq_spend_height(&self) -> u32 {
-        self.verified_tip() + 1
+        self.hold_height()
     }
 
     pub(crate) fn load_pq(&mut self) -> Result<()> {
@@ -339,6 +339,19 @@ impl Store {
     /// As [`Store::replace_pq_utxos`], with whether each newly reported coin
     /// was paid by a coinbase (coins already known keep their flag).
     pub(crate) fn replace_pq_utxos_with(
+        &mut self,
+        reported: &[Utxo],
+        coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
+    ) -> Result<usize> {
+        let n = self.replace_pq_utxos_inner(reported, coinbase)?;
+        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
+            self.record_checked_at("pq_checked_at", at)?;
+            self.pq_checked_at = Some(at);
+        }
+        Ok(n)
+    }
+
+    fn replace_pq_utxos_inner(
         &mut self,
         reported: &[Utxo],
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
@@ -512,14 +525,14 @@ impl Store {
     pub fn pq_total(&self, account: u32, target: u32, minconf: u32) -> u64 {
         self.pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)))
+            .filter(|u| u.account == account && u.spendable(self.pq_coin_target(target), minconf.max(1)))
             .map(|u| u.value_zat)
             .sum()
     }
 
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
         self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
-            if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
+            if u.spendable(self.pq_coin_target(target), MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
         })
     }
 }

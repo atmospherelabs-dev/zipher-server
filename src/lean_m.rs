@@ -177,6 +177,25 @@ const HOP_SPENDER: &str = "(SELECT h.spender FROM held_outpoints h
           AND h.spender NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))";
 
 impl Store {
+    /// `target` (a next block's height) as transparent coins are judged at:
+    /// no later than one past where the node last listed them, so the hold
+    /// of a send of ours mined in a block the listing has not seen yet is not
+    /// released by expiry (the coin would look unspent until the listing).
+    pub(crate) fn coin_target(&self, target: u32) -> u32 {
+        self.utxos_checked_at.map_or(target, |c| target.min(c + 1))
+    }
+
+    /// As [`Store::coin_target`], for post-quantum (Bonsai) coins.
+    pub(crate) fn pq_coin_target(&self, target: u32) -> u32 {
+        self.pq_checked_at.map_or(target, |c| target.min(c + 1))
+    }
+
+    /// The next block's height holds on notes and coins are judged at before
+    /// a send is recorded: past the scanned height and both coin listings.
+    pub(crate) fn hold_height(&self) -> u32 {
+        self.pq_coin_target(self.coin_target(self.verified_tip() + 1))
+    }
+
     /// The height balances and holds are judged at (the next block is one
     /// above): the node's tip, but never above what the wallet has scanned.
     /// While the scanner catches up (a restart behind the node, a failed
@@ -325,6 +344,8 @@ impl Store {
             }
         }
         let min_conf = if policy.allow_zero_conf_shielding() { 0 } else { u32::from(policy.untrusted()) };
+        // Coins are judged no later than where the node last listed them.
+        let target_h = self.coin_target(target_h);
         for u in self.utxos.iter().filter(|u| self.taddrs[u.addr].account == account) {
             if let Some((t, exp)) = u.pending
                 && (exp == 0 || exp >= target_h)
@@ -419,10 +440,12 @@ impl Store {
             .filter(|n| n.mature_at(target) && deep(n.height))
             .map(|n| n.value_zat)
             .sum();
+        let coin_target = self.coin_target(target);
+        let coin_held = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= coin_target);
         let mut transparent: u64 = self
             .utxos
             .iter()
-            .filter(|u| self.taddrs[u.addr].account == account && !held(u.pending))
+            .filter(|u| self.taddrs[u.addr].account == account && !coin_held(u.pending))
             .filter(|u| !u.coinbase || target.saturating_sub(u.height) >= crate::lean_t::COINBASE_MATURITY)
             .filter(|u| deep(u.height))
             .map(|u| u.value_zat)

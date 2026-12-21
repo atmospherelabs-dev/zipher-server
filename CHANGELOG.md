@@ -21,6 +21,12 @@ Versioning](https://semver.org/).
   unspent (a send picking it would be rejected by the node).
 - `z_listunspent` reports shielded coinbase as spendable only after 100
   confirmations, as `listunspent` and note selection already required.
+- A transparent or post-quantum coin our own send spent no longer looks
+  unspent for the moment between a new block and the next read of the
+  node's coin listing (once the send's hold had expired by height): a hold is
+  released only after a listing at or above its expiry still reports the
+  coin. Sending to a post-quantum address picks notes at the scanned height,
+  as other sends do.
 - When the node is behind the wallet's scanned height (a reorg onto a shorter
   chain, or a switch to another node), confirmations and coinbase maturity
   count from the node's height; a sync pass raised them back to the scanned

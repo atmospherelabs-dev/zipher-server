@@ -148,10 +148,6 @@ impl Store {
     pub fn received_at(&self, account: u32, forms: &[String], minconf: u32) -> Result<Vec<Received>> {
         let tip = self.census_tip();
         let target = tip + 1;
-        // An unmined payment has expired once the node's chain passed its
-        // expiry height (the network will not mine it), even before the
-        // scan reaches it.
-        let node_tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
         let mut q = self.conn.prepare_cached(
             "SELECT o.txid, o.pool, o.idx, o.kind, o.value_zat, o.memo, t.height, t.block_time, t.expiry
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
@@ -181,7 +177,9 @@ impl Store {
                 Some(h) if h <= tip => target - h,
                 // Above the scanned tip (a reorg not followed yet): not counted.
                 Some(_) => continue,
-                None if expiry != 0 && expiry <= node_tip => continue,
+                // Expired only once the scan passed its expiry without finding it
+                // mined (it may be in a block not scanned yet), as history counts it.
+                None if expiry != 0 && expiry <= tip => continue,
                 None => 0,
             };
             if confirmations < minconf {

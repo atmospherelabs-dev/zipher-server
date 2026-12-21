@@ -665,6 +665,61 @@ mod tests {
         (store, keys, tip)
     }
 
+    /// Regression (0.6.2 review): after a block, before the node's coin
+    /// listing is read again, a coin our send spent in that block looked
+    /// unspent once the send's hold expired. Its hold now lasts until a
+    /// listing at or above the expiry still reports the coin.
+    #[test]
+    fn a_coin_hold_lasts_until_the_node_lists_coins_again() {
+        use crate::difftest::NET;
+        use crate::lean_db::LeanDb;
+        use zcash_client_backend::data_api::InputSource;
+        use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _keys, tip) = coinbase_store(dir.path());
+        let a = store.taddrs.iter().find(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap().clone();
+        let coin = crate::node_rpc::Utxo {
+            address: a.encoded.clone(),
+            txid: [0x70; 32],
+            index: 0,
+            script: a.script.clone(),
+            value_zat: 2_000_000,
+            height: tip - 50,
+        };
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(store.utxos_checked_at, Some(tip));
+        store.mark_utxos_pending([0x71; 32], tip + 5, &[([0x70; 32], 0)]).unwrap();
+        // The scan moves 20 blocks on; the node has not been asked for coins yet.
+        store.blocks.push_back((tip + 20, vec![0; 32], [0; 3]));
+        store.chain_tip = Some(tip + 20);
+        assert_eq!(store.verified_tip(), tip + 20);
+        let listed = |store: &mut crate::lean::Store| {
+            let db = LeanDb::new(store, NET);
+            db.get_spendable_transparent_outputs_for_addresses(
+                &[a.address],
+                TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 21)),
+                ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
+                LockFilter::Unfiltered,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(listed(&mut store), 0, "still held: the send may be mined in the 20 blocks");
+        let b = store.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.transparent_spendable, 0);
+        assert_eq!(store.total_balance(0, 1).unwrap().0, 0);
+        assert_eq!(store.hold_height(), tip + 1);
+        // The node lists the coin again at the new tip: the send was not
+        // mined by its expiry, so the hold is released.
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(listed(&mut store), 1);
+        assert_eq!(store.balances(0, crate::wallet::default_policy()).unwrap().transparent_spendable, 2_000_000);
+        // Had it been mined, the listing drops the coin instead.
+        store.replace_utxos(&[], &Default::default()).unwrap();
+        assert_eq!(listed(&mut store), 0);
+    }
+
     /// The one-pass listing (`listunspent`) returns exactly what asking per
     /// address did: same outputs, same order, coinbase and not, an address
     /// with nothing, and one given twice.

@@ -640,6 +640,13 @@ pub struct Store {
     pub accounts: Vec<AccountRow>,
     /// Node chain tip seen by the last sync.
     pub chain_tip: Option<u32>,
+    /// The chain height the node's address index had at least reached when
+    /// it last listed the transparent (and, apart, the post-quantum) coins
+    /// (`replace_utxos`). A hold on a coin is released by expiry only up to
+    /// it: a send of ours mined above it may have spent the coin without the
+    /// store knowing yet. Stored in `meta`; `None` before the first listing.
+    pub(crate) utxos_checked_at: Option<u32>,
+    pub(crate) pq_checked_at: Option<u32>,
     /// The node's chain tip as an address request saw it (not stored): before
     /// the first sync the store has no tip, and ZIP 219 must still know
     /// whether NU8 is active for the next block.
@@ -792,6 +799,8 @@ impl Store {
             conn,
             accounts: vec![],
             chain_tip: None,
+            utxos_checked_at: None,
+            pq_checked_at: None,
             node_tip: None,
             address_floor: HashMap::new(),
             hist_cache: None,
@@ -858,6 +867,11 @@ impl Store {
         }
         self.chain_tip =
             self.conn.query_row("SELECT value FROM meta WHERE key = 'chain_tip'", [], |r| r.get::<_, u32>(0)).ok();
+        let meta = |key: &str| {
+            self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, u32>(0)).ok()
+        };
+        self.utxos_checked_at = meta("utxos_checked_at");
+        self.pq_checked_at = meta("pq_checked_at");
         let mut q = self.conn.prepare(
             "SELECT pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid, shard_path,
                     account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase
