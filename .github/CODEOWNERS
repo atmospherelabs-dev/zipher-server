@@ -1,0 +1,59 @@
+# Paths that need a maintainer's review: agent instruction files, content
+# that language models read, and security-critical code. See "Untrusted
+# content" in AGENTS.md. Keep this list in step with PATTERNS in
+# .github/workflows/sensitive-paths.yml.
+
+# Agent instruction files, wherever they appear.
+AGENTS.md                               @Kenbak
+AGENTS.override.md                      @Kenbak
+CLAUDE.md                               @Kenbak
+.cursor/                                @Kenbak
+.cursorrules                            @Kenbak
+.claude/                                @Kenbak
+.agents/                                @Kenbak
+SKILL.md                                @Kenbak
+/.github/copilot-instructions.md        @Kenbak
+
+# This policy's own enforcement.
+/.github/CODEOWNERS                     @Kenbak
+/.github/workflows/sensitive-paths.yml  @Kenbak
+
+# Install guides and docs that agents and operators follow.
+/llms.txt                               @Kenbak
+/docs/                                  @Kenbak
+/README.md                              @Kenbak
+/RELEASING.md                           @Kenbak
+/install.sh                             @Kenbak
+/examples/                              @Kenbak
+
+# Keys, seeds, signing and spending.
+/src/secrets.rs                         @Kenbak
+/src/unlock.rs                          @Kenbak
+/src/wallet.rs                          @Kenbak
+/src/wallets.rs                         @Kenbak
+/src/wstore.rs                          @Kenbak
+/src/store.rs                           @Kenbak
+/src/send.rs                            @Kenbak
+/src/send_rpc.rs                        @Kenbak
+/src/spend_guard.rs                     @Kenbak
+/src/note_select.rs                     @Kenbak
+/src/payout.rs                          @Kenbak
+/src/amount.rs                          @Kenbak
+/src/pczt_wallet.rs                     @Kenbak
+/src/pczt_rpc.rs                        @Kenbak
+/src/offline.rs                         @Kenbak
+/src/offline_cli.rs                     @Kenbak
+/src/vote_cast.rs                       @Kenbak
+
+# RPC authentication, exposure and notifications.
+/src/auth.rs                            @Kenbak
+/src/rpc.rs                             @Kenbak
+/src/serve.rs                           @Kenbak
+/src/proxy.rs                           @Kenbak
+/src/config.rs                          @Kenbak
+/src/notify.rs                          @Kenbak
+
+# Build, release and service files.
+/.github/workflows/                     @Kenbak
+/contrib/                               @Kenbak
+/Cargo.toml                             @Kenbak
