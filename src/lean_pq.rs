@@ -1295,7 +1295,10 @@ pub fn select(
             }
         );
     }
-    let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(target), source, n);
+    // The fee follows the rules of the block the payment is built for (the
+    // node's next), not the scanned height eligibility is judged at.
+    let build_height = store.pq_next_height();
+    let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(build_height), source, n);
     let fits = pick.limit.map_or(max_inputs(source), |n| n.clamp(1, max_inputs(source)));
     let Some(amount) = amount else {
         return Ok(coins.into_iter().take(fits).map(|(_, c)| c).collect());

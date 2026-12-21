@@ -729,7 +729,9 @@ mod tests {
         ] {
             let key = |v: Vec<zcash_client_backend::wallet::WalletTransparentOutput<_>>| {
                 v.iter()
-                    .map(|o| (o.outpoint().clone(), *o.recipient_address(), u64::from(o.txout().value()), o.mined_height()))
+                    .map(|o| {
+                        (o.outpoint().clone(), *o.recipient_address(), u64::from(o.txout().value()), o.mined_height())
+                    })
                     .collect::<Vec<_>>()
             };
             let one = key(list(&asked, f));

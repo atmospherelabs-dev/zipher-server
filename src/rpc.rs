@@ -2655,7 +2655,10 @@ pub(crate) mod tests {
         // With a spending key the notes are listed by default, spendable.
         std::fs::write(s.config.seed_path(), b"{}").unwrap();
         let l = call(r#"{"method":"z_listunspent","id":1}"#).await;
-        assert_eq!(l["result"][0]["spendable"], json!(true));
+        assert_eq!(l["result"][1]["spendable"], json!(true));
+        // The coinbase note is immature (under 100 confirmations): not spendable.
+        assert_eq!(l["result"][0]["generated"], json!(true));
+        assert_eq!(l["result"][0]["spendable"], json!(false));
         let u = call(r#"{"method":"listunspent","id":1}"#).await;
         assert_eq!(u["result"][0]["spendable"], json!(true), "{u}");
         // zcashd's sums: everything at 1 confirmation (the change 2 deep

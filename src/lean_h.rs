@@ -2436,6 +2436,25 @@ mod tests {
         }
     }
 
+    /// Received amounts while the wallet catches up: confirmations from the
+    /// scanned height, but an unmined payment drops out once the node's chain
+    /// passed its expiry (0.6.2 review).
+    #[test]
+    fn received_counts_from_the_scanned_height_and_expires_by_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        put(&s, 1, Some(900), false, None, &[(4, 0, RECEIVE, "utest1deposit", 300_000, None)]);
+        put(&s, 2, None, false, None, &[(4, 0, RECEIVE, "utest1deposit", 5_000, None)]); // expiry 1,040
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        let forms = vec!["utest1deposit".to_string()];
+        s.chain_tip = Some(1_030);
+        let r = s.received_at(0, &forms, 0).unwrap();
+        assert_eq!(r.iter().map(|x| x.confirmations).collect::<Vec<_>>(), vec![101, 0], "101 scanned, not 131");
+        s.chain_tip = Some(1_050);
+        let r = s.received_at(0, &forms, 0).unwrap();
+        assert_eq!(r.len(), 1, "the node passed 1,040: the unmined payment expired");
+    }
+
     /// Regression (mainnet run 2026-12-07): a payment to one of our own
     /// shielded addresses was recorded as change, so history showed only the
     /// send (history no longer summed to the balance) and hid its memo.

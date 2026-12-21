@@ -21,6 +21,10 @@ Versioning](https://semver.org/).
   unspent (a send picking it would be rejected by the node).
 - `z_listunspent` reports shielded coinbase as spendable only after 100
   confirmations, as `listunspent` and note selection already required.
+- When the node is behind the wallet's scanned height (a reorg onto a shorter
+  chain, or a switch to another node), confirmations and coinbase maturity
+  count from the node's height; a sync pass raised them back to the scanned
+  height.
 
 ### Changed
 
