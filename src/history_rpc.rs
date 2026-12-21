@@ -91,11 +91,8 @@ pub async fn listtransactions(state: &Arc<AppState>, params: &[Value]) -> Result
     as_of_height_arg(params.get(4))?;
     let watch_only = state.config.is_watch_only();
     with_history(state, move |w, tip| {
-        let all = w.history(Filter::All)?;
-        let end = all.len().saturating_sub(skip);
-        let start = end.saturating_sub(count);
-        let mut out =
-            all[start..end].iter().map(|e| history::entry_json(w, e, tip, true)).collect::<anyhow::Result<Vec<_>>>()?;
+        let page = w.history_page(skip, count)?;
+        let mut out = page.iter().map(|e| history::entry_json(w, e, tip, true)).collect::<anyhow::Result<Vec<_>>>()?;
         mark_watch_only(&mut out, watch_only);
         Ok(Value::Array(out))
     })

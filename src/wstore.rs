@@ -166,6 +166,13 @@ pub trait WalletOps {
     }
     fn transparent_receivers(&self) -> Result<Receivers>;
     fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>>;
+    /// `listtransactions`' page: the `count` entries before the newest
+    /// `skip`, oldest first.
+    fn history_page(&self, skip: usize, count: usize) -> Result<Vec<Entry>> {
+        let all = self.history(Filter::All)?;
+        let end = all.len().saturating_sub(skip);
+        Ok(all[end.saturating_sub(count)..end].to_vec())
+    }
     fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>>;
     fn tx_height(&self, txid: &TxId) -> Result<Option<u32>>;
     /// Whether the wallet recorded `txid` (one of its own transactions).
@@ -1175,6 +1182,10 @@ impl WalletOps for LeanOps<'_> {
     fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>> {
         self.ready()?;
         self.store.history(self.id()?, filter)
+    }
+    fn history_page(&self, skip: usize, count: usize) -> Result<Vec<Entry>> {
+        self.ready()?;
+        self.store.history_page(self.id()?, skip, count)
     }
     fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
         self.store.raw_tx_of(self.id()?, txid)
