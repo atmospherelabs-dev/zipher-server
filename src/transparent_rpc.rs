@@ -665,6 +665,79 @@ mod tests {
         (store, keys, tip)
     }
 
+    /// The one-pass listing (`listunspent`) returns exactly what asking per
+    /// address did: same outputs, same order, coinbase and not, an address
+    /// with nothing, and one given twice.
+    #[test]
+    fn listing_all_addresses_in_one_pass_matches_per_address() {
+        use crate::difftest::NET;
+        use crate::lean_db::LeanDb;
+        use zcash_client_backend::data_api::InputSource;
+        use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _keys, tip) = coinbase_store(dir.path());
+        let addrs: Vec<_> = store.taddrs.iter().filter(|a| a.account == 0).take(4).cloned().collect();
+        let mut reported = Vec::new();
+        let mut coinbase = std::collections::HashMap::new();
+        for (i, a) in addrs.iter().take(3).enumerate() {
+            for n in 0..5u8 {
+                let txid = [0x60 + i as u8 * 8 + n; 32];
+                reported.push(crate::node_rpc::Utxo {
+                    address: a.encoded.clone(),
+                    txid,
+                    index: u32::from(n % 2),
+                    script: a.script.clone(),
+                    value_zat: 100_000 * u64::from(n % 3 + 1),
+                    height: tip - 150 + u32::from(n) * 30,
+                });
+                coinbase.insert((txid, u32::from(n % 2)), n == 1);
+            }
+        }
+        store.replace_utxos(&reported, &coinbase).unwrap();
+        let db = LeanDb::new(&mut store, NET);
+        let target = TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 1));
+        let list = |a: &[zcash_transparent::address::TransparentAddress], f| {
+            db.get_spendable_transparent_outputs_for_addresses(
+                a,
+                target,
+                ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                f,
+                LockFilter::Unfiltered,
+            )
+            .unwrap()
+        };
+        let per_address = |a: &[zcash_transparent::address::TransparentAddress], f| {
+            a.iter()
+                .flat_map(|x| {
+                    db.get_spendable_transparent_outputs(
+                        x,
+                        target,
+                        ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                        f,
+                        LockFilter::Unfiltered,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut asked: Vec<_> = addrs.iter().rev().map(|a| a.address).collect();
+        asked.push(addrs[1].address);
+        for f in [
+            zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
+            zcash_client_backend::data_api::CoinbaseFilter::CoinbaseOnly,
+            zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+        ] {
+            let key = |v: Vec<zcash_client_backend::wallet::WalletTransparentOutput<_>>| {
+                v.iter()
+                    .map(|o| (o.outpoint().clone(), *o.recipient_address(), u64::from(o.txout().value()), o.mined_height()))
+                    .collect::<Vec<_>>()
+            };
+            let one = key(list(&asked, f));
+            assert_eq!(one, key(per_address(&asked, f)));
+            assert!(!one.is_empty(), "{f:?} {} utxos {:?}", one.len(), db.store.utxos.len());
+        }
+    }
+
     /// A transparent `z_mergetoaddress` pays the address it names (one of
     /// this wallet's): exactly the picked outputs, less the fee, to that
     /// receiver, with no change (it went to the internal address in 0.6.0).

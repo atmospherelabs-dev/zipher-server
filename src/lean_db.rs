@@ -1327,6 +1327,24 @@ impl InputSource for LeanDb<'_> {
             .map(|u| self.wallet_output(u))
             .collect()
     }
+    /// One pass over the outputs for every address (the trait's default asks
+    /// per address, a full pass each: slow on wallets with many addresses).
+    /// Same result and order: per address as given, each largest first.
+    fn get_spendable_transparent_outputs_for_addresses(
+        &self,
+        addresses: &[TransparentAddress],
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+        filter: CoinbaseFilter,
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<Vec<WalletTransparentOutput<LeanAccountId>>> {
+        let wanted: HashSet<&TransparentAddress> = addresses.iter().collect();
+        let mut by_address: HashMap<TransparentAddress, Vec<&lean_t::TUtxo>> = HashMap::new();
+        for u in self.spendable_utxos(target, min_conf(policy), filter, |a| wanted.contains(&a.address)) {
+            by_address.entry(self.store.taddrs[u.addr].address).or_default().push(u);
+        }
+        addresses.iter().flat_map(|a| by_address.get(a).into_iter().flatten()).map(|u| self.wallet_output(u)).collect()
+    }
     #[allow(clippy::too_many_arguments)]
     fn select_spendable_transparent_outputs(
         &self,

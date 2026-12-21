@@ -846,7 +846,8 @@ where
             .map_err(|e| anyhow!("listing transparent outputs: {e}"))
     };
     let all = fetch(CoinbaseFilter::AllTransparentOutputs)?;
-    let coinbase: Vec<_> = fetch(CoinbaseFilter::CoinbaseOnly)?.iter().map(|o| o.outpoint().clone()).collect();
+    let coinbase: std::collections::HashSet<_> =
+        fetch(CoinbaseFilter::CoinbaseOnly)?.iter().map(|o| o.outpoint().clone()).collect();
     Ok(all
         .into_iter()
         .map(|o| UtxoRow {

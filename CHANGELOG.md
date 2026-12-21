@@ -6,6 +6,29 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-21
+
+### Fixed
+
+- Unspent listings (`z_listunspent`, `listunspent`), received amounts
+  (`z_listreceivedbyaddress`, `z_getnotescount`), post-quantum coin listings,
+  balances and selection, and the final check before a send is recorded now
+  count confirmations and holds from the height the wallet has scanned, like
+  balances already did. While catching up with the node (after a restart, or
+  before a sync pass has checked for a reorg) they counted from the node's
+  tip: a deposit could show more confirmations than the wallet had seen, and
+  an output spent by our own send in a block not yet scanned could look
+  unspent (a send picking it would be rejected by the node).
+- `z_listunspent` reports shielded coinbase as spendable only after 100
+  confirmations, as `listunspent` and note selection already required.
+
+### Changed
+
+- `listtransactions` reads only the requested page from the database
+  instead of the whole history (same entries, same order).
+- `listunspent` lists the outputs of every address in one pass instead of
+  one pass per address (same result).
+
 ## [0.6.1] - 2026-12-20
 
 ### Added
