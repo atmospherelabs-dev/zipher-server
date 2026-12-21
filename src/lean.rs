@@ -640,6 +640,13 @@ pub struct Store {
     pub accounts: Vec<AccountRow>,
     /// Node chain tip seen by the last sync.
     pub chain_tip: Option<u32>,
+    /// The chain height the node's address index had at least reached when
+    /// it last listed the transparent (and, apart, the post-quantum) coins
+    /// (`replace_utxos`). A hold on a coin is released by expiry only up to
+    /// it: a send of ours mined above it may have spent the coin without the
+    /// store knowing yet. Stored in `meta`; `None` before the first listing.
+    pub(crate) utxos_checked_at: Option<u32>,
+    pub(crate) pq_checked_at: Option<u32>,
     /// The node's chain tip as an address request saw it (not stored): before
     /// the first sync the store has no tip, and ZIP 219 must still know
     /// whether NU8 is active for the next block.
@@ -792,6 +799,8 @@ impl Store {
             conn,
             accounts: vec![],
             chain_tip: None,
+            utxos_checked_at: None,
+            pq_checked_at: None,
             node_tip: None,
             address_floor: HashMap::new(),
             hist_cache: None,
@@ -858,6 +867,11 @@ impl Store {
         }
         self.chain_tip =
             self.conn.query_row("SELECT value FROM meta WHERE key = 'chain_tip'", [], |r| r.get::<_, u32>(0)).ok();
+        let meta = |key: &str| {
+            self.conn.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get::<_, u32>(0)).ok()
+        };
+        self.utxos_checked_at = meta("utxos_checked_at");
+        self.pq_checked_at = meta("pq_checked_at");
         let mut q = self.conn.prepare(
             "SELECT pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid, shard_path,
                     account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase
@@ -1104,6 +1118,9 @@ impl Store {
         self.invalidate_trees();
         // Heights learned from the node may belong to the abandoned chain.
         self.hist_cache = None;
+        // So do coin listings above the fork: they no longer release holds.
+        self.utxos_checked_at = self.utxos_checked_at.map(|h| h.min(height));
+        self.pq_checked_at = self.pq_checked_at.map(|h| h.min(height));
         // Our own sends un-mined by the reorg hold their inputs again until they
         // are mined again or expire, as when they were first sent. Sends
         // already unmined count too (one seen mined in a block, then rewound
@@ -1150,6 +1167,10 @@ impl Store {
         self.mined_ours.retain(|&(_, h)| h <= height);
         self.persist_with(|tx| {
             crate::lean_h::rewind_history_rows(tx, height)?;
+            tx.execute(
+                "UPDATE meta SET value = ?1 WHERE key IN ('utxos_checked_at', 'pq_checked_at') AND value > ?1",
+                [height],
+            )?;
             tx.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
             Ok(())
         })
@@ -1828,7 +1849,13 @@ pub async fn scan_shared(
     let guard = shared.clone().lock_owned().await;
     let (post_scan, rebroadcast, tree_ms) = tokio::task::spawn_blocking(move || -> Result<_> {
         let mut store = guard;
-        store.chain_tip = Some(store.chain_tip.map_or(to, |t| t.max(to)));
+        // Nothing to scan can mean the node is behind the wallet (`to` is then
+        // the scanned height): the recorded tip stays the node's own, which
+        // is also the height its coin listings below are good to.
+        store.chain_tip = Some(match store.chain_tip {
+            Some(t) if from > to => t,
+            t => t.map_or(to, |t| t.max(to)),
+        });
         store.persist()?;
         store.finish_rescan()?;
         // Bring the witness trees up to the new tip now, so a send does not.
@@ -2573,11 +2600,17 @@ pub(crate) mod tests {
         assert_eq!(s.notes[0].spent, Some((fork + 5, leaf(9))));
 
         s.conn.execute_batch("DROP TRIGGER crash").unwrap();
+        // Coin listings made above the fork no longer count as made there.
+        s.record_checked_at("utxos_checked_at", tip).unwrap();
+        s.record_checked_at("pq_checked_at", fork - 3).unwrap();
+        (s.utxos_checked_at, s.pq_checked_at) = (Some(tip), Some(fork - 3));
         s.rewind(fork).unwrap();
+        assert_eq!((s.utxos_checked_at, s.pq_checked_at), (Some(fork), Some(fork - 3)));
         drop(s);
         assert_eq!(on_disk(&path), (Some(fork), None, Some(0), Some(fork)), "all of it on disk");
         let s = Store::open(&path).unwrap();
         assert_eq!(s.notes[0].pending, Some((leaf(9), fork + 40)), "our un-mined send holds its input");
+        assert_eq!((s.utxos_checked_at, s.pq_checked_at), (Some(fork), Some(fork - 3)), "saved with the rewind");
     }
 
     #[test]

@@ -665,6 +665,164 @@ mod tests {
         (store, keys, tip)
     }
 
+    /// Regression (0.6.2 review): after a block, before the node's coin
+    /// listing is read again, a coin our send spent in that block looked
+    /// unspent once the send's hold expired. Its hold now lasts until a
+    /// listing at or above the expiry still reports the coin.
+    #[test]
+    fn a_coin_hold_lasts_until_the_node_lists_coins_again() {
+        use crate::difftest::NET;
+        use crate::lean_db::LeanDb;
+        use zcash_client_backend::data_api::InputSource;
+        use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _keys, tip) = coinbase_store(dir.path());
+        let a = store.taddrs.iter().find(|a| a.account == 0 && a.scope == 0 && a.index == 0).unwrap().clone();
+        let coin = crate::node_rpc::Utxo {
+            address: a.encoded.clone(),
+            txid: [0x70; 32],
+            index: 0,
+            script: a.script.clone(),
+            value_zat: 2_000_000,
+            height: tip - 50,
+        };
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(store.utxos_checked_at, Some(tip));
+        store.mark_utxos_pending([0x71; 32], tip + 5, &[([0x70; 32], 0)]).unwrap();
+        // The scan moves 20 blocks on; the node has not been asked for coins yet.
+        store.blocks.push_back((tip + 20, vec![0; 32], [0; 3]));
+        store.chain_tip = Some(tip + 20);
+        assert_eq!(store.verified_tip(), tip + 20);
+        let listed = |store: &mut crate::lean::Store| {
+            let db = LeanDb::new(store, NET);
+            db.get_spendable_transparent_outputs_for_addresses(
+                &[a.address],
+                TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 21)),
+                ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
+                LockFilter::Unfiltered,
+            )
+            .unwrap()
+            .len()
+        };
+        assert_eq!(listed(&mut store), 0, "still held: the send may be mined in the 20 blocks");
+        let b = store.balances(0, crate::wallet::default_policy()).unwrap();
+        assert_eq!(b.transparent_spendable, 0);
+        assert_eq!(store.total_balance(0, 1).unwrap().0, 0);
+        assert_eq!(store.spendable_totals(0, 1).transparent, 0);
+        // Confirmations do not wait for the listing, only the hold does.
+        assert!(store.utxo_held(store.utxos[0].pending, tip + 21));
+        // A store from 0.6.1 has no listing height: held until the first one.
+        store.utxos_checked_at = None;
+        assert_eq!(listed(&mut store), 0, "no listing recorded yet");
+        // One below the expiry is not enough either.
+        store.utxos_checked_at = Some(tip + 4);
+        assert_eq!(listed(&mut store), 0);
+        // The node lists the coin again at the new tip: the send was not
+        // mined by its expiry, so the hold is released.
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(listed(&mut store), 1);
+        assert_eq!(store.balances(0, crate::wallet::default_policy()).unwrap().transparent_spendable, 2_000_000);
+        // A node far behind the scan: depth counts from its chain (the coin
+        // is 50 blocks below `tip`, so 6 confirmations at tip - 45).
+        store.chain_tip = Some(tip - 45);
+        store.utxos[0].pending = None;
+        let depth = |store: &mut crate::lean::Store, minconf| {
+            let db = LeanDb::new(store, NET);
+            let all = zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs;
+            let policy = ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(minconf).unwrap(), false);
+            let target = TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 21));
+            db.get_spendable_transparent_outputs(&a.address, target, policy, all, LockFilter::Unfiltered).unwrap().len()
+        };
+        assert_eq!((depth(&mut store, 6), depth(&mut store, 7)), (1, 0));
+        store.chain_tip = Some(tip + 20);
+        store.mark_utxos_pending([0x71; 32], tip + 5, &[([0x70; 32], 0)]).unwrap();
+        // Had it been mined, the listing drops the coin instead.
+        store.replace_utxos(&[], &Default::default()).unwrap();
+        assert_eq!(listed(&mut store), 0);
+        // Listings past the expiry keep the hold for the reorg window: on a
+        // shorter chain that has the coin back, the send may be mined again.
+        store.replace_utxos(&[], &Default::default()).unwrap();
+        store.chain_tip = Some(tip + 2);
+        store.replace_utxos(std::slice::from_ref(&coin), &[(([0x70; 32], 0), false)].into()).unwrap();
+        assert_eq!(listed(&mut store), 0, "held again on the shorter chain");
+    }
+
+    /// The one-pass listing (`listunspent`) returns exactly what asking per
+    /// address did: same outputs, same order, coinbase and not, an address
+    /// with nothing, and one given twice.
+    #[test]
+    fn listing_all_addresses_in_one_pass_matches_per_address() {
+        use crate::difftest::NET;
+        use crate::lean_db::LeanDb;
+        use zcash_client_backend::data_api::InputSource;
+        use zcash_client_backend::data_api::wallet::{ConfirmationsPolicy, TargetHeight, input_selection::LockFilter};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _keys, tip) = coinbase_store(dir.path());
+        let addrs: Vec<_> = store.taddrs.iter().filter(|a| a.account == 0).take(4).cloned().collect();
+        let mut reported = Vec::new();
+        let mut coinbase = std::collections::HashMap::new();
+        for (i, a) in addrs.iter().take(3).enumerate() {
+            for n in 0..5u8 {
+                let txid = [0x60 + i as u8 * 8 + n; 32];
+                reported.push(crate::node_rpc::Utxo {
+                    address: a.encoded.clone(),
+                    txid,
+                    index: u32::from(n % 2),
+                    script: a.script.clone(),
+                    value_zat: 100_000 * u64::from(n % 3 + 1),
+                    height: tip - 150 + u32::from(n) * 30,
+                });
+                coinbase.insert((txid, u32::from(n % 2)), n == 1);
+            }
+        }
+        store.replace_utxos(&reported, &coinbase).unwrap();
+        let db = LeanDb::new(&mut store, NET);
+        let target = TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 1));
+        let list = |a: &[zcash_transparent::address::TransparentAddress], f| {
+            db.get_spendable_transparent_outputs_for_addresses(
+                a,
+                target,
+                ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                f,
+                LockFilter::Unfiltered,
+            )
+            .unwrap()
+        };
+        let per_address = |a: &[zcash_transparent::address::TransparentAddress], f| {
+            a.iter()
+                .flat_map(|x| {
+                    db.get_spendable_transparent_outputs(
+                        x,
+                        target,
+                        ConfirmationsPolicy::new_symmetrical(std::num::NonZeroU32::new(1).unwrap(), false),
+                        f,
+                        LockFilter::Unfiltered,
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut asked: Vec<_> = addrs.iter().rev().map(|a| a.address).collect();
+        asked.push(addrs[1].address);
+        for f in [
+            zcash_client_backend::data_api::CoinbaseFilter::AllTransparentOutputs,
+            zcash_client_backend::data_api::CoinbaseFilter::CoinbaseOnly,
+            zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly,
+        ] {
+            let key = |v: Vec<zcash_client_backend::wallet::WalletTransparentOutput<_>>| {
+                v.iter()
+                    .map(|o| {
+                        (o.outpoint().clone(), *o.recipient_address(), u64::from(o.txout().value()), o.mined_height())
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let one = key(list(&asked, f));
+            assert_eq!(one, key(per_address(&asked, f)));
+            assert!(!one.is_empty(), "{f:?} {} utxos {:?}", one.len(), db.store.utxos.len());
+        }
+    }
+
     /// A transparent `z_mergetoaddress` pays the address it names (one of
     /// this wallet's): exactly the picked outputs, less the fee, to that
     /// receiver, with no change (it went to the internal address in 0.6.0).

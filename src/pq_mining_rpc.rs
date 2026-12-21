@@ -109,7 +109,7 @@ fn confirmations(u: &PqUtxo, target: u32) -> u32 {
 }
 
 /// A coin's entry, in zecd's shape.
-fn entry(address: &str, u: &PqUtxo, target: u32, include_held: bool) -> Value {
+fn entry(address: &str, u: &PqUtxo, target: u32, held: bool, include_held: bool) -> Value {
     let confs = confirmations(u, target);
     let mature = !u.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
     let category = match (u.coinbase, mature) {
@@ -129,9 +129,12 @@ fn entry(address: &str, u: &PqUtxo, target: u32, include_held: bool) -> Value {
         "generated": u.coinbase,
         "category": category,
         "confirmations": confs,
-        "spendable": u.spendable(target, min_conf),
+        "spendable": u.spendable(target, min_conf) && !held,
     });
-    if include_held && let Some((txid, _)) = u.pending {
+    if include_held
+        && held
+        && let Some((txid, _)) = u.pending
+    {
         v["heldBy"] = json!({ "reason": "unmined_send", "txid": crate::history::display_hex(&txid) });
     }
     v
@@ -163,16 +166,16 @@ pub async fn listunspent(
     };
     let (account, key) = own_key(h, address).await?;
     let s = h.store.lock().await;
-    let target = s.pq_next_height();
+    let target = s.pq_spend_height();
     let rows: Vec<Value> = s
         .pq_utxos
         .iter()
         .filter(|u| u.account == account && u.key == key && u.height > 0)
         // An output locked with `lockunspent` is not listed (Bitcoin Core).
         .filter(|u| !s.is_locked(account, &u.txid, u.index))
-        .filter(|u| include_held || u.pending.is_none_or(|(_, exp)| exp != 0 && exp < target))
+        .filter(|u| include_held || !s.pq_held(u.pending, target))
         .filter(|u| (minconf..=maxconf).contains(&confirmations(u, target)))
-        .map(|u| entry(address, u, target, include_held))
+        .map(|u| entry(address, u, target, s.pq_held(u.pending, target), include_held))
         .collect();
     Ok(Value::Array(rows))
 }
@@ -303,7 +306,7 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
     }
     let mature: Vec<u64> = {
         let s = h.store.lock().await;
-        let target = s.pq_next_height();
+        let target = s.pq_spend_height();
         s.pq_utxos
             .iter()
             .filter(|u| {
@@ -311,6 +314,7 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
                     && u.key == key
                     && u.coinbase
                     && u.spendable(target, 1)
+                    && !s.pq_held(u.pending, target)
                     && !s.is_locked(account, &u.txid, u.index)
             })
             .map(|u| u.value_zat)
@@ -358,7 +362,7 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         };
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| wallet_err("this wallet has no account in the store"))?;
-        let target = s.pq_next_height();
+        let target = s.pq_spend_height();
         let not_ours = || RpcError::new(code::INVALID_ADDRESS, "From address does not belong to this wallet");
         let total: u64 = if matches!(decoded, Address::Transparent(_)) {
             let idx =
@@ -367,6 +371,7 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
                 .iter()
                 .filter(|u| {
                     u.addr == idx
+                        && !s.utxo_held(u.pending, target)
                         && u.spendable(
                             target,
                             minconf,
@@ -379,7 +384,12 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             let key = s.pq_key_by_address(&address).filter(|k| k.account == account).ok_or_else(not_ours)?.index;
             s.pq_utxos
                 .iter()
-                .filter(|u| u.account == account && u.key == key && u.spendable(target, minconf.max(1)))
+                .filter(|u| {
+                    u.account == account
+                        && u.key == key
+                        && u.spendable(target, minconf.max(1))
+                        && !s.pq_held(u.pending, target)
+                })
                 .map(|u| u.value_zat)
                 .sum()
         };

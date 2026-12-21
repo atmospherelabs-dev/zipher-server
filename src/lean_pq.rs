@@ -223,6 +223,13 @@ impl Store {
         self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1
     }
 
+    /// The next block's height as post-quantum coin listings, balances and
+    /// selection judge confirmations and holds: one past `verified_tip`, so a
+    /// coin a send of ours spent in a block not scanned yet stays held.
+    pub(crate) fn pq_spend_height(&self) -> u32 {
+        self.verified_tip() + 1
+    }
+
     pub(crate) fn load_pq(&mut self) -> Result<()> {
         let keys = self
             .conn
@@ -332,6 +339,19 @@ impl Store {
     /// As [`Store::replace_pq_utxos`], with whether each newly reported coin
     /// was paid by a coinbase (coins already known keep their flag).
     pub(crate) fn replace_pq_utxos_with(
+        &mut self,
+        reported: &[Utxo],
+        coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
+    ) -> Result<usize> {
+        let n = self.replace_pq_utxos_inner(reported, coinbase)?;
+        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
+            self.record_checked_at("pq_checked_at", at)?;
+            self.pq_checked_at = Some(at);
+        }
+        Ok(n)
+    }
+
+    fn replace_pq_utxos_inner(
         &mut self,
         reported: &[Utxo],
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
@@ -505,14 +525,18 @@ impl Store {
     pub fn pq_total(&self, account: u32, target: u32, minconf: u32) -> u64 {
         self.pq_utxos
             .iter()
-            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)))
+            .filter(|u| u.account == account && u.spendable(target, minconf.max(1)) && !self.pq_held(u.pending, target))
             .map(|u| u.value_zat)
             .sum()
     }
 
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
         self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
-            if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
+            if u.spendable(target, MIN_CONF) && !self.pq_held(u.pending, target) {
+                (s + u.value_zat, p)
+            } else {
+                (s, p + u.value_zat)
+            }
         })
     }
 }
@@ -1248,7 +1272,7 @@ pub fn select(
     amount: Option<u64>,
     pick: PqPick,
 ) -> Result<Vec<CoinRef>> {
-    let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
+    let target = store.pq_spend_height();
     let coins: Vec<(u64, CoinRef)> = match source {
         PqSource::Transparent => store
             .utxos
@@ -1258,6 +1282,7 @@ pub fn select(
                 a.account == account
                     && a.scope != crate::lean_t::EPHEMERAL
                     && u.spendable(target, min_conf, zcash_client_backend::data_api::CoinbaseFilter::NonCoinbaseOnly)
+                    && !store.utxo_held(u.pending, target)
                     && !store.is_locked(account, &u.txid, u.index)
             })
             .map(|u| (u.value_zat, CoinRef::Legacy { txid: u.txid, index: u.index, addr: u.addr }))
@@ -1269,6 +1294,7 @@ pub fn select(
                 u.account == account
                     && pick.takes(u)
                     && u.spendable(target, min_conf)
+                    && !store.pq_held(u.pending, target)
                     && !store.is_locked(account, &u.txid, u.index)
             })
             .map(|u| (u.value_zat, CoinRef::Pq { txid: u.txid, index: u.index, key: u.key }))
@@ -1288,7 +1314,10 @@ pub fn select(
             }
         );
     }
-    let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(target), source, n);
+    // The fee follows the rules of the block the payment is built for (the
+    // node's next), not the scanned height eligibility is judged at.
+    let build_height = store.pq_next_height();
+    let fee = |n: usize| selection_fee(network, BlockHeight::from_u32(build_height), source, n);
     let fits = pick.limit.map_or(max_inputs(source), |n| n.clamp(1, max_inputs(source)));
     let Some(amount) = amount else {
         return Ok(coins.into_iter().take(fits).map(|(_, c)| c).collect());
@@ -2253,6 +2282,22 @@ mod tests {
         assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
         let held = Some((*tx.txid().as_ref(), u32::from(tx.expiry_height())));
         assert_eq!(s.pq_utxos[0].pending, held);
+        // Another send of ours holds the coin: a live one keeps it, an
+        // expired one (its record outlives the hold, for a reorg) does not.
+        let other = [0xa7; 32];
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1, 10000, 0, 0)",
+                [&other[..]],
+            )
+            .unwrap();
+        s.pq_utxos[0].pending = Some((other, TIP + 20));
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 0);
+        assert_eq!(s.pq_utxos[0].pending, Some((other, TIP + 20)));
+        s.pq_utxos[0].pending = Some((other, TIP - 1));
+        assert!(!s.pq_held(s.pq_utxos[0].pending, TIP + 1), "expired, and listed since");
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
+        assert_eq!(s.pq_utxos[0].pending, held, "the live spender holds it");
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");

@@ -166,6 +166,13 @@ pub trait WalletOps {
     }
     fn transparent_receivers(&self) -> Result<Receivers>;
     fn history(&self, filter: Filter<'_>) -> Result<Vec<Entry>>;
+    /// `listtransactions`' page: the `count` entries before the newest
+    /// `skip`, oldest first.
+    fn history_page(&self, skip: usize, count: usize) -> Result<Vec<Entry>> {
+        let all = self.history(Filter::All)?;
+        let end = all.len().saturating_sub(skip);
+        Ok(all[end.saturating_sub(count)..end].to_vec())
+    }
     fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>>;
     fn tx_height(&self, txid: &TxId) -> Result<Option<u32>>;
     /// Whether the wallet recorded `txid` (one of its own transactions).
@@ -839,7 +846,8 @@ where
             .map_err(|e| anyhow!("listing transparent outputs: {e}"))
     };
     let all = fetch(CoinbaseFilter::AllTransparentOutputs)?;
-    let coinbase: Vec<_> = fetch(CoinbaseFilter::CoinbaseOnly)?.iter().map(|o| o.outpoint().clone()).collect();
+    let coinbase: std::collections::HashSet<_> =
+        fetch(CoinbaseFilter::CoinbaseOnly)?.iter().map(|o| o.outpoint().clone()).collect();
     Ok(all
         .into_iter()
         .map(|o| UtxoRow {
@@ -1176,6 +1184,10 @@ impl WalletOps for LeanOps<'_> {
         self.ready()?;
         self.store.history(self.id()?, filter)
     }
+    fn history_page(&self, skip: usize, count: usize) -> Result<Vec<Entry>> {
+        self.ready()?;
+        self.store.history_page(self.id()?, skip, count)
+    }
     fn raw_tx(&self, txid: &[u8]) -> Result<Option<Vec<u8>>> {
         self.store.raw_tx_of(self.id()?, txid)
     }
@@ -1207,7 +1219,10 @@ impl WalletOps for LeanOps<'_> {
         // The shared store holds other wallets' addresses: never report their outputs.
         let own = self.transparent_receivers()?;
         let addrs: Vec<_> = addrs.iter().filter(|a| own.contains_key(a)).cloned().collect();
-        let Some(tip) = self.store.chain_tip.or(self.store.scanned_height()) else { return Ok(vec![]) };
+        // Confirmations and holds from what the wallet has scanned.
+        let Some(tip) = self.store.chain_tip.or(self.store.scanned_height()).map(|_| self.store.verified_tip()) else {
+            return Ok(vec![]);
+        };
         let network = self.network;
         let db = LeanDb::new(self.store, network);
         utxo_rows(&db, tip, &addrs, minconf)
@@ -1258,7 +1273,7 @@ impl WalletOps for LeanOps<'_> {
         if self.store.tree_gen != generation {
             return Err(crate::spend_guard::changed("the chain was reorganized, so its anchor may be gone"));
         }
-        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let target = self.store.verified_tip() + 1;
         crate::spend_guard::unspent(self.store, &u.pczt, &[txid], target)?;
         crate::pczt_wallet::hold(self.store, &u.pczt, txid, u.expiry)
             .map_err(|e| crate::send::wallet_err(format!("holding the inputs: {e:#}")))

@@ -721,6 +721,17 @@ impl Store {
     /// History entries of `account` in Bitcoin Core's categories (change is
     /// not listed), oldest first.
     pub fn history(&self, account: u32, filter: Filter<'_>) -> Result<Vec<Entry>> {
+        self.history_rows(account, filter, None)
+    }
+
+    /// `listtransactions`' page: the `count` entries before the newest
+    /// `skip`, oldest first, as `history(All)[len-skip-count..len-skip]`,
+    /// read with a `LIMIT` instead of the whole history.
+    pub fn history_page(&self, account: u32, skip: usize, count: usize) -> Result<Vec<Entry>> {
+        self.history_rows(account, Filter::All, Some((skip, count)))
+    }
+
+    fn history_rows(&self, account: u32, filter: Filter<'_>, page: Option<(usize, usize)>) -> Result<Vec<Entry>> {
         // Recent history is read from the transactions by height (CROSS
         // JOIN keeps `txs` the outer loop, on its height index): otherwise
         // every output of the wallet is visited, which on a large wallet
@@ -741,6 +752,17 @@ impl Store {
         // rows). Not when its fee is merely known: the fee is the
         // transaction's, known whichever account sharing the store funded it,
         // so another wallet's payment to this one is not ours.
+        // Newest first for a page (then reversed), so the database stops
+        // after `skip + count` rows. `o.kind` last makes the order total.
+        let order = match page {
+            None => "COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0, o.kind".to_string(),
+            Some((skip, count)) => format!(
+                "COALESCE(t.height, 4294967295) DESC, o.txid DESC, o.pool DESC, o.idx DESC, o.kind = 0 DESC, \
+                 o.kind DESC LIMIT {} OFFSET {}",
+                i64::try_from(count).unwrap_or(i64::MAX),
+                i64::try_from(skip).unwrap_or(i64::MAX)
+            ),
+        };
         let sql = format!(
             "SELECT o.txid, t.height, t.block_time, t.coinbase, t.expiry, t.fee_zat, o.pool, o.idx, o.kind,
                     o.address, o.value_zat, o.memo, t.block_hash, s.created_unix,
@@ -750,7 +772,7 @@ impl Store {
              FROM {join} ON t.txid = o.txid
              LEFT JOIN sent_txs s ON s.txid = o.txid AND s.account = o.account
              WHERE o.account = ?1 AND o.kind != 2 AND {cond}
-             ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0"
+             ORDER BY {order}"
         );
         let mut bound = vec![rusqlite::types::Value::Integer(i64::from(account))];
         bound.extend(extra);
@@ -777,6 +799,10 @@ impl Store {
         // (not the node's tip, while a backlog of full transactions is still
         // being fetched it may have been mined above that height).
         let tip = self.hist_height().map_or(0, |h| h.min(self.chain_tip.unwrap_or(h)));
+        let mut rows = rows;
+        if page.is_some() {
+            rows.reverse();
+        }
         Ok(rows
             .into_iter()
             .map(|(txid, height, time, coinbase, expiry, fee, (pool, vout, kind), address, value, memo, more)| {
@@ -2410,6 +2436,27 @@ mod tests {
         }
     }
 
+    /// Received amounts while the wallet catches up: confirmations from the
+    /// scanned height, and an unmined payment drops out once the scan passed
+    /// its expiry (0.6.2 review).
+    #[test]
+    fn received_counts_from_the_scanned_height_and_expires_by_the_node() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        put(&s, 1, Some(900), false, None, &[(4, 0, RECEIVE, "utest1deposit", 300_000, None)]);
+        put(&s, 2, None, false, None, &[(4, 0, RECEIVE, "utest1deposit", 5_000, None)]); // expiry 1,040
+        s.blocks.push_back((1_000, vec![0; 32], [0; 3]));
+        let forms = vec!["utest1deposit".to_string()];
+        s.chain_tip = Some(1_030);
+        let r = s.received_at(0, &forms, 0).unwrap();
+        assert_eq!(r.iter().map(|x| x.confirmations).collect::<Vec<_>>(), vec![101, 0], "101 scanned, not 131");
+        s.chain_tip = Some(1_050);
+        let r = s.received_at(0, &forms, 0).unwrap();
+        assert_eq!(r.len(), 2, "the node passed 1,040, but it may be mined in a block not scanned yet");
+        s.blocks.push_back((1_040, vec![0; 32], [0; 3]));
+        assert_eq!(s.received_at(0, &forms, 0).unwrap().len(), 1, "scanned past 1,040 without it: expired");
+    }
+
     /// Regression (mainnet run 2026-12-07): a payment to one of our own
     /// shielded addresses was recorded as change, so history showed only the
     /// send (history no longer summed to the balance) and hid its memo.
@@ -2436,6 +2483,19 @@ mod tests {
         let send = OutRow { kind: SEND, index: 1, value_zat: 5_000, ..change.clone() };
         assert!(fee_only_send(&[change.clone(), send], Some(0)).is_none(), "a send already carries the fee");
         assert!(fee_only_send(std::slice::from_ref(&change), None).is_none(), "not funded by us");
+    }
+
+    /// `history_page` is exactly the slice `listtransactions` took of the
+    /// whole history (0.6.1), for every skip and count.
+    fn pages_match_the_full_history(s: &Store, account: u32) {
+        let all = s.history(account, Filter::All).unwrap();
+        for skip in 0..=all.len() + 1 {
+            for count in 0..=all.len() + 1 {
+                let end = all.len().saturating_sub(skip);
+                let want = &all[end.saturating_sub(count)..end];
+                assert_eq!(s.history_page(account, skip, count).unwrap(), want, "skip {skip} count {count}");
+            }
+        }
     }
 
     #[test]
@@ -2490,6 +2550,8 @@ mod tests {
         assert_eq!(s.history(0, Filter::Since(995)).unwrap().len(), 2);
         assert_eq!(s.history(0, Filter::Txid(&[1; 32])).unwrap().len(), 1);
         assert_eq!(s.history(1, Filter::All).unwrap().len(), 0, "other accounts see nothing");
+        pages_match_the_full_history(&s, 0);
+        assert!(s.history_page(1, 0, 10).unwrap().is_empty());
         assert_eq!(s.block_hash_at(990).unwrap(), Some(crate::history::display_hex(&[2; 32])));
         assert_eq!(s.raw_tx(&[3; 32]).unwrap(), Some(vec![3]));
 
@@ -2502,6 +2564,8 @@ mod tests {
             ids,
             vec![("01".into(), Some(900)), ("02".into(), Some(990)), ("03".into(), None), ("04".into(), None)]
         );
+        // Two unmined transactions tie on height: the txid orders them.
+        pages_match_the_full_history(&s, 0);
         assert_eq!(s.hist_height(), Some(995));
         // A received transaction mined above the fork is forgotten until refetched.
         put(&s, 5, Some(1_001), false, None, &[(3, 0, RECEIVE, "utest1x", 1, None)]);

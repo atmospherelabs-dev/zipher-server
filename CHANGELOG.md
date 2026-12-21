@@ -6,6 +6,43 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-21
+
+### Fixed
+
+- Unspent listings (`z_listunspent`, `listunspent`), received amounts
+  (`z_listreceivedbyaddress`, `z_getnotescount`), post-quantum coin listings,
+  balances and selection, and the final check before a send is recorded now
+  count confirmations and holds from the height the wallet has scanned, like
+  balances already did. While catching up with the node (after a restart, or
+  before a sync pass has checked for a reorg) they counted from the node's
+  tip: a deposit could show more confirmations than the wallet had seen, and
+  an output spent by our own send in a block not yet scanned could look
+  unspent (a send picking it would be rejected by the node).
+- `z_listunspent` reports shielded coinbase as spendable only after 100
+  confirmations, as `listunspent` and note selection already required.
+- A transparent or post-quantum coin our own send spent no longer looks
+  unspent for the moment between a new block and the next read of the
+  node's coin listing (once the send's hold had expired by height): a hold is
+  released only after a listing at or above its expiry still reports the
+  coin. The hold also survives a restart, an upgrade and a reorg that brings
+  the coin back. Sending to a post-quantum address picks notes at the scanned height,
+  as other sends do.
+- When the node is behind the wallet's scanned height (a reorg onto a shorter
+  chain, or a switch to another node), confirmations and coinbase maturity
+  count from the node's height; a sync pass raised them back to the scanned
+  height.
+- A coin or note whose earlier send expired is held again when another
+  transaction spending it (a copy of the wallet elsewhere) is in the mempool.
+- `heldBy` of a post-quantum coin is shown only while the coin is held.
+
+### Changed
+
+- `listtransactions` reads only the requested page from the database
+  instead of the whole history (same entries, same order).
+- `listunspent` lists the outputs of every address in one pass instead of
+  one pass per address (same result).
+
 ## [0.6.1] - 2026-12-20
 
 ### Added

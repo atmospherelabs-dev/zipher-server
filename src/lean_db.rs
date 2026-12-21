@@ -1139,7 +1139,7 @@ impl WalletRead for LeanDb<'_> {
         let mut out: zcash_client_backend::data_api::TransparentBalances = HashMap::new();
         for u in &self.store.utxos {
             let a = &self.store.taddrs[u.addr];
-            if a.account != account.0 || u.pending.is_some() {
+            if a.account != account.0 || self.store.utxo_held(u.pending, u32::from(target)) {
                 continue;
             }
             let (_, bal) = out.entry(a.address).or_insert_with(|| {
@@ -1244,6 +1244,8 @@ impl LeanDb<'_> {
         filter: CoinbaseFilter,
         keep: impl Fn(&lean_t::TAddr) -> bool,
     ) -> Vec<&lean_t::TUtxo> {
+        // Never deeper than the node's own chain: it may be behind the scan.
+        let target = u32::from(target).min(self.store.verified_tip() + 1);
         let mut v: Vec<_> = self
             .store
             .utxos
@@ -1251,7 +1253,8 @@ impl LeanDb<'_> {
             .filter(|u| {
                 let a = &self.store.taddrs[u.addr];
                 keep(a)
-                    && u.spendable(u32::from(target), min_conf, filter)
+                    && u.spendable(target, min_conf, filter)
+                    && !self.store.utxo_held(u.pending, target)
                     && !self.store.is_locked(a.account, &u.txid, u.index)
             })
             .filter(|u| self.only_utxos.as_ref().is_none_or(|o| o.contains(&(u.txid, u.index))))
@@ -1310,7 +1313,10 @@ impl InputSource for LeanDb<'_> {
             .utxos
             .iter()
             .find(|u| u.txid == *outpoint.hash() && u.index == outpoint.n())
-            .filter(|u| u.spendable(u32::from(target), 0, CoinbaseFilter::AllTransparentOutputs))
+            .filter(|u| {
+                u.spendable(u32::from(target), 0, CoinbaseFilter::AllTransparentOutputs)
+                    && !self.store.utxo_held(u.pending, u32::from(target))
+            })
             .map(|u| self.wallet_output(u))
             .transpose()
     }
@@ -1326,6 +1332,24 @@ impl InputSource for LeanDb<'_> {
             .into_iter()
             .map(|u| self.wallet_output(u))
             .collect()
+    }
+    /// One pass over the outputs for every address (the trait's default asks
+    /// per address, a full pass each: slow on wallets with many addresses).
+    /// Same result and order: per address as given, each largest first.
+    fn get_spendable_transparent_outputs_for_addresses(
+        &self,
+        addresses: &[TransparentAddress],
+        target: TargetHeight,
+        policy: ConfirmationsPolicy,
+        filter: CoinbaseFilter,
+        _: zcash_client_backend::data_api::wallet::input_selection::LockFilter<'_>,
+    ) -> R<Vec<WalletTransparentOutput<LeanAccountId>>> {
+        let wanted: HashSet<&TransparentAddress> = addresses.iter().collect();
+        let mut by_address: HashMap<TransparentAddress, Vec<&lean_t::TUtxo>> = HashMap::new();
+        for u in self.spendable_utxos(target, min_conf(policy), filter, |a| wanted.contains(&a.address)) {
+            by_address.entry(self.store.taddrs[u.addr].address).or_default().push(u);
+        }
+        addresses.iter().flat_map(|a| by_address.get(a).into_iter().flatten()).map(|u| self.wallet_output(u)).collect()
     }
     #[allow(clippy::too_many_arguments)]
     fn select_spendable_transparent_outputs(
@@ -2478,9 +2502,11 @@ fn pay_pq(
     let scanned = db.store.scanned_height().ok_or_else(|| wallet_err("the wallet has not scanned yet"))?;
     let target_u = db.store.chain_tip.unwrap_or(scanned).max(scanned) + 1;
     let target = BlockHeight::from_u32(target_u);
-    // Reorg-safe, as every other send: the anchor sits `trusted` blocks below
-    // the tip, and only notes mined at or below it are eligible.
-    let anchor = anchor_height(target_u, policy.trusted().get());
+    // Notes and the anchor as every other send chooses them (and as
+    // `send_rpc` records the anchor): at the scanned height. The transaction
+    // itself (branch, expiry) is built for the node's next block.
+    let select_u = scanned + 1;
+    let anchor = anchor_height(select_u, policy.trusted().get());
     let destination = Destination::from_payment_address(&network, target, to)
         .map_err(|e| SendError::new(code::INVALID_ADDRESS, format!("{to}: {e:?}")))?
         .ok_or_else(|| SendError::new(code::INVALID_ADDRESS, format!("{to} is not a post-quantum address")))?;
@@ -2490,7 +2516,13 @@ fn pay_pq(
         ovk: None,
     };
     let mut notes: Vec<lean::Note> = db
-        .eligible(LeanAccountId(account), &[ShieldedPool::Ironwood], TargetHeight::from(target), Some(policy), &[])
+        .eligible(
+            LeanAccountId(account),
+            &[ShieldedPool::Ironwood],
+            TargetHeight::from(BlockHeight::from_u32(select_u)),
+            Some(policy),
+            &[],
+        )
         .into_iter()
         .cloned()
         .collect();

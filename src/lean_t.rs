@@ -469,8 +469,33 @@ impl Store {
     /// Mirror the node's UTXO set for our addresses. `coinbase` says, for each
     /// outpoint not yet in the store, whether it came from a coinbase.
     /// Returns whether an address received funds for the first time (the
-    /// caller then extends the gap and asks again).
+    /// caller then extends the gap and asks again). Records the height the
+    /// listing is good to (`utxos_checked_at`).
     pub fn replace_utxos(
+        &mut self,
+        reported: &[crate::node_rpc::Utxo],
+        coinbase: &HashMap<(Bytes32, u32), bool>,
+    ) -> Result<bool> {
+        let changed = self.replace_utxos_inner(reported, coinbase)?;
+        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
+            self.record_checked_at("utxos_checked_at", at)?;
+            self.utxos_checked_at = Some(at);
+        }
+        Ok(changed)
+    }
+
+    /// The node answered from its address index at its tip, which the sync
+    /// pass recorded (`chain_tip`) before asking: coins spent at or below it
+    /// are gone from the listing.
+    pub(crate) fn record_checked_at(&self, key: &str, at: u32) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![key, at],
+        )?;
+        Ok(())
+    }
+
+    fn replace_utxos_inner(
         &mut self,
         reported: &[crate::node_rpc::Utxo],
         coinbase: &HashMap<(Bytes32, u32), bool>,
@@ -595,10 +620,16 @@ impl Store {
         Ok(())
     }
 
-    /// Holds on outputs not reported yet, by outpoint (expired ones are dropped).
+    /// Holds on outputs not reported (yet, or any more), by outpoint. An
+    /// expired one is kept for the reorg window: on a shorter chain the coin
+    /// may be back and its spender mineable again. Whether a hold still
+    /// counts is judged where it is used ([`Store::utxo_held`]).
     pub(crate) fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
         let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
-        self.conn.execute("DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1", [tip])?;
+        self.conn.execute(
+            "DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1",
+            [tip.saturating_sub(crate::lean::REORG_DEPTH)],
+        )?;
         // Spent by a mined transaction that is not one of our sends: the
         // output is gone for good (a reorg that brings it back finds the
         // spender in the mempool again, or not at all).
@@ -845,11 +876,16 @@ mod tests {
         let reported = vec![utxo(&s, EPHEMERAL, 0, 7, 60_000, 1_001)];
         s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
         assert_eq!(s.utxos[0].pending, Some(([9; 32], 1_040)));
-        // Expired holds are dropped.
+        // An expired hold holds nothing. Its record is kept for the reorg
+        // window (the spender may be mineable again on a shorter chain), then
+        // dropped.
         s.mark_utxos_pending([8; 32], 900, &[([6; 32], 0)]).unwrap();
-        let reported = vec![utxo(&s, EPHEMERAL, 1, 6, 60_000, 1_001)];
+        s.mark_utxos_pending([8; 32], 899, &[([5; 32], 0)]).unwrap();
+        let reported = vec![utxo(&s, EPHEMERAL, 1, 6, 60_000, 1_001), utxo(&s, EPHEMERAL, 2, 5, 60_000, 1_001)];
         s.replace_utxos(&reported, &no_coinbase(&reported)).unwrap();
-        assert_eq!(s.utxos.iter().find(|u| u.txid == [6; 32]).unwrap().pending, None);
+        let pending = |t: u8| s.utxos.iter().find(|u| u.txid == [t; 32]).unwrap().pending;
+        assert_eq!((pending(6), pending(5)), (Some(([8; 32], 900)), None));
+        assert!(!s.utxo_held(pending(6), 1_001), "spendable");
     }
 
     #[test]
@@ -1059,6 +1095,7 @@ mod tests {
                 ("getaddressutxos", _) => json!([utxo.clone()]),
                 ("getrawtransaction", _) => json!({"vin": [{"txid": "00", "vout": 0}]}),
                 ("getaddresstxids", _) => json!([]),
+                ("getrawmempool", _) => json!([]),
                 ("getblockchaininfo", _) => json!({"blocks": 1001}),
                 _ => Value::Null,
             };
@@ -1096,6 +1133,18 @@ mod tests {
         );
         let called = methods.lock().unwrap().clone();
         assert!(called.iter().any(|m| m == "getaddresstxids"), "history ran: {called:?}");
+        drop(g);
+
+        // A node behind the wallet (nothing to scan): the recorded tip stays
+        // the node's, and its coin listing counts as made there, not at the
+        // wallet's scanned height.
+        shared.lock().await.set_chain_tip(990);
+        crate::lean::scan_shared(&client, NET, 1_001, 1_000, &shared).await.unwrap();
+        let g = shared.lock().await;
+        assert_eq!((g.chain_tip, g.scanned_height()), (Some(990), Some(1_000)));
+        assert_eq!(g.utxos_checked_at, Some(990));
+        let saved: u32 = g.conn.query_row("SELECT value FROM meta WHERE key = 'chain_tip'", [], |r| r.get(0)).unwrap();
+        assert_eq!(saved, 990, "on disk too");
     }
 
     /// A `refresh_shared` answer older than a refresh that ran meanwhile

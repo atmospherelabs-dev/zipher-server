@@ -161,6 +161,8 @@ fn balance_buckets_partition_the_wallet() {
                 let s = &mut *s;
                 install(s, &notes, &utxos);
                 s.chain_tip = Some(tip);
+                // The node listed coins at the tip: expiry alone releases holds.
+                s.utxos_checked_at = Some(tip + raise);
                 let target = tip + 1;
                 for account in 0..2 {
                     let b = s.balances(account, default).unwrap();
