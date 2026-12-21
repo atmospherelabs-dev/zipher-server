@@ -223,6 +223,13 @@ impl Store {
         self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1
     }
 
+    /// The next block's height as post-quantum coin listings, balances and
+    /// selection judge confirmations and holds: one past `verified_tip`, so a
+    /// coin a send of ours spent in a block not scanned yet stays held.
+    pub(crate) fn pq_spend_height(&self) -> u32 {
+        self.verified_tip() + 1
+    }
+
     pub(crate) fn load_pq(&mut self) -> Result<()> {
         let keys = self
             .conn
@@ -1248,7 +1255,7 @@ pub fn select(
     amount: Option<u64>,
     pick: PqPick,
 ) -> Result<Vec<CoinRef>> {
-    let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
+    let target = store.pq_spend_height();
     let coins: Vec<(u64, CoinRef)> = match source {
         PqSource::Transparent => store
             .utxos

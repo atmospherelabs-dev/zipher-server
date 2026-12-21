@@ -163,7 +163,7 @@ pub async fn listunspent(
     };
     let (account, key) = own_key(h, address).await?;
     let s = h.store.lock().await;
-    let target = s.pq_next_height();
+    let target = s.pq_spend_height();
     let rows: Vec<Value> = s
         .pq_utxos
         .iter()
@@ -303,7 +303,7 @@ pub async fn shieldcoinbase(state: &Arc<AppState>, ctx: &Ctx, params: &[Value], 
     }
     let mature: Vec<u64> = {
         let s = h.store.lock().await;
-        let target = s.pq_next_height();
+        let target = s.pq_spend_height();
         s.pq_utxos
             .iter()
             .filter(|u| {
@@ -358,7 +358,7 @@ pub async fn z_getbalance(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         };
         let s = h.store.lock().await;
         let account = s.account_of(&h.owner).ok_or_else(|| wallet_err("this wallet has no account in the store"))?;
-        let target = s.pq_next_height();
+        let target = s.pq_spend_height();
         let not_ours = || RpcError::new(code::INVALID_ADDRESS, "From address does not belong to this wallet");
         let total: u64 = if matches!(decoded, Address::Transparent(_)) {
             let idx =

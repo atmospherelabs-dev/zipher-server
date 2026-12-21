@@ -43,7 +43,11 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
     if store.tree_gen != generation {
         return Err(changed("the chain was reorganized, so its anchor may be gone"));
     }
+    // Expiry against the node's next block (what the network accepts);
+    // holds against the scanned one, so a send of ours mined in a block not
+    // scanned yet still holds its inputs.
     let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
+    let held_at = store.verified_tip() + 1;
     let parent = signed.parent.as_deref();
     let ours: Vec<Bytes32> = std::iter::once(signed).chain(parent).map(|s| *s.txid.as_ref()).collect();
     for s in std::iter::once(signed).chain(parent) {
@@ -51,9 +55,9 @@ pub fn still_valid(store: &Store, generation: u64, signed: &Signed) -> Result<()
             return Err(changed(format!("it expired at height {}", s.expiry_height)));
         }
         match (&s.pczt, &s.pq) {
-            (Some(p), _) => unspent(store, p, &ours, target)?,
+            (Some(p), _) => unspent(store, p, &ours, held_at)?,
             // A post-quantum payment: what it records as spent.
-            (None, Some(r)) => unspent_in(store, r.nullifiers.clone(), r.prevouts.clone(), &ours, target)?,
+            (None, Some(r)) => unspent_in(store, r.nullifiers.clone(), r.prevouts.clone(), &ours, held_at)?,
             (None, None) => {}
         }
     }

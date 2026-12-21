@@ -1307,6 +1307,16 @@ mod tests {
         assert_eq!(s.total_balance(0, 1).unwrap().1, 100_000);
         let target = s.verified_tip() + 1;
         assert!(!s.spendable(target).any(|n| n.position == 2), "a send does not select it");
+        // Listings agree (0.6.1 counted them from the node's tip): the held
+        // note is not listed, and depth is 101 at the scanned height, not 121.
+        let f =
+            |minconf| crate::lean_n::NoteFilter { minconf, maxconf: 9_999_999, addresses: None, include_held: false };
+        let listed: Vec<u64> = s.unspent_notes(0, &f(1)).unwrap().iter().map(|n| n.value_zat).collect();
+        assert_eq!(listed, vec![100_000], "the held note is not listed");
+        assert_eq!(s.unspent_notes(0, &f(101)).unwrap().len(), 1);
+        assert_eq!(s.unspent_notes(0, &f(102)).unwrap().len(), 0, "not 121 confirmations");
+        assert_eq!(s.census_tip(), 1_000);
+        assert_eq!(s.pq_spend_height(), 1_001, "post-quantum selection judges holds at the scanned height");
         // The scan passes the send's expiry without finding it mined: released.
         s.blocks.push_back((1_010, vec![0; 32], [0; 3]));
         let b = s.balances(0, crate::wallet::default_policy()).unwrap();

@@ -1207,7 +1207,10 @@ impl WalletOps for LeanOps<'_> {
         // The shared store holds other wallets' addresses: never report their outputs.
         let own = self.transparent_receivers()?;
         let addrs: Vec<_> = addrs.iter().filter(|a| own.contains_key(a)).cloned().collect();
-        let Some(tip) = self.store.chain_tip.or(self.store.scanned_height()) else { return Ok(vec![]) };
+        // Confirmations and holds from what the wallet has scanned.
+        let Some(tip) = self.store.chain_tip.or(self.store.scanned_height()).map(|_| self.store.verified_tip()) else {
+            return Ok(vec![]);
+        };
         let network = self.network;
         let db = LeanDb::new(self.store, network);
         utxo_rows(&db, tip, &addrs, minconf)
@@ -1258,7 +1261,7 @@ impl WalletOps for LeanOps<'_> {
         if self.store.tree_gen != generation {
             return Err(crate::spend_guard::changed("the chain was reorganized, so its anchor may be gone"));
         }
-        let target = self.store.chain_tip.or(self.store.scanned_height()).unwrap_or(0) + 1;
+        let target = self.store.verified_tip() + 1;
         crate::spend_guard::unspent(self.store, &u.pczt, &[txid], target)?;
         crate::pczt_wallet::hold(self.store, &u.pczt, txid, u.expiry)
             .map_err(|e| crate::send::wallet_err(format!("holding the inputs: {e:#}")))

@@ -123,9 +123,14 @@ fn tally(count: i64, value: i64) -> Result<Tally> {
 }
 
 impl Store {
-    /// The height a transaction would be mined at next is this plus one.
+    /// The height listings count confirmations and holds from: the node's
+    /// tip, but never above what the wallet has scanned (`verified_tip`).
+    /// While the scanner catches up, or before a pass has checked the node's
+    /// chain for a reorg, the node's tip would report deposits deeper than
+    /// the wallet has seen them and holds of sends mined in unscanned blocks
+    /// as expired.
     pub fn census_tip(&self) -> u32 {
-        self.chain_tip.or(self.scanned_height()).unwrap_or(0)
+        self.verified_tip()
     }
 
     /// Whether every note change in memory is on disk (the census reads disk).

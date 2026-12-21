@@ -313,7 +313,8 @@ impl Store {
             (None, Some((raw, target))) => (raw, height.or(Some(target))),
             (None, None) => return Ok(None),
         };
-        let at = at.unwrap_or(self.census_tip() + 1);
+        // The consensus branch of an unmined transaction: the next block's.
+        let at = at.unwrap_or(self.chain_tip.or(self.scanned_height()).unwrap_or(0) + 1);
         let branch = BranchId::for_height(network, BlockHeight::from_u32(at));
         let Ok(inputs) = crate::send::spent_inputs(&raw, branch) else { return Ok(None) };
         let mut counts = [0u32; 3];
