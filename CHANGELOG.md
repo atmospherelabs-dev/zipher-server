@@ -12,8 +12,8 @@ Versioning](https://semver.org/).
 
 - Mempool transactions that do not involve the wallet cost it no disk write.
   Each of their transparent (and post-quantum) inputs was saved on its own,
-  about 1 ms each, while other calls waited: a consolidation of 1,000 inputs
-  by anyone stalled the wallet for a second or more.
+  0.1 to 1 ms each depending on the disk, while other calls waited: anyone's
+  consolidation of 1,000 inputs could stall the wallet for up to a second.
 - A transaction missing from the node's mempool list that the node still has
   in its mempool keeps its hold on the notes and coins it spends. One that is
   only in a block of an abandoned chain releases them; without an expiry
