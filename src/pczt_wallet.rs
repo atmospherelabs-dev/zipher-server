@@ -246,7 +246,10 @@ pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
     for c in coins {
         store.set_coin_pending(c, None);
     }
-    // A mempool transaction spending the same inputs holds them now.
+    // A mempool transaction spending the same inputs holds them now. If this
+    // one is there itself (signed and sent elsewhere), the next pass reads it
+    // again and holds them for it.
+    store.mempool_seen.remove(&txid);
     store.mempool_spends.retain(|_, h| h.0 != txid);
     store.mempool_nfs.retain(|_, h| h.0 != txid);
     if let Err(e) = store.hold_mempool_spends() {

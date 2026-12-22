@@ -1180,6 +1180,7 @@ pub async fn refresh_mempool(
     }
     stats.dropped = store.drop_gone(&ids, &mined)?.len();
     store.mempool_seen.retain(|t| ids.contains(t));
+    store.mempool_read = true;
     Ok(stats)
 }
 
@@ -1190,11 +1191,7 @@ pub(crate) async fn read_mempool_first(
     network: Network,
     shared: &crate::lean::SharedStore,
 ) -> Result<()> {
-    let unread = {
-        let store = shared.lock().await;
-        store.mempool_seen.is_empty() && store.mempool_retry.is_empty()
-    };
-    if unread {
+    if !shared.lock().await.mempool_read {
         refresh_mempool(client, network, shared).await?;
     }
     Ok(())

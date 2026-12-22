@@ -10,7 +10,8 @@ Versioning](https://semver.org/).
 
 ### Fixed
 
-- What mempool transactions of others spend is no longer written to disk.
+- Inputs of mempool transactions that do not involve the wallet are no longer
+  written to disk.
   Each of their transparent (and post-quantum) inputs was saved on its own,
   0.1 to 1 ms each depending on the disk, while other calls waited: anyone's
   consolidation of 1,000 inputs could stall the wallet for up to a second.

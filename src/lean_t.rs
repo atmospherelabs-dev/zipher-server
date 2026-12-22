@@ -479,6 +479,7 @@ impl Store {
         coinbase: &HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<bool> {
+        let at = self.listing_height(at);
         // From a node behind the one that gave the listing we have (a reorg
         // lowers that height first): it may list coins spent since.
         if self.utxos_checked_at.is_some_and(|h| at < h) {
@@ -501,6 +502,13 @@ impl Store {
             Some(at) => self.replace_utxos_at(reported, coinbase, at),
             None => self.replace_utxos_inner(reported, coinbase, None),
         }
+    }
+
+    /// The height a listing made at `at` counts for: not above what is
+    /// scanned, since a reorg up there is not noticed (nothing is rewound), so
+    /// the height would outlive its chain.
+    pub(crate) fn listing_height(&self, at: u32) -> u32 {
+        self.select_tip().map_or(at, |t| at.min(t))
     }
 
     /// Save the height a coin listing is good to: coins spent at or below it
@@ -1736,6 +1744,10 @@ mod tests {
                 assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
                 crate::pczt_wallet::release(&mut s, send).unwrap();
                 assert_eq!(s.utxos[0].pending, other);
+                // Abandoned although it is in the mempool: read again there.
+                s.mempool_seen.insert(send);
+                crate::pczt_wallet::release(&mut s, send).unwrap();
+                assert!(!s.mempool_seen.contains(&send));
                 continue;
             }
             s.replace_utxos_at(&u, &no_coinbase(&u), 1_002).unwrap();
@@ -1779,6 +1791,22 @@ mod tests {
         assert_eq!(s.utxos_checked_at, Some(1_000));
         s.utxos_checked_at = Some(995); // what a rewind to 995 leaves
         s.replace_utxos_at(&u, &no_coinbase(&u), 999).unwrap();
+        assert_eq!(s.utxos.len(), 1);
+    }
+
+    /// A listing made above the scanned height counts for that height only: a
+    /// reorg up there rewinds nothing, and the new chain's listing is used.
+    #[test]
+    fn a_listing_above_the_scanned_height_does_not_block_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_002);
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&[], &HashMap::new(), 1_002).unwrap();
+        assert_eq!(s.utxos_checked_at, Some(1_000));
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
         assert_eq!(s.utxos.len(), 1);
     }
 
@@ -1904,20 +1932,49 @@ mod tests {
         assert_eq!(s.utxos.iter().map(|u| u.spendable(1_005, 0, all)).collect::<Vec<_>>(), [true, false]);
     }
 
-    /// `cargo test --release mempool_hold_cost -- --ignored --nocapture`:
-    /// what mempool transactions of others cost a wallet with many coins.
-    #[test]
+    /// `cargo test --release mempool_pass_cost -- --ignored --nocapture`:
+    /// what a full mempool of others (8,000 transparent inputs) costs a wallet
+    /// with many coins: whole passes, and the longest another call waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[ignore]
-    fn mempool_hold_cost() {
+    async fn mempool_pass_cost() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let id = |k: u32, tag: u8| {
+            let mut t = [tag; 32];
+            t[..4].copy_from_slice(&k.wrapping_mul(0x9e37_79b1).to_le_bytes());
+            t
+        };
+        let txs: HashMap<String, String> = (0..32)
+            .map(|k| spender(&(0..250).map(|i| (id(k * 1_000 + i, 2), 0)).collect::<Vec<_>>(), 1_040))
+            .map(|t| {
+                let mut raw = vec![];
+                t.write(&mut raw).unwrap();
+                (t.txid().to_string(), hex::encode(raw))
+            })
+            .collect();
+        let full = std::sync::Arc::new(AtomicBool::new(true));
+        let on = full.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let r = match v["method"].as_str() {
+                    Some("getrawmempool") if on.load(SeqCst) => json!(txs.keys().collect::<Vec<_>>()),
+                    Some("getrawmempool") => json!([]),
+                    _ => json!(txs[v["params"][0].as_str().unwrap()]),
+                };
+                async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": r, "error": null})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
         for n in [0u32, 200_000] {
             let dir = tempfile::tempdir().unwrap();
             let (mut s, _) = store(&dir);
             s.ensure_gap(&NET).unwrap();
-            let id = |k: u32, tag: u8| {
-                let mut t = [tag; 32];
-                t[..4].copy_from_slice(&k.to_le_bytes());
-                t
-            };
             s.utxos = (0..n)
                 .map(|k| TUtxo {
                     txid: id(k, 1),
@@ -1929,27 +1986,26 @@ mod tests {
                     pending: None,
                 })
                 .collect();
-            for inputs in [1u32, 100, 250] {
-                let txs: Vec<_> = (0..20)
-                    .map(|k| spender(&(0..inputs).map(|i| (id(k * 1_000 + i, 2), 0)).collect::<Vec<_>>(), 1_040))
-                    .collect();
-                let mut ms: Vec<f64> = txs
-                    .iter()
-                    .map(|t| {
+            let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+            for (pass, on) in [("arriving", true), ("same", true), ("leaving", false)] {
+                full.store(on, SeqCst);
+                let done = std::sync::Arc::new(AtomicBool::new(false));
+                let (other, stop) = (shared.clone(), done.clone());
+                let waits = tokio::spawn(async move {
+                    let mut max = std::time::Duration::ZERO;
+                    while !stop.load(SeqCst) {
                         let at = std::time::Instant::now();
-                        s.see_mempool(&[t]).unwrap();
-                        at.elapsed().as_secs_f64() * 1e3
-                    })
-                    .collect();
-                ms.sort_by(f64::total_cmp);
+                        drop(other.lock().await);
+                        max = max.max(at.elapsed());
+                        tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                    }
+                    max
+                });
                 let at = std::time::Instant::now();
-                s.drop_gone(&HashSet::new(), &HashSet::new()).unwrap();
-                eprintln!(
-                    "{n} coins, {inputs} inputs: median {:.2} ms, max {:.2} ms; 20 leaving {:.1} ms",
-                    ms[10],
-                    ms[19],
-                    at.elapsed().as_secs_f64() * 1e3
-                );
+                crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+                let took = at.elapsed();
+                done.store(true, SeqCst);
+                eprintln!("{n} coins, {pass}: pass {took:.1?}, longest wait {:.1?}", waits.await.unwrap());
             }
         }
     }

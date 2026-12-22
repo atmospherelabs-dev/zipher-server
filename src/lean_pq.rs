@@ -361,6 +361,7 @@ impl Store {
         at: u32,
     ) -> Result<usize> {
         // An older listing is not used, as for transparent coins.
+        let at = self.listing_height(at);
         if self.pq_checked_at.is_some_and(|h| at < h) {
             tracing::debug!("the node's Bonsai coin listing (height {at}) is older than ours: not used");
             return Ok(self.pq_utxos.len());

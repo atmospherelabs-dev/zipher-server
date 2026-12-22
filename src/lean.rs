@@ -694,6 +694,8 @@ pub struct Store {
     pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
+    /// Whether the mempool was read since the start (or a reload or rewind).
+    pub(crate) mempool_read: bool,
     /// Mempool txids the node listed but did not give (asked for again).
     pub(crate) mempool_retry: std::collections::HashSet<Bytes32>,
     /// What the mempool transactions of others spend, ours or not (in memory
@@ -826,6 +828,7 @@ impl Store {
             pq_discovery_tasks: HashMap::new(),
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
+            mempool_read: false,
             mempool_retry: Default::default(),
             mempool_spends: Default::default(),
             mempool_nfs: Default::default(),
@@ -1159,6 +1162,7 @@ impl Store {
         }
         // Transactions seen in the mempool before may be back there now.
         self.mempool_seen.clear();
+        self.mempool_read = false;
         self.known_mined.clear();
         for pool in POOLS {
             let p = pool as usize;
