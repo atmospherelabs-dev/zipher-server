@@ -165,6 +165,9 @@ impl Store {
             if let Some(b) = tx.transparent_bundle() {
                 coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
             }
+            if let Some(p) = tx.pq_parts() {
+                coin_holds.extend(p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
+            }
         }
         {
             // A hold already recorded (the note held by this send) is kept as is.

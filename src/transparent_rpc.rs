@@ -748,6 +748,38 @@ mod tests {
         assert_eq!(listed(&mut store), 0, "held again on the shorter chain");
     }
 
+    /// Regression (0.6.2 review): with the node behind the scan, transparent
+    /// balances and the single-output lookup still judged depth, maturity
+    /// and holds at the scanned height.
+    #[test]
+    fn coin_lookups_count_from_a_node_behind_the_scan() {
+        use crate::difftest::NET;
+        use crate::lean_db::{LeanAccountId, LeanDb};
+        use zcash_client_backend::data_api::wallet::TargetHeight;
+        use zcash_client_backend::data_api::{InputSource, WalletRead};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, _keys, tip) = coinbase_store(dir.path());
+        let target = TargetHeight::from(zcash_protocol::consensus::BlockHeight::from_u32(tip + 1));
+        let op = zcash_transparent::bundle::OutPoint::new([1; 32], 0);
+        let look = |store: &mut crate::lean::Store| {
+            let db = LeanDb::new(store, NET);
+            let bal = db.get_transparent_balances(LeanAccountId(0), target, crate::wallet::default_policy()).unwrap();
+            (
+                bal.values().map(|(_, b)| u64::from(b.spendable_value())).sum::<u64>(),
+                db.get_unspent_transparent_output(&op, target).unwrap().is_some(),
+            )
+        };
+        assert!(look(&mut store).1 && look(&mut store).0 > 0, "mature at the scanned height");
+        // The coinbase outputs at tip - 200 have 51 confirmations there.
+        store.chain_tip = Some(tip - 150);
+        assert_eq!(look(&mut store), (0, false), "immature on the node's chain");
+        // A hold live on the node's chain, though expired at the scanned height.
+        store.chain_tip = Some(tip - 5);
+        store.utxos_checked_at = Some(tip);
+        store.mark_utxos_pending([0x71; 32], tip - 2, &[([1; 32], 0)]).unwrap();
+        assert!(!look(&mut store).1, "the send can still be mined");
+    }
+
     /// The one-pass listing (`listunspent`) returns exactly what asking per
     /// address did: same outputs, same order, coinbase and not, an address
     /// with nothing, and one given twice.

@@ -6,6 +6,36 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-22
+
+### Fixed
+
+- `getbalances` counts a post-quantum coin an unmined transaction spends in
+  `held`, like notes and transparent coins, not in
+  `post_quantum.untrusted_pending`. A payment to the wallet itself showed the
+  money twice until it was mined.
+- When the node moves to a fork still shorter than what the wallet has
+  scanned, the wallet rewinds to the fork point at once. It took such a node
+  for one merely behind, so balances could include notes of the abandoned
+  fork until the new chain caught up (sends were already refused).
+- A post-quantum coin spent by a mempool transaction from another copy of the
+  wallet is released when that transaction leaves the mempool. It stayed held
+  until the transaction's expiry, or for good if it had none.
+- The hold on a post-quantum coin is kept when the node stops listing the
+  coin, so it is still held if a reorg brings it back, and `zipherd rescan`
+  restores the holds of recorded sends that spend such coins.
+- A coin listing counts as made at the height of the node that answered it
+  (`getaddressutxos` with `chainInfo`), not at the tip read when the sync
+  pass started. After a failover to a lagging node in between, a coin could
+  be released before the listing covered its send's expiry.
+- While catching up with the node, an unsigned PCZT keeps its hold on its
+  inputs until the wallet has scanned past its expiry, also across a restart;
+  a conflicting transaction could take the hold over.
+- With the node behind the wallet, `z_listunspent 0` no longer lists a note
+  mined above the node's tip, and transparent balances and PCZT creation
+  choose inputs at the height their holds are judged at. A PCZT could be
+  proved and then refused.
+
 ## [0.6.2] - 2026-12-21
 
 ### Fixed

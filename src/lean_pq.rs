@@ -329,25 +329,39 @@ impl Store {
         self.pq_keys.iter().find(|k| &k.commitment == commitment)
     }
 
-    /// Mirror the node's PQ coins for our addresses (`reported` from
-    /// `getaddressutxos`), keeping holds by our unmined transactions.
+    /// [`Store::replace_pq_utxos_with`], no coin from a coinbase.
     #[cfg(test)]
     pub(crate) fn replace_pq_utxos(&mut self, reported: &[Utxo]) -> Result<usize> {
         self.replace_pq_utxos_with(reported, &std::collections::HashMap::new())
     }
 
-    /// As [`Store::replace_pq_utxos`], with whether each newly reported coin
-    /// was paid by a coinbase (coins already known keep their flag).
+    /// [`Store::replace_pq_utxos_at`] for a listing good to the recorded tip.
+    #[cfg(test)]
     pub(crate) fn replace_pq_utxos_with(
         &mut self,
         reported: &[Utxo],
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
     ) -> Result<usize> {
-        let n = self.replace_pq_utxos_inner(reported, coinbase)?;
-        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
-            self.record_checked_at("pq_checked_at", at)?;
-            self.pq_checked_at = Some(at);
+        match self.chain_tip.or(self.scanned_height()) {
+            Some(at) => self.replace_pq_utxos_at(reported, coinbase, at),
+            None => self.replace_pq_utxos_inner(reported, coinbase),
         }
+    }
+
+    /// Mirror the node's PQ coins for our addresses (`reported` from
+    /// `getaddressutxos`), keeping holds by our unmined transactions.
+    /// `coinbase`: whether each newly reported coin was paid by a coinbase
+    /// (coins already known keep their flag). `at`: the height the listing is
+    /// good to (`NodeClient::address_utxos_at`), recorded as `pq_checked_at`.
+    pub(crate) fn replace_pq_utxos_at(
+        &mut self,
+        reported: &[Utxo],
+        coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
+        at: u32,
+    ) -> Result<usize> {
+        let n = self.replace_pq_utxos_inner(reported, coinbase)?;
+        self.record_checked_at("pq_checked_at", at)?;
+        self.pq_checked_at = Some(at);
         Ok(n)
     }
 
@@ -389,6 +403,23 @@ impl Store {
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
         let tx = self.conn.unchecked_transaction()?;
+        // A hold lives in one place, as for transparent coins
+        // (`replace_utxos_at`): on the coin while it is listed (so releasing
+        // it there is final), in `held_outpoints` while it is not (so it is
+        // still held if a reorg brings the coin back).
+        let listed: std::collections::HashSet<(Bytes32, u32)> = next.iter().map(|u| (u.txid, u.index)).collect();
+        for (t, i) in listed.iter().filter(|k| held.contains_key(*k)) {
+            tx.prepare_cached("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2")?
+                .execute(rusqlite::params![&t[..], i])?;
+        }
+        for ((t, i), (pending, _)) in old.iter().filter(|(k, _)| !listed.contains(*k)) {
+            if let Some((spender, expiry)) = pending {
+                tx.prepare_cached(
+                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                )?
+                .execute(rusqlite::params![&t[..], i, &spender[..], expiry])?;
+            }
+        }
         tx.execute("DELETE FROM pq_utxos", [])?;
         {
             let mut q = tx.prepare_cached(
@@ -517,7 +548,6 @@ impl Store {
         true
     }
 
-    /// PQ coins of `account` at `target`: (spendable, not deep enough or held).
     /// Bonsai coins `z_gettotalbalance minconf` counts: mature, not held by
     /// an unmined spend, and at least `minconf` deep (mined coins have at
     /// least 1). Unmined Bonsai outputs to us are counted by the store's
@@ -530,14 +560,16 @@ impl Store {
             .sum()
     }
 
+    /// PQ coins of `account` at `target`: (spendable, not deep enough or
+    /// immature). Coins an unmined transaction spends are in neither:
+    /// `Store::balances` counts them as held.
     pub fn pq_balance(&self, account: u32, target: u32) -> (u64, u64) {
-        self.pq_utxos.iter().filter(|u| u.account == account).fold((0, 0), |(s, p), u| {
-            if u.spendable(target, MIN_CONF) && !self.pq_held(u.pending, target) {
-                (s + u.value_zat, p)
-            } else {
-                (s, p + u.value_zat)
-            }
-        })
+        self.pq_utxos.iter().filter(|u| u.account == account && !self.pq_held(u.pending, target)).fold(
+            (0, 0),
+            |(s, p), u| {
+                if u.spendable(target, MIN_CONF) { (s + u.value_zat, p) } else { (s, p + u.value_zat) }
+            },
+        )
     }
 }
 
@@ -1195,9 +1227,11 @@ pub async fn refresh_shared(client: &NodeClient, shared: &crate::lean::SharedSto
     if addrs.is_empty() {
         return Ok(0);
     }
-    let known: std::collections::HashSet<(Bytes32, u32)> =
-        shared.lock().await.pq_utxos.iter().map(|u| (u.txid, u.index)).collect();
-    let reported = client.address_utxos(&addrs).await?;
+    let (known, tip): (std::collections::HashSet<(Bytes32, u32)>, _) = {
+        let store = shared.lock().await;
+        (store.pq_utxos.iter().map(|u| (u.txid, u.index)).collect(), store.chain_tip)
+    };
+    let (reported, listed_at) = client.address_utxos_at(&addrs, tip).await?;
     // Whether a coinbase paid each new coin, asked once per transaction.
     let mut fresh: Vec<Bytes32> =
         reported.iter().filter(|u| !known.contains(&(u.txid, u.index))).map(|u| u.txid).collect();
@@ -1212,7 +1246,7 @@ pub async fn refresh_shared(client: &NodeClient, shared: &crate::lean::SharedSto
     let mut store = shared.lock().await;
     // Keys handed out meanwhile are asked about on the next pass; coins of
     // keys still known are replaced as reported.
-    store.replace_pq_utxos_with(&reported, &coinbase)
+    store.replace_pq_utxos_at(&reported, &coinbase, listed_at)
 }
 
 /// Where a post-quantum payment is funded from.
@@ -2301,6 +2335,77 @@ mod tests {
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
+    }
+
+    /// Regression (0.6.2 review): the hold of a Bonsai coin the node stops
+    /// listing (its send mined) is kept for the reorg that brings the coin
+    /// back, however the hold was made; a send recorded without one (an
+    /// older build) holds its Bonsai inputs again after `zipherd rescan`.
+    /// The hold lives in one place, so releasing it is final.
+    #[test]
+    fn a_bonsai_hold_outlives_the_coin_listing_and_a_rescan() {
+        use zcash_primitives::transaction::Transaction;
+        use zcash_protocol::consensus::BranchId;
+        use zcash_protocol::value::Zatoshis;
+        const FUNDS: u64 = 200_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        let addr = new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let key = s.pq_key_by_address(&addr).unwrap().clone();
+        let (raw, txid, index, _) = bonsai_funding(&addr, &key.commitment, FUNDS);
+        let reported = [Utxo { address: addr, txid, index, script: vec![], value_zat: FUNDS, height: TIP - 30 }];
+        s.replace_pq_utxos(&reported).unwrap();
+        let to = {
+            use zcash_address::ToAddress;
+            zcash_address::ZcashAddress::from_transparent_p2pkh(NetworkType::Test, [9; 20]).encode()
+        };
+        let amount = Zatoshis::from_u64(30_000_000).ok();
+        let coins = select(&s, &NET, 0, PqSource::Bonsai, 1, Some(30_000_000), PqPick::default()).unwrap();
+        let (paid, _) = pay(&mut s, NET, &fixture_seed(), 0, PqSource::Bonsai, &coins, &[raw], &to, amount).unwrap();
+        let tx = Transaction::read(&paid.raw[..], BranchId::for_height(&NET, BlockHeight::from_u32(TIP + 1))).unwrap();
+        let held = Some((*tx.txid().as_ref(), u32::from(tx.expiry_height())));
+        let rows =
+            |s: &Store| -> i64 { s.conn.query_row("SELECT count(*) FROM held_outpoints", [], |r| r.get(0)).unwrap() };
+        let forget = |s: &mut Store| {
+            for u in &mut s.pq_utxos {
+                u.pending = None;
+            }
+            s.conn
+                .execute_batch(
+                    "UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL; DELETE FROM held_outpoints;",
+                )
+                .unwrap();
+        };
+        assert_eq!((s.pq_utxos[0].pending, rows(&s)), (held, 0), "held on the coin only");
+
+        // Held again after a revival or a restart, then mined, then reorged out.
+        forget(&mut s);
+        assert_eq!(s.hold_spent_by(&tx).unwrap(), 1);
+        s.replace_pq_utxos(&[]).unwrap();
+        assert!(s.pq_utxos.is_empty());
+        s.replace_pq_utxos(&reported).unwrap();
+        assert_eq!(s.pq_utxos[0].pending, held, "held when the coin is back");
+        assert_eq!(rows(&s), 0);
+
+        // Revived while the node does not list the coin.
+        s.replace_pq_utxos(&[]).unwrap();
+        forget(&mut s);
+        s.hold_spent_by(&tx).unwrap();
+        s.replace_pq_utxos(&reported).unwrap();
+        assert_eq!(s.pq_utxos[0].pending, held, "held once it is listed");
+
+        // Recorded without its hold, then rescanned.
+        forget(&mut s);
+        s.reset_chain(&NET, TIP - 100, TIP).unwrap();
+        s.replace_pq_utxos(&reported).unwrap();
+        assert_eq!(s.pq_utxos[0].pending, held, "the recorded send holds its input");
+
+        // Dropped as invalid: free, and free over later listings.
+        s.drop_dead_send(*tx.txid().as_ref()).unwrap();
+        for _ in 0..2 {
+            s.replace_pq_utxos(&reported).unwrap();
+            assert_eq!(s.pq_utxos[0].pending, None);
+        }
     }
 
     /// Logical actions as Zakura v1.10.0's mempool counts them

@@ -253,7 +253,9 @@ pub(crate) fn reconcile_holds(
     account: u32,
     open: &[(Bytes32, pczt::Pczt, u32)],
 ) -> anyhow::Result<(usize, usize)> {
-    let target = store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1;
+    // As holds are judged everywhere: a PCZT (or a coin's expired send) the
+    // node's tip has passed may be mined in a block not scanned yet.
+    let target = store.verified_tip() + 1;
     let sent = store.sent_txids()?;
     let holds: Vec<Bytes32> = store
         .conn
@@ -302,7 +304,9 @@ pub(crate) fn reconcile_holds(
             .into_iter()
             .filter(|p| {
                 store.utxos.iter().any(|u| {
-                    (u.txid, u.index) == *p && u.pending.is_none_or(|h| h != (*txid, *expiry)) && free(u.pending)
+                    (u.txid, u.index) == *p
+                        && u.pending.is_none_or(|h| h != (*txid, *expiry))
+                        && !store.utxo_held(u.pending, target)
                 })
             })
             .collect();
@@ -836,6 +840,91 @@ mod tests {
         let (released, _) = reconcile_holds(&mut store, 1, &[]).unwrap();
         assert_eq!(released, 0);
         assert_eq!(held_by(&store, &kept.txid), kept_held);
+    }
+
+    /// Regression (0.6.2 review): while the wallet catches up, an open PCZT
+    /// the node's tip has passed may be mined in a block not scanned yet. A
+    /// conflicting transaction took over its hold (and freed the notes on
+    /// leaving the mempool), and a restart did not hold its inputs again.
+    #[test]
+    fn an_open_pczt_keeps_its_hold_while_the_wallet_catches_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let mut db = LeanDb::new(&mut store, NET);
+        let other = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        release(db.store, *other.txid.as_ref()).unwrap();
+        let (signed, _) = offline::sign(signer_view(&other.pczt), &NET, &seed(PHRASE), zip32::AccountId::ZERO).unwrap();
+        let raw = crate::send::finish_presigned(combine(other.pczt.clone(), signed).unwrap(), params).unwrap().raw;
+        let u = build_unsigned(&mut db, 0, params, pay(&keys, 50_000), 100).unwrap();
+        let held = held_by(&store, &u.txid);
+        assert!(!held.is_empty());
+        let branch =
+            zcash_protocol::consensus::BranchId::for_height(&NET, BlockHeight::from_u32(store.chain_tip.unwrap() + 1));
+        let tx = zcash_primitives::transaction::Transaction::read(&raw[..], branch).unwrap();
+        // The node is past the PCZT's expiry; the wallet has not scanned that far.
+        store.set_chain_tip(u.expiry + 5);
+        assert!(store.verified_tip() < u.expiry);
+        store.hold_spent_by(&tx).unwrap();
+        assert_eq!(held_by(&store, &u.txid), held, "the PCZT keeps its hold");
+        let empty = std::collections::HashSet::new();
+        store.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(held_by(&store, &u.txid), held, "also once the other transaction is gone");
+        // A restart there, with the holds lost: held again.
+        release(&mut store, *u.txid.as_ref()).unwrap();
+        let open = vec![(*u.txid.as_ref(), u.pczt.clone(), u.expiry)];
+        assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, held.len()));
+        assert_eq!(held_by(&store, &u.txid), held);
+    }
+
+    /// Regression (0.6.2 review): at a restart, a coin whose send expired but
+    /// that the node has not listed since is still that send's: an open
+    /// PCZT does not take it over.
+    #[test]
+    fn a_restart_does_not_move_a_coin_hold_before_the_node_lists_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys) = store_with_utxo(dir.path());
+        let mut db = LeanDb::new(&mut store, NET);
+        let params = std::path::Path::new("/nonexistent");
+        let u = build_unsigned(&mut db, 0, params, pay_from_transparent(&keys, 50_000), 100).unwrap();
+        release(&mut store, *u.txid.as_ref()).unwrap();
+        let open = vec![(*u.txid.as_ref(), u.pczt.clone(), u.expiry)];
+        let tip = store.verified_tip();
+        let send = Some(([0xa7; 32], tip));
+        store.utxos[0].pending = send;
+        store.utxos_checked_at = Some(tip - 1);
+        assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, 0));
+        assert_eq!(store.utxos[0].pending, send, "the send may be mined at its expiry");
+        store.utxos_checked_at = Some(tip);
+        assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, 1), "listed since: free");
+        assert_eq!(store.utxos[0].pending, Some((*u.txid.as_ref(), u.expiry)));
+    }
+
+    /// Regression (0.6.2 review): with the node behind the scan, a PCZT was
+    /// built and proved from a note a send can still spend there, only to be
+    /// refused when its inputs were to be held.
+    #[test]
+    fn a_pczt_picks_notes_at_the_height_its_holds_are_judged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, tip) = watch_only_store(dir.path());
+        let build = |store: &mut Store| {
+            prepare_unsigned(&mut LeanDb::new(store, NET), 0, pay(&keys, 50_000), 100)
+                .map(|p| spends(&p.pczt).unwrap().0)
+        };
+        let first = build(&mut store).unwrap();
+        let picked: Vec<usize> = first.iter().filter_map(|k| store.by_nf.get(k).copied()).collect();
+        assert!(!picked.is_empty());
+        // A send holding them until tip - 2; the node is back at tip - 5.
+        for &i in &picked {
+            store.set_note_pending(i, Some(([0xa7; 32], tip - 2)));
+        }
+        store.set_chain_tip(tip - 5);
+        let again = build(&mut store).unwrap();
+        let target = store.verified_tip() + 1;
+        for i in again.iter().filter_map(|k| store.by_nf.get(k).copied()) {
+            let n = &store.notes[i];
+            assert!(n.pending.is_none_or(|(_, e)| e < target), "picked a note held at {target}: {:?}", n.pending);
+        }
     }
 
     /// The offline signer signs only after the review (summary, allowlist,

@@ -571,7 +571,7 @@ paid, so keep your own address-to-customer records.
     sends, as zcashd counts its trusted unconfirmed outputs (never payments
     from others still in the mempool). `inZat` true answers in zatoshis, as
     an integer (zcashd).
-  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.2/` and
+  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.3/` and
     `version` zipherd's version in zcashd's encoding (`major*1000000 +
     minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.6.1
     is 60250). On the node backend the node's other fields follow
@@ -1244,7 +1244,7 @@ paid, so keep your own address-to-customer records.
 - Balances: `getbalances` reports `mine` (shielded) and `transparent`, each
   with `trusted`, `untrusted_pending` and `immature` (coinbase less than 100
   blocks deep). On the node store it also reports `held`: the value of notes
-  and coins (shielded and transparent) spent by a transaction that is not
+  and coins (shielded, transparent and post-quantum) spent by a transaction that is not
   mined yet and can still be, as `total`, `unmined_sends`, `pczt` (open
   unsigned PCZTs from `walletcreatefundedpczt`) and `mempool` (a transaction
   this wallet did not send). Held value is in none of the other buckets; an

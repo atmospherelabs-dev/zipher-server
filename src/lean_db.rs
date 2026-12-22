@@ -1043,7 +1043,9 @@ impl WalletRead for LeanDb<'_> {
         Ok(vec![])
     }
     fn get_target_and_anchor_heights(&self, min_confirmations: NonZeroU32) -> R<Option<(TargetHeight, BlockHeight)>> {
-        let Some(h) = self.store.scanned_height() else { return Ok(None) };
+        // The height holds are judged at (`Store::verified_tip`): below the
+        // scanned one while the node is behind it.
+        let Some(h) = self.store.select_tip() else { return Ok(None) };
         let target = h + 1;
         let anchor = anchor_height(target, min_confirmations.get());
         let oldest = self.store.blocks.front().map_or(h, |b| b.0);
@@ -1136,10 +1138,11 @@ impl WalletRead for LeanDb<'_> {
         policy: ConfirmationsPolicy,
     ) -> R<zcash_client_backend::data_api::TransparentBalances> {
         let min_conf = min_conf(policy);
+        let target = self.coin_target(target);
         let mut out: zcash_client_backend::data_api::TransparentBalances = HashMap::new();
         for u in &self.store.utxos {
             let a = &self.store.taddrs[u.addr];
-            if a.account != account.0 || self.store.utxo_held(u.pending, u32::from(target)) {
+            if a.account != account.0 || self.store.utxo_held(u.pending, target) {
                 continue;
             }
             let (_, bal) = out.entry(a.address).or_insert_with(|| {
@@ -1149,7 +1152,7 @@ impl WalletRead for LeanDb<'_> {
                 )
             });
             let v = zat(u.value_zat)?;
-            if u.spendable(u32::from(target), min_conf, CoinbaseFilter::AllTransparentOutputs) {
+            if u.spendable(target, min_conf, CoinbaseFilter::AllTransparentOutputs) {
                 bal.add_spendable_value(v)
             } else {
                 bal.add_pending_spendable_value(v)
@@ -1236,6 +1239,12 @@ impl LeanDb<'_> {
         .ok_or_else(|| LeanError::Other("a stored UTXO has a non-standard script".into()))
     }
 
+    /// The height coins are judged at for `target`: never deeper than the
+    /// node's own chain, which may be behind the scan.
+    fn coin_target(&self, target: TargetHeight) -> u32 {
+        u32::from(target).min(self.store.verified_tip() + 1)
+    }
+
     /// Our UTXOs spendable at `target`, largest first.
     fn spendable_utxos(
         &self,
@@ -1244,8 +1253,7 @@ impl LeanDb<'_> {
         filter: CoinbaseFilter,
         keep: impl Fn(&lean_t::TAddr) -> bool,
     ) -> Vec<&lean_t::TUtxo> {
-        // Never deeper than the node's own chain: it may be behind the scan.
-        let target = u32::from(target).min(self.store.verified_tip() + 1);
+        let target = self.coin_target(target);
         let mut v: Vec<_> = self
             .store
             .utxos
@@ -1309,13 +1317,14 @@ impl InputSource for LeanDb<'_> {
         outpoint: &zcash_transparent::bundle::OutPoint,
         target: TargetHeight,
     ) -> R<Option<WalletTransparentOutput<LeanAccountId>>> {
+        let target = self.coin_target(target);
         self.store
             .utxos
             .iter()
             .find(|u| u.txid == *outpoint.hash() && u.index == outpoint.n())
             .filter(|u| {
-                u.spendable(u32::from(target), 0, CoinbaseFilter::AllTransparentOutputs)
-                    && !self.store.utxo_held(u.pending, u32::from(target))
+                u.spendable(target, 0, CoinbaseFilter::AllTransparentOutputs)
+                    && !self.store.utxo_held(u.pending, target)
             })
             .map(|u| self.wallet_output(u))
             .transpose()
@@ -2258,8 +2267,8 @@ pub(crate) fn sapling_sweep_notes(
 ) -> Result<SaplingSweep, crate::send::SendError> {
     use crate::payout::MARGINAL_FEE;
     let wallet_err = |e: LeanError| crate::send::wallet_err(format!("{e}"));
-    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
-    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let tip = db.store.select_tip().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(tip + 1));
     let eligible: HashSet<LeanNoteRef> = db
         .eligible(LeanAccountId(account), &[ShieldedPool::Sapling], target, Some(crate::wallet::default_policy()), &[])
         .into_iter()
@@ -2317,8 +2326,8 @@ pub(crate) fn merge_notes(
     max_notes: usize,
 ) -> Result<(Vec<LeanNoteRef>, MergeCounts), crate::send::SendError> {
     use crate::payout::MARGINAL_FEE;
-    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
-    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let tip = db.store.select_tip().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(tip + 1));
     let mut notes: Vec<&lean::Note> = db
         .eligible(LeanAccountId(account), pools, target, Some(crate::wallet::default_policy()), &[])
         .into_iter()
@@ -2350,8 +2359,8 @@ pub(crate) fn merge_utxos(
     filter: CoinbaseFilter,
     max_utxos: usize,
 ) -> Result<(HashSet<(Bytes32, u32)>, MergeCounts), crate::send::SendError> {
-    let scanned = db.store.scanned_height().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
-    let target = TargetHeight::from(BlockHeight::from_u32(scanned + 1));
+    let tip = db.store.select_tip().ok_or_else(|| crate::send::wallet_err("the wallet has not scanned yet"))?;
+    let target = TargetHeight::from(BlockHeight::from_u32(tip + 1));
     let mut utxos = db.spendable_utxos(target, min_conf(crate::wallet::default_policy()), filter, |a| {
         a.account == account && from.is_none_or(|l| l.contains(&a.address))
     });
@@ -2503,9 +2512,9 @@ fn pay_pq(
     let target_u = db.store.chain_tip.unwrap_or(scanned).max(scanned) + 1;
     let target = BlockHeight::from_u32(target_u);
     // Notes and the anchor as every other send chooses them (and as
-    // `send_rpc` records the anchor): at the scanned height. The transaction
+    // `send_rpc` records the anchor): at `Store::select_tip`. The transaction
     // itself (branch, expiry) is built for the node's next block.
-    let select_u = scanned + 1;
+    let select_u = db.store.select_tip().unwrap_or(scanned) + 1;
     let anchor = anchor_height(select_u, policy.trusted().get());
     let destination = Destination::from_payment_address(&network, target, to)
         .map_err(|e| SendError::new(code::INVALID_ADDRESS, format!("{to}: {e:?}")))?

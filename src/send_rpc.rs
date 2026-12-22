@@ -1344,7 +1344,7 @@ pub(crate) async fn build_and_record(
                 }
                 let generation = w.generation();
                 // The block the proposal anchors on (`lean_db::anchor_height`), recorded with the send.
-                let tip = w.scanned_height().map_err(|e| werr(format!("{e:#}")))?;
+                let tip = w.select_tip().map_err(|e| werr(format!("{e:#}")))?;
                 let anchored = match (trusted, tip) {
                     (Some(t), Some(tip)) => {
                         let h = crate::lean_db::anchor_height(tip + 1, t);

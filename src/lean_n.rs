@@ -149,8 +149,10 @@ impl Store {
         self.save_notes()?;
         let tip = self.census_tip();
         let target = i64::from(tip) + 1;
-        // confirmations = target - height
-        let max_height = target - i64::from(filter.minconf);
+        // confirmations = target - height; every note listed is mined at or
+        // below the tip (`minconf` 0 included), also when the node is behind
+        // what the wallet scanned.
+        let max_height = target - i64::from(filter.minconf.max(1));
         let min_height = target - i64::from(filter.maxconf);
         let addresses = filter.addresses.as_ref().map(serde_json::to_string).transpose()?;
         let mut q = self.conn.prepare_cached(&format!(
@@ -567,6 +569,27 @@ mod tests {
 
     /// Held notes by reason: in the summary, and listed only on request,
     /// each with why, by which transaction and until when.
+    /// Regression (0.6.2 review): with the node behind the wallet (a shorter
+    /// chain, another node), `z_listunspent 0` listed a note mined one block
+    /// above the node's tip as confirmed once.
+    #[test]
+    fn a_note_above_the_nodes_tip_is_not_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = store(dir.path());
+        s.notes = vec![
+            note(1, Pool::Ironwood, 1_004, 10_000, 0),
+            note(2, Pool::Ironwood, 1_005, 20_000, 0),
+            note(3, Pool::Ironwood, 1_006, 30_000, 0),
+        ];
+        s.blocks.push_back((1_010, vec![0; 32], [0; 3]));
+        s.chain_tip = Some(1_004);
+        for minconf in [0, 1] {
+            let f = NoteFilter { minconf, maxconf: 9_999_999, addresses: None, include_held: false };
+            let listed: Vec<u32> = s.unspent_notes(0, &f).unwrap().iter().map(|n| n.height).collect();
+            assert_eq!(listed, vec![1_004], "minconf {minconf}");
+        }
+    }
+
     #[test]
     fn held_notes_by_reason() {
         use crate::lean_m::HeldReason;
