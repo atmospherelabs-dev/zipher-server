@@ -213,31 +213,45 @@ pub(crate) fn hold(store: &mut Store, pczt: &pczt::Pczt, txid: Bytes32, expiry: 
 
 /// Release what an unsent PCZT held. Returns how many notes and coins.
 pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
-    let mut n = 0;
-    for i in 0..store.notes.len() {
-        if store.notes[i].pending.is_some_and(|(t, _)| t == txid) {
-            store.set_note_pending(i, None);
-            n += 1;
+    use crate::lean_m::Coin;
+    let its = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t == txid);
+    let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
+        store.notes.iter().enumerate().filter(|(_, n)| its(n.pending)).map(|(i, n)| (i, n.pending)).collect();
+    let t = store.utxos.iter().enumerate().filter(|(_, u)| its(u.pending)).map(|(i, _)| Coin::Transparent(i));
+    let pq = store.pq_utxos.iter().enumerate().filter(|(_, u)| its(u.pending)).map(|(i, _)| Coin::Bonsai(i));
+    let coins: Vec<Coin> = t.chain(pq).collect();
+    for &(i, _) in &notes {
+        store.set_note_pending(i, None);
+    }
+    let mut rows = 0;
+    let saved = store.save_holds(!notes.is_empty(), |t| {
+        for table in ["utxos", "pq_utxos"] {
+            t.execute(
+                &format!("UPDATE {table} SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1"),
+                [&txid[..]],
+            )?;
         }
+        rows = t.execute("DELETE FROM held_outpoints WHERE spender = ?1", [&txid[..]])?;
+        t.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
+        Ok(())
+    });
+    if let Err(e) = saved {
+        // Nothing was released: everything stays held.
+        for (i, hold) in notes {
+            store.set_note_pending(i, hold);
+        }
+        return Err(e);
     }
-    for u in store.utxos.iter_mut().filter(|u| u.pending.is_some_and(|(t, _)| t == txid)) {
-        u.pending = None;
-        n += 1;
+    let n = notes.len() + coins.len() + rows;
+    for c in coins {
+        store.set_coin_pending(c, None);
     }
-    for u in store.pq_utxos.iter_mut().filter(|u| u.pending.is_some_and(|(t, _)| t == txid)) {
-        u.pending = None;
-        n += 1;
+    // A mempool transaction spending the same inputs holds them now.
+    store.mempool_spends.retain(|_, h| h.0 != txid);
+    store.mempool_nfs.retain(|_, h| h.0 != txid);
+    if let Err(e) = store.hold_mempool_spends() {
+        tracing::warn!("holding what the mempool spends after a release failed; the next pass does it: {e:#}");
     }
-    store
-        .conn
-        .execute("UPDATE utxos SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1", [&txid[..]])?;
-    store.conn.execute(
-        "UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1",
-        [&txid[..]],
-    )?;
-    n += store.conn.execute("DELETE FROM held_outpoints WHERE spender = ?1", [&txid[..]])?;
-    store.conn.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
-    store.persist()?;
     Ok(n)
 }
 

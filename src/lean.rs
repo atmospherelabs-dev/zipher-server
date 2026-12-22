@@ -694,10 +694,15 @@ pub struct Store {
     pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
-    /// What mempool transactions of others spend, by outpoint, where it is
-    /// not known to be ours (in memory only, as `mempool_seen`): a coin of
-    /// ours the node lists later is held by its spender here.
+    /// Mempool txids the node listed but did not give (asked for again).
+    pub(crate) mempool_retry: std::collections::HashSet<Bytes32>,
+    /// What the mempool transactions of others spend, ours or not (in memory
+    /// only, as `mempool_seen`): coins by outpoint, notes by nullifier. Looked
+    /// at again on every pass (`Store::hold_mempool_spends`).
     pub(crate) mempool_spends: HashMap<crate::lean_m::Outpoint, crate::lean_m::Hold>,
+    pub(crate) mempool_nfs: HashMap<(Pool, Bytes32), crate::lean_m::Hold>,
+    /// Transactions of others the node had in a block, and our height then.
+    pub(crate) known_mined: HashMap<Bytes32, u32>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
     /// encoding), each with the invalid transactions it replaces that spend
     /// it, as bits. Set and cleared within one build, under the store lock.
@@ -821,7 +826,10 @@ impl Store {
             pq_discovery_tasks: HashMap::new(),
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
+            mempool_retry: Default::default(),
             mempool_spends: Default::default(),
+            mempool_nfs: Default::default(),
+            known_mined: Default::default(),
             prefer_spends: Default::default(),
             locked_utxos: Default::default(),
             allow_beyond_restore: false,
@@ -1151,6 +1159,7 @@ impl Store {
         }
         // Transactions seen in the mempool before may be back there now.
         self.mempool_seen.clear();
+        self.known_mined.clear();
         for pool in POOLS {
             let p = pool as usize;
             while sizes[p] < self.shards[p].start {
@@ -1485,10 +1494,7 @@ impl Store {
     /// held again and it is ours again.
     pub fn revive_sent(&mut self, raw: &[u8], branch: zcash_protocol::consensus::BranchId) -> Result<usize> {
         let tx = zcash_primitives::transaction::Transaction::read(raw, branch)?;
-        self.conn.execute("UPDATE sent_txs SET dropped = 0 WHERE txid = ?1", [&tx.txid().as_ref()[..]])?;
-        let n = self.hold_spent_by(&tx)?;
-        self.persist()?;
-        Ok(n)
+        self.hold_own(&tx, true)
     }
 
     /// Notes of `pool` that can be selected: unspent, not pending in an
@@ -1868,6 +1874,9 @@ pub async fn scan_shared(
         });
         store.persist()?;
         store.finish_rescan()?;
+        // Sends of ours that expired with these blocks leave what they held to
+        // a mempool transaction spending it.
+        store.hold_mempool_spends()?;
         // Bring the witness trees up to the new tip now, so a send does not.
         let t = Instant::now();
         crate::lean_db::LeanDb::new(&mut store, network).warm_trees();
@@ -1881,6 +1890,7 @@ pub async fn scan_shared(
     // UTXOs, history and the mempool ask the node: RPCs must not wait on
     // that, so each step takes the lock only to plan and to apply.
     let t = Instant::now();
+    crate::lean_m::read_mempool_first(client, network, shared).await?;
     crate::lean_t::refresh_shared(client, network, shared).await?;
     crate::lean_pq::refresh_shared(client, shared).await?;
     stats.utxo_ms = t.elapsed().as_millis();
@@ -1920,6 +1930,9 @@ async fn after_failed_fetch(
 ) -> anyhow::Error {
     if !shared.lock().await.post_scan {
         return error;
+    }
+    if let Err(e) = crate::lean_m::read_mempool_first(client, network, shared).await {
+        tracing::warn!("reading the mempool after a stalled scan failed: {e:#}");
     }
     if let Err(e) = crate::lean_t::refresh_shared(client, network, shared).await {
         tracing::warn!("transparent refresh after a stalled scan failed: {e:#}");

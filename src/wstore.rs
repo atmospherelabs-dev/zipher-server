@@ -1309,9 +1309,7 @@ impl WalletOps for LeanOps<'_> {
         let Some((raw, target)) = self.store.sent_raw(txid.as_ref())? else { return Ok(0) };
         let branch = zcash_protocol::consensus::BranchId::for_height(&self.network, BlockHeight::from_u32(target));
         let tx = zcash_primitives::transaction::Transaction::read(&raw[..], branch)?;
-        let n = self.store.hold_spent_by(&tx)?;
-        self.store.persist()?;
-        Ok(n)
+        self.store.hold_spent_by(&tx)
     }
     fn prepare_replacement(
         &mut self,

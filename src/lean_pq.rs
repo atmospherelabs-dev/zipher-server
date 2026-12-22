@@ -193,7 +193,8 @@ impl PqUtxo {
     /// also needs to be mature).
     pub fn spendable(&self, target: u32, min_conf: u32) -> bool {
         let confs = target.saturating_sub(self.height);
-        let deep = self.height > 0 && confs >= min_conf;
+        // As for transparent coins: not one mined above the node's tip.
+        let deep = self.height > 0 && self.height < target && confs >= min_conf;
         let mature = !self.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
         let free = self.pending.is_none_or(|(_, exp)| exp != 0 && exp < target);
         deep && mature && free
@@ -359,6 +360,11 @@ impl Store {
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<usize> {
+        // An older listing is not used, as for transparent coins.
+        if self.pq_checked_at.is_some_and(|h| at < h) {
+            tracing::debug!("the node's Bonsai coin listing (height {at}) is older than ours: not used");
+            return Ok(self.pq_utxos.len());
+        }
         let n = self.replace_pq_utxos_inner(reported, coinbase, Some(at))?;
         self.pq_checked_at = Some(at);
         Ok(n)
@@ -393,11 +399,11 @@ impl Store {
                 height: r.height,
                 account: k.account,
                 key: k.index,
-                pending: old
-                    .get(&(r.txid, r.index))
-                    .and_then(|o| o.0)
-                    .or_else(|| held.get(&(r.txid, r.index)).copied())
-                    .or_else(|| self.mempool_spends.get(&(r.txid, r.index)).copied()),
+                pending: self.listed_hold(
+                    &(r.txid, r.index),
+                    old.get(&(r.txid, r.index)).and_then(|o| o.0).or_else(|| held.get(&(r.txid, r.index)).copied()),
+                    at,
+                ),
                 coinbase: coinbase
                     .get(&(r.txid, r.index))
                     .copied()
@@ -2338,6 +2344,23 @@ mod tests {
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
+    }
+
+    /// Rows of coins not listed do not say their kind: the transparent
+    /// listing passing one's expiry does not drop the hold of a Bonsai coin
+    /// whose own listing is still behind it.
+    #[test]
+    fn a_transparent_listing_does_not_drop_a_bonsai_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let old = TIP - 150;
+        s.pq_checked_at = Some(old - 2);
+        s.mark_utxos_pending([9; 32], old, &[([1; 32], 0)]).unwrap();
+        s.utxos_checked_at = Some(TIP);
+        assert_eq!(s.held_outpoints(Some(TIP)).unwrap().len(), 1);
+        s.pq_checked_at = Some(TIP);
+        assert_eq!(s.held_outpoints(Some(TIP)).unwrap().len(), 0);
     }
 
     /// Regression (0.6.2 review): the hold of a Bonsai coin the node stops

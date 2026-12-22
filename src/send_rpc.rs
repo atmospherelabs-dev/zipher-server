@@ -2125,7 +2125,12 @@ async fn revive(
         s.send_raw(txid)?.map(|(raw, _)| raw)
     };
     if let Some(raw) = raw {
-        crate::wstore::with_once(config, backend, move |w| w.revive_send(&raw)).await?;
+        let held = crate::wstore::with_once(config, backend, move |w| w.revive_send(&raw)).await;
+        if let Err(e) = held {
+            // Not ours again without its inputs held: tried again next pass.
+            store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.undo_revive(txid)?;
+            return Err(e);
+        }
     }
     tracing::warn!("invalid send {txid} can be mined again; rebroadcasting it");
     Ok(())

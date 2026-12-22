@@ -198,7 +198,9 @@ impl Store {
         let mut kept = HashSet::new();
         coin_holds.retain(|h| kept.insert((h.0, h.1)));
         {
-            // A hold already recorded (the note held by this send) is kept as is.
+            // Expired ones of an interrupted rescan are not carried over; a
+            // hold already recorded (the note held by this send) is kept as is.
+            t.execute("DELETE FROM held_nullifiers WHERE expiry != 0 AND expiry < ?1", [node_tip])?;
             let mut q =
                 t.prepare("INSERT OR IGNORE INTO held_nullifiers(pool, nf, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
             for (pool, nf, s, e) in &note_holds {

@@ -10,7 +10,7 @@ Versioning](https://semver.org/).
 
 ### Fixed
 
-- Mempool transactions that do not involve the wallet cost it no disk write.
+- What mempool transactions of others spend is no longer written to disk.
   Each of their transparent (and post-quantum) inputs was saved on its own,
   0.1 to 1 ms each depending on the disk, while other calls waited: anyone's
   consolidation of 1,000 inputs could stall the wallet for up to a second.
@@ -26,12 +26,29 @@ Versioning](https://semver.org/).
 - After a failover to a lagging node in the middle of a sync pass, an unsigned
   PCZT keeps its coins until a coin listing covers its expiry, and holds of
   coins not listed are not dropped early.
-- Holds taken or released by a mempool pass are saved together, and change in
-  memory only once saved.
+- When another copy of the wallet spends a coin that a send or unsigned PCZT
+  of this one holds, the coin goes to that transaction once ours expires or is
+  released. It looked free, and a send picking it was refused by the node.
+- A mempool transaction seen before the one it spends from holds that output
+  once it is known to be ours; the balance counted it until it was mined.
+- A coin listing from a node behind the one that gave the previous listing is
+  not used: it could bring back a coin already spent.
+- A mempool transaction the node fails to give is asked for again; what it
+  spends stayed free until the next restart.
+- After a start the mempool is read before the coins, so none it spends is
+  listed as free in between.
+- Taking, releasing and reviving holds each happen in one database
+  transaction, and change in memory only once saved.
 - With the node behind the wallet, transparent and post-quantum coins and
   `z_gettotalbalance` no longer include outputs mined above the node's tip at
   `minconf` 0.
 - `zipherd rescan` no longer counts holds long expired.
+
+### Changed
+
+- A sync pass that finds the same coins as before no longer rewrites them, and
+  mempool transactions are matched against the wallet's coins in one pass
+  instead of one per input.
 
 ## [0.6.3] - 2026-12-22
 

@@ -799,6 +799,16 @@ impl Store {
         Ok(changed)
     }
 
+    /// Undo [`Self::revive`]: the send's inputs could not be held again.
+    pub fn undo_revive(&self, txid: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE sends SET state = 'invalid', rejected_reason = 'its inputs could not be held again',
+                updated_at = unixepoch() WHERE txid = ?1 AND state = 'pending'",
+            params![txid],
+        )?;
+        Ok(())
+    }
+
     /// The final outcome of a payment by idempotency key: paid once any of its
     /// transactions is mined `margin` deep, not paid only once every one of them
     /// has expired or was abandoned and at least one expired. A key whose

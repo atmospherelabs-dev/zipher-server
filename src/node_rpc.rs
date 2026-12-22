@@ -757,6 +757,16 @@ impl NodeClient {
             (None, None) if confirmations >= 1 => TxPresence::BestChain,
             (None, None) => TxPresence::Mempool,
             _ if confirmations >= 1 => TxPresence::BestChain,
+            // zcashd gives a transaction of an abandoned block without a
+            // height (-1): that block has -1 confirmations.
+            (Some(hash), None) => {
+                let header = self.call("getblockheader", json!([hash, true])).await?;
+                match header["confirmations"].as_i64() {
+                    Some(-1) => TxPresence::SideChain,
+                    Some(1..) => TxPresence::BestChain,
+                    _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
+                }
+            }
             _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
         })
     }
