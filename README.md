@@ -571,7 +571,7 @@ paid, so keep your own address-to-customer records.
     sends, as zcashd counts its trusted unconfirmed outputs (never payments
     from others still in the mempool). `inZat` true answers in zatoshis, as
     an integer (zcashd).
-  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.3/` and
+  - `getnetworkinfo` describes zipherd: `subversion` is `/zipherd:0.6.4/` and
     `version` zipherd's version in zcashd's encoding (`major*1000000 +
     minor*10000 + patch*100 + 50`, 25 instead of 50 for a pre-release: 0.6.1
     is 60250). On the node backend the node's other fields follow

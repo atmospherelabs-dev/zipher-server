@@ -694,6 +694,10 @@ pub struct Store {
     pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
+    /// What mempool transactions of others spend, by outpoint, where it is
+    /// not known to be ours (in memory only, as `mempool_seen`): a coin of
+    /// ours the node lists later is held by its spender here.
+    pub(crate) mempool_spends: HashMap<crate::lean_m::Outpoint, crate::lean_m::Hold>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
     /// encoding), each with the invalid transactions it replaces that spend
     /// it, as bits. Set and cleared within one build, under the store lock.
@@ -817,6 +821,7 @@ impl Store {
             pq_discovery_tasks: HashMap::new(),
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
+            mempool_spends: Default::default(),
             prefer_spends: Default::default(),
             locked_utxos: Default::default(),
             allow_beyond_restore: false,
@@ -1365,7 +1370,8 @@ impl Store {
         let hold = Some((txid, expiry_height));
         let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
             nullifiers.iter().filter_map(|k| self.by_nf.get(k)).map(|&i| (i, self.notes[i].pending)).collect();
-        let spends = |t: &Bytes32, i: u32| prevouts.contains(&(*t, i));
+        let wanted: std::collections::HashSet<(Bytes32, u32)> = prevouts.iter().copied().collect();
+        let spends = |t: &Bytes32, i: u32| wanted.contains(&(*t, i));
         let utxos: Vec<(usize, Option<(Bytes32, u32)>)> = self
             .utxos
             .iter()
@@ -1381,12 +1387,12 @@ impl Store {
             .map(|(i, u)| (i, u.pending))
             .collect();
         // Outputs not reported yet (unmined parents): held once they are.
-        let unreported: Vec<(Bytes32, u32)> = prevouts
+        let listed: std::collections::HashSet<(Bytes32, u32)> = utxos
             .iter()
-            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p))
-            .filter(|p| !self.pq_utxos.iter().any(|u| (u.txid, u.index) == **p))
-            .copied()
+            .map(|&(i, _)| (self.utxos[i].txid, self.utxos[i].index))
+            .chain(pq.iter().map(|&(i, _)| (self.pq_utxos[i].txid, self.pq_utxos[i].index)))
             .collect();
+        let unreported: Vec<(Bytes32, u32)> = prevouts.iter().filter(|p| !listed.contains(*p)).copied().collect();
         for &(i, _) in &notes {
             self.notes[i].pending = hold;
             self.spent_dirty.push(i);

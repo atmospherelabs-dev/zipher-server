@@ -6,6 +6,33 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-22
+
+### Fixed
+
+- Mempool transactions that do not involve the wallet cost it no disk write.
+  Each of their transparent (and post-quantum) inputs was saved on its own,
+  about 1 ms each, while other calls waited: a consolidation of 1,000 inputs
+  by anyone stalled the wallet for a second or more.
+- A transaction missing from the node's mempool list that the node still has
+  in its mempool keeps its hold on the notes and coins it spends. One that is
+  only in a block of an abandoned chain releases them; without an expiry
+  height it held them for good.
+- A node error no longer releases the hold on a coin the node does not list at
+  that moment (0.6.3 fixed this for notes and listed coins only).
+- A conflicting transaction no longer takes over a live send's hold on a coin
+  the node does not list at that moment, releasing it when it leaves the
+  mempool.
+- After a failover to a lagging node in the middle of a sync pass, an unsigned
+  PCZT keeps its coins until a coin listing covers its expiry, and holds of
+  coins not listed are not dropped early.
+- Holds taken or released by a mempool pass are saved together, and change in
+  memory only once saved.
+- With the node behind the wallet, transparent and post-quantum coins and
+  `z_gettotalbalance` no longer include outputs mined above the node's tip at
+  `minconf` 0.
+- `zipherd rescan` no longer counts holds long expired.
+
 ## [0.6.3] - 2026-12-22
 
 ### Fixed

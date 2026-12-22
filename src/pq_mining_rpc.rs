@@ -172,6 +172,8 @@ pub async fn listunspent(
         .pq_utxos
         .iter()
         .filter(|u| u.account == account && u.key == key && u.height > 0)
+        // Not one mined above the node's tip (the node is behind the wallet).
+        .filter(|u| u.height < target)
         // An output locked with `lockunspent` is not listed (Bitcoin Core).
         .filter(|u| !s.is_locked(account, &u.txid, u.index))
         .filter(|u| include_held || !s.pq_held(u.pending, target))

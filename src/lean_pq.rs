@@ -376,13 +376,15 @@ impl Store {
             self.pq_utxos.iter().map(|u| ((u.txid, u.index), (u.pending, u.coinbase))).collect();
         // Holds recorded before the coin was known (a send spending it, or
         // `zipherd rescan` carrying a hold over).
-        let held = self.held_outpoints()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let held = self.held_outpoints(at)?;
+        let keys: std::collections::HashMap<&str, &PqKey> = self.pq_keys.iter().map(|k| (&k.address[..], k)).collect();
         let mut next = vec![];
-        let mut newly_used = vec![];
+        let mut newly_used = std::collections::HashSet::new();
         for r in reported {
-            let Some(k) = self.pq_key_by_address(&r.address) else { continue };
+            let Some(k) = keys.get(&r.address[..]) else { continue };
             if !k.used {
-                newly_used.push((k.account, k.index));
+                newly_used.insert((k.account, k.index));
             }
             next.push(PqUtxo {
                 txid: r.txid,
@@ -394,7 +396,8 @@ impl Store {
                 pending: old
                     .get(&(r.txid, r.index))
                     .and_then(|o| o.0)
-                    .or_else(|| held.get(&(r.txid, r.index)).copied()),
+                    .or_else(|| held.get(&(r.txid, r.index)).copied())
+                    .or_else(|| self.mempool_spends.get(&(r.txid, r.index)).copied()),
                 coinbase: coinbase
                     .get(&(r.txid, r.index))
                     .copied()
@@ -402,7 +405,6 @@ impl Store {
             });
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
-        let tx = self.conn.unchecked_transaction()?;
         // A hold lives in one place, as for transparent coins
         // (`replace_utxos_at`): on the coin while it is listed (so releasing
         // it there is final), in `held_outpoints` while it is not (so it is
@@ -413,11 +415,8 @@ impl Store {
                 .execute(rusqlite::params![&t[..], i])?;
         }
         for ((t, i), (pending, _)) in old.iter().filter(|(k, _)| !listed.contains(*k)) {
-            if let Some((spender, expiry)) = pending {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(rusqlite::params![&t[..], i, &spender[..], expiry])?;
+            if let Some(hold) = pending {
+                crate::lean_m::put_waiting_hold(&tx, &(*t, *i), hold)?;
             }
         }
         tx.execute("DELETE FROM pq_utxos", [])?;
@@ -2416,6 +2415,11 @@ mod tests {
             assert!(!s.pq_held(pending, node_tip + 1), "expired");
             assert_eq!(s.pq_held(pending, expiry), kept, "back below its expiry");
         }
+        // A row already past that window is not carried over either.
+        forget(&mut s);
+        crate::lean_m::put_waiting_hold(&s.conn, &([0x33; 32], 0), &([0x34; 32], expiry)).unwrap();
+        assert_eq!(s.reset_chain(&NET, TIP - 100, expiry + 101).unwrap().held_coins, 0);
+        assert_eq!(rows(&s), 0);
         // Another spender of the coin is recorded: one that can be mined
         // wins, ours over a mempool transaction, then the last to expire.
         for (sent, e, node_tip, theirs) in [

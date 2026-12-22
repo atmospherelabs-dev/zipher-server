@@ -163,6 +163,9 @@ impl Store {
             };
             let txid = *tx.txid().as_ref();
             let expiry = u32::from(tx.expiry_height());
+            if lapsed(expiry) {
+                continue;
+            }
             if let Some(b) = tx.transparent_bundle() {
                 coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
             }
@@ -201,6 +204,8 @@ impl Store {
             for (pool, nf, s, e) in &note_holds {
                 q.execute(rusqlite::params![*pool as u8, &nf[..], &s[..], e])?;
             }
+            // The lapsed ones are not carried over.
+            t.execute("DELETE FROM held_outpoints", [])?;
             let mut q =
                 t.prepare("INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
             for (txid, idx, s, e) in &coin_holds {
