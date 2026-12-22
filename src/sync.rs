@@ -543,6 +543,7 @@ async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean
         }
         // Saved by the rewind itself.
         store.rewind(fork)?;
+        store.rehold_sends(&client.network())?;
     }
     Ok(())
 }

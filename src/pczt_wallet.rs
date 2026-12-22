@@ -197,65 +197,30 @@ pub(crate) fn spends(pczt: &pczt::Pczt) -> anyhow::Result<Spends> {
 /// send of ours would.
 pub(crate) fn hold(store: &mut Store, pczt: &pczt::Pczt, txid: Bytes32, expiry: u32) -> anyhow::Result<()> {
     let (nfs, prevouts) = spends(pczt)?;
-    for key in nfs {
-        if let Some(&i) = store.by_nf.get(&key) {
-            store.set_note_pending(i, Some((txid, expiry)));
+    let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
+        nfs.iter().filter_map(|k| store.by_nf.get(k)).map(|&i| (i, store.notes[i].pending)).collect();
+    for &(i, _) in &notes {
+        store.set_note_pending(i, Some((txid, expiry)));
+    }
+    let saved = store.mark_coins_pending(txid, expiry, &prevouts, !notes.is_empty(), |t| {
+        // Not in any mempool until it is sent: kept held by this record.
+        t.execute(
+            "INSERT OR REPLACE INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
+            rusqlite::params![&txid[..], expiry],
+        )?;
+        Ok(())
+    });
+    if saved.is_err() {
+        for (i, hold) in notes {
+            store.set_note_pending(i, hold);
         }
     }
-    store.mark_utxos_pending(txid, expiry, &prevouts)?;
-    // Not in any mempool until it is sent: kept held by this record.
-    store.conn.execute(
-        "INSERT OR REPLACE INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
-        rusqlite::params![&txid[..], expiry],
-    )?;
-    store.persist()
+    saved
 }
 
 /// Release what an unsent PCZT held. Returns how many notes and coins.
 pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
-    use crate::lean_m::Coin;
-    let its = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t == txid);
-    let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
-        store.notes.iter().enumerate().filter(|(_, n)| its(n.pending)).map(|(i, n)| (i, n.pending)).collect();
-    let t = store.utxos.iter().enumerate().filter(|(_, u)| its(u.pending)).map(|(i, _)| Coin::Transparent(i));
-    let pq = store.pq_utxos.iter().enumerate().filter(|(_, u)| its(u.pending)).map(|(i, _)| Coin::Bonsai(i));
-    let coins: Vec<Coin> = t.chain(pq).collect();
-    for &(i, _) in &notes {
-        store.set_note_pending(i, None);
-    }
-    let mut rows = 0;
-    let saved = store.save_holds(!notes.is_empty(), |t| {
-        for table in ["utxos", "pq_utxos"] {
-            t.execute(
-                &format!("UPDATE {table} SET pending_txid = NULL, pending_expiry = NULL WHERE pending_txid = ?1"),
-                [&txid[..]],
-            )?;
-        }
-        rows = t.execute("DELETE FROM held_outpoints WHERE spender = ?1", [&txid[..]])?;
-        t.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
-        Ok(())
-    });
-    if let Err(e) = saved {
-        // Nothing was released: everything stays held.
-        for (i, hold) in notes {
-            store.set_note_pending(i, hold);
-        }
-        return Err(e);
-    }
-    let n = notes.len() + coins.len() + rows;
-    for c in coins {
-        store.set_coin_pending(c, None);
-    }
-    // A mempool transaction spending the same inputs holds them now. If this
-    // one is there itself (signed and sent elsewhere), the next pass reads it
-    // again and holds them for it.
-    store.mempool_seen.remove(&txid);
-    store.mempool_spends.retain(|_, h| h.0 != txid);
-    store.mempool_nfs.retain(|_, h| h.0 != txid);
-    if let Err(e) = store.hold_mempool_spends() {
-        tracing::warn!("holding what the mempool spends after a release failed; the next pass does it: {e:#}");
-    }
-    Ok(n)
+    store.release_holds(txid, false)
 }
 
 /// Settle, at start, the PCZT holds of `account` against the PCZTs its wallet
@@ -915,6 +880,46 @@ mod tests {
         store.utxos_checked_at = Some(tip);
         assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, 1), "listed since: free");
         assert_eq!(store.utxos[0].pending, Some((*u.txid.as_ref(), u.expiry)));
+    }
+
+    /// Holding a PCZT's inputs is all or nothing, notes and coins alike.
+    #[test]
+    fn a_failed_pczt_hold_holds_nothing() {
+        let params = std::path::Path::new("/nonexistent");
+        for coins in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut store, u) = if coins {
+                let (mut store, keys) = store_with_utxo(dir.path());
+                let pay = pay_from_transparent(&keys, 50_000);
+                let u = build_unsigned(&mut LeanDb::new(&mut store, NET), 0, params, pay, 100).unwrap();
+                (store, u)
+            } else {
+                let (mut store, keys, _) = watch_only_store(dir.path());
+                let u = build_unsigned(&mut LeanDb::new(&mut store, NET), 0, params, pay(&keys, 50_000), 100).unwrap();
+                (store, u)
+            };
+            let txid = *u.txid.as_ref();
+            let held = |s: &Store| {
+                s.notes.iter().filter(|n| n.pending.is_some()).count()
+                    + s.utxos.iter().filter(|u| u.pending.is_some()).count()
+            };
+            assert!(held(&store) > 0);
+            release(&mut store, txid).unwrap();
+            assert_eq!(held(&store), 0);
+            store
+                .conn
+                .execute_batch(
+                    "CREATE TRIGGER full BEFORE INSERT ON pczt_holds BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+                )
+                .unwrap();
+            hold(&mut store, &u.pczt, txid, u.expiry).unwrap_err();
+            assert_eq!(held(&store), 0, "in memory");
+            store.persist().unwrap();
+            let rows = "SELECT (SELECT count(*) FROM notes WHERE pending_txid IS NOT NULL)
+                             + (SELECT count(*) FROM utxos WHERE pending_txid IS NOT NULL)";
+            let on_disk: i64 = store.conn.query_row(rows, [], |r| r.get(0)).unwrap();
+            assert_eq!(on_disk, 0, "on disk");
+        }
     }
 
     /// Regression (0.6.2 review): with the node behind the scan, a PCZT was

@@ -696,6 +696,8 @@ pub struct Store {
     pub mempool_seen: std::collections::HashSet<Bytes32>,
     /// Whether the mempool was read since the start (or a reload or rewind).
     pub(crate) mempool_read: bool,
+    /// A pass is reading it; cleared with the rest, so that pass does not count.
+    pub(crate) mempool_reading: bool,
     /// Mempool txids the node listed but did not give (asked for again).
     pub(crate) mempool_retry: std::collections::HashSet<Bytes32>,
     /// What the mempool transactions of others spend, ours or not (in memory
@@ -829,6 +831,7 @@ impl Store {
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
             mempool_read: false,
+            mempool_reading: false,
             mempool_retry: Default::default(),
             mempool_spends: Default::default(),
             mempool_nfs: Default::default(),
@@ -1162,7 +1165,11 @@ impl Store {
         }
         // Transactions seen in the mempool before may be back there now.
         self.mempool_seen.clear();
+        self.mempool_retry.clear();
+        self.mempool_spends.clear();
+        self.mempool_nfs.clear();
         self.mempool_read = false;
+        self.mempool_reading = false;
         self.known_mined.clear();
         for pool in POOLS {
             let p = pool as usize;
@@ -1475,7 +1482,7 @@ impl Store {
     ///
     /// Idempotent: a send already dropped is left alone, so inputs the mempool
     /// scan held again (the transaction came back) are not released twice. The
-    /// flag is set after the release, so an interrupted drop is redone.
+    /// flag is set with the release, in one transaction.
     pub fn drop_dead_send(&mut self, txid: Bytes32) -> Result<usize> {
         use rusqlite::OptionalExtension;
         let state: Option<(bool, Option<u32>)> = self
@@ -1488,9 +1495,7 @@ impl Store {
             Some((false, None)) => {}
             _ => return Ok(0),
         }
-        let n = crate::pczt_wallet::release(self, txid)?;
-        self.conn.execute("UPDATE sent_txs SET dropped = 1 WHERE txid = ?1", [&txid[..]])?;
-        Ok(n)
+        self.release_holds(txid, true)
     }
 
     /// Undo [`Self::drop_dead_send`]: the transaction can be mined again (it is
@@ -1857,7 +1862,8 @@ pub async fn scan_shared(
                 // Saved by the rewind itself (blocking: off the async workers).
                 tokio::task::spawn_blocking(move || {
                     let mut g = guard;
-                    g.rewind(target)
+                    g.rewind(target)?;
+                    g.rehold_sends(&network)
                 })
                 .await??;
                 stats.reorgs += 1;
@@ -1894,7 +1900,7 @@ pub async fn scan_shared(
     // UTXOs, history and the mempool ask the node: RPCs must not wait on
     // that, so each step takes the lock only to plan and to apply.
     let t = Instant::now();
-    crate::lean_m::read_mempool_first(client, network, shared).await?;
+    crate::lean_m::read_mempool_first(client, network, shared).await;
     crate::lean_t::refresh_shared(client, network, shared).await?;
     crate::lean_pq::refresh_shared(client, shared).await?;
     stats.utxo_ms = t.elapsed().as_millis();
@@ -1935,9 +1941,7 @@ async fn after_failed_fetch(
     if !shared.lock().await.post_scan {
         return error;
     }
-    if let Err(e) = crate::lean_m::read_mempool_first(client, network, shared).await {
-        tracing::warn!("reading the mempool after a stalled scan failed: {e:#}");
-    }
+    crate::lean_m::read_mempool_first(client, network, shared).await;
     if let Err(e) = crate::lean_t::refresh_shared(client, network, shared).await {
         tracing::warn!("transparent refresh after a stalled scan failed: {e:#}");
     }

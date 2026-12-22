@@ -361,16 +361,16 @@ impl Store {
         })
     }
 
-    /// [`Self::apply_tx`] for a mempool transaction; `listed`: the listed
+    /// [`Self::apply_decrypted`] for a mempool transaction; `listed`: the listed
     /// coins of ours among its inputs (`Store::listed_coins`).
     pub(crate) fn apply_mempool_tx(
         &mut self,
         network: &Network,
         tx: &Transaction,
         raw: &[u8],
+        outs: Vec<Decrypted>,
         listed: &HashMap<crate::lean_m::Outpoint, crate::lean_m::Coin>,
     ) -> Result<Vec<OutRow>> {
-        let outs = self.tx_keys(network)?.decrypt(network, None, self.chain_tip, tx);
         self.apply_spending(network, tx, raw, &Mined::default(), &[], outs, listed)
     }
 

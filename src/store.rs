@@ -799,14 +799,15 @@ impl Store {
         Ok(changed)
     }
 
-    /// Undo [`Self::revive`]: the send's inputs could not be held again.
-    pub fn undo_revive(&self, txid: &str) -> Result<()> {
-        self.conn.execute(
-            "UPDATE sends SET state = 'invalid', rejected_reason = 'its inputs could not be held again',
-                updated_at = unixepoch() WHERE txid = ?1 AND state = 'pending'",
+    /// Whether [`Self::revive`] would revive this send now.
+    pub fn may_revive(&self, txid: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sends WHERE txid = ?1 AND state = 'invalid') AND NOT EXISTS(
+                SELECT 1 FROM sends s JOIN sends n ON n.idempotency_key = s.idempotency_key AND n.txid != s.txid
+                WHERE s.txid = ?1 AND n.state IN ('prepared','pending','accepted','mined'))",
             params![txid],
-        )?;
-        Ok(())
+            |r| r.get(0),
+        )?)
     }
 
     /// The final outcome of a payment by idempotency key: paid once any of its
@@ -1609,7 +1610,9 @@ mod tests {
         let (_d, mut s) = store();
         invalid_and_replaced(&mut s);
         s.mark_invalid("R", "unknown Ironwood anchor").unwrap();
+        assert!(s.may_revive("O").unwrap() && !s.may_revive("none").unwrap());
         assert!(s.revive("O").unwrap());
+        assert!(!s.may_revive("O").unwrap());
         assert!(!s.revive("O").unwrap(), "only an invalid send");
         assert_eq!(s.status("O").unwrap().unwrap().state, "pending");
         assert!(matches!(s.claim("k", "m", "h").unwrap(), KeyState::InFlight { txid, .. } if txid == "O"));
@@ -1668,7 +1671,7 @@ mod tests {
     fn an_original_is_not_revived_over_a_live_replacement() {
         let (_d, mut s) = store();
         invalid_and_replaced(&mut s);
-        assert!(!s.revive("O").unwrap(), "R pending");
+        assert!(!s.may_revive("O").unwrap() && !s.revive("O").unwrap(), "R pending");
         s.observe("R", Some(105), 106).unwrap();
         assert!(!s.revive("O").unwrap(), "R mined");
         assert_eq!(s.status("O").unwrap().unwrap().state, "invalid");

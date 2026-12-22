@@ -736,6 +736,10 @@ impl NodeClient {
         }
     }
 
+    pub(crate) fn network(&self) -> Network {
+        self.network
+    }
+
     /// Where the node has `txid`: verbose `getrawtransaction`, a block hit
     /// checked against the node's best chain (`getblockhash` at its height).
     /// An answer that does not say clearly is an error, never "absent".

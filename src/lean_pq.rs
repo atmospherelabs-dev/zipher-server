@@ -387,9 +387,13 @@ impl Store {
         let held = self.held_outpoints(at)?;
         let keys: std::collections::HashMap<&str, &PqKey> = self.pq_keys.iter().map(|k| (&k.address[..], k)).collect();
         let mut next = vec![];
+        let mut seen = std::collections::HashSet::new();
         let mut newly_used = std::collections::HashSet::new();
         for r in reported {
             let Some(k) = keys.get(&r.address[..]) else { continue };
+            if !seen.insert((r.txid, r.index)) {
+                continue;
+            }
             if !k.used {
                 newly_used.insert((k.account, k.index));
             }
@@ -412,6 +416,14 @@ impl Store {
             });
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
+        // The same coins and holds as before: nothing to rewrite.
+        if next == self.pq_utxos && newly_used.is_empty() && !seen.iter().any(|k| held.contains_key(k)) {
+            if let Some(at) = at.filter(|_| at != self.pq_checked_at) {
+                self.record_checked_at("pq_checked_at", at)?;
+            }
+            tx.commit()?;
+            return Ok(self.pq_utxos.len());
+        }
         // A hold lives in one place, as for transparent coins
         // (`replace_utxos_at`): on the coin while it is listed (so releasing
         // it there is final), in `held_outpoints` while it is not (so it is
@@ -1986,6 +1998,10 @@ mod tests {
         s.pq_utxos[0].pending = Some(([8; 32], 300));
         s.replace_pq_utxos(&reported).unwrap();
         assert_eq!(s.pq_utxos[0].pending, Some(([8; 32], 300)), "a hold survives a refresh");
+        let writes = |s: &Store| -> i64 { s.conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap() };
+        let before = writes(&s);
+        s.replace_pq_utxos(&reported).unwrap();
+        assert_eq!(writes(&s), before, "the same coins are not rewritten");
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!((s.pq_keys.len(), s.pq_utxos.len()), (1, 1));

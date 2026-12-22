@@ -6,7 +6,7 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
-## [0.6.4] - 2026-12-22
+## [0.6.4] - 2026-12-23
 
 ### Fixed
 
@@ -36,8 +36,15 @@ Versioning](https://semver.org/).
   not used: it could bring back a coin already spent.
 - A mempool transaction the node fails to give is asked for again; what it
   spends stayed free until the next restart.
-- After a start the mempool is read before the coins, so none it spends is
-  listed as free in between.
+- After a start or a reorg, what the mempool spends is read before the coins,
+  so none of it is listed as free in between (unless the node fails to give
+  it: the coins are then listed anyway, and it is asked for again).
+- Abandoning an unsigned PCZT that was signed and sent elsewhere no longer
+  frees its inputs while that transaction is in the mempool.
+- A send that had expired and can be mined again after a reorg holds its
+  inputs again if another transaction had taken them over.
+- An unmined post-quantum output that another unmined transaction already
+  spends is counted in `held`, like a transparent one.
 - Taking, releasing and reviving holds each happen in one database
   transaction, and change in memory only once saved.
 - With the node behind the wallet, transparent and post-quantum coins and
@@ -50,6 +57,7 @@ Versioning](https://semver.org/).
 - A sync pass that finds the same coins as before no longer rewrites them, and
   mempool transactions are matched against the wallet's coins in one pass
   instead of one per input.
+- Mempool transactions are parsed and decrypted without holding up other calls.
 
 ## [0.6.3] - 2026-12-22
 
