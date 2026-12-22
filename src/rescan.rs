@@ -182,10 +182,16 @@ impl Store {
                 note_holds.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes(), txid, expiry)));
             }
         }
-        // One hold per coin: the recorded one if live, else a live send's,
-        // else the one that expired last (the first a reorg makes mineable).
+        // One hold per coin: one that can still be mined before an expired
+        // one, ours (a send or an open PCZT) before a mempool transaction's
+        // (which ends when it leaves the mempool), then the recorded one if
+        // it can be mined, else the one that expired last (the first a reorg
+        // makes mineable).
         coin_holds.retain(|h| !lapsed(h.3));
-        coin_holds.sort_by_key(|h| if expired(h.3) { u32::MAX - h.3 } else { 0 });
+        coin_holds.sort_by_key(|(_, _, spender, e)| {
+            let over = *e != 0 && *e <= node_tip;
+            (over, !live.contains(spender), if over { u32::MAX - e } else { 0 })
+        });
         let mut kept = HashSet::new();
         coin_holds.retain(|h| kept.insert((h.0, h.1)));
         {

@@ -520,7 +520,7 @@ impl Store {
         let by_addr: HashMap<String, usize> =
             self.taddrs.iter().enumerate().map(|(i, a)| (a.encoded.clone(), i)).collect();
         let mut seen = HashSet::new();
-        let mut newly_used = vec![];
+        let mut newly_used = HashSet::new();
         for r in reported {
             let Some(&addr) = by_addr.get(&r.address) else { continue };
             if !seen.insert((r.txid, r.index)) {
@@ -531,8 +531,8 @@ impl Store {
                 Some(p) => p.coinbase,
                 None => *coinbase.get(&(r.txid, r.index)).ok_or_else(|| anyhow!("coinbase flag missing"))?,
             };
-            if !self.taddrs[addr].used && !newly_used.contains(&addr) {
-                newly_used.push(addr);
+            if !self.taddrs[addr].used {
+                newly_used.insert(addr);
             }
             next.push(TUtxo {
                 txid: r.txid,

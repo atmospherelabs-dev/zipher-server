@@ -2416,26 +2416,41 @@ mod tests {
             assert!(!s.pq_held(pending, node_tip + 1), "expired");
             assert_eq!(s.pq_held(pending, expiry), kept, "back below its expiry");
         }
-        // Another spender of the coin is recorded: a live hold wins, then the
-        // one that expired last.
-        for (e, node_tip, theirs) in [
-            (expiry - 10, expiry + 5, false),
-            (expiry + 2, expiry + 5, true),
-            (expiry - 10, expiry - 5, false),
-            (expiry + 20, expiry - 5, true),
-            (0, expiry + 5, true),
+        // Another spender of the coin is recorded: one that can be mined
+        // wins, ours over a mempool transaction, then the last to expire.
+        for (sent, e, node_tip, theirs) in [
+            (false, expiry + 2, expiry + 5, false),
+            (false, expiry + 20, expiry - 5, false),
+            (false, 0, expiry - 5, false),
+            (false, 0, expiry + 5, true),
+            (true, expiry - 10, expiry + 5, false),
+            (true, expiry + 2, expiry + 5, true),
+            (true, expiry - 10, expiry - 5, false),
+            (true, expiry - 5, expiry - 5, false),
+            (true, expiry + 20, expiry - 5, true),
         ] {
             forget(&mut s);
+            let other = [0x22u8; 32];
+            s.conn.execute("DELETE FROM sent_txs WHERE txid = ?1", [&other[..]]).unwrap();
+            if sent {
+                s.conn
+                    .execute(
+                        "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                         VALUES (?1, x'00', 1, ?2, 0, 0, 0)",
+                        rusqlite::params![&other[..], e],
+                    )
+                    .unwrap();
+            }
             s.conn
                 .execute(
                     "INSERT INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![&txid[..], index, &[0x22u8; 32][..], e],
+                    rusqlite::params![&txid[..], index, &other[..], e],
                 )
                 .unwrap();
             s.reset_chain(&NET, TIP - 100, node_tip).unwrap();
             s.replace_pq_utxos_at(&reported, &Default::default(), node_tip).unwrap();
-            let want = if theirs { Some(([0x22; 32], e)) } else { held };
-            assert_eq!(s.pq_utxos[0].pending, want, "other expires at {e}, node at {node_tip}");
+            let want = if theirs { Some((other, e)) } else { held };
+            assert_eq!(s.pq_utxos[0].pending, want, "other (ours: {sent}) expires at {e}, node at {node_tip}");
         }
         forget(&mut s);
         s.hold_spent_by(&tx).unwrap();
