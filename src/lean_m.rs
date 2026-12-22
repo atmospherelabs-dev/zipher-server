@@ -844,7 +844,11 @@ pub async fn refresh_mempool(
         // say) what it holds stays held until a pass that knows.
         let keep = match v {
             Ok(v) => v["height"].as_u64().is_some_and(|h| h > 0),
-            Err(e) => !crate::node_rpc::is_tx_not_found(&e),
+            Err(e) if crate::node_rpc::is_tx_not_found(&e) => false,
+            Err(e) => {
+                tracing::debug!("a transaction that left the mempool is kept for now, the node did not say: {e:#}");
+                true
+            }
         };
         if keep {
             mined.insert(t);

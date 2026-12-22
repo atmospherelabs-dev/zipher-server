@@ -513,7 +513,10 @@ impl Store {
         at: Option<u32>,
     ) -> Result<bool> {
         let held = self.held_outpoints()?;
-        let old: HashMap<(Bytes32, u32), TUtxo> = self.utxos.drain(..).map(|u| ((u.txid, u.index), u)).collect();
+        // Memory changes only once the coins are saved: after a failed save it
+        // still has every hold that is on disk.
+        let mut next: Vec<TUtxo> = vec![];
+        let old: HashMap<(Bytes32, u32), &TUtxo> = self.utxos.iter().map(|u| ((u.txid, u.index), u)).collect();
         let by_addr: HashMap<String, usize> =
             self.taddrs.iter().enumerate().map(|(i, a)| (a.encoded.clone(), i)).collect();
         let mut seen = HashSet::new();
@@ -528,11 +531,10 @@ impl Store {
                 Some(p) => p.coinbase,
                 None => *coinbase.get(&(r.txid, r.index)).ok_or_else(|| anyhow!("coinbase flag missing"))?,
             };
-            if !self.taddrs[addr].used {
-                self.taddrs[addr].used = true;
+            if !self.taddrs[addr].used && !newly_used.contains(&addr) {
                 newly_used.push(addr);
             }
-            self.utxos.push(TUtxo {
+            next.push(TUtxo {
                 txid: r.txid,
                 index: r.index,
                 value_zat: r.value_zat,
@@ -542,12 +544,11 @@ impl Store {
                 pending: prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
             });
         }
-        self.utxos.sort_by_key(|u| (u.height, u.txid, u.index));
-        self.utxo_gen = next_utxo_gen();
+        next.sort_by_key(|u| (u.height, u.txid, u.index));
         let tx = self.conn.unchecked_transaction()?;
         // A hold waiting for an output now lives on the UTXO: drop its row,
         // so releasing the UTXO later is final.
-        for u in &self.utxos {
+        for u in &next {
             if held.contains_key(&(u.txid, u.index)) {
                 tx.prepare_cached("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2")?
                     .execute(rusqlite::params![&u.txid[..], u.index])?;
@@ -571,7 +572,7 @@ impl Store {
                 "INSERT INTO utxos(txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
-            for u in &self.utxos {
+            for u in &next {
                 let a = &self.taddrs[u.addr];
                 q.execute(rusqlite::params![
                     &u.txid[..],
@@ -598,6 +599,11 @@ impl Store {
             self.record_checked_at("utxos_checked_at", at)?;
         }
         tx.commit()?;
+        for &i in &newly_used {
+            self.taddrs[i].used = true;
+        }
+        self.utxos = next;
+        self.utxo_gen = next_utxo_gen();
         Ok(!newly_used.is_empty())
     }
 
@@ -1228,6 +1234,32 @@ mod tests {
             assert!(g.utxo_held(g.utxos[0].pending, 1_021), "the send may be mined in 1,009 to 1,015");
             assert_eq!((g.utxos_checked_at, g.pq_checked_at), (Some(1_008), Some(1_008)), "chainInfo {chain_info}");
         }
+    }
+
+    /// Regression (0.6.3 review): a coin listing that could not be saved
+    /// changes nothing in memory, so the next one still finds the holds.
+    #[test]
+    fn a_listing_that_fails_to_save_keeps_the_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u0, &no_coinbase(&u0), 1_000).unwrap();
+        s.mark_utxos_pending([9; 32], 1_040, &[([1; 32], 0)]).unwrap();
+        let generation = s.utxo_gen;
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE UPDATE ON meta WHEN NEW.key = 'utxos_checked_at'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        s.replace_utxos_at(&[], &HashMap::new(), 1_005).unwrap_err();
+        assert_eq!((s.utxos.len(), s.utxos_checked_at, s.utxo_gen), (1, Some(1_000), generation));
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        s.replace_utxos_at(&u0, &no_coinbase(&u0), 1_006).unwrap();
+        assert_eq!(s.utxos[0].pending, Some(([9; 32], 1_040)), "still held");
+        let on_disk = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(on_disk.utxos[0].pending, Some(([9; 32], 1_040)), "on disk too");
     }
 
     /// A `refresh_shared` answer older than a refresh that ran meanwhile

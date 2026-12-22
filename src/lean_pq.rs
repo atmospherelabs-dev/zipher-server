@@ -2416,6 +2416,28 @@ mod tests {
             assert!(!s.pq_held(pending, node_tip + 1), "expired");
             assert_eq!(s.pq_held(pending, expiry), kept, "back below its expiry");
         }
+        // Another spender of the coin is recorded: a live hold wins, then the
+        // one that expired last.
+        for (e, node_tip, theirs) in [
+            (expiry - 10, expiry + 5, false),
+            (expiry + 2, expiry + 5, true),
+            (expiry - 10, expiry - 5, false),
+            (expiry + 20, expiry - 5, true),
+            (0, expiry + 5, true),
+        ] {
+            forget(&mut s);
+            s.conn
+                .execute(
+                    "INSERT INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![&txid[..], index, &[0x22u8; 32][..], e],
+                )
+                .unwrap();
+            s.reset_chain(&NET, TIP - 100, node_tip).unwrap();
+            s.replace_pq_utxos_at(&reported, &Default::default(), node_tip).unwrap();
+            let want = if theirs { Some(([0x22; 32], e)) } else { held };
+            assert_eq!(s.pq_utxos[0].pending, want, "other expires at {e}, node at {node_tip}");
+        }
+        forget(&mut s);
         s.hold_spent_by(&tx).unwrap();
 
         // Dropped as invalid: free, and free over later listings.

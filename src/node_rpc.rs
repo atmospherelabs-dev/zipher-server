@@ -787,8 +787,9 @@ impl NodeClient {
             return Ok((vec![], self.tip().await?));
         }
         let v = match self.call("getaddressutxos", json!([{"addresses": addresses, "chainInfo": true}])).await {
-            // Refused by the node, maybe for the option: ask without it.
-            Err(e) if e.downcast_ref::<NodeError>().is_some() => {
+            // The parameter refused (invalid params, -8 or -3; not any other
+            // error, which says nothing about the option): ask without it.
+            Err(e) if e.downcast_ref::<NodeError>().is_some_and(|n| matches!(n.code, -32602 | -8 | -3)) => {
                 self.call("getaddressutxos", json!([{"addresses": addresses}])).await?
             }
             v => v?,
