@@ -127,7 +127,7 @@ impl HeldReason {
     }
 }
 
-/// Held value in zatoshis, by reason (shielded and transparent together).
+/// Held value in zatoshis, by reason (shielded, transparent and Bonsai together).
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct HeldBy {
     pub unmined_sends: u64,
@@ -202,12 +202,18 @@ impl Store {
     /// pass) a send of ours may already be mined in a block not scanned yet:
     /// judged at the node's tip its hold would look expired and the note it
     /// spent spendable again. Sends select at the scanned height too
-    /// (`LeanDb::get_target_and_anchor_heights`).
+    /// (`Store::select_tip`).
     pub(crate) fn verified_tip(&self) -> u32 {
         match (self.chain_tip, self.scanned_height()) {
             (Some(t), Some(s)) => t.min(s),
             (t, s) => s.or(t).unwrap_or(0),
         }
+    }
+
+    /// The height a transaction's inputs and anchor are chosen at: that
+    /// balances and holds are judged at, once something is scanned.
+    pub(crate) fn select_tip(&self) -> Option<u32> {
+        self.scanned_height().map(|_| self.verified_tip())
     }
 
     /// Our sends, without those dropped as invalid (`Store::drop_dead_send`)
@@ -292,6 +298,15 @@ impl Store {
             .collect()
     }
 
+    /// Why the note or coin held by the transaction `holder` is held.
+    pub(crate) fn held_reason(&self, holder: &Bytes32) -> Result<HeldReason> {
+        let v = self
+            .conn
+            .prepare_cached(&format!("SELECT {}", HeldReason::sql("?1")))?
+            .query_row([&holder[..]], |r| r.get(0))?;
+        Ok(HeldReason::from_sql(v))
+    }
+
     /// Balances of `account` for a transaction landing at the next block.
     pub fn balances(&self, account: u32, policy: ConfirmationsPolicy) -> Result<LeanBalances> {
         let tip = self.verified_tip();
@@ -357,6 +372,12 @@ impl Store {
                 b.transparent_spendable += u.value_zat;
             } else {
                 b.transparent_pending += u.value_zat;
+            }
+        }
+        // Bonsai coins not held are `pq_balance`'s.
+        for u in self.pq_utxos.iter().filter(|u| u.account == account && self.pq_held(u.pending, target_h)) {
+            if let Some((t, _)) = u.pending {
+                b.held.add(reason(&t), u.value_zat);
             }
         }
         // Unmined transactions that have not expired: our own sends' outputs
@@ -549,7 +570,9 @@ impl Store {
         // moved, the other transaction leaving the mempool would free inputs
         // the PCZT still spends.
         let mut ours = self.sent_txids()?;
-        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+        // As `pczt_holds`: one the node's tip has passed may be mined in a
+        // block not scanned yet.
+        let tip = self.verified_tip();
         let pczts = self
             .conn
             .prepare_cached("SELECT txid FROM pczt_holds WHERE expiry_height > ?1")?
@@ -603,6 +626,10 @@ impl Store {
                 held += 1;
             }
         }
+        // Not listed yet (or any more): held once they are.
+        let unlisted: Vec<(Bytes32, u32)> =
+            pq.into_iter().filter(|p| !self.pq_utxos.iter().any(|u| (u.txid, u.index) == *p)).collect();
+        self.mark_utxos_pending(txid, expiry, &unlisted)?;
         Ok(held)
     }
 
@@ -626,6 +653,16 @@ impl Store {
             .map(|u| (u.txid, u.index))
             .collect();
         self.release_utxos(&freed)?;
+        for i in 0..self.pq_utxos.len() {
+            let u = &mut self.pq_utxos[i];
+            if u.pending.is_some_and(|(t, _)| !keep(&t)) {
+                u.pending = None;
+                self.conn.execute(
+                    "UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL WHERE txid = ?1 AND idx = ?2",
+                    rusqlite::params![&u.txid[..], u.index],
+                )?;
+            }
+        }
         // Holds still waiting for their output, by spenders gone too.
         let waiting: Vec<(Bytes32, u32, Bytes32)> = self
             .conn
@@ -794,6 +831,7 @@ pub async fn refresh_mempool(
             .into_iter()
             .chain(store.notes.iter().filter_map(|n| n.pending.map(|p| p.0)))
             .chain(store.utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
+            .chain(store.pq_utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
             .filter(|t| !ids.contains(t) && !sent.contains(t))
             .collect::<HashSet<_>>()
             .into_iter()
@@ -802,7 +840,17 @@ pub async fn refresh_mempool(
     let mut mined = HashSet::new();
     for t in candidates {
         let v = client.call("getrawtransaction", json!([crate::history::display_hex(&t), 1])).await;
-        if v.is_ok_and(|v| v["height"].as_u64().is_some_and(|h| h > 0)) {
+        // Only a definite "not found" is gone: on any other error (a timeout,
+        // say) what it holds stays held until a pass that knows.
+        let keep = match v {
+            Ok(v) => v["height"].as_u64().is_some_and(|h| h > 0),
+            Err(e) if crate::node_rpc::is_tx_not_found(&e) => false,
+            Err(e) => {
+                tracing::debug!("a transaction that left the mempool is kept for now, the node did not say: {e:#}");
+                true
+            }
+        };
+        if keep {
             mined.insert(t);
         }
     }
@@ -1356,6 +1404,123 @@ mod tests {
         let b = s.balances(0, crate::wallet::default_policy()).unwrap();
         assert_eq!((b.spendable, b.held.unmined_sends, b.pending), (140_000, 0, 0));
         assert_eq!(s.total_balance(0, 1).unwrap().1, 140_000);
+    }
+
+    /// One mined Bonsai coin of account 0, held by `pending`, on disk and in memory.
+    fn with_bonsai_coin(s: &mut Store, value: i64, pending: (Bytes32, u32)) {
+        s.conn
+            .execute(
+                "INSERT INTO pq_utxos(txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry, coinbase)
+                 VALUES (?1, 0, ?2, 900, 0, 0, ?3, ?4, 0)",
+                rusqlite::params![&[0xb0u8; 32][..], value, &pending.0[..], pending.1],
+            )
+            .unwrap();
+        s.load_pq().unwrap();
+        assert_eq!(s.pq_utxos[0].pending, Some(pending));
+    }
+
+    /// Regression (0.6.2 review): a Bonsai coin an unmined send of ours
+    /// spends was `post_quantum.untrusted_pending`, not `held`: a payment to
+    /// ourselves showed the money twice until it was mined.
+    #[test]
+    fn a_held_bonsai_coin_is_held_not_pending() {
+        let (_d, mut s) = store_with_account();
+        s.chain_tip = Some(1_000);
+        s.pq_checked_at = Some(1_000);
+        let send = [0xd2u8; 32];
+        with_bonsai_coin(&mut s, 1_000_000_000, (send, 1_040));
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix) VALUES (?1, x'00', 1, 1040, 50000, 0, 0)",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (?1, NULL, 0, 1040, x'00')",
+                [&send[..]],
+            )
+            .unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (?1, 4, 0, 0, ?2, 999950000)",
+                rusqlite::params![&send[..], RECEIVE],
+            )
+            .unwrap();
+        let policy = crate::wallet::default_policy();
+        let b = s.balances(0, policy).unwrap();
+        assert_eq!(s.pq_balance(0, 1_001), (0, 0), "neither spendable nor pending");
+        assert_eq!(b.held, HeldBy { unmined_sends: 1_000_000_000, pczt: 0, mempool: 0 });
+        assert_eq!(s.held_reason(&send).unwrap(), HeldReason::UnminedSend);
+        assert_eq!(s.held_reason(&[0xd4; 32]).unwrap(), HeldReason::Mempool, "not ours");
+        assert_eq!(b.pending, 999_950_000, "what the send pays back");
+        // Past the expiry, held until the node lists the coins again.
+        s.chain_tip = Some(1_041);
+        assert_eq!(s.pq_balance(0, 1_042), (0, 0));
+        assert_eq!(s.balances(0, policy).unwrap().held.total(), 1_000_000_000);
+        s.pq_checked_at = Some(1_041);
+        assert_eq!(s.pq_balance(0, 1_042), (1_000_000_000, 0), "listed since: free again");
+        assert_eq!(s.balances(0, policy).unwrap().held.total(), 0);
+        assert_eq!(s.balances(1, policy).unwrap().held.total(), 0);
+    }
+
+    /// Regression (0.6.2 review): a Bonsai coin spent by a mempool
+    /// transaction of another copy of the wallet stayed held after that
+    /// transaction left the mempool: until its expiry, or for good when it
+    /// has none. Mined, it keeps the hold until the coin listing drops it.
+    #[tokio::test]
+    async fn a_bonsai_hold_ends_when_its_transaction_leaves_the_mempool() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        for expiry in [0, 1_040] {
+            let (dir, mut s) = store_with_account();
+            s.chain_tip = Some(1_000);
+            s.pq_checked_at = Some(1_000);
+            let other = [0xd3u8; 32];
+            with_bonsai_coin(&mut s, 70_000, (other, expiry));
+            let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+            let mined = Arc::new(AtomicBool::new(true));
+            let silent = Arc::new(AtomicBool::new(false));
+            let app = {
+                let (mined, silent) = (mined.clone(), silent.clone());
+                Router::new().route(
+                    "/",
+                    post(move |Json(v): Json<Value>| {
+                        let (result, error) = match v["method"].as_str() {
+                            Some("getrawmempool") => (json!([]), Value::Null),
+                            _ if mined.load(Ordering::SeqCst) => (json!({"height": 1_000}), Value::Null),
+                            _ if silent.load(Ordering::SeqCst) => {
+                                (Value::Null, json!({"code": -32603, "message": "busy"}))
+                            }
+                            _ => (
+                                Value::Null,
+                                json!({"code": -5, "message": "Transaction not found in mempool or best chain"}),
+                            ),
+                        };
+                        async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
+                    }),
+                )
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = NodeClient::new(&format!("http://{addr}/"), None, Network::TestNetwork).unwrap();
+            refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
+            assert_eq!(shared.lock().await.pq_utxos[0].pending, Some((other, expiry)), "mined: not free");
+            mined.store(false, Ordering::SeqCst);
+            silent.store(true, Ordering::SeqCst);
+            refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
+            assert_eq!(shared.lock().await.pq_utxos[0].pending, Some((other, expiry)), "no answer: not free");
+            silent.store(false, Ordering::SeqCst);
+            refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
+            assert_eq!(shared.lock().await.pq_utxos[0].pending, None, "gone (expiry {expiry}): released");
+            let on_disk = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+            assert_eq!(on_disk.pq_utxos[0].pending, None, "on disk too");
+        }
     }
 
     /// Regression (review M5): zipherd spends only Orchard and Ironwood

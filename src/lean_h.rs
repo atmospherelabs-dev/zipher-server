@@ -2573,6 +2573,39 @@ mod tests {
         assert!(s.history(0, Filter::Txid(&[5; 32])).unwrap().is_empty());
     }
 
+    /// Transactions with several listed rows (a batch, a payment to
+    /// ourselves listed as both send and receive, the same index in two
+    /// pools), mined in one block or not at all: every page boundary may
+    /// fall inside one, so the page's tie-breakers must be the listing's.
+    #[test]
+    fn pages_split_transactions_with_many_rows_like_the_full_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        s.chain_tip = Some(1_050);
+        for (txid, height) in [(1, Some(900)), (2, Some(900)), (3, None), (4, None)] {
+            put(
+                &s,
+                txid,
+                height,
+                false,
+                Some(10_000),
+                &[
+                    (4, 0, SEND, "utest1self", 5_000, None),
+                    (4, 0, RECEIVE, "utest1self", 5_000, None),
+                    (4, 1, SEND, "utest1payee", 6_000, None),
+                    (4, 2, CHANGE, "utest1change", 9_000, None),
+                    (0, 0, SEND, "tmPayee", 7_000, None),
+                    (0, 1, RECEIVE, "tmSelf", 8_000, None),
+                    (0, 1, SEND, "tmSelf", 8_000, None),
+                ],
+            );
+        }
+        let all = s.history(0, Filter::All).unwrap();
+        assert_eq!(all.len(), 24, "six listed rows each");
+        assert_eq!(all[0].txid, all[5].txid);
+        pages_match_the_full_history(&s, 0);
+    }
+
     /// History entries carry what the store knows of their transaction:
     /// block hash, expiry, creation time of our sends, whether we funded an
     /// unmined one, and a coinbase's place in its block.

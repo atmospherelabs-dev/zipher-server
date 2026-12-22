@@ -774,25 +774,54 @@ impl NodeClient {
         if addresses.is_empty() {
             return Ok(vec![]);
         }
-        let v = self.call("getaddressutxos", json!([{"addresses": addresses}])).await?;
-        v.as_array()
-            .map(|a| a.as_slice())
-            .unwrap_or_default()
-            .iter()
-            .map(|u| {
-                let mut txid = hex::decode(u["txid"].as_str().unwrap_or_default())?;
-                txid.reverse();
-                Ok(Utxo {
-                    address: u["address"].as_str().unwrap_or_default().to_string(),
-                    txid: txid.try_into().map_err(|_| anyhow!("utxo txid is not 32 bytes"))?,
-                    index: u["outputIndex"].as_u64().ok_or_else(|| anyhow!("utxo without outputIndex"))? as u32,
-                    script: hex::decode(u["script"].as_str().unwrap_or_default())?,
-                    value_zat: u["satoshis"].as_u64().ok_or_else(|| anyhow!("utxo without satoshis"))?,
-                    height: u["height"].as_u64().unwrap_or(0) as u32,
-                })
-            })
-            .collect()
+        parse_utxos(&self.call("getaddressutxos", json!([{"addresses": addresses}])).await?)
     }
+
+    /// As [`Self::address_utxos`], with the height the listing is good to:
+    /// coins spent at or below it are gone from the listing. The node says so
+    /// itself (`chainInfo`: Zakura, Zebra, zcashd), so the two always come
+    /// from the same node and moment. For a node that ignores or refuses `chainInfo`,
+    /// the lower of `started` (its tip before the listing) and its tip after.
+    pub async fn address_utxos_at(&self, addresses: &[String], started: Option<u32>) -> Result<(Vec<Utxo>, u32)> {
+        if addresses.is_empty() {
+            return Ok((vec![], self.tip().await?));
+        }
+        let v = match self.call("getaddressutxos", json!([{"addresses": addresses, "chainInfo": true}])).await {
+            // The parameter refused (invalid params, -8 or -3; not any other
+            // error, which says nothing about the option): ask without it.
+            Err(e) if e.downcast_ref::<NodeError>().is_some_and(|n| matches!(n.code, -32602 | -8 | -3)) => {
+                self.call("getaddressutxos", json!([{"addresses": addresses}])).await?
+            }
+            v => v?,
+        };
+        if v.is_object() {
+            let height = v["height"].as_u64().ok_or_else(|| anyhow!("getaddressutxos: chain info without a height"))?;
+            return Ok((parse_utxos(&v["utxos"])?, u32::try_from(height)?));
+        }
+        let utxos = parse_utxos(&v)?;
+        let tip = self.tip().await?;
+        Ok((utxos, started.map_or(tip, |s| s.min(tip))))
+    }
+}
+
+/// The coins of a `getaddressutxos` reply.
+fn parse_utxos(v: &serde_json::Value) -> Result<Vec<Utxo>> {
+    v.as_array()
+        .ok_or_else(|| anyhow!("getaddressutxos: no list of outputs"))?
+        .iter()
+        .map(|u| {
+            let mut txid = hex::decode(u["txid"].as_str().unwrap_or_default())?;
+            txid.reverse();
+            Ok(Utxo {
+                address: u["address"].as_str().unwrap_or_default().to_string(),
+                txid: txid.try_into().map_err(|_| anyhow!("utxo txid is not 32 bytes"))?,
+                index: u["outputIndex"].as_u64().ok_or_else(|| anyhow!("utxo without outputIndex"))? as u32,
+                script: hex::decode(u["script"].as_str().unwrap_or_default())?,
+                value_zat: u["satoshis"].as_u64().ok_or_else(|| anyhow!("utxo without satoshis"))?,
+                height: u["height"].as_u64().unwrap_or(0) as u32,
+            })
+        })
+        .collect()
 }
 
 /// Cumulative time per fetch stage, summed over concurrent tasks.

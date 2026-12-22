@@ -261,7 +261,7 @@ pub(crate) async fn note_views(state: &AppState) -> Result<Vec<NoteView>> {
     let h = state.backend.handle().ok_or_else(|| anyhow!("needs the node store"))?;
     let store = h.store.lock().await;
     let account = store.account_of(&h.owner).ok_or_else(|| anyhow!("this wallet has no account yet"))?;
-    let tip = store.scanned_height().ok_or_else(|| anyhow!("the wallet has not scanned yet"))?;
+    let tip = store.select_tip().ok_or_else(|| anyhow!("the wallet has not scanned yet"))?;
     let target = tip + 1;
     Ok(store
         .notes

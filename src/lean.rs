@@ -1381,8 +1381,12 @@ impl Store {
             .map(|(i, u)| (i, u.pending))
             .collect();
         // Outputs not reported yet (unmined parents): held once they are.
-        let unreported: Vec<(Bytes32, u32)> =
-            prevouts.iter().filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p)).copied().collect();
+        let unreported: Vec<(Bytes32, u32)> = prevouts
+            .iter()
+            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p))
+            .filter(|p| !self.pq_utxos.iter().any(|u| (u.txid, u.index) == **p))
+            .copied()
+            .collect();
         for &(i, _) in &notes {
             self.notes[i].pending = hold;
             self.spent_dirty.push(i);

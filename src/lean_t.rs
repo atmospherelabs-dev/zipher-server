@@ -469,23 +469,34 @@ impl Store {
     /// Mirror the node's UTXO set for our addresses. `coinbase` says, for each
     /// outpoint not yet in the store, whether it came from a coinbase.
     /// Returns whether an address received funds for the first time (the
-    /// caller then extends the gap and asks again). Records the height the
-    /// listing is good to (`utxos_checked_at`).
+    /// caller then extends the gap and asks again). `at` is the height the
+    /// listing is good to (`NodeClient::address_utxos_at`), recorded as
+    /// `utxos_checked_at`.
+    pub fn replace_utxos_at(
+        &mut self,
+        reported: &[crate::node_rpc::Utxo],
+        coinbase: &HashMap<(Bytes32, u32), bool>,
+        at: u32,
+    ) -> Result<bool> {
+        let changed = self.replace_utxos_inner(reported, coinbase, Some(at))?;
+        self.utxos_checked_at = Some(at);
+        Ok(changed)
+    }
+
+    /// [`Self::replace_utxos_at`] for a listing good to the recorded tip.
+    #[cfg(test)]
     pub fn replace_utxos(
         &mut self,
         reported: &[crate::node_rpc::Utxo],
         coinbase: &HashMap<(Bytes32, u32), bool>,
     ) -> Result<bool> {
-        let changed = self.replace_utxos_inner(reported, coinbase)?;
-        if let Some(at) = self.chain_tip.or(self.scanned_height()) {
-            self.record_checked_at("utxos_checked_at", at)?;
-            self.utxos_checked_at = Some(at);
+        match self.chain_tip.or(self.scanned_height()) {
+            Some(at) => self.replace_utxos_at(reported, coinbase, at),
+            None => self.replace_utxos_inner(reported, coinbase, None),
         }
-        Ok(changed)
     }
 
-    /// The node answered from its address index at its tip, which the sync
-    /// pass recorded (`chain_tip`) before asking: coins spent at or below it
+    /// Save the height a coin listing is good to: coins spent at or below it
     /// are gone from the listing.
     pub(crate) fn record_checked_at(&self, key: &str, at: u32) -> Result<()> {
         self.conn.execute(
@@ -499,13 +510,17 @@ impl Store {
         &mut self,
         reported: &[crate::node_rpc::Utxo],
         coinbase: &HashMap<(Bytes32, u32), bool>,
+        at: Option<u32>,
     ) -> Result<bool> {
         let held = self.held_outpoints()?;
-        let old: HashMap<(Bytes32, u32), TUtxo> = self.utxos.drain(..).map(|u| ((u.txid, u.index), u)).collect();
+        // Memory changes only once the coins are saved: after a failed save it
+        // still has every hold that is on disk.
+        let mut next: Vec<TUtxo> = vec![];
+        let old: HashMap<(Bytes32, u32), &TUtxo> = self.utxos.iter().map(|u| ((u.txid, u.index), u)).collect();
         let by_addr: HashMap<String, usize> =
             self.taddrs.iter().enumerate().map(|(i, a)| (a.encoded.clone(), i)).collect();
         let mut seen = HashSet::new();
-        let mut newly_used = vec![];
+        let mut newly_used = HashSet::new();
         for r in reported {
             let Some(&addr) = by_addr.get(&r.address) else { continue };
             if !seen.insert((r.txid, r.index)) {
@@ -517,10 +532,9 @@ impl Store {
                 None => *coinbase.get(&(r.txid, r.index)).ok_or_else(|| anyhow!("coinbase flag missing"))?,
             };
             if !self.taddrs[addr].used {
-                self.taddrs[addr].used = true;
-                newly_used.push(addr);
+                newly_used.insert(addr);
             }
-            self.utxos.push(TUtxo {
+            next.push(TUtxo {
                 txid: r.txid,
                 index: r.index,
                 value_zat: r.value_zat,
@@ -530,12 +544,11 @@ impl Store {
                 pending: prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
             });
         }
-        self.utxos.sort_by_key(|u| (u.height, u.txid, u.index));
-        self.utxo_gen = next_utxo_gen();
+        next.sort_by_key(|u| (u.height, u.txid, u.index));
         let tx = self.conn.unchecked_transaction()?;
         // A hold waiting for an output now lives on the UTXO: drop its row,
         // so releasing the UTXO later is final.
-        for u in &self.utxos {
+        for u in &next {
             if held.contains_key(&(u.txid, u.index)) {
                 tx.prepare_cached("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2")?
                     .execute(rusqlite::params![&u.txid[..], u.index])?;
@@ -559,7 +572,7 @@ impl Store {
                 "INSERT INTO utxos(txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             )?;
-            for u in &self.utxos {
+            for u in &next {
                 let a = &self.taddrs[u.addr];
                 q.execute(rusqlite::params![
                     &u.txid[..],
@@ -581,7 +594,16 @@ impl Store {
                 q.execute(rusqlite::params![a.account, a.scope, a.index])?;
             }
         }
+        // With the coins: a crash never leaves them under another listing's height.
+        if let Some(at) = at {
+            self.record_checked_at("utxos_checked_at", at)?;
+        }
         tx.commit()?;
+        for &i in &newly_used {
+            self.taddrs[i].used = true;
+        }
+        self.utxos = next;
+        self.utxo_gen = next_utxo_gen();
         Ok(!newly_used.is_empty())
     }
 
@@ -720,15 +742,15 @@ pub async fn refresh_shared(
 ) -> Result<RefreshStats> {
     let mut stats = RefreshStats::default();
     for _ in 0..16 {
-        let (addrs, known, generation) = {
+        let (addrs, known, generation, tip) = {
             let mut store = shared.lock().await;
             stats.derived += store.ensure_gap(&network)?;
             let addrs: Vec<String> = store.taddrs.iter().map(|a| a.encoded.clone()).collect();
             let known: HashSet<(Bytes32, u32)> = store.utxos.iter().map(|u| (u.txid, u.index)).collect();
-            (addrs, known, store.utxo_gen)
+            (addrs, known, store.utxo_gen, store.chain_tip)
         };
         stats.addresses = addrs.len();
-        let reported = client.address_utxos(&addrs).await?;
+        let (reported, listed_at) = client.address_utxos_at(&addrs, tip).await?;
         stats.queries += 1;
         let fresh: HashSet<Bytes32> =
             reported.iter().filter(|u| !known.contains(&(u.txid, u.index))).map(|u| u.txid).collect();
@@ -751,7 +773,7 @@ pub async fn refresh_shared(
         if store.utxo_gen != generation {
             continue;
         }
-        if !store.replace_utxos(&reported, &coinbase)? {
+        if !store.replace_utxos_at(&reported, &coinbase, listed_at)? {
             stats.utxos = store.utxos.len();
             return Ok(stats);
         }
@@ -1147,6 +1169,99 @@ mod tests {
         assert_eq!(saved, 990, "on disk too");
     }
 
+    /// Regression (0.6.2 review): the node answering the coin listing is
+    /// behind the tip the pass started with (a failover to a lagging node, a
+    /// shorter chain). The listing is good to the answering node's height
+    /// only, so a send expiring in between keeps its coins held.
+    #[tokio::test]
+    async fn a_coin_listing_is_good_to_the_answering_nodes_height() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::Arc;
+        // A node answering `chainInfo` (Zakura, Zebra, zcashd), one that ignores it, one that refuses it.
+        for chain_info in ["answered", "ignored", "refused"] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = store(&dir);
+            s.ensure_gap(&NET).unwrap();
+            let r0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+            s.replace_utxos(&r0, &no_coinbase(&r0)).unwrap();
+            s.mark_utxos_pending([9; 32], 1_015, &[([1; 32], 0)]).unwrap();
+            s.insert_pq_key(crate::lean_pq::PqKey {
+                account: 0,
+                index: 0,
+                public_key: vec![0; 40],
+                commitment: [0; 32],
+                address: "tutest-key-0".into(),
+                exposed_at: Some(1),
+                used: true,
+            })
+            .unwrap();
+            s.blocks.push_back((1_020, vec![1; 32], [0; 3]));
+            s.set_chain_tip(1_020);
+            let coin = json!({"address": r0[0].address, "txid": hex::encode([1u8; 32]), "outputIndex": 0, "script": "",
+                              "satoshis": 100_000, "height": 900});
+            let app = Router::new().route(
+                "/",
+                post(move |Json(v): Json<Value>| {
+                    let pq = v["params"][0]["addresses"][0] == "tutest-key-0";
+                    let coins = if pq { json!([]) } else { json!([coin]) };
+                    let asked = v["params"][0]["chainInfo"] == true;
+                    let mut error = Value::Null;
+                    let result = match v["method"].as_str() {
+                        Some("getaddressutxos") if asked && chain_info == "answered" => {
+                            json!({"utxos": coins, "hash": "00", "height": 1_008})
+                        }
+                        Some("getaddressutxos") if asked && chain_info == "refused" => {
+                            error = json!({"code": -32602, "message": "unknown field `chainInfo`"});
+                            Value::Null
+                        }
+                        Some("getaddressutxos") => coins,
+                        Some("getblockchaininfo") => json!({"blocks": 1_008}),
+                        _ => json!({"vin": [{"txid": "00", "vout": 0}]}),
+                    };
+                    async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+            let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
+            refresh_shared(&client, NET, &shared).await.unwrap();
+            crate::lean_pq::refresh_shared(&client, &shared).await.unwrap();
+            let g = shared.lock().await;
+            assert_eq!(g.utxos.len(), 1);
+            assert!(g.utxo_held(g.utxos[0].pending, 1_021), "the send may be mined in 1,009 to 1,015");
+            assert_eq!((g.utxos_checked_at, g.pq_checked_at), (Some(1_008), Some(1_008)), "chainInfo {chain_info}");
+        }
+    }
+
+    /// Regression (0.6.3 review): a coin listing that could not be saved
+    /// changes nothing in memory, so the next one still finds the holds.
+    #[test]
+    fn a_listing_that_fails_to_save_keeps_the_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u0, &no_coinbase(&u0), 1_000).unwrap();
+        s.mark_utxos_pending([9; 32], 1_040, &[([1; 32], 0)]).unwrap();
+        let generation = s.utxo_gen;
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE UPDATE ON meta WHEN NEW.key = 'utxos_checked_at'
+                 BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        s.replace_utxos_at(&[], &HashMap::new(), 1_005).unwrap_err();
+        assert_eq!((s.utxos.len(), s.utxos_checked_at, s.utxo_gen), (1, Some(1_000), generation));
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        s.replace_utxos_at(&u0, &no_coinbase(&u0), 1_006).unwrap();
+        assert_eq!(s.utxos[0].pending, Some(([9; 32], 1_040)), "still held");
+        let on_disk = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(on_disk.utxos[0].pending, Some(([9; 32], 1_040)), "on disk too");
+    }
+
     /// A `refresh_shared` answer older than a refresh that ran meanwhile
     /// (adding an account refreshes under the lock) must not drop the newer
     /// UTXOs, nor the hold a send put on one of them.
@@ -1185,6 +1300,7 @@ mod tests {
                                 }
                                 Value::Array(snap)
                             }
+                            Some("getblockchaininfo") => json!({"blocks": 1_000}),
                             _ => json!({"vin": [{"txid": "00", "vout": 0}]}),
                         };
                         Json(json!({"jsonrpc":"2.0","id":v["id"],"result":result}))

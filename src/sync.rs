@@ -494,15 +494,19 @@ async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
     loop {
         tokio::time::sleep(WATCH).await;
         let (Ok(tip), Ok(ids)) = (client.tip().await, crate::lean_m::mempool_ids(&client).await) else { continue };
-        let (ours, seen) = {
+        let (scanned, ours, seen) = {
             let store = h.store.lock().await;
-            (store.tip_block(), ids == store.mempool_seen)
+            let ours = store.blocks.iter().rev().find(|b| b.0 == tip).map(|b| b.1.clone());
+            (store.scanned_height(), ours, ids == store.mempool_seen)
         };
-        match ours {
-            Some((s, _)) if tip > s => return,
-            // Same height: the node may have replaced our last block.
-            Some((s, hash)) if tip == s && client.block_hash(s).await.is_ok_and(|theirs| theirs != hash) => return,
-            _ => {}
+        if scanned.is_some_and(|s| tip > s) {
+            return;
+        }
+        // At or below our last block: the node may have replaced ours there.
+        if let Some(hash) = ours
+            && client.block_hash(tip).await.is_ok_and(|theirs| theirs != hash)
+        {
+            return;
         }
         if !seen {
             return;
@@ -510,19 +514,22 @@ async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
     }
 }
 
-/// If the node's block at our last scanned height is not ours (a reorg), find
+/// If the node's block at our last scanned height is not ours (a reorg), or
+/// the one at its tip when that is lower (a reorg onto a chain still shorter
+/// than what we scanned; a node merely behind has our block there), find
 /// where its chain and ours part among the blocks the store keeps (comparing
 /// hashes, a binary search: a few `getblockhash` calls) and rewind there in
 /// one step, so the next scan takes the node's blocks from the fork on. A fork
 /// below the oldest block kept is an error saying so, every pass, instead of a
 /// rewind: the wallet then needs a rescan from its birthday.
 async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean::SharedStore, tip: u32) -> Result<()> {
-    let kept: Vec<(u32, Vec<u8>)> = shared.lock().await.blocks.iter().map(|b| (b.0, b.1.clone())).collect();
+    let mut kept: Vec<(u32, Vec<u8>)> = shared.lock().await.blocks.iter().map(|b| (b.0, b.1.clone())).collect();
     let Some((h, ours)) = kept.last().cloned() else { return Ok(()) };
-    if tip < h || h == 0 {
-        return Ok(());
-    }
-    if client.block_hash(h).await? == ours {
+    // Only blocks the node can have. None: it is below all we keep (still
+    // syncing, say), and nothing can be compared yet.
+    kept.retain(|b| b.0 <= tip);
+    let Some((at, ours_at)) = kept.last() else { return Ok(()) };
+    if *at == 0 || client.block_hash(*at).await? == *ours_at {
         return Ok(());
     }
     let fork = fork_point(client, &kept).await?;
@@ -1067,7 +1074,7 @@ mod scanned_tests {
 
         replaced_tip(&node_with_hash(ours(100)).await, &handle.store, 100).await.unwrap();
         assert_eq!(handle.store.lock().await.tip_block(), Some((100, ours(100).to_vec())), "same block: unchanged");
-        replaced_tip(&node_with_hash([9; 32]).await, &handle.store, 99).await.unwrap();
+        replaced_tip(&node_with_hash(ours(99)).await, &handle.store, 99).await.unwrap();
         assert_eq!(handle.store.lock().await.scanned_height(), Some(100), "node behind us: wait for it");
         let (node, _) = node_with_chain(|h| if h < 100 { ours(h) } else { [0xff; 32] }).await;
         replaced_tip(&node, &handle.store, 100).await.unwrap();
@@ -1098,6 +1105,33 @@ mod scanned_tests {
             let n = calls.load(std::sync::atomic::Ordering::SeqCst);
             assert!(n <= 10, "fork at {fork}: {n} getblockhash calls");
         }
+    }
+
+    /// Regression (0.6.2 review): a node that moved to a fork still shorter
+    /// than what the wallet scanned was taken for one merely behind, so
+    /// balances kept the abandoned fork's notes until the new chain caught
+    /// up. The block at the node's tip tells the two apart.
+    #[tokio::test]
+    async fn a_shorter_fork_rewinds_without_waiting_for_it_to_catch_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let handle = store_with(&dir, 1000, 1100);
+        let (node, calls) = node_with_chain(|h| if h <= 1037 { ours(h) } else { [0xff; 32] }).await;
+        // Behind on our own chain: wait for it, however far behind.
+        for tip in [1037, 1000, 900] {
+            replaced_tip(&node, &handle.store, tip).await.unwrap();
+            assert_eq!(handle.store.lock().await.scanned_height(), Some(1100), "node at {tip}");
+        }
+        calls.store(0, std::sync::atomic::Ordering::SeqCst);
+        replaced_tip(&node, &handle.store, 1090).await.unwrap();
+        assert_eq!(handle.store.lock().await.scanned_height(), Some(1037), "back to the fork point");
+        assert!(calls.load(std::sync::atomic::Ordering::SeqCst) <= 10);
+        // A shorter fork from below the kept blocks is reported like a longer one.
+        let dir = tempfile::tempdir().unwrap();
+        let handle = store_with(&dir, 1000, 1100);
+        let (node, _) = node_with_chain(|_| [0xff; 32]).await;
+        let e = format!("{:#}", replaced_tip(&node, &handle.store, 1050).await.unwrap_err());
+        assert!(e.contains("does not contain block 1000"), "{e}");
+        assert_eq!(handle.store.lock().await.scanned_height(), Some(1100));
     }
 
     /// A fork below every block kept cannot be rewound: the pass fails with a

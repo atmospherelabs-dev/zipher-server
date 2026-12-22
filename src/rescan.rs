@@ -115,6 +115,9 @@ impl Store {
             .map(|r| arr(&r?))
             .collect::<Result<_>>()?;
         let expired = |e: u32| e != 0 && e < node_tip;
+        // A coin's hold is kept for the reorg window past its expiry, as in
+        // `Store::held_outpoints`; `Store::utxo_held` judges whether it counts.
+        let lapsed = |e: u32| e != 0 && e < node_tip.saturating_sub(crate::lean::REORG_DEPTH);
         let mut note_holds: Vec<(Pool, Bytes32, Bytes32, u32)> = self
             .notes
             .iter()
@@ -122,13 +125,23 @@ impl Store {
                 n.pending.filter(|(s, e)| live.contains(s) && !expired(*e)).map(|(s, e)| (n.pool, n.nf, s, e))
             })
             .collect();
-        let mut coin_holds: Vec<(Bytes32, u32, Bytes32, u32)> = self
+        // Rows of coins not listed first, then the coins' own.
+        let mut coin_holds: Vec<(Bytes32, u32, Bytes32, u32)> = t
+            .prepare("SELECT txid, idx, spender, expiry FROM held_outpoints")?
+            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get(1)?, r.get::<_, Vec<u8>>(2)?, r.get(3)?)))?
+            .map(|r| {
+                let (t, i, s, e) = r?;
+                Ok((arr(&t)?, i, arr(&s)?, e))
+            })
+            .collect::<Result<_>>()?;
+        let listed: Vec<(Bytes32, u32, Bytes32, u32)> = self
             .utxos
             .iter()
             .map(|u| (u.txid, u.index, u.pending))
             .chain(self.pq_utxos.iter().map(|u| (u.txid, u.index, u.pending)))
-            .filter_map(|(t, i, p)| p.filter(|(s, e)| live.contains(s) && !expired(*e)).map(|(s, e)| (t, i, s, e)))
+            .filter_map(|(t, i, p)| p.filter(|(s, e)| live.contains(s) && !lapsed(*e)).map(|(s, e)| (t, i, s, e)))
             .collect();
+        coin_holds.extend(listed);
         // Everything our live sends spend, whether or not it was held (a send
         // mined before is unmined now and holds its inputs again, as after a
         // reorg).
@@ -150,6 +163,12 @@ impl Store {
             };
             let txid = *tx.txid().as_ref();
             let expiry = u32::from(tx.expiry_height());
+            if let Some(b) = tx.transparent_bundle() {
+                coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
+            }
+            if let Some(p) = tx.pq_parts() {
+                coin_holds.extend(p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
+            }
             if expired(expiry) {
                 continue;
             }
@@ -162,10 +181,19 @@ impl Store {
             if let Some(b) = tx.ironwood_bundle() {
                 note_holds.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes(), txid, expiry)));
             }
-            if let Some(b) = tx.transparent_bundle() {
-                coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
-            }
         }
+        // One hold per coin: one that can still be mined before an expired
+        // one, ours (a send or an open PCZT) before a mempool transaction's
+        // (which ends when it leaves the mempool), then the recorded one if
+        // it can be mined, else the one that expired last (the first a reorg
+        // makes mineable).
+        coin_holds.retain(|h| !lapsed(h.3));
+        coin_holds.sort_by_key(|(_, _, spender, e)| {
+            let over = *e != 0 && *e <= node_tip;
+            (over, !live.contains(spender), if over { u32::MAX - e } else { 0 })
+        });
+        let mut kept = HashSet::new();
+        coin_holds.retain(|h| kept.insert((h.0, h.1)));
         {
             // A hold already recorded (the note held by this send) is kept as is.
             let mut q =
@@ -174,7 +202,7 @@ impl Store {
                 q.execute(rusqlite::params![*pool as u8, &nf[..], &s[..], e])?;
             }
             let mut q =
-                t.prepare("INSERT OR IGNORE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
+                t.prepare("INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
             for (txid, idx, s, e) in &coin_holds {
                 q.execute(rusqlite::params![&txid[..], idx, &s[..], e])?;
             }

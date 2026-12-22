@@ -62,6 +62,11 @@ pub trait WalletOps {
     fn ufvk(&self) -> Result<Option<UnifiedFullViewingKey>>;
     /// Height the wallet has fully scanned to.
     fn scanned_height(&self) -> Result<Option<u32>>;
+    /// Height a send's inputs and anchor are chosen at (the block after it
+    /// is the proposal's target).
+    fn select_tip(&self) -> Result<Option<u32>> {
+        self.scanned_height()
+    }
     /// Height the wallet's history is complete to: nothing will be added to
     /// it at or below this height, short of a reorg.
     fn history_height(&self) -> Result<Option<u32>> {
@@ -941,6 +946,9 @@ impl WalletOps for LeanOps<'_> {
     }
     fn scanned_height(&self) -> Result<Option<u32>> {
         Ok(self.store.scanned_height())
+    }
+    fn select_tip(&self) -> Result<Option<u32>> {
+        Ok(self.store.select_tip())
     }
     fn tx_count(&self) -> Result<u64> {
         let Some(id) = self.account else { return Ok(0) };
