@@ -109,7 +109,8 @@ fn confirmations(u: &PqUtxo, target: u32) -> u32 {
 }
 
 /// A coin's entry, in zecd's shape.
-fn entry(address: &str, u: &PqUtxo, target: u32, held: bool, include_held: bool) -> Value {
+/// `held`: why an unmined transaction holds it, if one does.
+fn entry(address: &str, u: &PqUtxo, target: u32, held: Option<crate::lean_m::HeldReason>, include_held: bool) -> Value {
     let confs = confirmations(u, target);
     let mature = !u.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
     let category = match (u.coinbase, mature) {
@@ -129,13 +130,13 @@ fn entry(address: &str, u: &PqUtxo, target: u32, held: bool, include_held: bool)
         "generated": u.coinbase,
         "category": category,
         "confirmations": confs,
-        "spendable": u.spendable(target, min_conf) && !held,
+        "spendable": u.spendable(target, min_conf) && held.is_none(),
     });
     if include_held
-        && held
+        && let Some(reason) = held
         && let Some((txid, _)) = u.pending
     {
-        v["heldBy"] = json!({ "reason": "unmined_send", "txid": crate::history::display_hex(&txid) });
+        v["heldBy"] = json!({ "reason": reason.name(), "txid": crate::history::display_hex(&txid) });
     }
     v
 }
@@ -175,8 +176,13 @@ pub async fn listunspent(
         .filter(|u| !s.is_locked(account, &u.txid, u.index))
         .filter(|u| include_held || !s.pq_held(u.pending, target))
         .filter(|u| (minconf..=maxconf).contains(&confirmations(u, target)))
-        .map(|u| entry(address, u, target, s.pq_held(u.pending, target), include_held))
-        .collect();
+        .map(|u| {
+            let holder = u.pending.filter(|_| s.pq_held(u.pending, target));
+            let held = holder.map(|(t, _)| s.held_reason(&t)).transpose()?;
+            Ok(entry(address, u, target, held, include_held))
+        })
+        .collect::<anyhow::Result<_>>()
+        .map_err(|e| wallet_err(format!("{e:#}")))?;
     Ok(Value::Array(rows))
 }
 

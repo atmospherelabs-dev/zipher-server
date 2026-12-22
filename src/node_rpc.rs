@@ -780,10 +780,19 @@ impl NodeClient {
     /// As [`Self::address_utxos`], with the height the listing is good to:
     /// coins spent at or below it are gone from the listing. The node says so
     /// itself (`chainInfo`: Zakura, Zebra, zcashd), so the two always come
-    /// from the same node and moment. For a node that ignores `chainInfo`,
+    /// from the same node and moment. For a node that ignores or refuses `chainInfo`,
     /// the lower of `started` (its tip before the listing) and its tip after.
     pub async fn address_utxos_at(&self, addresses: &[String], started: Option<u32>) -> Result<(Vec<Utxo>, u32)> {
-        let v = self.call("getaddressutxos", json!([{"addresses": addresses, "chainInfo": true}])).await?;
+        if addresses.is_empty() {
+            return Ok((vec![], self.tip().await?));
+        }
+        let v = match self.call("getaddressutxos", json!([{"addresses": addresses, "chainInfo": true}])).await {
+            // Refused by the node, maybe for the option: ask without it.
+            Err(e) if e.downcast_ref::<NodeError>().is_some() => {
+                self.call("getaddressutxos", json!([{"addresses": addresses}])).await?
+            }
+            v => v?,
+        };
         if v.is_object() {
             let height = v["height"].as_u64().ok_or_else(|| anyhow!("getaddressutxos: chain info without a height"))?;
             return Ok((parse_utxos(&v["utxos"])?, u32::try_from(height)?));

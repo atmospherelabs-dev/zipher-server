@@ -21,9 +21,17 @@ Versioning](https://semver.org/).
 - A post-quantum coin spent by a mempool transaction from another copy of the
   wallet is released when that transaction leaves the mempool. It stayed held
   until the transaction's expiry, or for good if it had none.
+- A node error while asking about a transaction that left the mempool no longer
+  releases what it spends (notes and coins of any kind); only the node's "not
+  found" does.
 - The hold on a post-quantum coin is kept when the node stops listing the
   coin, so it is still held if a reorg brings it back, and `zipherd rescan`
-  restores the holds of recorded sends that spend such coins.
+  restores the holds of recorded sends that spend such coins. A rescan also
+  keeps the hold of a send that expired within the last 100 blocks, for the
+  reorg that makes it mineable again (transparent coins too).
+- `z_listunspent` on a post-quantum address names the actual reason in
+  `heldBy` (`mempool` for another copy's transaction), not always
+  `unmined_send`.
 - A coin listing counts as made at the height of the node that answered it
   (`getaddressutxos` with `chainInfo`), not at the tip read when the sync
   pass started. After a failover to a lagging node in between, a coin could

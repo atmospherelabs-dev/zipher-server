@@ -115,6 +115,9 @@ impl Store {
             .map(|r| arr(&r?))
             .collect::<Result<_>>()?;
         let expired = |e: u32| e != 0 && e < node_tip;
+        // A coin's hold is kept for the reorg window past its expiry, as in
+        // `Store::held_outpoints`; `Store::utxo_held` judges whether it counts.
+        let lapsed = |e: u32| e != 0 && e < node_tip.saturating_sub(crate::lean::REORG_DEPTH);
         let mut note_holds: Vec<(Pool, Bytes32, Bytes32, u32)> = self
             .notes
             .iter()
@@ -127,7 +130,7 @@ impl Store {
             .iter()
             .map(|u| (u.txid, u.index, u.pending))
             .chain(self.pq_utxos.iter().map(|u| (u.txid, u.index, u.pending)))
-            .filter_map(|(t, i, p)| p.filter(|(s, e)| live.contains(s) && !expired(*e)).map(|(s, e)| (t, i, s, e)))
+            .filter_map(|(t, i, p)| p.filter(|(s, e)| live.contains(s) && !lapsed(*e)).map(|(s, e)| (t, i, s, e)))
             .collect();
         // Everything our live sends spend, whether or not it was held (a send
         // mined before is unmined now and holds its inputs again, as after a
@@ -150,6 +153,12 @@ impl Store {
             };
             let txid = *tx.txid().as_ref();
             let expiry = u32::from(tx.expiry_height());
+            if let Some(b) = tx.transparent_bundle() {
+                coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
+            }
+            if let Some(p) = tx.pq_parts() {
+                coin_holds.extend(p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
+            }
             if expired(expiry) {
                 continue;
             }
@@ -162,13 +171,11 @@ impl Store {
             if let Some(b) = tx.ironwood_bundle() {
                 note_holds.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes(), txid, expiry)));
             }
-            if let Some(b) = tx.transparent_bundle() {
-                coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
-            }
-            if let Some(p) = tx.pq_parts() {
-                coin_holds.extend(p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
-            }
         }
+        // The first hold of a coin is the one kept: a live one before an
+        // expired one, whose coin another send may have spent since.
+        coin_holds.retain(|h| !lapsed(h.3));
+        coin_holds.sort_by_key(|h| expired(h.3));
         {
             // A hold already recorded (the note held by this send) is kept as is.
             let mut q =

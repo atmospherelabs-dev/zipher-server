@@ -298,6 +298,15 @@ impl Store {
             .collect()
     }
 
+    /// Why the note or coin held by the transaction `holder` is held.
+    pub(crate) fn held_reason(&self, holder: &Bytes32) -> Result<HeldReason> {
+        let v = self
+            .conn
+            .prepare_cached(&format!("SELECT {}", HeldReason::sql("?1")))?
+            .query_row([&holder[..]], |r| r.get(0))?;
+        Ok(HeldReason::from_sql(v))
+    }
+
     /// Balances of `account` for a transaction landing at the next block.
     pub fn balances(&self, account: u32, policy: ConfirmationsPolicy) -> Result<LeanBalances> {
         let tip = self.verified_tip();
@@ -831,7 +840,13 @@ pub async fn refresh_mempool(
     let mut mined = HashSet::new();
     for t in candidates {
         let v = client.call("getrawtransaction", json!([crate::history::display_hex(&t), 1])).await;
-        if v.is_ok_and(|v| v["height"].as_u64().is_some_and(|h| h > 0)) {
+        // Only a definite "not found" is gone: on any other error (a timeout,
+        // say) what it holds stays held until a pass that knows.
+        let keep = match v {
+            Ok(v) => v["height"].as_u64().is_some_and(|h| h > 0),
+            Err(e) => !crate::node_rpc::is_tx_not_found(&e),
+        };
+        if keep {
             mined.insert(t);
         }
     }
@@ -1432,6 +1447,8 @@ mod tests {
         let b = s.balances(0, policy).unwrap();
         assert_eq!(s.pq_balance(0, 1_001), (0, 0), "neither spendable nor pending");
         assert_eq!(b.held, HeldBy { unmined_sends: 1_000_000_000, pczt: 0, mempool: 0 });
+        assert_eq!(s.held_reason(&send).unwrap(), HeldReason::UnminedSend);
+        assert_eq!(s.held_reason(&[0xd4; 32]).unwrap(), HeldReason::Mempool, "not ours");
         assert_eq!(b.pending, 999_950_000, "what the send pays back");
         // Past the expiry, held until the node lists the coins again.
         s.chain_tip = Some(1_041);
@@ -1463,17 +1480,24 @@ mod tests {
             with_bonsai_coin(&mut s, 70_000, (other, expiry));
             let shared: crate::lean::SharedStore = Arc::new(tokio::sync::Mutex::new(s));
             let mined = Arc::new(AtomicBool::new(true));
+            let silent = Arc::new(AtomicBool::new(false));
             let app = {
-                let mined = mined.clone();
+                let (mined, silent) = (mined.clone(), silent.clone());
                 Router::new().route(
                     "/",
                     post(move |Json(v): Json<Value>| {
-                        let result = match v["method"].as_str() {
-                            Some("getrawmempool") => json!([]),
-                            Some("getrawtransaction") if mined.load(Ordering::SeqCst) => json!({"height": 1_000}),
-                            _ => Value::Null,
+                        let (result, error) = match v["method"].as_str() {
+                            Some("getrawmempool") => (json!([]), Value::Null),
+                            _ if mined.load(Ordering::SeqCst) => (json!({"height": 1_000}), Value::Null),
+                            _ if silent.load(Ordering::SeqCst) => {
+                                (Value::Null, json!({"code": -32603, "message": "busy"}))
+                            }
+                            _ => (
+                                Value::Null,
+                                json!({"code": -5, "message": "Transaction not found in mempool or best chain"}),
+                            ),
                         };
-                        async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result})) }
+                        async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
                     }),
                 )
             };
@@ -1484,6 +1508,10 @@ mod tests {
             refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
             assert_eq!(shared.lock().await.pq_utxos[0].pending, Some((other, expiry)), "mined: not free");
             mined.store(false, Ordering::SeqCst);
+            silent.store(true, Ordering::SeqCst);
+            refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
+            assert_eq!(shared.lock().await.pq_utxos[0].pending, Some((other, expiry)), "no answer: not free");
+            silent.store(false, Ordering::SeqCst);
             refresh_mempool(&client, Network::TestNetwork, &shared).await.unwrap();
             assert_eq!(shared.lock().await.pq_utxos[0].pending, None, "gone (expiry {expiry}): released");
             let on_disk = Store::open(&dir.path().join("lean.sqlite")).unwrap();

@@ -478,8 +478,7 @@ impl Store {
         coinbase: &HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<bool> {
-        let changed = self.replace_utxos_inner(reported, coinbase)?;
-        self.record_checked_at("utxos_checked_at", at)?;
+        let changed = self.replace_utxos_inner(reported, coinbase, Some(at))?;
         self.utxos_checked_at = Some(at);
         Ok(changed)
     }
@@ -493,7 +492,7 @@ impl Store {
     ) -> Result<bool> {
         match self.chain_tip.or(self.scanned_height()) {
             Some(at) => self.replace_utxos_at(reported, coinbase, at),
-            None => self.replace_utxos_inner(reported, coinbase),
+            None => self.replace_utxos_inner(reported, coinbase, None),
         }
     }
 
@@ -511,6 +510,7 @@ impl Store {
         &mut self,
         reported: &[crate::node_rpc::Utxo],
         coinbase: &HashMap<(Bytes32, u32), bool>,
+        at: Option<u32>,
     ) -> Result<bool> {
         let held = self.held_outpoints()?;
         let old: HashMap<(Bytes32, u32), TUtxo> = self.utxos.drain(..).map(|u| ((u.txid, u.index), u)).collect();
@@ -592,6 +592,10 @@ impl Store {
                 let a = &self.taddrs[i];
                 q.execute(rusqlite::params![a.account, a.scope, a.index])?;
             }
+        }
+        // With the coins: a crash never leaves them under another listing's height.
+        if let Some(at) = at {
+            self.record_checked_at("utxos_checked_at", at)?;
         }
         tx.commit()?;
         Ok(!newly_used.is_empty())
@@ -1168,8 +1172,8 @@ mod tests {
         use axum::{Json, Router, routing::post};
         use serde_json::Value;
         use std::sync::Arc;
-        // A node answering `chainInfo` (Zakura, Zebra, zcashd), and one that ignores it.
-        for chain_info in [true, false] {
+        // A node answering `chainInfo` (Zakura, Zebra, zcashd), one that ignores it, one that refuses it.
+        for chain_info in ["answered", "ignored", "refused"] {
             let dir = tempfile::tempdir().unwrap();
             let (mut s, _) = store(&dir);
             s.ensure_gap(&NET).unwrap();
@@ -1195,15 +1199,21 @@ mod tests {
                 post(move |Json(v): Json<Value>| {
                     let pq = v["params"][0]["addresses"][0] == "tutest-key-0";
                     let coins = if pq { json!([]) } else { json!([coin]) };
+                    let asked = v["params"][0]["chainInfo"] == true;
+                    let mut error = Value::Null;
                     let result = match v["method"].as_str() {
-                        Some("getaddressutxos") if chain_info && v["params"][0]["chainInfo"] == true => {
+                        Some("getaddressutxos") if asked && chain_info == "answered" => {
                             json!({"utxos": coins, "hash": "00", "height": 1_008})
+                        }
+                        Some("getaddressutxos") if asked && chain_info == "refused" => {
+                            error = json!({"code": -32602, "message": "unknown field `chainInfo`"});
+                            Value::Null
                         }
                         Some("getaddressutxos") => coins,
                         Some("getblockchaininfo") => json!({"blocks": 1_008}),
                         _ => json!({"vin": [{"txid": "00", "vout": 0}]}),
                     };
-                    async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result})) }
+                    async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
                 }),
             );
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

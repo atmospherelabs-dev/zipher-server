@@ -344,7 +344,7 @@ impl Store {
     ) -> Result<usize> {
         match self.chain_tip.or(self.scanned_height()) {
             Some(at) => self.replace_pq_utxos_at(reported, coinbase, at),
-            None => self.replace_pq_utxos_inner(reported, coinbase),
+            None => self.replace_pq_utxos_inner(reported, coinbase, None),
         }
     }
 
@@ -359,8 +359,7 @@ impl Store {
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<usize> {
-        let n = self.replace_pq_utxos_inner(reported, coinbase)?;
-        self.record_checked_at("pq_checked_at", at)?;
+        let n = self.replace_pq_utxos_inner(reported, coinbase, Some(at))?;
         self.pq_checked_at = Some(at);
         Ok(n)
     }
@@ -369,6 +368,7 @@ impl Store {
         &mut self,
         reported: &[Utxo],
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
+        at: Option<u32>,
     ) -> Result<usize> {
         // Per known coin: its hold and whether a coinbase paid it.
         type Known = (Option<(Bytes32, u32)>, bool);
@@ -446,6 +446,10 @@ impl Store {
                     rusqlite::params![account, index],
                 )?;
             }
+        }
+        // With the coins, as for transparent ones.
+        if let Some(at) = at {
+            self.record_checked_at("pq_checked_at", at)?;
         }
         tx.commit()?;
         for k in self.pq_keys.iter_mut().filter(|k| newly_used.contains(&(k.account, k.index))) {
@@ -2399,6 +2403,20 @@ mod tests {
         s.reset_chain(&NET, TIP - 100, TIP).unwrap();
         s.replace_pq_utxos(&reported).unwrap();
         assert_eq!(s.pq_utxos[0].pending, held, "the recorded send holds its input");
+
+        // Expired, but within what a reorg can undo: the hold is kept, and
+        // counts only while the chain is short enough for the send.
+        let expiry = u32::from(tx.expiry_height());
+        for (node_tip, kept) in [(expiry + 5, true), (expiry + 101, false)] {
+            forget(&mut s);
+            s.reset_chain(&NET, TIP - 100, node_tip).unwrap();
+            s.replace_pq_utxos_at(&reported, &Default::default(), node_tip).unwrap();
+            let pending = s.pq_utxos[0].pending;
+            assert_eq!(pending, held.filter(|_| kept), "node at {node_tip}");
+            assert!(!s.pq_held(pending, node_tip + 1), "expired");
+            assert_eq!(s.pq_held(pending, expiry), kept, "back below its expiry");
+        }
+        s.hold_spent_by(&tx).unwrap();
 
         // Dropped as invalid: free, and free over later listings.
         s.drop_dead_send(*tx.txid().as_ref()).unwrap();
