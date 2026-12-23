@@ -297,6 +297,9 @@ pub(crate) fn migrate_tx_inputs(conn: &rusqlite::Connection) -> Result<()> {
 /// `tx_inputs.pool` of a transparent or Bonsai coin.
 pub(crate) const COIN: u8 = 255;
 
+/// How many older sends [`Store::record_inputs`] holds in memory at once.
+pub(crate) const RECORD_PAGE: usize = 500;
+
 /// Record what the transaction `txid` of ours spends.
 pub(crate) fn put_inputs(
     c: &rusqlite::Connection,
@@ -775,29 +778,37 @@ impl Store {
     /// still make mineable: those of a build before 0.6.5, also one used in
     /// between. Dropped and mined ones too: they can be revived or undone.
     pub(crate) fn record_inputs(&self, network: &Network) -> Result<()> {
-        let rows: Vec<(Vec<u8>, u32)> = self
+        let missing: Vec<Vec<u8>> = self
             .conn
             .prepare_cached(
-                // The raw bytes are read of the few it is for, not to find them.
-                "WITH missing AS MATERIALIZED (
-                   SELECT txid FROM (
-                     SELECT txid, expiry_height FROM sent_txs INDEXED BY sent_txs_unmined WHERE mined_height IS NULL
-                     UNION ALL
-                     SELECT txid, expiry_height FROM sent_txs INDEXED BY sent_txs_unmined WHERE mined_height >= ?1) s
-                   WHERE (expiry_height = 0 OR expiry_height >= ?1)
-                     AND NOT EXISTS (SELECT 1 FROM tx_inputs i WHERE i.txid = s.txid))
-                 SELECT raw, target_height FROM missing CROSS JOIN sent_txs USING (txid)",
+                "SELECT txid FROM (
+                   SELECT txid, expiry_height FROM sent_txs INDEXED BY sent_txs_unmined WHERE mined_height IS NULL
+                   UNION ALL
+                   SELECT txid, expiry_height FROM sent_txs INDEXED BY sent_txs_unmined WHERE mined_height >= ?1) s
+                 WHERE (expiry_height = 0 OR expiry_height >= ?1)
+                   AND NOT EXISTS (SELECT 1 FROM tx_inputs i WHERE i.txid = s.txid)",
             )?
-            .query_map([self.final_height()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .query_map([self.final_height()], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let mut txs = vec![];
-        for (raw, target) in rows {
-            match Transaction::read(&raw[..], BranchId::for_height(network, BlockHeight::from_u32(target))) {
-                Ok(tx) => txs.push(tx),
-                Err(e) => tracing::warn!("a recorded send does not parse ({e}); its inputs are not held again"),
+        // A page at a time: before the first coin listing of an old store
+        // this is every send it ever made. What is saved is not asked again.
+        for page in missing.chunks(RECORD_PAGE) {
+            let mut txs = Vec::with_capacity(page.len());
+            for txid in page {
+                let (raw, target): (Vec<u8>, u32) = self
+                    .conn
+                    .prepare_cached("SELECT raw, target_height FROM sent_txs WHERE txid = ?1")?
+                    .query_row([txid], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                match Transaction::read(&raw[..], BranchId::for_height(network, BlockHeight::from_u32(target))) {
+                    Ok(tx) => txs.push(tx),
+                    Err(e) => tracing::warn!("a recorded send does not parse ({e}); its inputs are not held again"),
+                }
+            }
+            if !txs.is_empty() {
+                self.put_inputs_of(&txs)?;
             }
         }
-        if txs.is_empty() { Ok(()) } else { self.put_inputs_of(&txs) }
+        Ok(())
     }
 
     /// Remember what `txs` (mempool transactions of others) spend, and hold

@@ -1893,6 +1893,35 @@ mod tests {
         }
     }
 
+    /// The sends of an older build are recorded a page at a time: every one of
+    /// them, past one that does not parse, and only once.
+    #[test]
+    fn many_sends_of_an_older_build_are_all_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let (s, _) = store(&dir);
+        let n = 2 * crate::lean_m::RECORD_PAGE as u32 + 1;
+        let t = s.conn.unchecked_transaction().unwrap();
+        for i in 0..n {
+            let ours = spender(&[([1; 32], i)], 1_050);
+            let id: Bytes32 = *ours.txid().as_ref();
+            let mut raw = vec![];
+            ours.write(&mut raw).unwrap();
+            record_send(&s, id, 1_050);
+            s.conn.execute("UPDATE sent_txs SET raw = ?1 WHERE txid = ?2", rusqlite::params![&raw, &id[..]]).unwrap();
+        }
+        record_send(&s, [0; 32], 1_050);
+        s.conn.execute("UPDATE sent_txs SET raw = x'00' WHERE txid = zeroblob(32)", []).unwrap();
+        s.conn.execute("DELETE FROM tx_inputs", []).unwrap();
+        t.commit().unwrap();
+        let recorded = || {
+            s.conn.query_row("SELECT count(*), count(DISTINCT idx) FROM tx_inputs", [], |r| Ok((r.get(0)?, r.get(1)?)))
+        };
+        for _ in 0..2 {
+            s.record_inputs(&NET).unwrap();
+            assert_eq!(recorded().unwrap(), (n, n));
+        }
+    }
+
     /// A mempool transaction itself expired takes over nothing: an expired
     /// send of ours keeps its record on the coin, for a reorg.
     #[test]
