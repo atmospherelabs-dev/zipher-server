@@ -1033,8 +1033,9 @@ paid, so keep your own address-to-customer records.
   under a minute on a recent laptop and runs in the background; `zipherd_votestatus ( "round_id" )` follows it, and
   calling `zipherd_vote` again with the same ballot resumes it. In a terminal,
   `zipherd vote` lists the polls, `zipherd vote 1` shows the first and
-  `zipherd vote 1 1,17=accept others=skip` shows that ballot, asks, casts
-  it and follows it. A vote is final: coins that voted before, from any
+  `zipherd vote 1 1,17=accept` shows that ballot, asks, casts it and follows
+  it; a proposal you do not name is skipped (`others=reject` answers the rest,
+  and `--yes`, which does not ask, needs every answer). A vote is final: coins that voted before, from any
   wallet, are refused (`already_voted`). Voting needs the
   unlocked wallet and spends nothing. Polls are authenticated: the service's
   static config is pinned by hash and every round must be signed by a key it

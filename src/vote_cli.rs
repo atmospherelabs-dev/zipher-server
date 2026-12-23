@@ -112,7 +112,7 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
             }
         }
         if !polls.is_empty() {
-            println!("\nSee one:  zipherd vote 1\nVote:     zipherd vote 1 1,17=accept others=skip");
+            println!("\nSee one:  zipherd vote 1\nVote:     zipherd vote 1 1,17=accept");
         }
         return Ok(());
     };
@@ -133,7 +133,8 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
         }
         return Ok(());
     }
-    let (round, choices) = (p["round_id"].clone(), choices(&args)?);
+    let (round, mut choices) = (p["round_id"].clone(), choices(&args)?);
+    skip_unnamed(&mut choices, yes);
     let plan = call(config, "zipherd_vote", json!([round, choices, true])).await?;
     println!("{}\nyour voting power: {}\n", clean(&plan["title"]), power(&plan["weight"]));
     for b in plan["ballot"].as_array().into_iter().flatten() {
@@ -194,6 +195,14 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
     }
 }
 
+/// A proposal not named is skipped: the ballot is shown before it is cast.
+/// With `--yes` nobody looks at it, so a missing answer stays an error.
+fn skip_unnamed(choices: &mut Value, yes: bool) {
+    if let Some(c) = choices.as_object_mut().filter(|c| !yes && !c.contains_key("others")) {
+        c.insert("others".into(), json!("skip"));
+    }
+}
+
 /// What to say about a vote these coins already cast (nothing if none).
 fn voted(p: &Value) -> &'static str {
     match (text(&p["voted"]), p["voted_here"] == json!(true)) {
@@ -232,6 +241,18 @@ mod tests {
             assert_eq!(find(&polls, name).unwrap(), &polls[i], "{name}");
         }
         assert!(find(&polls, "grants").is_err() && find(&polls, "3").is_err() && find(&polls, "42").is_err());
+    }
+
+    #[test]
+    fn proposals_not_named_are_skipped_when_someone_confirms() {
+        let with = |args: &[&str], yes: bool| {
+            let mut c = of(args).unwrap();
+            skip_unnamed(&mut c, yes);
+            c
+        };
+        assert_eq!(with(&["17=accept"], false), json!({ "17": "accept", "others": "skip" }));
+        assert_eq!(with(&["17=accept", "others=1"], false), json!({ "17": "accept", "others": 1 }));
+        assert_eq!(with(&["17=accept"], true), json!({ "17": "accept" }));
     }
 
     #[test]

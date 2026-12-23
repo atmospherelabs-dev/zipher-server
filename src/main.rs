@@ -224,7 +224,7 @@ enum Command {
         csv: bool,
     },
     /// Coinholder polls (asks the running daemon): list them, show one, or
-    /// cast this wallet's votes, e.g. `zipherd vote 1 1,17=accept others=skip`
+    /// cast this wallet's votes, e.g. `zipherd vote 1 1,17=accept`
     Vote {
         /// The poll: its number in the list, the start of its id or a part of
         /// its title. Without it, list the open polls
