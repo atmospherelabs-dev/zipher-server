@@ -399,6 +399,8 @@ async fn a_committed_send_whose_holds_were_lost_holds_its_inputs_again_at_restar
             }
         }
         lean.persist().unwrap();
+        // Which had no record of what it spends either.
+        lean.conn.execute("DELETE FROM tx_inputs", []).unwrap();
     }
     // Restart: the send log's entry was left `prepared` by the interruption,
     // and the note is free on disk.

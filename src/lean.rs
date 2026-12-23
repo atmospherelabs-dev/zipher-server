@@ -816,8 +816,9 @@ pub struct Store {
     /// Nullifier holds carried over by a rescan that are done with (see
     /// `rehold_notes`): deleted by the next persist, in the same SQLite
     /// transaction that writes the holds they became, so a crash never loses
-    /// a hold. (pool, nullifier, spender).
-    pub(crate) held_drop: Vec<(u8, Vec<u8>, Bytes32)>,
+    /// a hold. `held_drop_all` deletes them all.
+    pub(crate) held_drop: Vec<(u8, Vec<u8>)>,
+    pub(crate) held_drop_all: bool,
 }
 
 impl Store {
@@ -876,7 +877,7 @@ impl Store {
         crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         conn.execute_batch(crate::rescan::TABLES)?;
-        crate::lean_m::migrate_pczt_inputs(&conn)?;
+        crate::lean_m::migrate_tx_inputs(&conn)?;
         let mut store = Store {
             conn,
             accounts: vec![],
@@ -929,11 +930,12 @@ impl Store {
             saved_tip: None,
             saved_shards: Default::default(),
             held_drop: vec![],
+            held_drop_all: false,
         };
         store.load()?;
         // Held again before anyone can use the store, should a stop have come
         // between what freed an input and holding it again.
-        store.rehold_pczts()?;
+        store.rehold_inputs()?;
         Ok(store)
     }
 
@@ -1086,8 +1088,12 @@ impl Store {
             .query_map([], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(q);
+        let mut broken = [false; 3];
         for (pool, pos, leaves) in rows {
             let pool = Pool::from_u8(pool)?;
+            if broken[pool as usize] {
+                continue;
+            }
             let s = &mut self.shards[pool as usize];
             if u64::try_from(pos)? != s.end() {
                 // The scan and a rewind check the tree's size: they stop with
@@ -1097,7 +1103,8 @@ impl Store {
                     pool.name(),
                     s.end()
                 );
-                break;
+                broken[pool as usize] = true;
+                continue;
             }
             for leaf in leaves.chunks(32) {
                 s.leaves.push(arr(leaf)?);
@@ -1218,8 +1225,17 @@ impl Store {
     /// The node's tip at the start of a sync pass. It may be lower than the
     /// last one (a reorg onto a shorter chain); a rewind leaves it alone, so a
     /// wallet rescanning reorged blocks still counts as catching up.
+    ///
+    /// On a lower tip a send or PCZT that had expired can be mined again: it
+    /// holds its inputs again, before anyone else sees that tip.
     pub fn set_chain_tip(&mut self, tip: u32) {
+        let before = self.verified_tip();
         self.chain_tip = Some(tip);
+        if self.verified_tip() < before
+            && let Err(e) = self.rehold_inputs()
+        {
+            tracing::error!("holding again what our transactions spend on the lower chain failed: {e:#}");
+        }
     }
 
     /// Undo everything above `height` (a reorg). Fails if `height` is older
@@ -1266,18 +1282,6 @@ impl Store {
             })
             .collect::<Result<_>>()?;
         self.blocks.retain(|b| b.0 <= height);
-        // What our sends hold among the notes dropped here is held again when
-        // the scan finds them (`rehold_notes`). Unsigned PCZTs have a record
-        // of their inputs (`rehold_pczts`).
-        let parked: Vec<(Pool, Bytes32, Bytes32, u32)> = self
-            .notes
-            .iter()
-            .filter(|n| n.height > height)
-            .filter_map(|n| {
-                let holder = n.spent.map(|s| s.1).or(n.pending.map(|p| p.0))?;
-                ours.get(&holder).map(|&exp| (n.pool, n.nf, holder, exp))
-            })
-            .collect();
         self.notes.retain(|n| n.height <= height);
         for n in &mut self.notes {
             if let Some((h, txid)) = n.spent
@@ -1322,12 +1326,6 @@ impl Store {
         // their notes are saved here for the first time.
         self.rehold_notes()?;
         self.persist_with(|tx| {
-            for (pool, nf, spender, expiry) in &parked {
-                tx.execute(
-                    "INSERT OR REPLACE INTO held_nullifiers(pool, nf, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                    rusqlite::params![*pool as u8, &nf[..], &spender[..], expiry],
-                )?;
-            }
             crate::lean_h::rewind_history_rows(tx, height)?;
             tx.execute(
                 "UPDATE meta SET value = ?1 WHERE key IN ('utxos_checked_at', 'pq_checked_at') AND value > ?1",
@@ -1336,7 +1334,7 @@ impl Store {
             tx.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
             Ok(())
         })?;
-        self.rehold_pczts()?;
+        self.rehold_inputs()?;
         Ok(())
     }
 
@@ -1349,6 +1347,7 @@ impl Store {
             && self.path_dirty.is_empty()
             && self.mined_ours.is_empty()
             && self.held_drop.is_empty()
+            && !self.held_drop_all
             && (self.chain_tip.is_none() || self.chain_tip == self.saved_tip)
             && self.blocks == self.saved_blocks
             && POOLS.iter().all(|&p| {
@@ -1366,9 +1365,11 @@ impl Store {
     pub(crate) fn persist_with(&mut self, extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>) -> Result<()> {
         let tx = self.conn.transaction()?;
         extra(&tx)?;
-        for (pool, nf, spender) in &self.held_drop {
-            tx.prepare_cached("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2 AND spender = ?3")?
-                .execute(rusqlite::params![pool, nf, &spender[..]])?;
+        if self.held_drop_all {
+            tx.execute("DELETE FROM held_nullifiers", [])?;
+        }
+        for (pool, nf) in &self.held_drop {
+            tx.execute("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2", rusqlite::params![pool, nf])?;
         }
         let mut saved_shards = self.saved_shards.clone();
         {
@@ -1498,6 +1499,7 @@ impl Store {
         }
         tx.commit()?;
         self.held_drop.clear();
+        self.held_drop_all = false;
         self.saved_shards = saved_shards;
         self.saved_blocks.clone_from(&self.blocks);
         self.saved_tip = self.chain_tip.or(self.saved_tip);
@@ -1619,6 +1621,7 @@ impl Store {
                     now as i64
                 ],
             )?;
+            crate::lean_m::put_inputs(tx, &txid, expiry_height, nullifiers, prevouts)?;
             #[cfg(test)]
             if tests::CRASH_AFTER_SENT_INSERT.with(|c| c.get()) {
                 bail!("simulated crash after recording the send");
@@ -1857,7 +1860,7 @@ impl Store {
         let r = self.apply(outs)?;
         if r.is_none() {
             self.rehold_notes()?;
-            self.rehold_pczts()?;
+            self.rehold_inputs()?;
         }
         self.persist()?;
         Ok(r)
@@ -2004,14 +2007,14 @@ pub async fn scan_shared(
             drop(guard);
             break;
         }
-        let (guard, outcome, store_ms) = tokio::task::spawn_blocking(move || {
+        let (mut guard, outcome, store_ms) = tokio::task::spawn_blocking(move || {
             let mut s = guard;
             let t = Instant::now();
             let n = outs.len() as u64;
             let r = match s.apply(outs) {
                 Ok(Some(h)) => Err(anyhow::Error::msg(format!("reorg at {h}")).context(ReorgAt(h))),
                 // Held before anyone sees the notes this batch found.
-                Ok(None) => s.rehold_notes().and_then(|_| s.rehold_pczts()).and_then(|_| s.persist()).map(|_| n),
+                Ok(None) => s.rehold_notes().and_then(|_| s.rehold_inputs()).and_then(|_| s.persist()).map(|_| n),
                 Err(e) => Err(e),
             };
             // A failed apply or save may have changed memory halfway through a
@@ -2034,6 +2037,8 @@ pub async fn scan_shared(
                 let oldest = guard.blocks.front().map_or(0, |b| b.0);
                 let target = h.saturating_sub(10).max(oldest);
                 if target == oldest && last_rewind == Some(target) {
+                    // Its first blocks are in memory only, not held for anyone.
+                    guard.reload()?;
                     bail!(
                         "chain reorg deeper than the last {REORG_DEPTH} blocks kept (fork below {oldest}); \
                          stop zipherd and rebuild the wallet's store with `zipherd rescan`"
@@ -2842,15 +2847,9 @@ pub(crate) mod tests {
         let (pczt, send, expiry) = (leaf(9), leaf(8), tip + 40);
         let nf = (Pool::Sapling, s.notes[0].nf);
         crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
-        s.conn
-            .execute(
-                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
-                 VALUES (?1, x'00', ?2, ?3, 0, 0, 0)",
-                rusqlite::params![&send[..], tip, expiry],
-            )
-            .unwrap();
+        let nf = (Pool::Sapling, s.notes[1].nf);
+        record(&mut s, send, expiry, nf);
         s.set_note_pending(0, Some((pczt, expiry)));
-        s.set_note_pending(1, Some((send, expiry)));
         s.persist().unwrap();
         let fork = s.notes[0].height - 5;
         s.rewind(fork).unwrap();
@@ -2860,7 +2859,7 @@ pub(crate) mod tests {
         for batch in [again, rest] {
             s.apply(batch).unwrap();
             s.rehold_notes().unwrap();
-            s.rehold_pczts().unwrap();
+            s.rehold_inputs().unwrap();
             s.persist().unwrap();
             s.reload().unwrap();
         }
@@ -3011,7 +3010,7 @@ pub(crate) mod tests {
             let (pczt, expiry) = (leaf(9), 200);
             let nf = (Pool::Sapling, s.notes[0].nf);
             crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
-            assert_eq!(s.rehold_pczts().unwrap(), 1);
+            assert_eq!(s.rehold_inputs().unwrap(), 1);
             let fork = s.scanned_height().unwrap();
             let mut next = chain(100, 120, 10, fork + 1, &[]);
             next[1].spends.push((nf.0, nf.1, if own { pczt } else { leaf(8) }));
@@ -3035,7 +3034,7 @@ pub(crate) mod tests {
         let (pczt, expiry, other) = (leaf(9), 112, (leaf(8), 150));
         let nf = (Pool::Sapling, s.notes[0].nf);
         crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
-        s.rehold_pczts().unwrap();
+        s.rehold_inputs().unwrap();
         let none = std::collections::HashSet::new();
         let free = |s: &Store| s.spendable(s.verified_tip() + 1).count() == 1;
         assert!(!free(&s));
@@ -3061,7 +3060,7 @@ pub(crate) mod tests {
                 [&other.0[..]],
             )
             .unwrap();
-        assert_eq!(s.rehold_pczts().unwrap(), 0);
+        assert_eq!(s.rehold_inputs().unwrap(), 0);
         assert_eq!(s.notes[0].pending, Some(other));
         s.release_holds(other.0, true).unwrap();
         assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
@@ -3069,8 +3068,116 @@ pub(crate) mod tests {
         s.release_holds(pczt, false).unwrap();
         s.reload().unwrap();
         assert!(free(&s));
-        let left: i64 = s.conn.query_row("SELECT count(*) FROM pczt_inputs", [], |r| r.get(0)).unwrap();
+        let left: i64 = s.conn.query_row("SELECT count(*) FROM tx_inputs", [], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    fn record(s: &mut Store, txid: Bytes32, expiry: u32, nf: (Pool, Bytes32)) {
+        s.record_sent(txid, &[0], 100, expiry, 0, 0, &[nf], &[]).unwrap();
+    }
+
+    /// A send expires and an unsigned PCZT takes its note. On a shorter chain
+    /// both can be mined: once the PCZT is abandoned the send holds the note.
+    #[test]
+    fn an_abandoned_pczt_leaves_its_note_to_a_send_mineable_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 100, 10, 100, &[15])).unwrap();
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        let (send, pczt) = ((leaf(8), 110), (leaf(9), 150));
+        record(&mut s, send.0, send.1, nf);
+        s.apply(chain(100, 160, 10, s.scanned_height().unwrap() + 1, &[])).unwrap();
+        s.persist().unwrap();
+        crate::lean_m::put_pczt(&s.conn, &pczt.0, pczt.1, &[nf], &[]).unwrap();
+        s.rehold_inputs().unwrap();
+        assert_eq!(s.notes[0].pending, Some(pczt));
+        s.rewind(108).unwrap();
+        assert_eq!(s.notes[0].pending, Some(pczt), "not moved between two of ours");
+        s.release_holds(pczt.0, false).unwrap();
+        assert_eq!(s.notes[0].pending, Some(send));
+        s.reload().unwrap();
+        assert_eq!(s.notes[0].pending, Some(send), "in the same write");
+    }
+
+    /// Another transaction spent the note of our send in a block; a reorg
+    /// removes that block and the one the note came in. The note is the
+    /// send's as soon as it is scanned again.
+    #[test]
+    fn a_send_holds_its_note_again_after_a_reorg_undoes_a_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let blocks = || chain(10, 100, 10, 100, &[75]);
+        s.apply(blocks()).unwrap();
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        record(&mut s, leaf(8), 150, nf);
+        let mut next = chain(100, 110, 10, s.scanned_height().unwrap() + 1, &[]);
+        next[0].spends.push((nf.0, nf.1, leaf(7)));
+        s.apply(next).unwrap();
+        s.persist().unwrap();
+        s.rewind(103).unwrap();
+        assert!(s.notes.is_empty());
+        s.apply(blocks().into_iter().filter(|b| b.height > 103).collect()).unwrap();
+        s.rehold_inputs().unwrap();
+        assert_eq!(s.notes[0].pending, Some((leaf(8), 150)));
+        // Mined for good, or expired by the reorg window: forgotten.
+        let rows = |s: &Store| -> i64 { s.conn.query_row("SELECT count(*) FROM tx_inputs", [], |r| r.get(0)).unwrap() };
+        assert_eq!(rows(&s), 1);
+        let last = s.scanned_height().unwrap();
+        let mut next = chain(100, 1_250, 10, last + 1, &[]);
+        next[0].spends.push((nf.0, nf.1, leaf(8)));
+        let rest = next.split_off(REORG_DEPTH as usize);
+        s.apply(next).unwrap();
+        s.persist().unwrap();
+        s.rehold_inputs().unwrap();
+        assert_eq!(rows(&s), 1);
+        s.apply(rest).unwrap();
+        s.persist().unwrap();
+        s.rehold_inputs().unwrap();
+        assert_eq!(rows(&s), 0);
+    }
+
+    /// The node (another one, say) reports a lower tip on the same chain:
+    /// nothing is rewound, but a PCZT that had expired can be mined again.
+    #[test]
+    fn a_lower_tip_gives_an_expired_pczt_its_note_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 200, 10, 100, &[15])).unwrap();
+        s.set_chain_tip(118);
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        crate::lean_m::put_pczt(&s.conn, &leaf(9), 110, &[nf], &[]).unwrap();
+        s.set_chain_tip(112);
+        assert_eq!(s.notes[0].pending, None);
+        s.set_chain_tip(108);
+        assert_eq!(s.notes[0].pending, Some((leaf(9), 110)));
+    }
+
+    /// A gap in one pool's stored tail leaves the other pools as they are.
+    #[test]
+    fn a_gap_in_one_pools_tail_does_not_cut_the_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.persist().unwrap();
+        for pool in [Pool::Sapling, Pool::Orchard] {
+            let start = s.shards[pool as usize].end() as i64;
+            for i in 0..3 {
+                s.conn
+                    .execute(
+                        "INSERT INTO shard_tail(pool, pos, leaves) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![pool as u8, start + i, &leaf(1)[..]],
+                    )
+                    .unwrap();
+            }
+        }
+        let n = s.shards[1].leaves.len();
+        s.conn.execute("DELETE FROM shard_tail WHERE pool = 0 AND pos = 11", []).unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.shards[1].leaves.len(), n + 3);
+        s.persist().unwrap();
+        assert!(s.rewind(99).is_ok(), "what is there is enough for this one");
     }
 
     /// A PCZT made by 0.6.4 has no record of its inputs: it gets one from
@@ -3094,7 +3201,7 @@ pub(crate) mod tests {
         let fork = s.notes[0].height - 1;
         s.rewind(fork).unwrap();
         s.apply(blocks().into_iter().filter(|b| b.height > fork).collect()).unwrap();
-        s.rehold_pczts().unwrap();
+        s.rehold_inputs().unwrap();
         assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
     }
 

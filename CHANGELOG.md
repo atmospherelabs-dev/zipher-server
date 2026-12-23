@@ -26,8 +26,11 @@ Versioning](https://semver.org/).
 - An unsigned PCZT that expired holds its inputs again if the chain gets
   shorter and it can be mined again, also when another transaction had taken
   them since.
-- After a reorganization, notes held by a send are held as soon as they are
-  scanned again, not only at the end of the sync pass.
+- The same holds for sends: what they spend is held as soon as it is scanned
+  again after a reorganization, not only at the end of the sync pass, also when
+  a conflicting transaction had been mined, or when the send had expired and
+  the chain gets shorter.
+- An expired sweep of Sapling notes no longer keeps them out of the next one.
 - One unsigned PCZT whose saved copy cannot be read no longer keeps the holds
   of the others from being checked at start.
 

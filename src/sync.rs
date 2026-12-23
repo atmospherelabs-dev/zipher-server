@@ -745,7 +745,9 @@ pub(crate) fn settle_interrupted(
 /// then what unsigned PCZTs hold.
 pub(crate) async fn reconcile(config: &Config, backend: &crate::wstore::Backend, store: &Arc<Mutex<Store>>) {
     if let Err(e) = reconcile_prepared(config, backend, store).await {
+        // A PCZT being sent may be one of them: what it holds is not judged.
         tracing::error!("reconciling prepared sends failed: {e:#}");
+        return;
     }
     if let Err(e) = crate::pczt_rpc::reconcile_holds(backend, store).await {
         tracing::error!("reconciling PCZT holds failed: {e:#}");

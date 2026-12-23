@@ -368,7 +368,7 @@ impl Store {
         }
         let n = self.replace_pq_utxos_inner(reported, coinbase, Some(at))?;
         self.pq_checked_at = Some(at);
-        self.rehold_pczts()?;
+        self.rehold_inputs()?;
         Ok(n)
     }
 

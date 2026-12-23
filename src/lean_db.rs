@@ -2278,7 +2278,9 @@ pub(crate) fn sapling_sweep_notes(
         .store
         .notes
         .iter()
-        .filter(|n| n.account == account && n.pool == Pool::Sapling && n.spent.is_none() && n.pending.is_none())
+        .filter(|n| n.account == account && n.pool == Pool::Sapling && n.spent.is_none())
+        // An expired send holds nothing.
+        .filter(|n| !crate::lean_m::live(n.pending, tip + 1))
         .collect();
     all.sort_by_key(|n| (std::cmp::Reverse(n.value_zat), n.position));
     let cap = max_notes.min(crate::tx_size::max_spends().unwrap_or(usize::MAX)).max(1);

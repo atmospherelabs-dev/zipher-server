@@ -242,18 +242,21 @@ pub(crate) fn reconcile_holds(
         .query_map([], |r| r.get::<_, Vec<u8>>(0))?
         .map(|r| crate::lean::arr(&r?))
         .collect::<anyhow::Result<_>>()?;
+    let ours: std::collections::HashSet<Bytes32> = store
+        .notes
+        .iter()
+        .filter(|n| n.account == account)
+        .filter_map(|n| n.pending)
+        .chain(store.utxos.iter().filter(|u| store.taddrs[u.addr].account == account).filter_map(|u| u.pending))
+        .map(|(t, _)| t)
+        .collect();
     let mut released = 0;
     for txid in holds {
         if sent.contains(&txid) || open.iter().any(|(t, _, _)| *t == txid) {
             continue;
         }
         // The node store may be shared: another wallet's PCZTs are not ours to settle.
-        let ours = store.notes.iter().any(|n| n.account == account && n.pending.is_some_and(|(t, _)| t == txid))
-            || store
-                .utxos
-                .iter()
-                .any(|u| store.taddrs[u.addr].account == account && u.pending.is_some_and(|(t, _)| t == txid));
-        if ours {
+        if ours.contains(&txid) {
             let n = release(store, txid)?;
             tracing::warn!(
                 "unsigned PCZT {}: its {n} input(s) were held but the PCZT was never kept (interrupted); released",
@@ -262,14 +265,20 @@ pub(crate) fn reconcile_holds(
             released += n;
         }
     }
+    let t = store.conn.unchecked_transaction()?;
     for (txid, pczt, expiry) in open {
         // One past its expiry is kept by the reorg window, as `Store::pczts`.
         let over = expiry.saturating_add(crate::lean::REORG_DEPTH) < target;
         let Some(pczt) = pczt.as_ref().filter(|_| !over && !sent.contains(txid)) else { continue };
-        let (nfs, prevouts) = spends(pczt)?;
-        crate::lean_m::put_pczt(&store.conn, txid, *expiry, &nfs, &prevouts)?;
+        match spends(pczt) {
+            Ok((nfs, prevouts)) => crate::lean_m::put_pczt(&t, txid, *expiry, &nfs, &prevouts)?,
+            Err(e) => {
+                tracing::error!("what unsigned PCZT {} spends cannot be read: {e:#}", crate::history::display_hex(txid))
+            }
+        }
     }
-    let reheld = store.rehold_pczts()?;
+    t.commit()?;
+    let reheld = store.rehold_inputs()?;
     if reheld > 0 {
         tracing::warn!("{reheld} input(s) of open PCZTs were not held; held again");
     }
