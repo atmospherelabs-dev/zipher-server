@@ -49,17 +49,36 @@ fn static_sources(network: &crate::net::Network) -> anyhow::Result<&'static [&'s
 }
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20);
+/// The most a voting service's answer may weigh: the round list has every
+/// round there ever was (8 MB on the test service in 2026), a marker is tiny.
+const FETCH_MAX: usize = 64 << 20;
+const MARKER_MAX: usize = 64 << 10;
+/// Per server, and for all of a poll's markers: whether the coins voted is
+/// good to know, not worth a call that never ends.
+const MARKER_TIMEOUT: Duration = Duration::from_secs(6);
+const MARKERS_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// A vote chain round is open for voting in this status.
 const ROUND_ACTIVE: u64 = 1;
 
 async fn fetch(http: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
-    let resp = http.get(url).send().await.map_err(|e| e.to_string())?;
+    fetch_up_to(http, url, FETCH_MAX).await
+}
+
+async fn fetch_up_to(http: &reqwest::Client, url: &str, max: usize) -> Result<Vec<u8>, String> {
+    let mut resp = http.get(url).send().await.map_err(|e| e.to_string())?;
     let status = resp.status();
     if !status.is_success() {
         return Err(format!("HTTP {status}"));
     }
-    resp.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+    let mut body = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if body.len() + chunk.len() > max {
+            return Err(format!("the answer is larger than {max} bytes"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 /// The authenticated voting config: the pinned static config from the first
@@ -102,20 +121,100 @@ async fn resolve_config(
     Ok(config)
 }
 
-/// The vote chain's rounds, from the first vote server that answers.
-async fn fetch_rounds(http: &reqwest::Client, config: &ResolvedVotingConfig) -> anyhow::Result<Vec<Value>> {
-    let mut failures = Vec::new();
-    for server in &config.vote_servers {
-        let url = format!("{}/shielded-vote/v1/rounds", server.url.trim_end_matches('/'));
-        match fetch(http, &url).await.and_then(|b| serde_json::from_slice::<Value>(&b).map_err(|e| e.to_string())) {
-            Ok(v) => {
-                let rounds = v.get("rounds").and_then(Value::as_array).cloned().unwrap_or_default();
-                return Ok(rounds);
-            }
-            Err(e) => failures.push(format!("{}: {e}", server.label)),
+/// The part of a round a ballot depends on. The signed config covers only the
+/// round's id and key, not its proposals or options.
+fn round_terms(r: &Value) -> Vec<&Value> {
+    const TERMS: [&str; 9] = [
+        "vote_round_id",
+        "ea_pk",
+        "status",
+        "title",
+        "proposals",
+        "snapshot_height",
+        "vote_end_time",
+        "nc_root",
+        "nullifier_imt_root",
+    ];
+    TERMS.iter().map(|k| &r[*k]).collect()
+}
+
+/// The rounds of `answers` (one list per server) that `need` servers describe
+/// alike, and whether some round is still short of that.
+fn agreed_rounds(answers: &[Vec<Value>], need: usize) -> (Vec<Value>, bool) {
+    let (mut agreed, mut open): (Vec<Value>, bool) = (vec![], false);
+    for r in answers.iter().flatten() {
+        let terms = round_terms(r);
+        if agreed.iter().any(|a| round_terms(a) == terms) {
+            continue;
+        }
+        if answers.iter().filter(|a| a.iter().any(|o| round_terms(o) == terms)).count() >= need {
+            agreed.push(r.clone());
+        } else {
+            open = true;
         }
     }
-    anyhow::bail!("no vote server answered: {}", failures.join("; "))
+    (agreed, open)
+}
+
+/// The signed rounds of the vote chain as two vote servers describe them (when
+/// there are two), so that one wrong server cannot swap what an option means.
+async fn fetch_rounds(http: &reqwest::Client, config: &ResolvedVotingConfig) -> anyhow::Result<Vec<Value>> {
+    let signed = config
+        .authenticated_rounds
+        .iter()
+        .map(|a| (B64.encode(hex::decode(&a.round_id).unwrap_or_default()), B64.encode(&a.ea_pk)))
+        .collect();
+    let servers: Vec<_> = config.vote_servers.iter().map(|s| (s.label.clone(), s.url.clone())).collect();
+    signed_rounds(http, &servers, signed).await
+}
+
+/// `servers` as (label, URL), `signed` as (round id, key) in base64.
+async fn signed_rounds(
+    http: &reqwest::Client,
+    servers: &[(String, String)],
+    signed: Arc<[(String, String)]>,
+) -> anyhow::Result<Vec<Value>> {
+    let need = 2.min(servers.len());
+    let mut servers = servers.iter();
+    let mut asked = tokio::task::JoinSet::new();
+    let (mut answers, mut failures) = (vec![], vec![]);
+    let mut want = need.max(1);
+    loop {
+        // Two at first; another for each that fails, or that disagrees.
+        while answers.len() + asked.len() < want {
+            let Some((label, url)) = servers.next() else { break };
+            let url = format!("{}/shielded-vote/v1/rounds", url.trim_end_matches('/'));
+            let (http, label, signed) = (http.clone(), label.clone(), Arc::clone(&signed));
+            asked.spawn(async move {
+                let body = fetch(&http, &url).await.map_err(|e| format!("{label}: {e}"))?;
+                let mut v: Value = serde_json::from_slice(&body).map_err(|e| format!("{label}: {e}"))?;
+                let Value::Array(mut rounds) = v["rounds"].take() else {
+                    return Err(format!("{label}: the answer lists no rounds"));
+                };
+                rounds.retain(|r| signed.iter().any(|(id, key)| r["vote_round_id"] == **id && r["ea_pk"] == **key));
+                Ok(rounds)
+            });
+        }
+        match asked.join_next().await {
+            Some(answer) => match answer.map_err(|e| e.to_string()).and_then(|a| a) {
+                Ok(rounds) => answers.push(rounds),
+                Err(e) => failures.push(e),
+            },
+            None if answers.len() < need.max(1) => anyhow::bail!(
+                "{} of the {} vote servers needed to confirm a poll answered: {}",
+                answers.len(),
+                need.max(1),
+                failures.join("; ")
+            ),
+            None => {
+                let (agreed, open) = agreed_rounds(&answers, need);
+                if !open || servers.len() == 0 {
+                    return Ok(agreed);
+                }
+                want = answers.len() + 1;
+            }
+        }
+    }
 }
 
 /// Where the vote chain keeps `marker` once it is used in `round_id`:
@@ -133,7 +232,8 @@ async fn server_holds(http: &reqwest::Client, server: &str, key: &[u8]) -> Optio
         .append_pair("data", &key)
         .finish();
     let url = format!("{}/cosmos/base/tendermint/v1beta1/abci_query?{query}", server.trim_end_matches('/'));
-    let v: Value = serde_json::from_slice(&fetch(http, &url).await.ok()?).ok()?;
+    let body = tokio::time::timeout(MARKER_TIMEOUT, fetch_up_to(http, &url, MARKER_MAX)).await.ok()?.ok()?;
+    let v: Value = serde_json::from_slice(&body).ok()?;
     let height = v["height"].as_str().and_then(|h| h.parse::<u64>().ok()).unwrap_or(0);
     if v["code"] != json!(0) || height == 0 || v["key"] != json!(key) {
         return None;
@@ -145,19 +245,28 @@ async fn server_holds(http: &reqwest::Client, server: &str, key: &[u8]) -> Optio
     }
 }
 
-/// Whether the chain holds `key`. "Used" needs two servers to agree (when
-/// there are two), so one wrong server cannot keep a wallet from voting; an
-/// unused marker costs one request.
+/// Whether the chain holds `key`, as two servers say (when there are two): one
+/// that is wrong or behind neither keeps a wallet from voting nor hides a vote.
 async fn chain_holds(http: &reqwest::Client, servers: &[String], key: &[u8]) -> Option<bool> {
-    let mut used = 0;
-    for server in servers {
-        match server_holds(http, server, key).await {
-            Some(false) => return if used == 0 { Some(false) } else { None },
-            Some(true) => used += 1,
-            None => continue,
+    let need = 2.min(servers.len());
+    let mut said = [0, 0];
+    let mut count = |held: Option<bool>| {
+        let held = held?;
+        said[usize::from(held)] += 1;
+        (said[usize::from(held)] == need).then_some(held)
+    };
+    let (first, rest) = servers.split_at(need);
+    if let [a, b] = first {
+        let (a, b) = tokio::join!(server_holds(http, a, key), server_holds(http, b, key));
+        if let Some(held) = count(a).or_else(|| count(b)) {
+            return Some(held);
         }
-        if used == 2.min(servers.len()) {
-            return Some(true);
+    } else if let [only] = first {
+        return server_holds(http, only, key).await;
+    }
+    for server in rest {
+        if let Some(held) = count(server_holds(http, server, key).await) {
+            return Some(held);
         }
     }
     None
@@ -166,6 +275,15 @@ async fn chain_holds(http: &reqwest::Client, servers: &[String], key: &[u8]) -> 
 /// Whether the wallet's coins have voted in a poll, from any app: "yes",
 /// "no", "partly" (some of its ballots) or "unknown" (no usable answer).
 async fn voted_status(http: &reqwest::Client, servers: &[String], round_id: &str, markers: &[Vec<u8>]) -> &'static str {
+    tokio::time::timeout(MARKERS_TIMEOUT, check_markers(http, servers, round_id, markers)).await.unwrap_or("unknown")
+}
+
+async fn check_markers(
+    http: &reqwest::Client,
+    servers: &[String],
+    round_id: &str,
+    markers: &[Vec<u8>],
+) -> &'static str {
     let mut found = Vec::new();
     let mut checks = tokio::task::JoinSet::new();
     let servers: Arc<[String]> = servers.into();
@@ -203,7 +321,9 @@ fn own_ballot(datadir: &std::path::Path, held: &crate::vote_cast::SnapshotNotes,
         // Unreadable: leave the decision to the voting library.
         return (true, false);
     };
-    let bundles = db.get_bundle_count(round_id).unwrap_or(0);
+    let Ok(bundles) = db.get_bundle_count(round_id) else {
+        return (true, false);
+    };
     (bundles > 0, (0..bundles).any(|b| db.load_van_position(round_id, b).is_ok()))
 }
 
@@ -211,16 +331,18 @@ const ALREADY_VOTED: &str = "these coins have already voted in this poll, from t
                              stands, and no other is counted";
 
 fn http_client(state: &Arc<AppState>) -> Result<reqwest::Client, RpcError> {
-    let build = || -> anyhow::Result<reqwest::Client> {
-        let mut b = crate::proxy::http_builder(state.config.proxy.as_deref())?;
-        if let Some(ca) = &state.config.voting_ca {
-            for cert in crate::config::NodeCa::certificates(&ca.pem)? {
-                b = b.add_root_certificate(cert);
-            }
+    client(state.config.voting_ca.as_ref(), state.config.proxy.as_deref()).map_err(RpcError::from)
+}
+
+fn client(ca: Option<&crate::config::NodeCa>, proxy: Option<&str>) -> anyhow::Result<reqwest::Client> {
+    // No redirects: one to this machine would not go through the proxy.
+    let mut b = crate::proxy::http_builder(proxy)?.redirect(reqwest::redirect::Policy::none());
+    if let Some(ca) = ca {
+        for cert in crate::config::NodeCa::certificates(&ca.pem)? {
+            b = b.add_root_certificate(cert);
         }
-        Ok(b.timeout(FETCH_TIMEOUT).user_agent(concat!("zipherd/", env!("CARGO_PKG_VERSION"))).build()?)
-    };
-    build().map_err(RpcError::from)
+    }
+    Ok(b.timeout(FETCH_TIMEOUT).user_agent(concat!("zipherd/", env!("CARGO_PKG_VERSION"))).build()?)
 }
 
 /// The voting library's HTTP transport: the public roots, plus
@@ -395,7 +517,12 @@ pub async fn zipherd_listpolls(state: &Arc<AppState>, params: &[Value]) -> RpcRe
 // ---------------------------------------------------------------------------
 // Casting votes.
 
-/// A vote run in progress or finished, by wallet and round.
+/// What the jobs of the wallet in `datadir` start with.
+fn job_prefix(datadir: &std::path::Path) -> String {
+    format!("{}\n", datadir.display())
+}
+
+/// A vote run in progress or finished, by data directory, wallet and round.
 #[derive(Clone)]
 struct VoteJob {
     running: bool,
@@ -452,10 +579,12 @@ const OTHERS: &str = "others";
 
 fn open_round(config: &ResolvedVotingConfig, rounds: &[Value], round_id: &str) -> Result<OpenRound, RpcError> {
     let b64 = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).and_then(|v| B64.decode(v).ok());
-    let r = rounds
-        .iter()
-        .find(|r| b64(r, "vote_round_id").map(hex::encode).as_deref() == Some(round_id))
-        .ok_or_else(|| RpcError::new(code::INVALID_PARAMETER, "no such poll on the vote chain"))?;
+    let r = rounds.iter().find(|r| b64(r, "vote_round_id").map(hex::encode).as_deref() == Some(round_id)).ok_or_else(
+        || {
+            let m = "no such signed poll on the vote chain, or its vote servers do not describe it alike";
+            RpcError::new(code::INVALID_PARAMETER, m)
+        },
+    )?;
     let ea_pk = b64(r, "ea_pk").unwrap_or_default();
     if !config.authenticated_rounds.iter().any(|a| a.round_id == round_id && a.ea_pk == ea_pk) {
         return Err(RpcError::new(code::INVALID_PARAMETER, "this poll is not signed by the voting config's keys"));
@@ -529,7 +658,8 @@ fn option_named(p: &Proposal, text: &str) -> Result<u32, String> {
         found = fit(&|l| l.starts_with(&t));
     }
     if found.is_empty() {
-        found = fit(&|l| t.starts_with(l));
+        // Whole words: "note" is not a longer "no".
+        found = fit(&|l| t.strip_prefix(l).is_some_and(|rest| !rest.starts_with(char::is_alphanumeric)));
     }
     let all = || p.options.iter().enumerate().map(|(i, o)| format!("{i} = {o}")).collect::<Vec<_>>().join("; ");
     match found[..] {
@@ -560,7 +690,7 @@ fn parse_choices(v: &Value, proposals: &[Proposal]) -> Result<Vec<zcash_voting::
             continue;
         };
         let decision = match c {
-            Value::String(s) if s == "skip" => Decision::Skipped,
+            Value::String(s) if s.trim().eq_ignore_ascii_case("skip") => Decision::Skipped,
             Value::String(s) => Decision::Choice(option_named(p, s).map_err(bad)?),
             c => {
                 let i = c.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| {
@@ -598,7 +728,20 @@ fn ballot_json(intents: &[zcash_voting::prelude::BallotIntent], proposals: &[Pro
         }
     };
     let title = |id: u32| proposals.iter().find(|p| p.id == id).map(|p| p.title.clone());
-    let row = |i: &zcash_voting::prelude::BallotIntent| json!({ "id": i.proposal_id, "title": title(i.proposal_id), "vote": vote(i.proposal_id, &i.decision), "skipped": !matches!(i.decision, Decision::Choice(_)) });
+    let row = |i: &zcash_voting::prelude::BallotIntent| {
+        // As `zipherd_vote` takes it: what was shown is what can be cast.
+        let choice = match i.decision {
+            Decision::Choice(n) => json!(n),
+            _ => json!("skip"),
+        };
+        json!({
+            "id": i.proposal_id,
+            "title": title(i.proposal_id),
+            "vote": vote(i.proposal_id, &i.decision),
+            "choice": choice,
+            "skipped": !matches!(i.decision, Decision::Choice(_)),
+        })
+    };
     json!(intents.iter().map(row).collect::<Vec<_>>())
 }
 
@@ -673,12 +816,10 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     let network = state.config.chain.network();
     let vnet =
         crate::vote_cast::voting_network(&network).ok_or_else(|| misc("coinholder voting has no regtest service"))?;
-    let seed = state.keystore.seed().await;
-    if seed.is_none() && !dry_run {
-        return Err(RpcError::new(
-            code::UNLOCK_NEEDED,
-            "Error: Please enter the wallet passphrase with walletpassphrase first.",
-        ));
+    let locked =
+        || RpcError::new(code::UNLOCK_NEEDED, "Error: Please enter the wallet passphrase with walletpassphrase first.");
+    if !dry_run && state.keystore.seed().await.is_none() {
+        return Err(locked());
     }
 
     let http = http_client(state)?;
@@ -733,15 +874,20 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     }
 
     let ballot = ballot_json(&intents, &round.proposals);
-    let Some(seed) = seed.filter(|_| !dry_run) else {
+    if dry_run {
         return Ok(json!({
             "round_id": round_id, "title": round.title, "ends": round.ends, "status": "dry_run",
             "ballot": ballot, "weight": summary, "voted": voted,
         }));
-    };
+    }
+    // Only now: a wallet locked while the servers were asked (a caller that
+    // gave up locks it again) casts nothing.
+    let seed = state.keystore.seed().await.ok_or_else(locked)?;
 
-    let key = format!("{}:{round_id}", crate::vote_cast::wallet_id(&seed_fingerprint, account_index));
-    if jobs().lock().map_err(|_| misc("vote jobs poisoned"))?.get(&key).is_some_and(|j| j.running) {
+    let voter = format!("{}:{round_id}", crate::vote_cast::wallet_id(&seed_fingerprint, account_index));
+    let key = format!("{}{voter}", job_prefix(&state.config.datadir));
+    let running = |(k, j): (&String, &VoteJob)| j.running && k.ends_with(&voter);
+    if jobs().lock().map_err(|_| misc("vote jobs poisoned"))?.iter().any(running) {
         return Err(misc("a vote for this poll is already running (see zipherd_votestatus)"));
     }
 
@@ -880,6 +1026,9 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             }
         });
         let report = RoundDriver::new(&executor).run(&host, &control, &steps).await;
+        // Nothing is signed from here on, for days: let go of the seed.
+        drop(host);
+        drop(executor);
         let mut summary = report_json(&report);
         // Once the delegation and every vote are on chain the ballot is cast:
         // what remains is the helpers revealing shares at staggered times (for
@@ -906,7 +1055,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         }
         tracing::info!(
             "zipherd_vote {}: voted {voted} in {}s, {}",
-            &key,
+            key.rsplit(':').next().unwrap_or_default(),
             now_secs().saturating_sub(started),
             summary["quiescence"]
         );
@@ -950,15 +1099,17 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
 
 /// `zipherd_votestatus ( "round_id" )`: the vote runs this process started,
 /// for one poll or all.
-pub async fn zipherd_votestatus(_state: &Arc<AppState>, params: &[Value]) -> RpcResult {
+pub async fn zipherd_votestatus(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     let round = match params {
         [] => None,
         [Value::String(r)] => Some(r.to_ascii_lowercase()),
         _ => return Err(RpcError::new(code::INVALID_PARAMETER, "usage: zipherd_votestatus ( \"round_id\" )")),
     };
     let jobs = jobs().lock().map_err(|_| misc("vote jobs poisoned"))?;
+    let own = job_prefix(&state.config.datadir);
     let out: Vec<Value> = jobs
         .iter()
+        .filter(|(k, _)| k.starts_with(&own))
         .filter(|(k, _)| round.as_deref().is_none_or(|r| k.ends_with(&format!(":{r}"))))
         .map(|(k, j)| {
             json!({
@@ -1071,13 +1222,111 @@ mod tests {
         assert_eq!(voted_status(http, &[dead, broken], &round, a).await, "unknown");
     }
 
+    #[test]
+    fn a_word_that_only_starts_like_an_option_is_not_it() {
+        let p = Proposal { id: 1, title: "P".into(), options: vec!["Yes".into(), "No".into()] };
+        assert_eq!(option_named(&p, "no - too early"), Ok(1));
+        for bad in ["not yes", "nope", "yesterday"] {
+            assert!(option_named(&p, bad).is_err(), "{bad}");
+        }
+        assert_eq!(votes(json!({ "others": " Skip " })).unwrap(), votes(json!({ "others": "skip" })).unwrap());
+    }
+
+    #[test]
+    fn a_poll_counts_as_two_servers_describe_it() {
+        let round = |options: [&str; 2], status: u64| json!({ "vote_round_id": "cg==", "status": status, "proposals": [{ "id": 1, "options": options }] });
+        let (real, swapped) = (round(["Accept", "Reject"], 1), round(["Reject", "Accept"], 1));
+        let answers = [vec![swapped.clone()], vec![real.clone()], vec![real.clone()]];
+        assert_eq!(agreed_rounds(&answers[..2], 2), (vec![], true), "one against one: ask on");
+        assert_eq!(agreed_rounds(&answers, 2).0, [real.clone()]);
+        assert_eq!(agreed_rounds(&answers[1..], 2), (vec![real.clone()], false));
+        assert_eq!(agreed_rounds(&answers[1..2], 1), (vec![real.clone()], false), "a single server set up");
+        assert_eq!(agreed_rounds(&[vec![real.clone()], vec![round(["Accept", "Reject"], 2)]], 2).0, [] as [Value; 0]);
+        let twice = [vec![swapped.clone(), swapped], vec![real]];
+        assert_eq!(agreed_rounds(&twice, 2).0, [] as [Value; 0], "one server saying it twice");
+    }
+
+    #[tokio::test]
+    async fn a_failing_or_wrong_server_is_outvoted_by_the_next() {
+        let server = async |answer: Value| {
+            let app = axum::Router::new()
+                .route("/shielded-vote/v1/rounds", axum::routing::get(move || async move { axum::Json(answer) }));
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+            ("server".to_string(), url)
+        };
+        let round = |id: &str, a: &str| json!({ "vote_round_id": id, "ea_pk": "a2V5", "proposals": [a] });
+        let real = round("cg==", "Accept");
+        let good = server(json!({ "rounds": [real, round("dW5zaWduZWQ=", "x")] })).await;
+        let wrong = server(json!({ "rounds": [round("cg==", "Reject")] })).await;
+        let empty = server(json!({})).await;
+        let dead = ("dead".to_string(), "http://127.0.0.1:1".to_string());
+        let http = client(None, None).unwrap();
+        let signed: Arc<[_]> = vec![("cg==".to_string(), "a2V5".to_string())].into();
+        let ask = async |servers: &[&(String, String)]| {
+            let servers: Vec<_> = servers.iter().map(|s| (*s).clone()).collect();
+            signed_rounds(&http, &servers, Arc::clone(&signed)).await.map_err(|e| e.to_string())
+        };
+        let real = vec![real];
+        assert_eq!(ask(&[&good, &good]).await, Ok(real.clone()), "without the round nobody signed");
+        assert_eq!(ask(&[&good]).await, Ok(real.clone()));
+        assert_eq!(ask(&[&wrong, &good, &dead, &empty, &good]).await, Ok(real));
+        assert_eq!(ask(&[&wrong, &good]).await, Ok(vec![]));
+        assert!(ask(&[&good, &dead, &empty]).await.unwrap_err().starts_with("1 of the 2 vote servers"));
+        assert!(ask(&[]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn an_endless_or_redirecting_answer_is_refused() {
+        use axum::{Router, body::Body, response::Redirect, routing::get};
+        let chunk = || Ok::<_, std::io::Error>(vec![b' '; 1 << 20]);
+        let app = Router::new()
+            .route("/endless", get(move || async move { Body::from_stream(futures_util::stream::repeat_with(chunk)) }))
+            .route("/away", get(|| async { Redirect::temporary("/small") }))
+            .route("/small", get(|| async { "ok" }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let at = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let http = client(None, None).unwrap();
+        assert_eq!(fetch(&http, &format!("{at}/small")).await.unwrap(), b"ok");
+        assert!(fetch_up_to(&http, &format!("{at}/endless"), 3 << 20).await.unwrap_err().contains("larger than"));
+        assert!(fetch(&http, &format!("{at}/away")).await.is_err());
+    }
+
+    /// A server that takes the connection and never answers delays the check,
+    /// it does not decide it.
+    #[tokio::test]
+    async fn a_silent_or_lagging_server_does_not_hide_a_vote() {
+        let (marker, round) = (vec![1u8; 32], "ab".repeat(32));
+        let used = vec![marker_key(&round, &marker).unwrap()];
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mute = format!("http://{}", silent.local_addr().unwrap());
+        let (a, b, behind) =
+            (vote_server(used.clone(), false).await, vote_server(used, false).await, vote_server(vec![], false).await);
+        let http = reqwest::Client::new();
+        let status = async |servers: &[&String]| {
+            let servers: Vec<String> = servers.iter().map(|s| s.to_string()).collect();
+            voted_status(&http, &servers, &round, std::slice::from_ref(&marker)).await
+        };
+        assert_eq!(status(&[&behind, &a, &b]).await, "yes");
+        assert_eq!(status(&[&behind, &a]).await, "unknown");
+        assert_eq!(status(&[&mute, &a, &b]).await, "yes");
+    }
+
+    #[test]
+    fn a_wallet_sees_its_own_votes_only() {
+        let (a, b) = (job_prefix(std::path::Path::new("/d")), job_prefix(std::path::Path::new("/d/wallets/hot")));
+        assert!(!format!("{b}zipherd:x:0:r").starts_with(&a) && !format!("{a}zipherd:x:0:r").starts_with(&b));
+    }
+
     /// Against the live voting services (run with `--ignored`): the pinned
     /// static config resolves, every open round is signed by its trusted
     /// keys, and each one parses into what `zipherd_vote` needs.
     #[tokio::test]
     #[ignore = "needs network access to the live voting services"]
     async fn live_voting_services_resolve_and_open_rounds_parse() {
-        let http = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build().unwrap();
+        let http = client(None, None).unwrap();
         for network in [crate::net::Network::MainNetwork, crate::net::Network::TestNetwork] {
             let config = resolve_config(&http, &network, None).await.unwrap();
             assert!(!config.vote_servers.is_empty() && !config.pir_endpoints.is_empty());
@@ -1115,7 +1364,7 @@ mod tests {
     async fn live_voting_through_a_proxy() {
         use zcash_voting::HelperTransport as _;
         let proxy = crate::proxy::parse(&std::env::var("ZIPHERD_TEST_PROXY").expect("ZIPHERD_TEST_PROXY")).unwrap();
-        let http = crate::proxy::http_builder(Some(&proxy)).unwrap().timeout(FETCH_TIMEOUT).build().unwrap();
+        let http = client(None, Some(&proxy)).unwrap();
         let network = crate::net::Network::MainNetwork;
         let config = resolve_config(&http, &network, None).await.unwrap();
         assert!(!fetch_rounds(&http, &config).await.unwrap().is_empty());

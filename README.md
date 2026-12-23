@@ -1022,17 +1022,19 @@ paid, so keep your own address-to-customer records.
   5 notes and counts in units of 0.125 ZEC, so many small notes can weigh
   less than their sum). `voted` says whether those coins have already voted,
   from any app: the vote chain is asked for the marker a ballot of theirs
-  would leave, which nobody can link to a coin without the viewing key.
+  would leave, which nobody can link to a coin without the viewing key (the
+  vote servers do see which markers one connection asks for). Polls and
+  markers count as two vote servers describe them.
   `zipherd_vote "round_id" {"proposal_id"|"others":
   option|"skip", ...} ( dry_run )` casts the wallet's votes (an option is its
   index or its text, every proposal needs an answer, and `dry_run` only shows
   the ballot in words): it delegates the
-  snapshot notes to a voting key for that poll (derived from the seed, so a
-  restore recovers it), then proves and submits each vote and the helper
+  snapshot notes to a voting key for that poll, then proves and submits each vote and the helper
   shares that keep it private until the tally. A ballot takes under a minute
   on a recent laptop and runs in the background; `zipherd_votestatus
   ( "round_id" )` follows it, and calling `zipherd_vote` again with the same
-  ballot resumes it. In a terminal,
+  ballot resumes it, from the data directory it started in (`voting.sqlite`
+  is needed; the seed alone cannot finish a ballot). In a terminal,
   `zipherd vote` lists the polls, `zipherd vote 1` shows the first and
   `zipherd vote 1 1,17=accept` shows that ballot, asks, casts it and follows
   it; a proposal you do not name is skipped (`others=reject` answers the

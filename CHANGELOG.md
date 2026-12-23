@@ -23,7 +23,14 @@ Versioning](https://semver.org/).
 
 - `zipherd_vote` refuses a ballot that leaves a proposal without an answer and
   names it. It used to start and stop without casting anything.
-- `zipherd_votestatus` says when the coins had already voted in the poll.
+- `zipherd_votestatus` says when the coins had already voted in the poll, and
+  lists the votes of its own wallet only.
+- A poll's proposals and options count as two vote servers describe them, so
+  one wrong server cannot swap what an option means. Answers of the voting
+  service are limited in size and not followed to another address.
+- `zipherd_vote` casts nothing if the wallet was locked while the servers were
+  asked, and lets go of the seed once the votes are cast instead of keeping it
+  while their shares are delivered.
 - Far less is written to disk. Every sync pass used to rewrite the current part
   of each note commitment tree (up to 2 MiB per pool) and the last 101 blocks,
   also with nothing new. A pass now writes nothing when nothing changed, and a

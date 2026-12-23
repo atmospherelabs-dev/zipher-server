@@ -9,7 +9,8 @@ use std::io::{IsTerminal, Write};
 use zeroize::Zeroizing;
 
 /// How long the wallet stays unlocked for a vote whose passphrase was asked.
-const UNLOCK_SECS: u32 = 900;
+/// The run keeps its own copy, so this only covers starting it.
+const UNLOCK_SECS: u32 = 120;
 
 /// `1,17=accept others=reject` as the choices of `zipherd_vote`.
 fn choices(args: &[String]) -> Result<Value> {
@@ -162,10 +163,15 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
         }
     }
     let locked = unlock(config).await?;
-    let cast = call(config, "zipherd_vote", json!([round, choices])).await;
-    // The run has its own copy of what it signs with.
-    if locked {
-        call(config, "walletlock", json!([])).await?;
+    // The ballot as it was shown, not the words again.
+    let cast = tokio::select! {
+        cast = call(config, "zipherd_vote", json!([round, as_shown(&plan["ballot"])?])) => cast,
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!(
+            "stopped before the vote was known to have started: see zipherd_votestatus"
+        )),
+    };
+    if locked && let Err(e) = call(config, "walletlock", json!([])).await {
+        eprintln!("The wallet could not be locked again ({e:#}); it locks by itself in {UNLOCK_SECS} seconds.");
     }
     cast?;
     let mut stage = String::new();
@@ -201,6 +207,13 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
             stage = now;
         }
     }
+}
+
+/// The choices of a ballot that was shown, by number.
+fn as_shown(ballot: &Value) -> Result<Value> {
+    let row = |b: &Value| Some((b["id"].as_u64()?.to_string(), b.get("choice")?.clone()));
+    let rows = ballot.as_array().context("zipherd showed no ballot")?;
+    rows.iter().map(row).collect::<Option<Map<_, _>>>().map(Value::Object).context("zipherd is older than this command")
 }
 
 /// How much of a ballot is answered, for the question before it is cast.
@@ -256,6 +269,13 @@ mod tests {
             assert_eq!(find(&polls, name).unwrap(), &polls[i], "{name}");
         }
         assert!(find(&polls, "grants").is_err() && find(&polls, "3").is_err() && find(&polls, "42").is_err());
+    }
+
+    #[test]
+    fn what_was_shown_is_what_is_cast() {
+        let ballot = json!([{ "id": 1, "vote": "Accept", "choice": 0 }, { "id": 17, "choice": "skip" }]);
+        assert_eq!(as_shown(&ballot).unwrap(), json!({"1": 0, "17": "skip"}));
+        assert!(as_shown(&json!([{ "id": 1, "vote": "Accept" }])).is_err() && as_shown(&Value::Null).is_err());
     }
 
     #[test]

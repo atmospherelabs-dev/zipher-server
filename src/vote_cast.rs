@@ -15,7 +15,7 @@
 //!   pipeline (setup, proof, signature) through its public calls;
 //! - a software SpendAuth signer from the unlocked seed;
 //! - the voting hotkey, derived from the seed and the round id, so no new
-//!   secret is stored and a restored seed recovers the round's state.
+//!   secret is stored.
 //!
 //! The voting database is a sidecar file in the datadir (`voting.sqlite`).
 
@@ -66,7 +66,8 @@ pub fn voting_power(held: &SnapshotNotes, network: &Network) -> anyhow::Result<(
 }
 
 /// The marker the vote chain records when a ballot of this account is cast in
-/// `round_id`, one per ballot bundle (its first note's governance nullifier).
+/// `round_id`, one per ballot bundle (the governance nullifier
+/// of its largest note, which every way of bundling keeps).
 /// Every wallet with these keys derives the same ones, so they tell whether
 /// the coins voted from another app. Without the viewing key nobody can link
 /// one to a note.
@@ -79,7 +80,7 @@ pub fn ballot_markers(held: &SnapshotNotes, network: &Network, round_id: &str) -
     let (infos, _) = note_infos(held, network)?;
     let mut markers = Vec::new();
     for bundle in zcash_voting::round::note_bundles(&infos)? {
-        if let Some(note) = bundle.first() {
+        if let Some(note) = bundle.iter().max_by_key(|n| (n.value, std::cmp::Reverse(n.position))) {
             // An Orchard viewing key is ak, nk, rivk.
             markers.push(zcash_voting::governance::derive_gov_nullifier(&fvk[32..64], &dom, &note.nullifier)?);
         }
