@@ -621,7 +621,8 @@ const TAIL_LEAVES: usize = 128;
 /// block then writes its own leaves, not the up to 2 MiB of the shard.
 ///
 /// `shards` is what 0.6.4 and earlier read and write (the whole shard in one
-/// row), so going back to one of them needs no conversion.
+/// row), so going back to one of them needs no conversion. Any SQLite can open
+/// a store with it (`ORDER BY` inside `group_concat` needs 3.44 to parse).
 const SHARD_TABLES: &str = "
     CREATE TABLE IF NOT EXISTS shard_base(
       pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
@@ -633,8 +634,8 @@ const SHARD_TABLES: &str = "
     CREATE VIEW IF NOT EXISTS shards AS
       SELECT pool, slot, start, completed_at, ommers,
              CASE WHEN slot = 0 AND EXISTS (SELECT 1 FROM shard_tail t WHERE t.pool = b.pool)
-                  THEN unhex(hex(leaves) || (SELECT group_concat(hex(t.leaves), '' ORDER BY t.pos)
-                                             FROM shard_tail t WHERE t.pool = b.pool))
+                  THEN unhex(hex(leaves) || (SELECT group_concat(x, '') FROM (SELECT hex(t.leaves) AS x FROM shard_tail t
+                                               WHERE t.pool = b.pool ORDER BY t.pos)))
                   ELSE leaves END AS leaves
       FROM shard_base b;
     CREATE TRIGGER IF NOT EXISTS shards_delete INSTEAD OF DELETE ON shards BEGIN
@@ -1226,16 +1227,17 @@ impl Store {
     /// last one (a reorg onto a shorter chain); a rewind leaves it alone, so a
     /// wallet rescanning reorged blocks still counts as catching up.
     ///
-    /// On a lower tip a send or PCZT that had expired can be mined again: it
-    /// holds its inputs again, before anyone else sees that tip.
-    pub fn set_chain_tip(&mut self, tip: u32) {
-        let before = self.verified_tip();
-        self.chain_tip = Some(tip);
-        if self.verified_tip() < before
+    /// On another tip other transactions of ours can be mined: what they spend
+    /// is held for them before anyone sees that tip, or the tip stays as it is.
+    pub fn set_chain_tip(&mut self, tip: u32) -> Result<()> {
+        let (before, was) = (self.verified_tip(), self.chain_tip.replace(tip));
+        if self.verified_tip() != before
             && let Err(e) = self.rehold_inputs()
         {
-            tracing::error!("holding again what our transactions spend on the lower chain failed: {e:#}");
+            self.chain_tip = was;
+            return Err(e.context("holding what our transactions spend at the node's new tip"));
         }
+        Ok(())
     }
 
     /// Undo everything above `height` (a reorg). Fails if `height` is older
@@ -3127,16 +3129,16 @@ pub(crate) mod tests {
         let rows = |s: &Store| -> i64 { s.conn.query_row("SELECT count(*) FROM tx_inputs", [], |r| r.get(0)).unwrap() };
         assert_eq!(rows(&s), 1);
         let last = s.scanned_height().unwrap();
-        let mut next = chain(100, 1_250, 10, last + 1, &[]);
+        let mut next = chain(100, 1_600, 10, last + 1, &[]);
         next[0].spends.push((nf.0, nf.1, leaf(8)));
         let rest = next.split_off(REORG_DEPTH as usize);
         s.apply(next).unwrap();
         s.persist().unwrap();
-        s.rehold_inputs().unwrap();
+        s.prune_inputs().unwrap();
         assert_eq!(rows(&s), 1);
         s.apply(rest).unwrap();
         s.persist().unwrap();
-        s.rehold_inputs().unwrap();
+        s.prune_inputs().unwrap();
         assert_eq!(rows(&s), 0);
     }
 
@@ -3147,14 +3149,100 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut s = new_store(&dir, 10, 99);
         s.apply(chain(10, 200, 10, 100, &[15])).unwrap();
-        s.set_chain_tip(118);
+        s.set_chain_tip(118).unwrap();
         s.persist().unwrap();
         let nf = (Pool::Sapling, s.notes[0].nf);
         crate::lean_m::put_pczt(&s.conn, &leaf(9), 110, &[nf], &[]).unwrap();
-        s.set_chain_tip(112);
+        s.set_chain_tip(112).unwrap();
         assert_eq!(s.notes[0].pending, None);
-        s.set_chain_tip(108);
+        s.set_chain_tip(108).unwrap();
         assert_eq!(s.notes[0].pending, Some((leaf(9), 110)));
+    }
+
+    /// What a transaction spends is forgotten only with a height that is
+    /// saved: a stop before that leaves the height, and the record, as before.
+    #[test]
+    fn a_batch_that_is_not_saved_forgets_no_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 100, 10, 100, &[15])).unwrap();
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        record(&mut s, leaf(8), 110, nf);
+        s.apply(chain(100, 2_600, 10, s.scanned_height().unwrap() + 1, &[])).unwrap();
+        assert!(s.scanned_height().unwrap() > 110 + REORG_DEPTH);
+        s.rehold_inputs().unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.notes[0].pending, Some((leaf(8), 110)));
+        let rows: i64 = s.conn.query_row("SELECT count(*) FROM tx_inputs", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 1);
+    }
+
+    /// A tip whose holds cannot be saved is not taken over: the pass fails,
+    /// and the next one tries again.
+    #[test]
+    fn a_tip_whose_holds_cannot_be_saved_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 200, 10, 100, &[15])).unwrap();
+        s.set_chain_tip(118).unwrap();
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        crate::lean_m::put_pczt(&s.conn, &leaf(9), 110, &[nf], &[]).unwrap();
+        s.conn
+            .execute_batch("CREATE TRIGGER full BEFORE UPDATE ON notes BEGIN SELECT RAISE(ABORT, 'full'); END")
+            .unwrap();
+        s.set_chain_tip(108).unwrap_err();
+        assert_eq!((s.chain_tip, s.notes[0].pending), (Some(118), None));
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        s.set_chain_tip(108).unwrap();
+        assert_eq!(s.notes[0].pending, Some((leaf(9), 110)));
+    }
+
+    /// Of two sends spending one note, the later one takes it over as soon as
+    /// the node's tip passes the expiry of the first, also with no new block.
+    #[test]
+    fn a_higher_tip_moves_a_note_to_the_send_still_mineable() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 200, 10, 100, &[15])).unwrap();
+        s.set_chain_tip(108).unwrap();
+        s.persist().unwrap();
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        record(&mut s, leaf(9), 150, nf);
+        record(&mut s, leaf(8), 110, nf);
+        assert_eq!(s.notes[0].pending, Some((leaf(8), 110)));
+        s.set_chain_tip(112).unwrap();
+        assert_eq!(s.notes[0].pending, Some((leaf(9), 150)));
+    }
+
+    /// Nothing of a removed account is left for one that gets its id.
+    #[test]
+    fn a_removed_account_leaves_no_sends_or_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.add_account(AccountRow {
+            id: 0,
+            name: None,
+            ufvk: String::new(),
+            birthday: 1,
+            seed_fingerprint: None,
+            zip32_index: None,
+        })
+        .unwrap();
+        s.apply(chain(10, 100, 10, 100, &[15, 25])).unwrap();
+        s.persist().unwrap();
+        let nf = |s: &Store, i: usize| (Pool::Sapling, s.notes[i].nf);
+        let (sent, unsigned) = (nf(&s, 0), nf(&s, 1));
+        s.record_sent(leaf(8), &[0], 100, 0, 0, 0, &[sent], &[(leaf(5), 0)]).unwrap();
+        crate::lean_m::put_pczt(&s.conn, &leaf(9), 150, &[unsigned], &[]).unwrap();
+        s.rehold_inputs().unwrap();
+        s.persist().unwrap();
+        s.remove_account(0).unwrap();
+        for table in ["sent_txs", "tx_inputs", "pczt_holds", "held_outpoints", "held_nullifiers"] {
+            let n: i64 = s.conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(n, 0, "{table}");
+        }
     }
 
     /// A gap in one pool's stored tail leaves the other pools as they are.

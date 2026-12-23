@@ -256,6 +256,9 @@ impl Registry {
             _ => None,
         };
         let _loading = self.loading.lock().await;
+        if *self.shared.shutdown.borrow() {
+            bail!("zipherd is stopping");
+        }
         if self.loaded.read().await.contains_key(name) {
             bail!("Wallet \"{name}\" is already loaded");
         }
@@ -413,7 +416,8 @@ impl Registry {
 
     /// Stop every wallet's sync (daemon shutdown).
     pub async fn shutdown(&self) {
-        // One being opened is stopped too.
+        // One being opened is stopped too, and none is opened after this.
+        self.shared.shutdown.send_replace(true);
         let _loading = self.loading.lock().await;
         let all: Vec<Loaded> = std::mem::take(&mut *self.loaded.write().await).into_values().collect();
         for l in all {

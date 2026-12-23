@@ -368,7 +368,6 @@ impl Store {
         }
         let n = self.replace_pq_utxos_inner(reported, coinbase, Some(at))?;
         self.pq_checked_at = Some(at);
-        self.rehold_inputs()?;
         Ok(n)
     }
 
@@ -386,6 +385,7 @@ impl Store {
         // `zipherd rescan` carrying a hold over).
         let tx = self.conn.unchecked_transaction()?;
         let held = self.held_outpoints(at)?;
+        let claims = self.claims(None)?;
         let keys: std::collections::HashMap<&str, &PqKey> = self.pq_keys.iter().map(|k| (&k.address[..], k)).collect();
         let mut next = vec![];
         let mut seen = std::collections::HashSet::new();
@@ -405,10 +405,11 @@ impl Store {
                 height: r.height,
                 account: k.account,
                 key: k.index,
-                pending: self.listed_hold(
+                pending: self.next_hold(
                     &(r.txid, r.index),
                     old.get(&(r.txid, r.index)).and_then(|o| o.0).or_else(|| held.get(&(r.txid, r.index)).copied()),
                     at,
+                    &claims,
                 ),
                 coinbase: coinbase
                     .get(&(r.txid, r.index))

@@ -31,6 +31,13 @@ Versioning](https://semver.org/).
   a conflicting transaction had been mined, or when the send had expired and
   the chain gets shorter.
 - An expired sweep of Sapling notes no longer keeps them out of the next one.
+- A sweep of Sapling notes is checked like every other send before it is
+  recorded: it is built again if one of its notes was spent or held meanwhile.
+- A PCZT that was sent and refused by the node for good no longer holds its
+  inputs again after a restart.
+- Removing an account also removes its recorded sends and holds.
+- Opening a wallet no longer holds up calls to the others, and none is opened
+  once zipherd is stopping.
 - One unsigned PCZT whose saved copy cannot be read no longer keeps the holds
   of the others from being checked at start.
 

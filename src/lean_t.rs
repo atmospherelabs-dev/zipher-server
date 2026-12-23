@@ -488,7 +488,6 @@ impl Store {
         }
         let changed = self.replace_utxos_inner(reported, coinbase, Some(at))?;
         self.utxos_checked_at = Some(at);
-        self.rehold_inputs()?;
         Ok(changed)
     }
 
@@ -530,6 +529,7 @@ impl Store {
     ) -> Result<bool> {
         let tx = self.conn.unchecked_transaction()?;
         let held = self.held_outpoints(at)?;
+        let claims = self.claims(None)?;
         // Memory changes only once the coins are saved: after a failed save it
         // still has every hold that is on disk.
         let mut next: Vec<TUtxo> = vec![];
@@ -558,10 +558,11 @@ impl Store {
                 height: r.height,
                 coinbase: is_cb,
                 addr,
-                pending: self.listed_hold(
+                pending: self.next_hold(
                     &(r.txid, r.index),
                     prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
                     at,
+                    &claims,
                 ),
             });
         }
@@ -1223,7 +1224,7 @@ mod tests {
         // wallet's scanned height.
         {
             let mut g = shared.lock().await;
-            g.set_chain_tip(990);
+            g.set_chain_tip(990).unwrap();
             g.utxos_checked_at = Some(980);
         }
         crate::lean::scan_shared(&client, NET, 1_001, 1_000, &shared).await.unwrap();
@@ -1262,7 +1263,7 @@ mod tests {
             })
             .unwrap();
             s.blocks.push_back((1_020, vec![1; 32], [0; 3]));
-            s.set_chain_tip(1_020);
+            s.set_chain_tip(1_020).unwrap();
             let coin = json!({"address": r0[0].address, "txid": hex::encode([1u8; 32]), "outputIndex": 0, "script": "",
                               "satoshis": 100_000, "height": 900});
             let app = Router::new().route(
@@ -1578,7 +1579,7 @@ mod tests {
         s.ensure_gap(&NET).unwrap();
         let pczt = [9u8; 32];
         let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
-        s.set_chain_tip(1_050);
+        s.set_chain_tip(1_050).unwrap();
         s.blocks.push_back((1_050, vec![1; 32], [0; 3]));
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_049).unwrap();
         s.mark_utxos_pending(pczt, 1_050, &[([1; 32], 0)]).unwrap();
@@ -1597,7 +1598,7 @@ mod tests {
         assert!(!s.utxo_held(s.utxos[0].pending, s.verified_tip() + 1), "listed at its expiry: free");
         // Forgotten once no reorg can revive it.
         let end = 1_050 + crate::lean::REORG_DEPTH;
-        s.set_chain_tip(end);
+        s.set_chain_tip(end).unwrap();
         s.blocks.push_back((end, vec![2; 32], [0; 3]));
         s.drop_gone(&empty, &empty).unwrap();
         assert_eq!(s.utxos[0].pending, None);
@@ -1618,7 +1619,7 @@ mod tests {
         record_send(&s, send, 1_050);
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
         s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
-        s.set_chain_tip(1_200);
+        s.set_chain_tip(1_200).unwrap();
         s.blocks.push_back((1_200, vec![1; 32], [0; 3]));
         s.replace_utxos_at(&[], &HashMap::new(), 1_048).unwrap();
         s.utxos_checked_at = Some(1_030); // what a rewind leaves
@@ -1771,7 +1772,7 @@ mod tests {
             }
             s.replace_utxos_at(&u, &no_coinbase(&u), 1_002).unwrap();
             assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
-            s.set_chain_tip(1_060);
+            s.set_chain_tip(1_060).unwrap();
             s.blocks.push_back((1_060, vec![1; 32], [0; 3]));
             s.replace_utxos_at(&u, &no_coinbase(&u), 1_060).unwrap();
             assert_eq!(s.utxos[0].pending, other, "listed {listed}");
@@ -1843,7 +1844,7 @@ mod tests {
         for h in [1_049, 1_050] {
             s.blocks.push_back((h, vec![1; 32], [0; 3]));
         }
-        s.set_chain_tip(1_050);
+        s.set_chain_tip(1_050).unwrap();
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
         s.rehold_sends(&NET).unwrap();
         assert_eq!(s.utxos[0].pending, Some((*other.txid().as_ref(), 1_100)), "expired: not ours again");
@@ -1853,6 +1854,43 @@ mod tests {
         let empty = HashSet::new();
         s.drop_gone(&empty, &empty).unwrap();
         assert_eq!(s.utxos[0].pending, Some((id, 1_050)));
+    }
+
+    /// A send made before 0.6.5, already expired when it was installed, or
+    /// dropped as invalid: what it spends is recorded at the start, and on a
+    /// lower tip, or revived, it takes over from an unsigned PCZT released.
+    #[test]
+    fn sends_of_an_older_build_get_their_coins_back_too() {
+        for dropped in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = store(&dir);
+            s.ensure_gap(&NET).unwrap();
+            let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+            let ours = spender(&[([1; 32], 0)], 1_050);
+            let id: Bytes32 = *ours.txid().as_ref();
+            let mut raw = vec![];
+            ours.write(&mut raw).unwrap();
+            record_send(&s, id, 1_050);
+            s.conn.execute("UPDATE sent_txs SET raw = ?1, dropped = ?2", rusqlite::params![&raw, dropped]).unwrap();
+            s.conn.execute("DELETE FROM tx_inputs", []).unwrap();
+            let pczt = [9; 32];
+            crate::lean_m::put_pczt(&s.conn, &pczt, 1_100, &[], &[([1; 32], 0)]).unwrap();
+            for h in [1_051, 1_052] {
+                s.blocks.push_back((h, vec![1; 32], [0; 3]));
+            }
+            s.set_chain_tip(1_052).unwrap();
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_052).unwrap();
+            assert_eq!(s.utxos[0].pending, Some((pczt, 1_100)));
+            crate::wstore::prepare_store(&mut s, &NET).unwrap();
+            s.set_chain_tip(1_045).unwrap();
+            if dropped {
+                s.hold_own(&ours, true).unwrap();
+            }
+            assert_eq!(s.utxos[0].pending, Some((pczt, 1_100)), "not moved between two of ours");
+            s.release_holds(pczt, false).unwrap();
+            assert_eq!(s.utxos[0].pending, Some((id, 1_050)), "dropped: {dropped}");
+        }
     }
 
     /// A mempool transaction itself expired takes over nothing: an expired
@@ -1869,7 +1907,7 @@ mod tests {
         s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
         s.see_mempool(&[&spender(&[([1; 32], 0)], 1_045)]).unwrap();
         s.blocks.push_back((1_050, vec![1; 32], [0; 3]));
-        s.set_chain_tip(1_050);
+        s.set_chain_tip(1_050).unwrap();
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
         s.hold_mempool_spends().unwrap();
         assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
@@ -1937,7 +1975,7 @@ mod tests {
         s.ensure_gap(&NET).unwrap();
         record_send(&s, [9; 32], 1_050);
         s.mark_utxos_pending([9; 32], 1_050, &[([1; 32], 0)]).unwrap();
-        s.set_chain_tip(1_060);
+        s.set_chain_tip(1_060).unwrap();
         s.blocks.push_back((1_060, vec![1; 32], [0; 3]));
         s.replace_utxos_at(&[], &HashMap::new(), 1_060).unwrap();
         let tx = spender(&[([1; 32], 0)], 1_100);
@@ -1971,7 +2009,7 @@ mod tests {
         let (mut s, _) = store(&dir);
         s.ensure_gap(&NET).unwrap();
         s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
-        s.set_chain_tip(1_002);
+        s.set_chain_tip(1_002).unwrap();
         let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
         s.replace_utxos_at(&[], &HashMap::new(), 1_002).unwrap();
         assert_eq!(s.utxos_checked_at, Some(1_000));
@@ -1986,7 +2024,7 @@ mod tests {
         let (mut s, _) = store(&dir);
         s.ensure_gap(&NET).unwrap();
         s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
-        s.set_chain_tip(1_002);
+        s.set_chain_tip(1_002).unwrap();
         s.persist().unwrap();
         for key in ["utxos_checked_at", "pq_checked_at"] {
             s.record_checked_at(key, 1_002).unwrap();
@@ -2173,7 +2211,7 @@ mod tests {
         s.ensure_gap(&NET).unwrap();
         let u = vec![utxo(&s, 0, 0, 1, 100_000, 1_006), utxo(&s, 0, 0, 2, 70_000, 1_004)];
         s.blocks.push_back((1_010, vec![1; 32], [0; 3]));
-        s.set_chain_tip(1_004);
+        s.set_chain_tip(1_004).unwrap();
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_004).unwrap();
         assert_eq!(s.total_balance(0, 0).unwrap().0, 70_000);
         let all = CoinbaseFilter::AllTransparentOutputs;

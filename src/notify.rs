@@ -1730,7 +1730,7 @@ mod tests {
         record_history(&mut ev, &read, &n).unwrap();
         assert_eq!(reversed_count(&ev), 0, "the deposit at 160 is not reached yet");
         // The pass records the node's tip, 155: caught up, and 160 is gone.
-        store.set_chain_tip(155);
+        store.set_chain_tip(155).unwrap();
         let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
         let read = read_history(&ops, None, 10, net).unwrap().unwrap();
         record_history(&mut ev, &read, &n).unwrap();
@@ -1756,7 +1756,7 @@ mod tests {
         let read = read_history(&ops, None, 10, net).unwrap().unwrap();
         record_history(&mut ev, &read, &n).unwrap();
         assert_eq!(reversed_count(&ev), 0, "rescanning: not yet");
-        store.set_chain_tip(155);
+        store.set_chain_tip(155).unwrap();
         assert_eq!(store.chain_tip, Some(155), "the node's tip, lower than before");
         let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
         let read = read_history(&ops, None, 10, net).unwrap().unwrap();
@@ -1845,7 +1845,7 @@ mod tests {
         record_history(&mut ev, &read, &n).unwrap();
         assert_eq!(kinds(&ev), vec!["deposit.pending".to_string()]);
         // Blocks keep coming while the backlog is fetched; the node's tip passes 190.
-        store.set_chain_tip(200);
+        store.set_chain_tip(200).unwrap();
         let ops = crate::wstore::LeanOps { store: &mut store, network: net, account: Some(0) };
         let read = read_history(&ops, ev.scan_start().unwrap(), 10, net).unwrap().unwrap();
         record_history(&mut ev, &read, &n).unwrap();

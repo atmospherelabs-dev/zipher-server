@@ -276,6 +276,25 @@ impl Store {
         self.abort_pq_discovery(id);
         self.pq_discovery.remove(&id);
         let t = self.conn.unchecked_transaction()?;
+        // Its sends and unsigned PCZTs, with what they hold: nothing of them
+        // may be held for, or shown to, a later account with this id.
+        t.execute(
+            "CREATE TEMP TABLE gone_txs AS SELECT txid FROM sent_txs WHERE account = ?1
+             UNION SELECT txid FROM pczt_holds WHERE txid IN (
+               SELECT pending_txid FROM notes WHERE account = ?1 UNION SELECT pending_txid FROM utxos WHERE account = ?1
+               UNION SELECT pending_txid FROM pq_utxos WHERE account = ?1)",
+            [id],
+        )?;
+        for (table, col) in [
+            ("tx_inputs", "txid"),
+            ("pczt_holds", "txid"),
+            ("held_outpoints", "spender"),
+            ("held_nullifiers", "spender"),
+            ("sent_txs", "txid"),
+        ] {
+            t.execute(&format!("DELETE FROM {table} WHERE {col} IN (SELECT txid FROM gone_txs)"), [])?;
+        }
+        t.execute("DROP TABLE gone_txs", [])?;
         for sql in [
             "DELETE FROM notes WHERE account = ?1",
             "DELETE FROM utxos WHERE account = ?1",

@@ -501,6 +501,8 @@ const HISTORY_RULES: u32 = 3;
 /// those `store_raw_txs` does not keep.
 pub(crate) fn prepare_store(store: &mut Store, network: &Network) -> Result<()> {
     reclassify_history(store, network)?;
+    // Before the wallet takes any call.
+    store.rehold_sends(network)?;
     let freed = store.free_raw()?;
     if freed > 0 {
         tracing::info!(

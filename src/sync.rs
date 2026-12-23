@@ -610,7 +610,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             status.write().await.set_tip(BlockHeight::from_u32(tip));
             // Before scanning: an event scan or settlement during this pass
             // (or after it fails midway) sees the wallet as catching up.
-            shared.lock().await.set_chain_tip(tip);
+            shared.lock().await.set_chain_tip(tip)?;
             replaced_tip(&client, shared, tip).await?;
             // Once per store: v7 coinbase flags an earlier build stored wrong.
             crate::lean_cb::recheck_logged(&client, config.chain.network(), shared).await;
