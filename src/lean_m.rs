@@ -1181,7 +1181,7 @@ async fn fetch_mempool(client: &NodeClient, txids: Vec<Bytes32>) -> Vec<(Bytes32
 
 /// What a mempool transaction turned out to be, read without the store's lock.
 enum Fetched {
-    Read(Transaction, Vec<u8>, Vec<crate::lean_h::Decrypted>),
+    Read(Box<Transaction>, Vec<u8>, Vec<crate::lean_h::Decrypted>),
     /// Not given, or not the transaction asked for: asked for again.
     Missing,
     /// This build cannot read it.
@@ -1218,7 +1218,7 @@ pub async fn refresh_mempool(
                 Some((_, tx)) if *tx.txid().as_ref() != txid => Fetched::Missing,
                 Some((raw, tx)) => {
                     let outs = with.decrypt(&network, None, tip, &tx);
-                    Fetched::Read(tx, raw, outs)
+                    Fetched::Read(Box::new(tx), raw, outs)
                 }
             };
             (txid, f)
@@ -1238,7 +1238,7 @@ pub async fn refresh_mempool(
         let mut txs = vec![];
         for (txid, f) in read {
             match f {
-                Fetched::Read(tx, raw, outs) => txs.push((tx, raw, outs)),
+                Fetched::Read(tx, raw, outs) => txs.push((*tx, raw, outs)),
                 Fetched::Missing => {
                     store.mempool_retry.insert(txid);
                 }
