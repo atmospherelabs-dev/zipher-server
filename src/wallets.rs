@@ -216,6 +216,9 @@ impl Registry {
         if name != DEFAULT {
             check_name(name)?;
         }
+        if *self.shared.shutdown.borrow() {
+            bail!("zipherd is stopping");
+        }
         if self.loaded.read().await.contains_key(name) {
             bail!("Wallet \"{name}\" is already loaded");
         }

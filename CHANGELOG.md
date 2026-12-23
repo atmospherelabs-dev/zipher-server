@@ -18,6 +18,11 @@ Versioning](https://semver.org/).
 
 ### Fixed
 
+- zipherd starts again with `compact_blocks` set. It stopped at once with
+  "there is no reactor running".
+- A coin that several transactions spend is not free for a moment when one of
+  them is released or leaves the mempool, while a block that no coin listing
+  has covered yet may hold another.
 - After a chain reorganization, the notes and coins an unsigned PCZT spends
   stay held for it. They looked free until a restart if the reorganization
   removed the block they came in, or undid a transaction that had spent them,

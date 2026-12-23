@@ -406,6 +406,8 @@ fn main() -> Result<()> {
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     note_select::set_mode(config.note_selection);
     let rt = tokio::runtime::Runtime::new()?;
+    // The gRPC connection to `compact_blocks` needs the runtime when it is made.
+    let _in_runtime = rt.enter();
     let command = cli.command.unwrap_or(Command::Run);
     // Test networks: take NU8 from the node before anything parses blocks or
     // derives post-quantum keys. Sync passes keep following it. Mainnet: check

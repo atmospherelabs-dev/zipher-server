@@ -1232,7 +1232,7 @@ impl Store {
     pub fn set_chain_tip(&mut self, tip: u32) -> Result<()> {
         let (before, was) = (self.verified_tip(), self.chain_tip.replace(tip));
         if self.verified_tip() != before
-            && let Err(e) = self.rehold_inputs()
+            && let Err(e) = self.rehold_inputs().and_then(|_| self.hold_mempool_spends())
         {
             self.chain_tip = was;
             return Err(e.context("holding what our transactions spend at the node's new tip"));
@@ -1611,8 +1611,9 @@ impl Store {
         }
         let written = self.persist_with(|tx| {
             tx.execute(
-                "INSERT OR IGNORE INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                // One dropped as invalid before and sent again counts again.
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT(txid) DO UPDATE SET dropped = 0",
                 rusqlite::params![
                     &txid[..],
                     raw,
