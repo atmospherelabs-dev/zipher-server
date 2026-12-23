@@ -36,6 +36,11 @@ Versioning](https://semver.org/).
 - A PCZT that was sent and refused by the node for good no longer holds its
   inputs again after a restart.
 - Removing an account also removes its recorded sends and holds.
+- `unloadwallet` waits for the calls and background work running on the wallet,
+  and later calls that had found it before are refused (-18). They could go on
+  with the old copy next to the one loaded again, and not see what it held. It
+  also locks the wallet, and finishes when its caller disconnects: the wallet
+  could not be loaded again until a restart.
 - Opening a wallet no longer holds up calls to the others, and none is opened
   once zipherd is stopping.
 - One unsigned PCZT whose saved copy cannot be read no longer keeps the holds

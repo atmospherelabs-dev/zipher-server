@@ -399,7 +399,10 @@ pub async fn zipherd_payout(state: &Arc<AppState>, ctx: &Ctx, params: &[Value]) 
 /// Build the batch's remaining transactions in the background.
 fn kick(state: &Arc<AppState>, id: &str) {
     let (st, id) = (Arc::clone(state), id.to_string());
+    // Unloaded meanwhile: the stored batch goes on once it is loaded again.
+    let Ok(guard) = state.enter() else { return };
     tokio::spawn(async move {
+        let _guard = guard;
         if let Err(e) = run_batch(&st, &id).await {
             tracing::warn!("payout {id}: {}", e.message);
         }

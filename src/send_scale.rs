@@ -195,6 +195,7 @@ async fn app_state(config: crate::config::Config, store: Store, seed: SecretVec<
         events: Arc::new(std::sync::Mutex::new(events)),
         backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(store)),
         mining: Default::default(),
+        in_use: Default::default(),
     });
     state.keystore.unlock_with_seed(seed).await;
     state

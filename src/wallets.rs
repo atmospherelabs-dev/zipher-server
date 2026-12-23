@@ -321,6 +321,7 @@ impl Registry {
             events,
             backend,
             mining: Default::default(),
+            in_use: Default::default(),
         });
         crate::mining::spawn(Arc::clone(&state), stop.subscribe());
         self.loaded.write().await.insert(name.to_string(), Loaded { state: Arc::clone(&state), stop, sync });
@@ -337,8 +338,9 @@ impl Registry {
         Ok(())
     }
 
-    /// Stop wallet `name`'s sync and forget it until it is loaded again. A
-    /// send already running finishes first (it holds the send lock).
+    /// Stop wallet `name`'s sync and forget it until it is loaded again.
+    /// Calls and sends already running finish first; later ones that found it
+    /// before are refused. The wallet is locked.
     pub async fn unload(&self, name: &str) -> Result<()> {
         if name == DEFAULT {
             bail!("The default wallet cannot be unloaded");
@@ -350,9 +352,15 @@ impl Registry {
             self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.insert(name.to_string());
             l
         };
+        l.state.in_use.close();
         stop_wallet(&l.stop, l.sync, &l.state.send_lock).await;
+        l.state.in_use.idle().await;
+        // Its seed and the key discovery an unlock started end with it (a vote
+        // under way goes on: it has its own files and job list).
+        let locked = crate::send_rpc::walletlock(&l.state).await;
         self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.remove(name);
         self.set_autoload(name, false)?;
+        locked.map_err(|e| anyhow!("locking wallet \"{name}\": {}", e.message))?;
         tracing::info!("wallet \"{name}\" unloaded");
         Ok(())
     }

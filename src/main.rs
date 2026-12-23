@@ -22,6 +22,7 @@ mod fixture;
 mod health;
 mod history;
 mod history_rpc;
+mod in_use;
 mod lean;
 mod lean_a;
 mod lean_addr;
