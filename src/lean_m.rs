@@ -1198,13 +1198,13 @@ pub async fn refresh_mempool(
 ) -> Result<MempoolStats> {
     use rayon::prelude::*;
     let ids = mempool_ids(client).await?;
-    let (sent, new, keys, tip) = {
+    let (new, keys, tip) = {
         let mut store = shared.lock().await;
         store.mempool_reading = true;
         let sent = store.sent_txids()?;
         let new: Vec<Bytes32> =
             ids.iter().filter(|t| !store.mempool_seen.contains(*t) && !sent.contains(*t)).copied().collect();
-        (sent, new, store.tx_keys(&network)?, store.chain_tip.or(store.scanned_height()))
+        (new, store.tx_keys(&network)?, store.chain_tip.or(store.scanned_height()))
     };
     let mut stats = MempoolStats { in_mempool: ids.len(), fetched: new.len(), ..Default::default() };
     let fetched = fetch_mempool(client, new).await;
@@ -1233,6 +1233,8 @@ pub async fn refresh_mempool(
         let same_keys = std::sync::Arc::ptr_eq(&current, &keys);
         // Looked at from here on, whatever the rest of the pass does (a reload
         // of the store meanwhile clears this with what was learned).
+        // Our sends as of now: one dropped meanwhile is read on the next pass.
+        let sent = store.sent_txids()?;
         store.mempool_seen.extend(ids.intersection(&sent));
         store.mempool_retry.clear();
         let mut txs = vec![];

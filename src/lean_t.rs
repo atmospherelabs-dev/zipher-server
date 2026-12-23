@@ -1970,6 +1970,78 @@ mod tests {
         assert_eq!(s.utxos.len(), 1);
     }
 
+    /// So does the height of one that 0.6.3 saved above the scanned height.
+    #[test]
+    fn a_saved_listing_height_above_the_scanned_one_does_not_block_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_002);
+        s.persist().unwrap();
+        for key in ["utxos_checked_at", "pq_checked_at"] {
+            s.record_checked_at(key, 1_002).unwrap();
+        }
+        drop(s);
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!((s.utxos_checked_at, s.pq_checked_at), (Some(1_000), Some(1_000)));
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
+        assert_eq!(s.utxos.len(), 1);
+    }
+
+    /// A send of ours dropped while the mempool is being read is not marked
+    /// as looked at: the next pass reads it and holds what it spends.
+    #[tokio::test]
+    async fn a_send_dropped_during_a_mempool_pass_is_read_on_the_next() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        let ours = spender(&[([1; 32], 0)], 1_040);
+        let id: Bytes32 = *ours.txid().as_ref();
+        record_send(&s, id, 1_040);
+        s.hold_spent_by(&ours).unwrap();
+        let other = spender(&[([0x44; 32], 0)], 1_040);
+        let raw = |tx: &zcash_primitives::transaction::Transaction| {
+            let mut raw = vec![];
+            tx.write(&mut raw).unwrap();
+            (tx.txid().to_string(), hex::encode(raw))
+        };
+        let (ours, other) = (raw(&ours), raw(&other));
+        let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+        let node = shared.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let (node, ours, other) = (node.clone(), ours.clone(), other.clone());
+                async move {
+                    let result = if v["method"] == "getrawmempool" {
+                        json!([ours.0, other.0])
+                    } else if v["params"][0] == json!(ours.0) {
+                        json!(ours.1)
+                    } else {
+                        // Found dead while the other is fetched.
+                        node.lock().await.release_holds(id, true).unwrap();
+                        json!(other.1)
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": null}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+        assert_eq!(shared.lock().await.utxos[0].pending, None);
+        crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+        assert_eq!(shared.lock().await.utxos[0].pending, Some((id, 1_040)));
+    }
+
     /// A pass that changes nothing writes nothing: neither the coins nor what
     /// left the mempool.
     #[test]

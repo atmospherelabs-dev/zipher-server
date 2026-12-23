@@ -1008,7 +1008,12 @@ impl Store {
         drop(q);
         self.new_from = self.notes.len();
         self.load_transparent()?;
-        self.load_pq()
+        self.load_pq()?;
+        // 0.6.3 saved the node's height, which may be above what is scanned:
+        // it would refuse every listing until the scan gets there.
+        self.utxos_checked_at = self.utxos_checked_at.map(|h| self.listing_height(h));
+        self.pq_checked_at = self.pq_checked_at.map(|h| self.listing_height(h));
+        Ok(())
     }
 
     /// Height and hash (internal byte order) of the last scanned block.

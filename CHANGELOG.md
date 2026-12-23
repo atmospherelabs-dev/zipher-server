@@ -50,6 +50,9 @@ Versioning](https://semver.org/).
 - With the node behind the wallet, transparent and post-quantum coins and
   `z_gettotalbalance` no longer include outputs mined above the node's tip at
   `minconf` 0.
+- A send dropped as invalid that the node still lists in its mempool holds its
+  inputs again on the next pass, also if it was dropped while the mempool was
+  being read.
 - `zipherd rescan` no longer counts holds long expired.
 
 ### Changed
