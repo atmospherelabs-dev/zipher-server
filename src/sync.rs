@@ -497,7 +497,7 @@ async fn node_changed(config: &Config, backend: &crate::wstore::Backend) {
         let (scanned, ours, seen) = {
             let store = h.store.lock().await;
             let ours = store.blocks.iter().rev().find(|b| b.0 == tip).map(|b| b.1.clone());
-            (store.scanned_height(), ours, ids == store.mempool_seen)
+            (store.scanned_height(), ours, store.mempool_current(&ids))
         };
         if scanned.is_some_and(|s| tip > s) {
             return;
@@ -543,6 +543,7 @@ async fn replaced_tip(client: &crate::node_rpc::NodeClient, shared: &crate::lean
         }
         // Saved by the rewind itself.
         store.rewind(fork)?;
+        store.rehold_sends(&client.network())?;
     }
     Ok(())
 }

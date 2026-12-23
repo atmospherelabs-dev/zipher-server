@@ -2117,15 +2117,20 @@ async fn revive(
     store: &std::sync::Mutex<crate::store::Store>,
     txid: &str,
 ) -> anyhow::Result<()> {
+    // Its inputs first: interrupted in between, the send is still invalid here
+    // and the next pass does both again. (The caller has the send lock.)
     let raw = {
-        let mut s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
-        if !s.revive(txid)? {
+        let s = store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?;
+        if !s.may_revive(txid)? {
             return Ok(());
         }
         s.send_raw(txid)?.map(|(raw, _)| raw)
     };
     if let Some(raw) = raw {
         crate::wstore::with_once(config, backend, move |w| w.revive_send(&raw)).await?;
+    }
+    if !store.lock().map_err(|_| anyhow::anyhow!("store poisoned"))?.revive(txid)? {
+        return Ok(());
     }
     tracing::warn!("invalid send {txid} can be mined again; rebroadcasting it");
     Ok(())

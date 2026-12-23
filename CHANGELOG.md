@@ -6,6 +6,62 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-23
+
+### Fixed
+
+- Inputs of mempool transactions that do not involve the wallet are no longer
+  written to disk.
+  Each of their transparent (and post-quantum) inputs was saved on its own,
+  0.1 to 1 ms each depending on the disk, while other calls waited: anyone's
+  consolidation of 1,000 inputs could stall the wallet for up to a second.
+- A transaction missing from the node's mempool list that the node still has
+  in its mempool keeps its hold on the notes and coins it spends. One that is
+  only in a block of an abandoned chain releases them; without an expiry
+  height it held them for good.
+- A node error no longer releases the hold on a coin the node does not list at
+  that moment (0.6.3 fixed this for notes and listed coins only).
+- A conflicting transaction no longer takes over a live send's hold on a coin
+  the node does not list at that moment, releasing it when it leaves the
+  mempool.
+- After a failover to a lagging node in the middle of a sync pass, an unsigned
+  PCZT keeps its coins until a coin listing covers its expiry, and holds of
+  coins not listed are not dropped early.
+- When another copy of the wallet spends a coin that a send or unsigned PCZT
+  of this one holds, the coin goes to that transaction once ours expires or is
+  released. It looked free, and a send picking it was refused by the node.
+- A mempool transaction seen before the one it spends from holds that output
+  once it is known to be ours; the balance counted it until it was mined.
+- A coin listing from a node behind the one that gave the previous listing is
+  not used: it could bring back a coin already spent.
+- A mempool transaction the node fails to give is asked for again; what it
+  spends stayed free until the next restart.
+- After a start or a reorg, what the mempool spends is read before the coins,
+  so none of it is listed as free in between (unless the node fails to give
+  it: the coins are then listed anyway, and it is asked for again).
+- Abandoning an unsigned PCZT that was signed and sent elsewhere no longer
+  frees its inputs while that transaction is in the mempool.
+- A send that had expired and can be mined again after a reorg holds its
+  inputs again if another transaction had taken them over.
+- An unmined post-quantum output that another unmined transaction already
+  spends is counted in `held`, like a transparent one.
+- Taking, releasing and reviving holds each happen in one database
+  transaction, and change in memory only once saved.
+- With the node behind the wallet, transparent and post-quantum coins and
+  `z_gettotalbalance` no longer include outputs mined above the node's tip at
+  `minconf` 0.
+- A send dropped as invalid that the node still lists in its mempool holds its
+  inputs again on the next pass, also if it was dropped while the mempool was
+  being read.
+- `zipherd rescan` no longer counts holds long expired.
+
+### Changed
+
+- A sync pass that finds the same coins as before no longer rewrites them, and
+  mempool transactions are matched against the wallet's coins in one pass
+  instead of one per input.
+- Mempool transactions are parsed and decrypted without holding up other calls.
+
 ## [0.6.3] - 2026-12-22
 
 ### Fixed

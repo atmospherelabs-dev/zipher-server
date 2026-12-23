@@ -694,6 +694,19 @@ pub struct Store {
     pub dry_reservations: bool,
     /// Mempool txids already looked at (in memory only).
     pub mempool_seen: std::collections::HashSet<Bytes32>,
+    /// Whether the mempool was read since the start (or a reload or rewind).
+    pub(crate) mempool_read: bool,
+    /// A pass is reading it; cleared with the rest, so that pass does not count.
+    pub(crate) mempool_reading: bool,
+    /// Mempool txids the node listed but did not give (asked for again).
+    pub(crate) mempool_retry: std::collections::HashSet<Bytes32>,
+    /// What the mempool transactions of others spend, ours or not (in memory
+    /// only, as `mempool_seen`): coins by outpoint, notes by nullifier. Looked
+    /// at again on every pass (`Store::hold_mempool_spends`).
+    pub(crate) mempool_spends: HashMap<crate::lean_m::Outpoint, crate::lean_m::Hold>,
+    pub(crate) mempool_nfs: HashMap<(Pool, Bytes32), crate::lean_m::Hold>,
+    /// Transactions of others the node had in a block, and our height then.
+    pub(crate) known_mined: HashMap<Bytes32, u32>,
     /// Inputs a send being built should spend first (`send::spent_inputs`
     /// encoding), each with the invalid transactions it replaces that spend
     /// it, as bits. Set and cleared within one build, under the store lock.
@@ -817,6 +830,12 @@ impl Store {
             pq_discovery_tasks: HashMap::new(),
             utxo_gen: crate::lean_t::next_utxo_gen(),
             mempool_seen: Default::default(),
+            mempool_read: false,
+            mempool_reading: false,
+            mempool_retry: Default::default(),
+            mempool_spends: Default::default(),
+            mempool_nfs: Default::default(),
+            known_mined: Default::default(),
             prefer_spends: Default::default(),
             locked_utxos: Default::default(),
             allow_beyond_restore: false,
@@ -989,7 +1008,12 @@ impl Store {
         drop(q);
         self.new_from = self.notes.len();
         self.load_transparent()?;
-        self.load_pq()
+        self.load_pq()?;
+        // 0.6.3 saved the node's height, which may be above what is scanned:
+        // it would refuse every listing until the scan gets there.
+        self.utxos_checked_at = self.utxos_checked_at.map(|h| self.listing_height(h));
+        self.pq_checked_at = self.pq_checked_at.map(|h| self.listing_height(h));
+        Ok(())
     }
 
     /// Height and hash (internal byte order) of the last scanned block.
@@ -1146,6 +1170,12 @@ impl Store {
         }
         // Transactions seen in the mempool before may be back there now.
         self.mempool_seen.clear();
+        self.mempool_retry.clear();
+        self.mempool_spends.clear();
+        self.mempool_nfs.clear();
+        self.mempool_read = false;
+        self.mempool_reading = false;
+        self.known_mined.clear();
         for pool in POOLS {
             let p = pool as usize;
             while sizes[p] < self.shards[p].start {
@@ -1365,7 +1395,8 @@ impl Store {
         let hold = Some((txid, expiry_height));
         let notes: Vec<(usize, Option<(Bytes32, u32)>)> =
             nullifiers.iter().filter_map(|k| self.by_nf.get(k)).map(|&i| (i, self.notes[i].pending)).collect();
-        let spends = |t: &Bytes32, i: u32| prevouts.contains(&(*t, i));
+        let wanted: std::collections::HashSet<(Bytes32, u32)> = prevouts.iter().copied().collect();
+        let spends = |t: &Bytes32, i: u32| wanted.contains(&(*t, i));
         let utxos: Vec<(usize, Option<(Bytes32, u32)>)> = self
             .utxos
             .iter()
@@ -1381,12 +1412,12 @@ impl Store {
             .map(|(i, u)| (i, u.pending))
             .collect();
         // Outputs not reported yet (unmined parents): held once they are.
-        let unreported: Vec<(Bytes32, u32)> = prevouts
+        let listed: std::collections::HashSet<(Bytes32, u32)> = utxos
             .iter()
-            .filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p))
-            .filter(|p| !self.pq_utxos.iter().any(|u| (u.txid, u.index) == **p))
-            .copied()
+            .map(|&(i, _)| (self.utxos[i].txid, self.utxos[i].index))
+            .chain(pq.iter().map(|&(i, _)| (self.pq_utxos[i].txid, self.pq_utxos[i].index)))
             .collect();
+        let unreported: Vec<(Bytes32, u32)> = prevouts.iter().filter(|p| !listed.contains(*p)).copied().collect();
         for &(i, _) in &notes {
             self.notes[i].pending = hold;
             self.spent_dirty.push(i);
@@ -1456,7 +1487,7 @@ impl Store {
     ///
     /// Idempotent: a send already dropped is left alone, so inputs the mempool
     /// scan held again (the transaction came back) are not released twice. The
-    /// flag is set after the release, so an interrupted drop is redone.
+    /// flag is set with the release, in one transaction.
     pub fn drop_dead_send(&mut self, txid: Bytes32) -> Result<usize> {
         use rusqlite::OptionalExtension;
         let state: Option<(bool, Option<u32>)> = self
@@ -1469,9 +1500,7 @@ impl Store {
             Some((false, None)) => {}
             _ => return Ok(0),
         }
-        let n = crate::pczt_wallet::release(self, txid)?;
-        self.conn.execute("UPDATE sent_txs SET dropped = 1 WHERE txid = ?1", [&txid[..]])?;
-        Ok(n)
+        self.release_holds(txid, true)
     }
 
     /// Undo [`Self::drop_dead_send`]: the transaction can be mined again (it is
@@ -1479,10 +1508,7 @@ impl Store {
     /// held again and it is ours again.
     pub fn revive_sent(&mut self, raw: &[u8], branch: zcash_protocol::consensus::BranchId) -> Result<usize> {
         let tx = zcash_primitives::transaction::Transaction::read(raw, branch)?;
-        self.conn.execute("UPDATE sent_txs SET dropped = 0 WHERE txid = ?1", [&tx.txid().as_ref()[..]])?;
-        let n = self.hold_spent_by(&tx)?;
-        self.persist()?;
-        Ok(n)
+        self.hold_own(&tx, true)
     }
 
     /// Notes of `pool` that can be selected: unspent, not pending in an
@@ -1841,7 +1867,8 @@ pub async fn scan_shared(
                 // Saved by the rewind itself (blocking: off the async workers).
                 tokio::task::spawn_blocking(move || {
                     let mut g = guard;
-                    g.rewind(target)
+                    g.rewind(target)?;
+                    g.rehold_sends(&network)
                 })
                 .await??;
                 stats.reorgs += 1;
@@ -1862,6 +1889,9 @@ pub async fn scan_shared(
         });
         store.persist()?;
         store.finish_rescan()?;
+        // Sends of ours that expired with these blocks leave what they held to
+        // a mempool transaction spending it.
+        store.hold_mempool_spends()?;
         // Bring the witness trees up to the new tip now, so a send does not.
         let t = Instant::now();
         crate::lean_db::LeanDb::new(&mut store, network).warm_trees();
@@ -1875,6 +1905,7 @@ pub async fn scan_shared(
     // UTXOs, history and the mempool ask the node: RPCs must not wait on
     // that, so each step takes the lock only to plan and to apply.
     let t = Instant::now();
+    crate::lean_m::read_mempool_first(client, network, shared).await;
     crate::lean_t::refresh_shared(client, network, shared).await?;
     crate::lean_pq::refresh_shared(client, shared).await?;
     stats.utxo_ms = t.elapsed().as_millis();
@@ -1915,6 +1946,7 @@ async fn after_failed_fetch(
     if !shared.lock().await.post_scan {
         return error;
     }
+    crate::lean_m::read_mempool_first(client, network, shared).await;
     if let Err(e) = crate::lean_t::refresh_shared(client, network, shared).await {
         tracing::warn!("transparent refresh after a stalled scan failed: {e:#}");
     }

@@ -163,6 +163,9 @@ impl Store {
             };
             let txid = *tx.txid().as_ref();
             let expiry = u32::from(tx.expiry_height());
+            if lapsed(expiry) {
+                continue;
+            }
             if let Some(b) = tx.transparent_bundle() {
                 coin_holds.extend(b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n(), txid, expiry)));
             }
@@ -195,12 +198,16 @@ impl Store {
         let mut kept = HashSet::new();
         coin_holds.retain(|h| kept.insert((h.0, h.1)));
         {
-            // A hold already recorded (the note held by this send) is kept as is.
+            // Expired ones of an interrupted rescan are not carried over; a
+            // hold already recorded (the note held by this send) is kept as is.
+            t.execute("DELETE FROM held_nullifiers WHERE expiry != 0 AND expiry < ?1", [node_tip])?;
             let mut q =
                 t.prepare("INSERT OR IGNORE INTO held_nullifiers(pool, nf, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
             for (pool, nf, s, e) in &note_holds {
                 q.execute(rusqlite::params![*pool as u8, &nf[..], &s[..], e])?;
             }
+            // The lapsed ones are not carried over.
+            t.execute("DELETE FROM held_outpoints", [])?;
             let mut q =
                 t.prepare("INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?;
             for (txid, idx, s, e) in &coin_holds {

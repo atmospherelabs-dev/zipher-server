@@ -736,6 +736,10 @@ impl NodeClient {
         }
     }
 
+    pub(crate) fn network(&self) -> Network {
+        self.network
+    }
+
     /// Where the node has `txid`: verbose `getrawtransaction`, a block hit
     /// checked against the node's best chain (`getblockhash` at its height).
     /// An answer that does not say clearly is an error, never "absent".
@@ -757,6 +761,16 @@ impl NodeClient {
             (None, None) if confirmations >= 1 => TxPresence::BestChain,
             (None, None) => TxPresence::Mempool,
             _ if confirmations >= 1 => TxPresence::BestChain,
+            // zcashd gives a transaction of an abandoned block without a
+            // height (-1): that block has -1 confirmations.
+            (Some(hash), None) => {
+                let header = self.call("getblockheader", json!([hash, true])).await?;
+                match header["confirmations"].as_i64() {
+                    Some(-1) => TxPresence::SideChain,
+                    Some(1..) => TxPresence::BestChain,
+                    _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
+                }
+            }
             _ => bail!("getrawtransaction {txid_display}: unclear block reference"),
         })
     }

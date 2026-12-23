@@ -11,15 +11,16 @@
 //! - a transaction that leaves the mempool without being mined is forgotten
 //!   (unless we sent it), and what it held pending is released.
 //!
-//! Unrelated transactions are only remembered as seen (in memory, for as long
-//! as they stay in the mempool) so each is fetched once.
+//! Unrelated transactions are only remembered as seen, with the coins they
+//! spend (in memory, for as long as they stay in the mempool), so each is
+//! fetched once and none costs a disk write.
 //!
 //! **Balances** follow the SDK wallet summary (ZIP 315: 3 confirmations for our
 //! own change, 10 for received funds; transparent outputs always 10, coinbase
 //! 100): a note spent by our unmined transaction no longer counts, and that
 //! transaction's change counts as pending until mined.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::net::Network;
 use anyhow::{Result, anyhow};
@@ -32,8 +33,8 @@ use zcash_protocol::PoolType;
 use zcash_protocol::consensus::{BlockHeight, BranchId};
 
 use crate::lean::{Bytes32, Pool, Store, arr};
-use crate::lean_h::{CHANGE, Mined, P_PQ, P_TRANSPARENT, RECEIVE};
-use crate::node_rpc::NodeClient;
+use crate::lean_h::{CHANGE, P_PQ, P_TRANSPARENT, RECEIVE, SEND};
+use crate::node_rpc::{NodeClient, TxPresence};
 
 /// An account's balances in zatoshis.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -168,16 +169,94 @@ impl LeanBalances {
 }
 
 /// SQL for the live transaction of ours that spends the unmined transparent
-/// output `o` (of transaction `t`) before it is mined, if any: a TEX
+/// or Bonsai output `o` (of transaction `t`) before it is mined, if any: a TEX
 /// payment spends its hop's output while the hop is still unmined
 /// (`held_outpoints`). `?1` is the target height; a spender that expired or
 /// was dropped as invalid no longer holds it.
 const HOP_SPENDER: &str = "(SELECT h.spender FROM held_outpoints h
-        WHERE o.pool = 0 AND h.txid = o.txid AND h.idx = o.idx AND (h.expiry = 0 OR h.expiry >= ?1)
+        WHERE o.pool IN (0, 5) AND h.txid = o.txid AND h.idx = o.idx AND (h.expiry = 0 OR h.expiry >= ?1)
           AND h.spender NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))";
 
-fn coin_held(pending: Option<(Bytes32, u32)>, target: u32, listed: Option<u32>) -> bool {
-    pending.is_some_and(|(_, exp)| exp == 0 || exp >= target || listed.is_none_or(|h| h < exp))
+/// A transaction output, by transaction id (internal byte order) and index.
+pub(crate) type Outpoint = (Bytes32, u32);
+/// What holds a note or coin: the transaction spending it and its expiry height.
+pub(crate) type Hold = (Bytes32, u32);
+
+/// A listed coin, by its place in `Store::utxos` or `Store::pq_utxos`.
+#[derive(Clone, Copy)]
+pub(crate) enum Coin {
+    Transparent(usize),
+    Bonsai(usize),
+}
+
+impl Coin {
+    /// SQL setting its hold (`?1`, `?2`; NULL for none) by outpoint (`?3`, `?4`).
+    pub(crate) fn hold_sql(self) -> &'static str {
+        match self {
+            Coin::Transparent(_) => {
+                "UPDATE utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4"
+            }
+            Coin::Bonsai(_) => {
+                "UPDATE pq_utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4"
+            }
+        }
+    }
+}
+
+/// Record the hold of a coin no listing has.
+pub(crate) fn put_waiting_hold(
+    c: &rusqlite::Connection,
+    (txid, idx): &Outpoint,
+    (spender, expiry): &Hold,
+) -> Result<()> {
+    c.prepare_cached("INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)")?
+        .execute(rusqlite::params![&txid[..], idx, &spender[..], expiry])?;
+    Ok(())
+}
+
+/// The nullifiers `tx` reveals.
+fn nullifiers(tx: &Transaction) -> Vec<(Pool, Bytes32)> {
+    let mut keys = vec![];
+    if let Some(b) = tx.sapling_bundle() {
+        keys.extend(b.shielded_spends().iter().map(|s| (Pool::Sapling, s.nullifier().0)));
+    }
+    if let Some(b) = tx.orchard_bundle() {
+        keys.extend(b.actions().iter().map(|a| (Pool::Orchard, a.nullifier().to_bytes())));
+    }
+    if let Some(b) = tx.ironwood_bundle() {
+        keys.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
+    }
+    keys
+}
+
+/// What `txs` spend: nullifiers, and transparent and Bonsai (v7
+/// post-quantum) outpoints, each with the hold its transaction puts on it.
+type Spends = (HashMap<(Pool, Bytes32), Hold>, HashMap<Outpoint, Hold>);
+
+fn spends_of(txs: &[&Transaction]) -> Spends {
+    let (mut nfs, mut coins) = (HashMap::new(), HashMap::new());
+    for tx in txs {
+        let hold = (*tx.txid().as_ref(), u32::from(tx.expiry_height()));
+        nfs.extend(nullifiers(tx).into_iter().map(|k| (k, hold)));
+        coins.extend(coin_inputs(tx).map(|k| (k, hold)));
+    }
+    (nfs, coins)
+}
+
+/// The transparent and Bonsai outpoints `tx` spends.
+pub(crate) fn coin_inputs(tx: &Transaction) -> impl Iterator<Item = Outpoint> + '_ {
+    let t = tx.transparent_bundle().filter(|_| !tx.is_coinbase()).into_iter().flat_map(|b| b.vin.iter());
+    let pq = tx.pq_parts().into_iter().flat_map(|p| p.inputs().iter());
+    t.map(|i| (*i.prevout().hash(), i.prevout().n())).chain(pq.map(|i| (*i.prevout().hash(), i.prevout().n())))
+}
+
+/// Whether the transaction of this hold can still be mined at `target`.
+fn live(pending: Option<Hold>, target: u32) -> bool {
+    pending.is_some_and(|(_, exp)| exp == 0 || exp >= target)
+}
+
+fn coin_held(pending: Option<Hold>, target: u32, listed: Option<u32>) -> bool {
+    live(pending, target) || pending.is_some_and(|(_, exp)| listed.is_none_or(|h| h < exp))
 }
 
 impl Store {
@@ -234,31 +313,65 @@ impl Store {
             .collect()
     }
 
-    /// Unsigned PCZTs of ours, not expired, whose inputs stay held although
-    /// the transaction is in no mempool yet.
-    fn pczt_holds(&self) -> Result<HashSet<Bytes32>> {
+    /// Unsigned PCZTs of ours (their inputs stay held although the
+    /// transaction is in no mempool yet): those still open, and those that
+    /// ended with their expiry height. One ends once the wallet has scanned
+    /// its expiry (the next block is past it) and, if it spends coins, a
+    /// listing has covered it (`waiting`: the holds of coins not listed).
+    fn pczts(&self, waiting: &[(Outpoint, Hold)]) -> Result<(HashSet<Bytes32>, Vec<Hold>)> {
         let tip = self.verified_tip();
-        // Expired: it can no longer be mined (the next block is past its
-        // expiry height), so what it held is released (`drop_gone`).
-        let expired: Vec<(Vec<u8>, u32)> = self
+        let target = tip + 1;
+        let rows: Vec<(Vec<u8>, u32)> = self
             .conn
-            .prepare("SELECT txid, expiry_height FROM pczt_holds WHERE expiry_height <= ?1")?
-            .query_map([tip], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .prepare_cached("SELECT txid, expiry_height FROM pczt_holds")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
-        for (txid, expiry) in &expired {
-            let mut id = arr(txid)?;
-            id.reverse();
-            tracing::info!(
-                "unsigned PCZT {} expired at height {expiry} without being sent; its inputs are released",
-                hex::encode(id)
-            );
+        let (mut open, mut ended) = (HashSet::new(), vec![]);
+        for (txid, expiry) in rows {
+            let txid = arr(&txid)?;
+            let its = |p: Option<Hold>| p.is_some_and(|(t, _)| t == txid);
+            let holds_coins = || {
+                self.utxos.iter().any(|u| its(u.pending) && self.utxo_held(u.pending, target))
+                    || self.pq_utxos.iter().any(|u| its(u.pending) && self.pq_held(u.pending, target))
+                    || waiting.iter().any(|(_, h)| h.0 == txid && self.unlisted_held(Some(*h), target))
+            };
+            if expiry > tip || holds_coins() {
+                open.insert(txid);
+            } else {
+                ended.push((txid, expiry));
+            }
         }
-        self.conn.execute("DELETE FROM pczt_holds WHERE expiry_height <= ?1", [tip])?;
+        Ok((open, ended))
+    }
+
+    /// As [`Store::utxo_held`], for a coin no listing has: its kind is
+    /// unknown, so the listings of both kinds this wallet has keys for count.
+    fn unlisted_held(&self, pending: Option<Hold>, target: u32) -> bool {
+        live(pending, target)
+            || !self.taddrs.is_empty() && self.utxo_held(pending, target)
+            || !self.pq_keys.is_empty() && self.pq_held(pending, target)
+    }
+
+    /// The holds waiting for their coin to be listed (`held_outpoints`).
+    fn waiting_holds(&self) -> Result<Vec<(Outpoint, Hold)>> {
         self.conn
-            .prepare("SELECT txid FROM pczt_holds")?
-            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-            .map(|r| arr(&r?))
+            .prepare_cached("SELECT txid, idx, spender, expiry FROM held_outpoints")?
+            .query_map([], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?, r.get::<_, u32>(3)?))
+            })?
+            .map(|r| {
+                let (t, i, spender, expiry) = r?;
+                Ok(((arr(&t)?, i), (arr(&spender)?, expiry)))
+            })
             .collect()
+    }
+
+    /// Whether the scanned chain has `txid` in a block.
+    fn scanned_mined(&self, txid: &Bytes32) -> Result<bool> {
+        Ok(self
+            .conn
+            .prepare_cached("SELECT EXISTS(SELECT 1 FROM txs WHERE txid = ?1 AND height IS NOT NULL)")?
+            .query_row([&txid[..]], |r| r.get(0))?)
     }
 
     /// Transactions already seen mined (their notes, UTXOs or Bonsai coins
@@ -448,7 +561,9 @@ impl Store {
     pub fn total_balance(&self, account: u32, minconf: u32) -> Result<(u64, u64)> {
         let tip = self.verified_tip();
         let target = tip + 1;
-        let deep = |height: u32| minconf == 0 || (height > 0 && target.saturating_sub(height) >= minconf);
+        // Nothing mined above the node's tip counts, whatever `minconf`.
+        let deep =
+            |height: u32| height < target && (minconf == 0 || (height > 0 && target.saturating_sub(height) >= minconf));
         let held = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= target);
         let private: u64 = self
             .notes
@@ -549,19 +664,100 @@ impl Store {
         Ok(out)
     }
 
-    /// Hold back our notes and UTXOs that `tx` (not ours) spends.
+    /// Hold back our notes and coins that `tx`, a send of ours, spends.
+    /// Returns how many notes and listed coins it did not hold before.
     pub(crate) fn hold_spent_by(&mut self, tx: &Transaction) -> Result<usize> {
-        let txid = *tx.txid().as_ref();
-        let expiry = u32::from(tx.expiry_height());
-        let mut keys: Vec<(Pool, Bytes32)> = vec![];
-        if let Some(b) = tx.sapling_bundle() {
-            keys.extend(b.shielded_spends().iter().map(|s| (Pool::Sapling, s.nullifier().0)));
+        self.hold_own(tx, false)
+    }
+
+    /// [`Self::hold_spent_by`]; `revive`: a send dropped as invalid, ours
+    /// again in the same SQLite transaction (never one without the other).
+    pub(crate) fn hold_own(&mut self, tx: &Transaction, revive: bool) -> Result<usize> {
+        let (nfs, coins) = spends_of(&[tx]);
+        self.hold_spends(&nfs, &coins, Some((*tx.txid().as_ref(), revive)))
+    }
+
+    /// Remember what `txs` (mempool transactions of others) spend, and hold
+    /// back what of it is ours.
+    pub(crate) fn see_mempool(&mut self, txs: &[&Transaction]) -> Result<usize> {
+        let (nfs, coins) = spends_of(txs);
+        self.mempool_nfs.extend(nfs);
+        self.mempool_spends.extend(coins);
+        self.hold_mempool_spends()
+    }
+
+    /// Hold back our notes and coins that the mempool transactions of others
+    /// spend, judged again from all of them: one may spend an output only now
+    /// known to be ours, or what a send or PCZT of ours held until it expired
+    /// or was released. Writes only what changed.
+    pub(crate) fn hold_mempool_spends(&mut self) -> Result<usize> {
+        let nfs = std::mem::take(&mut self.mempool_nfs);
+        let coins = std::mem::take(&mut self.mempool_spends);
+        let held = self.hold_spends(&nfs, &coins, None);
+        self.mempool_nfs = nfs;
+        self.mempool_spends = coins;
+        held
+    }
+
+    /// The hold of a coin the node lists: the one known, or, once that no
+    /// longer counts (`at`: the listing's height), the mempool transaction
+    /// spending the coin.
+    pub(crate) fn listed_hold(&self, coin: &Outpoint, known: Option<Hold>, at: Option<u32>) -> Option<Hold> {
+        let target = self.verified_tip() + 1;
+        match self.mempool_spends.get(coin) {
+            Some(&m) if coin_held(Some(m), target, at) && !coin_held(known, target, at) => Some(m),
+            _ => known,
         }
-        if let Some(b) = tx.orchard_bundle() {
-            keys.extend(b.actions().iter().map(|a| (Pool::Orchard, a.nullifier().to_bytes())));
+    }
+
+    /// Which of `wanted` are listed coins of ours, in one pass over the coins.
+    pub(crate) fn listed_coins(&self, wanted: &HashSet<Outpoint>) -> HashMap<Outpoint, Coin> {
+        if wanted.is_empty() {
+            return HashMap::new();
         }
-        if let Some(b) = tx.ironwood_bundle() {
-            keys.extend(b.actions().iter().map(|a| (Pool::Ironwood, a.nullifier().to_bytes())));
+        // Most coins are ruled out by two bytes of their txid, without hashing.
+        let mut maybe = vec![0u64; 1024];
+        let bit = |t: &Bytes32| (usize::from(t[0]) << 2 | usize::from(t[1] >> 6), t[1] & 63);
+        for (t, _) in wanted {
+            let (w, b) = bit(t);
+            maybe[w] |= 1 << b;
+        }
+        let hit = |k: &Outpoint| {
+            let (w, b) = bit(&k.0);
+            maybe[w] >> b & 1 == 1 && wanted.contains(k)
+        };
+        let t = self.utxos.iter().enumerate().map(|(i, u)| ((u.txid, u.index), Coin::Transparent(i)));
+        let pq = self.pq_utxos.iter().enumerate().map(|(i, u)| ((u.txid, u.index), Coin::Bonsai(i)));
+        t.chain(pq).filter(|(k, _)| hit(k)).collect()
+    }
+
+    /// Our unmined transparent and Bonsai outputs.
+    fn own_unmined_coins(&self) -> Result<HashSet<Outpoint>> {
+        self.conn
+            .prepare_cached(
+                "SELECT o.txid, o.idx FROM txs t JOIN tx_outputs o ON o.txid = t.txid
+                 WHERE t.height IS NULL AND o.pool IN (?1, ?2) AND o.kind != ?3",
+            )?
+            .query_map([P_TRANSPARENT, P_PQ, SEND], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?)))?
+            .map(|r| {
+                let (t, i) = r?;
+                Ok((arr(&t)?, i))
+            })
+            .collect()
+    }
+
+    /// Hold back our notes and coins among these spends, all saved together.
+    /// `own`: they are those of this send of ours (`true`: revived with them).
+    /// Nothing is written for what does not involve the wallet: most of the
+    /// mempool, and each write waits for the disk with the store locked.
+    fn hold_spends(
+        &mut self,
+        nfs: &HashMap<(Pool, Bytes32), Hold>,
+        spent: &HashMap<Outpoint, Hold>,
+        own: Option<(Bytes32, bool)>,
+    ) -> Result<usize> {
+        if own.is_none() && nfs.is_empty() && spent.is_empty() {
+            return Ok(0);
         }
         // A hold never moves from a live send of ours to another transaction
         // (a dropped send seen again, a copy elsewhere): the live one keeps it,
@@ -570,115 +766,273 @@ impl Store {
         // moved, the other transaction leaving the mempool would free inputs
         // the PCZT still spends.
         let mut ours = self.sent_txids()?;
-        // As `pczt_holds`: one the node's tip has passed may be mined in a
-        // block not scanned yet.
-        let tip = self.verified_tip();
         let pczts = self
             .conn
-            .prepare_cached("SELECT txid FROM pczt_holds WHERE expiry_height > ?1")?
-            .query_map([tip], |r| r.get::<_, Vec<u8>>(0))?
+            .prepare_cached("SELECT txid FROM pczt_holds")?
+            .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
             .collect::<Result<Vec<_>>>()?;
         ours.extend(pczts);
-        let other_send = |p: Option<(Bytes32, u32)>| p.is_some_and(|(t, _)| t != txid && ours.contains(&t));
         // An expired send keeps nothing: its record may outlive its hold (for
         // a reorg), and this transaction is the live spender now.
         let target = self.verified_tip() + 1;
-        let live = |p: Option<(Bytes32, u32)>| p.is_some_and(|(_, exp)| exp == 0 || exp >= target);
-        let mut held = 0;
-        for k in keys {
-            if let Some(&i) = self.by_nf.get(&k)
+        let other_send = |p: Option<Hold>, by: &Hold| p.is_some_and(|(t, _)| t != by.0 && ours.contains(&t));
+
+        let mut notes: Vec<(usize, Hold)> = vec![];
+        for (k, hold) in nfs {
+            if let Some(&i) = self.by_nf.get(k)
                 && self.notes[i].spent.is_none()
-                && !(other_send(self.notes[i].pending) && live(self.notes[i].pending))
+                && self.notes[i].pending != Some(*hold)
+                && (own.is_some() || live(Some(*hold), target))
+                && !(other_send(self.notes[i].pending, hold) && live(self.notes[i].pending, target))
             {
-                self.set_note_pending(i, Some((txid, expiry)));
-                held += 1;
+                notes.push((i, *hold));
             }
         }
-        let prevouts: Vec<(Bytes32, u32)> = tx
-            .transparent_bundle()
-            .map(|b| b.vin.iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|p| {
-                !self
-                    .utxos
-                    .iter()
-                    .any(|u| (u.txid, u.index) == *p && other_send(u.pending) && self.utxo_held(u.pending, target))
-            })
-            .collect();
-        held += self.utxos.iter().filter(|u| prevouts.contains(&(u.txid, u.index))).count();
-        self.mark_utxos_pending(txid, expiry, &prevouts)?;
-        // Bonsai coins (v7 post-quantum inputs).
-        let pq: Vec<(Bytes32, u32)> = tx
-            .pq_parts()
-            .map(|p| p.inputs().iter().map(|i| (*i.prevout().hash(), i.prevout().n())).collect::<Vec<_>>())
-            .unwrap_or_default();
-        for i in 0..self.pq_utxos.len() {
-            let u = &self.pq_utxos[i];
-            if pq.contains(&(u.txid, u.index)) && !(other_send(u.pending) && self.pq_held(u.pending, target)) {
-                let (t, idx) = (u.txid, u.index);
-                self.pq_utxos[i].pending = Some((txid, expiry));
-                self.conn.execute(
-                    "UPDATE pq_utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
-                    rusqlite::params![&txid[..], expiry, &t[..], idx],
-                )?;
-                held += 1;
+        let listed = self.listed_coins(&spent.keys().copied().collect());
+        let rows: HashMap<Outpoint, Hold> = self.waiting_holds()?.into_iter().collect();
+        let unmined = self.own_unmined_coins()?;
+        let mut coins: Vec<(Outpoint, Coin, Hold)> = vec![];
+        let mut waiting: Vec<(Outpoint, Hold)> = vec![];
+        for (p, hold) in spent {
+            match listed.get(p) {
+                Some(&c) => {
+                    let (pending, at) = match c {
+                        Coin::Transparent(i) => (self.utxos[i].pending, self.utxos_checked_at),
+                        Coin::Bonsai(i) => (self.pq_utxos[i].pending, self.pq_checked_at),
+                    };
+                    if pending != Some(*hold)
+                        && (own.is_some() || coin_held(Some(*hold), target, at))
+                        && !(other_send(pending, hold) && coin_held(pending, target, at))
+                    {
+                        coins.push((*p, c, *hold));
+                    }
+                }
+                // Not listed yet, or any more: held once it is. On disk if it
+                // is known to be ours; else from memory, if it is listed while
+                // the spender is in the mempool (`listed_hold`).
+                None => {
+                    let row = rows.get(p).copied();
+                    if row == Some(*hold)
+                        || own.is_none() && !self.unlisted_held(Some(*hold), target)
+                        || other_send(row, hold) && self.unlisted_held(row, target)
+                    {
+                        continue;
+                    }
+                    if row.is_some() || own.is_some() || ours.contains(&hold.0) || unmined.contains(p) {
+                        waiting.push((*p, *hold));
+                    }
+                }
             }
         }
-        // Not listed yet (or any more): held once they are.
-        let unlisted: Vec<(Bytes32, u32)> =
-            pq.into_iter().filter(|p| !self.pq_utxos.iter().any(|u| (u.txid, u.index) == *p)).collect();
-        self.mark_utxos_pending(txid, expiry, &unlisted)?;
+        let held = notes.len() + coins.len();
+        let revive = own.filter(|o| o.1).map(|o| o.0);
+        if held + waiting.len() == 0 && revive.is_none() {
+            return Ok(0);
+        }
+        let before: Vec<(usize, Option<Hold>)> = notes.iter().map(|&(i, _)| (i, self.notes[i].pending)).collect();
+        for &(i, hold) in &notes {
+            self.set_note_pending(i, Some(hold));
+        }
+        let saved = self.save_holds(!notes.is_empty(), |t| {
+            if let Some(txid) = revive {
+                t.execute("UPDATE sent_txs SET dropped = 0 WHERE txid = ?1", [&txid[..]])?;
+            }
+            for ((txid, idx), c, (spender, expiry)) in &coins {
+                t.prepare_cached(c.hold_sql())?.execute(rusqlite::params![&spender[..], expiry, &txid[..], idx])?;
+            }
+            for (coin, hold) in &waiting {
+                put_waiting_hold(t, coin, hold)?;
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            for (i, hold) in before.into_iter().rev() {
+                self.set_note_pending(i, hold);
+            }
+            return Err(e);
+        }
+        for (_, c, hold) in coins {
+            self.set_coin_pending(c, Some(hold));
+        }
         Ok(held)
     }
 
+    /// Release what the transaction `txid` of ours (a PCZT, or a send dropped
+    /// as invalid: `dropped`) holds, in one SQLite transaction. What a mempool
+    /// transaction spends stays held for it, also if that is `txid` itself
+    /// (signed and sent elsewhere). Returns how many notes and coins `txid`
+    /// no longer holds.
+    pub(crate) fn release_holds(&mut self, txid: Bytes32, dropped: bool) -> Result<usize> {
+        // One in the mempool whose spends were not read (ours until now) is
+        // read on the next pass.
+        self.mempool_seen.remove(&txid);
+        let its = |p: Option<Hold>| p.is_some_and(|(t, _)| t == txid);
+        let target = self.verified_tip() + 1;
+        // Each with what holds it next.
+        let notes: Vec<(usize, Option<Hold>, Option<Hold>)> = self
+            .notes
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| its(n.pending))
+            .map(|(i, n)| {
+                let next = self.mempool_nfs.get(&(n.pool, n.nf)).copied();
+                (i, n.pending, next.filter(|h| live(Some(*h), target)))
+            })
+            .collect();
+        let mut coins: Vec<(Outpoint, Coin, Option<Hold>)> = vec![];
+        for (i, u) in self.utxos.iter().enumerate().filter(|(_, u)| its(u.pending)) {
+            let k = (u.txid, u.index);
+            coins.push((k, Coin::Transparent(i), self.listed_hold(&k, None, self.utxos_checked_at)));
+        }
+        for (i, u) in self.pq_utxos.iter().enumerate().filter(|(_, u)| its(u.pending)) {
+            let k = (u.txid, u.index);
+            coins.push((k, Coin::Bonsai(i), self.listed_hold(&k, None, self.pq_checked_at)));
+        }
+        let rows: Vec<(Outpoint, Option<Hold>)> = self
+            .waiting_holds()?
+            .into_iter()
+            .filter(|(_, h)| h.0 == txid)
+            .map(|(k, _)| {
+                let next = self.mempool_spends.get(&k).copied();
+                (k, next.filter(|h| self.unlisted_held(Some(*h), target)))
+            })
+            .collect();
+        for &(i, _, next) in &notes {
+            self.set_note_pending(i, next);
+        }
+        let saved = self.save_holds(!notes.is_empty(), |t| {
+            for ((id, idx), c, next) in &coins {
+                t.prepare_cached(c.hold_sql())?.execute(rusqlite::params![
+                    next.map(|h| h.0.to_vec()),
+                    next.map(|h| h.1),
+                    &id[..],
+                    idx
+                ])?;
+            }
+            t.execute("DELETE FROM held_outpoints WHERE spender = ?1", [&txid[..]])?;
+            for (k, next) in &rows {
+                if let Some(h) = next {
+                    put_waiting_hold(t, k, h)?;
+                }
+            }
+            t.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
+            if dropped {
+                t.execute("UPDATE sent_txs SET dropped = 1 WHERE txid = ?1", [&txid[..]])?;
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            // Nothing was released: everything stays held.
+            for (i, hold, _) in notes {
+                self.set_note_pending(i, hold);
+            }
+            return Err(e);
+        }
+        let next = notes.iter().map(|n| n.2).chain(coins.iter().map(|c| c.2)).chain(rows.iter().map(|r| r.1));
+        let n = next.filter(|h| !its(*h)).count();
+        for (_, c, next) in coins {
+            self.set_coin_pending(c, next);
+        }
+        Ok(n)
+    }
+
+    /// Hold again what our sends that can still be mined spend. After a rewind
+    /// one that had expired can be mined again, while a mempool transaction
+    /// may have taken over what it held.
+    pub(crate) fn rehold_sends(&mut self, network: &Network) -> Result<()> {
+        let rows: Vec<(Vec<u8>, u32)> = self
+            .conn
+            .prepare(
+                "SELECT raw, target_height FROM sent_txs
+                 WHERE mined_height IS NULL AND dropped = 0 AND (expiry_height = 0 OR expiry_height > ?1)",
+            )?
+            .query_map([self.verified_tip()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        for (raw, target) in rows {
+            match Transaction::read(&raw[..], BranchId::for_height(network, BlockHeight::from_u32(target))) {
+                Ok(tx) => {
+                    self.hold_spent_by(&tx)?;
+                }
+                Err(e) => tracing::warn!("a recorded send does not parse ({e}); its inputs are not held again"),
+            }
+        }
+        Ok(())
+    }
+
+    /// Save changed holds in one SQLite transaction. Notes are saved with the
+    /// whole store ([`Store::persist_with`]); coins alone need only `write`.
+    pub(crate) fn save_holds(
+        &mut self,
+        notes: bool,
+        write: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if notes {
+            return self.persist_with(write);
+        }
+        let tx = self.conn.transaction()?;
+        write(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Whether the mempool listing `ids` has nothing this store has not
+    /// looked at. Transactions the node did not give are asked for again on
+    /// the next pass, which they do not bring forward.
+    pub(crate) fn mempool_current(&self, ids: &HashSet<Bytes32>) -> bool {
+        let known = |t: &Bytes32| self.mempool_seen.contains(t) || self.mempool_retry.contains(t);
+        ids.iter().all(known) && self.mempool_seen.iter().chain(&self.mempool_retry).all(|t| ids.contains(t))
+    }
+
+    /// The transactions holding notes or listed coins.
+    fn holders(&self) -> impl Iterator<Item = Bytes32> + '_ {
+        let notes = self.notes.iter().filter_map(|n| n.pending);
+        let coins = self.utxos.iter().filter_map(|u| u.pending);
+        notes.chain(coins).chain(self.pq_utxos.iter().filter_map(|u| u.pending)).map(|(t, _)| t)
+    }
+
+    pub(crate) fn set_coin_pending(&mut self, coin: Coin, hold: Option<Hold>) {
+        match coin {
+            Coin::Transparent(i) => self.utxos[i].pending = hold,
+            Coin::Bonsai(i) => self.pq_utxos[i].pending = hold,
+        }
+    }
+
     /// Release what transactions no longer in `mempool` (and not ours) held,
-    /// and forget their history rows. Returns the txids forgotten.
+    /// and forget their history rows, in one SQLite transaction. Returns the
+    /// txids forgotten.
     pub(crate) fn drop_gone(&mut self, mempool: &HashSet<Bytes32>, mined: &HashSet<Bytes32>) -> Result<Vec<Bytes32>> {
         let sent = self.sent_txids()?;
-        let pczts = self.pczt_holds()?;
-        let keep = |t: &Bytes32| mempool.contains(t) || sent.contains(t) || mined.contains(t) || pczts.contains(t);
-        for i in 0..self.notes.len() {
-            if let Some((t, _)) = self.notes[i].pending
-                && !keep(&t)
-            {
-                self.set_note_pending(i, None);
+        let waiting = self.waiting_holds()?;
+        let (pczts, ended) = self.pczts(&waiting)?;
+        // Spenders in a scanned block keep their holds until the coin listing
+        // drops the coin: the node asked may be behind that block.
+        let mut scanned = HashSet::new();
+        for t in self.holders().chain(waiting.iter().map(|(_, h)| h.0)).collect::<HashSet<_>>() {
+            if self.scanned_mined(&t)? {
+                scanned.insert(t);
             }
         }
-        let freed: Vec<(Bytes32, u32)> = self
+        let keep = |t: &Bytes32| {
+            mempool.contains(t) || sent.contains(t) || mined.contains(t) || pczts.contains(t) || scanned.contains(t)
+        };
+        let gone_hold = |p: Option<Hold>| p.is_some_and(|(t, _)| !keep(&t));
+        let notes: Vec<(usize, Option<Hold>)> =
+            self.notes.iter().enumerate().filter(|(_, n)| gone_hold(n.pending)).map(|(i, n)| (i, n.pending)).collect();
+        let coins: Vec<(Outpoint, Coin)> = self
             .utxos
             .iter()
-            .filter(|u| u.pending.is_some_and(|(t, _)| !keep(&t)))
-            .map(|u| (u.txid, u.index))
+            .enumerate()
+            .filter(|(_, u)| gone_hold(u.pending))
+            .map(|(i, u)| ((u.txid, u.index), Coin::Transparent(i)))
+            .chain(
+                self.pq_utxos
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, u)| gone_hold(u.pending))
+                    .map(|(i, u)| ((u.txid, u.index), Coin::Bonsai(i))),
+            )
             .collect();
-        self.release_utxos(&freed)?;
-        for i in 0..self.pq_utxos.len() {
-            let u = &mut self.pq_utxos[i];
-            if u.pending.is_some_and(|(t, _)| !keep(&t)) {
-                u.pending = None;
-                self.conn.execute(
-                    "UPDATE pq_utxos SET pending_txid = NULL, pending_expiry = NULL WHERE txid = ?1 AND idx = ?2",
-                    rusqlite::params![&u.txid[..], u.index],
-                )?;
-            }
-        }
-        // Holds still waiting for their output, by spenders gone too.
-        let waiting: Vec<(Bytes32, u32, Bytes32)> = self
-            .conn
-            .prepare("SELECT txid, idx, spender FROM held_outpoints")?
-            .query_map([], |r| Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get::<_, Vec<u8>>(2)?)))?
-            .map(|r| {
-                let (t, i, sp) = r?;
-                Ok((arr(&t)?, i, arr(&sp)?))
-            })
-            .collect::<Result<_>>()?;
-        for (t, i, spender) in waiting {
-            if !keep(&spender) {
-                self.conn
-                    .execute("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2", rusqlite::params![&t[..], i])?;
-            }
-        }
         let unmined: Vec<Bytes32> = self
             .conn
             .prepare("SELECT txid FROM txs WHERE height IS NULL")?
@@ -689,13 +1043,57 @@ impl Store {
         // zipherd's send log still watches it; only its holds were released.
         let all_sent = self.sent_txids_with(true)?;
         let gone: Vec<Bytes32> = unmined.into_iter().filter(|t| !keep(t) && !all_sent.contains(t)).collect();
-        let t = self.conn.unchecked_transaction()?;
-        for id in &gone {
-            t.execute("DELETE FROM tx_outputs WHERE txid = ?1", [&id[..]])?;
-            t.execute("DELETE FROM txs WHERE txid = ?1", [&id[..]])?;
+        // A coin's hold is in one place; a row left with it goes too.
+        let rows: Vec<Outpoint> =
+            waiting.iter().filter(|(_, h)| !keep(&h.0)).map(|(k, _)| *k).chain(coins.iter().map(|(k, _)| *k)).collect();
+        // One the node still has although its list does not, or would not
+        // say, still spends what it spends.
+        let there = |t: &Bytes32| mempool.contains(t) || mined.contains(t);
+        self.mempool_spends.retain(|_, (t, _)| there(t));
+        self.mempool_nfs.retain(|_, (t, _)| there(t));
+        if notes.is_empty() && ended.is_empty() && rows.is_empty() && gone.is_empty() {
+            return Ok(gone);
         }
-        t.commit()?;
-        self.persist()?;
+        for &(i, _) in &notes {
+            self.set_note_pending(i, None);
+        }
+        let saved = self.save_holds(!notes.is_empty(), |t| {
+            for (txid, _) in &ended {
+                t.execute("DELETE FROM pczt_holds WHERE txid = ?1", [&txid[..]])?;
+            }
+            for ((txid, idx), c) in &coins {
+                t.prepare_cached(c.hold_sql())?.execute(rusqlite::params![
+                    None::<&[u8]>,
+                    None::<u32>,
+                    &txid[..],
+                    idx
+                ])?;
+            }
+            for (txid, idx) in &rows {
+                t.prepare_cached("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2")?
+                    .execute(rusqlite::params![&txid[..], idx])?;
+            }
+            for id in &gone {
+                t.execute("DELETE FROM tx_outputs WHERE txid = ?1", [&id[..]])?;
+                t.execute("DELETE FROM txs WHERE txid = ?1", [&id[..]])?;
+            }
+            Ok(())
+        });
+        if let Err(e) = saved {
+            for (i, hold) in notes {
+                self.set_note_pending(i, hold);
+            }
+            return Err(e);
+        }
+        for (_, c) in coins {
+            self.set_coin_pending(c, None);
+        }
+        for (txid, expiry) in ended {
+            tracing::info!(
+                "unsigned PCZT {} expired at height {expiry} without being sent; its inputs are released",
+                crate::history::display_hex(&txid)
+            );
+        }
         Ok(gone)
     }
 }
@@ -768,97 +1166,204 @@ pub(crate) async fn mempool_ids(client: &NodeClient) -> Result<HashSet<Bytes32>>
         .collect()
 }
 
+/// The raw hex of the mempool transactions `txids`, `None` where the node did
+/// not give one (mined or evicted since it was listed, or an error).
+async fn fetch_mempool(client: &NodeClient, txids: Vec<Bytes32>) -> Vec<(Bytes32, Option<String>)> {
+    futures_util::stream::iter(txids)
+        .map(|txid| async move {
+            let r = client.call("getrawtransaction", json!([crate::history::display_hex(&txid), 0])).await;
+            (txid, r.ok().and_then(|v| v.as_str().map(str::to_string)))
+        })
+        .buffer_unordered(16)
+        .collect()
+        .await
+}
+
+/// What a mempool transaction turned out to be, read without the store's lock.
+enum Fetched {
+    Read(Box<Transaction>, Vec<u8>, Vec<crate::lean_h::Decrypted>),
+    /// Not given, or not the transaction asked for: asked for again.
+    Missing,
+    /// This build cannot read it.
+    Unreadable,
+}
+
 /// Bring the store's view of the mempool up to date. The store's lock is
-/// taken only to read and to apply, never while the node is asked.
+/// taken only to read and to apply, never while the node is asked or
+/// transactions are decrypted.
 pub async fn refresh_mempool(
     client: &NodeClient,
     network: Network,
     shared: &crate::lean::SharedStore,
 ) -> Result<MempoolStats> {
+    use rayon::prelude::*;
     let ids = mempool_ids(client).await?;
-    let (sent, new) = {
-        let store = shared.lock().await;
+    let (new, keys, tip) = {
+        let mut store = shared.lock().await;
+        store.mempool_reading = true;
         let sent = store.sent_txids()?;
         let new: Vec<Bytes32> =
             ids.iter().filter(|t| !store.mempool_seen.contains(*t) && !sent.contains(*t)).copied().collect();
-        (sent, new)
+        (new, store.tx_keys(&network)?, store.chain_tip.or(store.scanned_height()))
     };
     let mut stats = MempoolStats { in_mempool: ids.len(), fetched: new.len(), ..Default::default() };
-    let fetched: Vec<(Bytes32, Result<Option<String>>)> = futures_util::stream::iter(new)
-        .map(|txid| async move {
-            let r = client
-                .call("getrawtransaction", json!([crate::history::display_hex(&txid), 0]))
-                .await
-                .map(|v| v.as_str().map(str::to_string));
-            (txid, r)
-        })
-        .buffer_unordered(16)
-        .collect()
-        .await;
-    let candidates: Vec<Bytes32> = {
-        let mut store = shared.lock().await;
-        let target = BlockHeight::from_u32(store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1);
-        for (txid, r) in fetched {
-            // A transaction mined or evicted between the two calls is skipped.
-            let Ok(Some(hex)) = r else { continue };
-            // One transaction this build cannot read (a format newer than its
-            // libraries, or a bad reply) must not fail the pass: it is logged,
-            // counted as seen and skipped. If it is mined, the block scan
-            // decides what it means.
-            let Some((raw, tx)) = read_mempool_tx(&network, target, &hex) else {
-                stats.unreadable += 1;
-                tracing::warn!(
-                    txid = %crate::history::display_hex(&txid),
-                    "skipping a mempool transaction this build cannot read"
-                );
-                continue;
+    let fetched = fetch_mempool(client, new).await;
+    let target = BlockHeight::from_u32(tip.unwrap_or(0) + 1);
+    let with = keys.clone();
+    let read: Vec<(Bytes32, Fetched)> = tokio::task::spawn_blocking(move || {
+        let read = |(txid, hex): (Bytes32, Option<String>)| {
+            let Some(hex) = hex else { return (txid, Fetched::Missing) };
+            let f = match read_mempool_tx(&network, target, &hex) {
+                None => Fetched::Unreadable,
+                Some((_, tx)) if *tx.txid().as_ref() != txid => Fetched::Missing,
+                Some((raw, tx)) => {
+                    let outs = with.decrypt(&network, None, tip, &tx);
+                    Fetched::Read(Box::new(tx), raw, outs)
+                }
             };
-            if *tx.txid().as_ref() != txid {
-                continue;
+            (txid, f)
+        };
+        fetched.into_par_iter().map(read).collect()
+    })
+    .await?;
+    let (candidates, mut mined): (Vec<Bytes32>, HashSet<Bytes32>) = {
+        let mut store = shared.lock().await;
+        // An account added or removed meanwhile: decrypted with the new keys.
+        let current = store.tx_keys(&network)?;
+        let same_keys = std::sync::Arc::ptr_eq(&current, &keys);
+        // Looked at from here on, whatever the rest of the pass does (a reload
+        // of the store meanwhile clears this with what was learned).
+        // Our sends as of now: one dropped meanwhile is read on the next pass.
+        let sent = store.sent_txids()?;
+        store.mempool_seen.extend(ids.intersection(&sent));
+        store.mempool_retry.clear();
+        let mut txs = vec![];
+        for (txid, f) in read {
+            match f {
+                Fetched::Read(tx, raw, outs) => txs.push((*tx, raw, outs)),
+                Fetched::Missing => {
+                    store.mempool_retry.insert(txid);
+                }
+                // One transaction this build cannot read (a format newer than
+                // its libraries, or a bad reply) must not fail the pass: it is
+                // logged, counted as seen and skipped. If it is mined, the
+                // block scan decides what it means.
+                Fetched::Unreadable => {
+                    stats.unreadable += 1;
+                    store.mempool_seen.insert(txid);
+                    tracing::warn!(
+                        txid = %crate::history::display_hex(&txid),
+                        "skipping a mempool transaction this build cannot read"
+                    );
+                }
             }
-            if !store.apply_tx(&network, &tx, &raw, &Mined::default(), &[])?.is_empty() {
+        }
+        // The listed coins they spend, found once for all of them.
+        let listed = store.listed_coins(&txs.iter().flat_map(|(tx, ..)| coin_inputs(tx)).collect());
+        let mut seen = vec![];
+        for (tx, raw, outs) in txs {
+            let outs = if same_keys { outs } else { current.decrypt(&network, None, tip, &tx) };
+            if !store.apply_mempool_tx(&network, &tx, &raw, outs, &listed)?.is_empty() {
                 stats.ours += 1;
             }
-            stats.held += store.hold_spent_by(&tx)?;
+            seen.push(tx);
         }
+        // After all are applied: one may spend an output of another to us.
+        stats.held += store.see_mempool(&seen.iter().collect::<Vec<_>>())?;
+        store.mempool_seen.extend(seen.iter().map(|tx| *tx.txid().as_ref()));
         // Gone from the mempool: forget unless mined (the next scan stores those).
-        store
+        let mut left: HashSet<Bytes32> = store
             .conn
             .prepare("SELECT txid FROM txs WHERE height IS NULL")?
             .query_map([], |r| r.get::<_, Vec<u8>>(0))?
             .map(|r| arr(&r?))
-            .collect::<Result<Vec<_>>>()?
-            .into_iter()
-            .chain(store.notes.iter().filter_map(|n| n.pending.map(|p| p.0)))
-            .chain(store.utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
-            .chain(store.pq_utxos.iter().filter_map(|u| u.pending.map(|p| p.0)))
-            .filter(|t| !ids.contains(t) && !sent.contains(t))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect()
+            .collect::<Result<_>>()?;
+        left.extend(store.holders());
+        // Those holding only coins no listing has, once the node had them in a
+        // block, are asked about again only some blocks later.
+        let waiting = store.waiting_holds()?;
+        let rows_only: HashSet<Bytes32> = waiting.iter().map(|(_, h)| h.0).filter(|t| !left.contains(t)).collect();
+        left.extend(&rows_only);
+        // An open PCZT keeps its holds whatever the node says.
+        let (open, _) = store.pczts(&waiting)?;
+        let tip = store.verified_tip();
+        store.known_mined.retain(|t, at| rows_only.contains(t) && tip < *at + ASK_AGAIN);
+        let mut ask = vec![];
+        for t in left {
+            let known =
+                ids.contains(&t) || sent.contains(&t) || open.contains(&t) || store.known_mined.contains_key(&t);
+            if !known && !store.scanned_mined(&t)? {
+                ask.push(t);
+            }
+        }
+        (ask, store.known_mined.keys().copied().collect())
     };
-    let mut mined = HashSet::new();
-    for t in candidates {
-        let v = client.call("getrawtransaction", json!([crate::history::display_hex(&t), 1])).await;
-        // Only a definite "not found" is gone: on any other error (a timeout,
-        // say) what it holds stays held until a pass that knows.
-        let keep = match v {
-            Ok(v) => v["height"].as_u64().is_some_and(|h| h > 0),
-            Err(e) if crate::node_rpc::is_tx_not_found(&e) => false,
+    let answers: Vec<(Bytes32, Result<TxPresence>)> = futures_util::stream::iter(candidates)
+        .map(|t| async move { (t, client.tx_presence(&crate::history::display_hex(&t)).await) })
+        .buffer_unordered(16)
+        .collect()
+        .await;
+    let mut store = shared.lock().await;
+    let tip = store.verified_tip();
+    for (t, answer) in answers {
+        // Only a definite "not there" is gone: on any error (a timeout, say)
+        // what it holds stays held until a pass that knows. In the mempool
+        // after all (it came back, or another node answers): still held.
+        match answer {
+            Ok(TxPresence::Absent | TxPresence::SideChain) => continue,
+            Ok(TxPresence::Mempool) => {}
+            Ok(TxPresence::BestChain) => {
+                store.known_mined.insert(t, tip);
+            }
             Err(e) => {
                 tracing::debug!("a transaction that left the mempool is kept for now, the node did not say: {e:#}");
-                true
             }
-        };
-        if keep {
-            mined.insert(t);
         }
+        mined.insert(t);
     }
-    let mut store = shared.lock().await;
     stats.dropped = store.drop_gone(&ids, &mined)?.len();
-    store.mempool_seen = ids;
+    store.mempool_seen.retain(|t| ids.contains(t));
+    // Unless the store was reloaded or rewound meanwhile.
+    store.mempool_read = std::mem::take(&mut store.mempool_reading);
     Ok(stats)
 }
+
+/// After a start, a reload or a rewind nothing is known of the mempool: learn
+/// what it spends before the coins are listed, so none it spends is listed as
+/// free meanwhile. Only that: what its transactions pay us is read once the
+/// coins, addresses and history of the pass are known ([`refresh_mempool`]).
+/// Sends of ours mineable again after a rewind hold their inputs again. A node
+/// that does not answer does not keep the coins from being listed.
+pub(crate) async fn read_mempool_first(client: &NodeClient, network: Network, shared: &crate::lean::SharedStore) {
+    let read = async {
+        let (sent, target) = {
+            let mut store = shared.lock().await;
+            if store.mempool_read {
+                return Ok(());
+            }
+            store.rehold_sends(&network)?;
+            (store.sent_txids()?, store.chain_tip.or(store.scanned_height()).unwrap_or(0) + 1)
+        };
+        let new = mempool_ids(client).await?.into_iter().filter(|t| !sent.contains(t)).collect();
+        let txs: Vec<Transaction> = fetch_mempool(client, new)
+            .await
+            .into_iter()
+            .filter_map(|(txid, hex)| {
+                let (_, tx) = read_mempool_tx(&network, BlockHeight::from_u32(target), &hex?)?;
+                (*tx.txid().as_ref() == txid).then_some(tx)
+            })
+            .collect();
+        shared.lock().await.see_mempool(&txs.iter().collect::<Vec<_>>())?;
+        anyhow::Ok(())
+    };
+    if let Err(e) = read.await {
+        tracing::warn!("reading the mempool before the coins failed, the pass goes on: {e:#}");
+    }
+}
+
+/// Blocks after which the node is asked again about a transaction it had in a
+/// block and that still holds something (a coin no listing has).
+const ASK_AGAIN: u32 = 10;
 
 #[cfg(test)]
 mod tests {
@@ -1419,6 +1924,27 @@ mod tests {
         assert_eq!(s.pq_utxos[0].pending, Some(pending));
     }
 
+    /// An unmined Bonsai output of ours that another unmined transaction
+    /// spends is held by it, not counted besides what that one pays back.
+    #[test]
+    fn an_unmined_bonsai_output_already_spent_is_held() {
+        let (_d, mut s) = store_with_account();
+        s.chain_tip = Some(1_000);
+        s.conn
+            .execute_batch(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (zeroblob(32), NULL, 0, 1040, x'00');
+                 INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (zeroblob(32), 5, 0, 0, 0, 50000);",
+            )
+            .unwrap();
+        let policy = crate::wallet::default_policy();
+        assert_eq!(s.balances(0, policy).unwrap().held.total(), 0);
+        let total = s.total_balance(0, 0).unwrap();
+        put_waiting_hold(&s.conn, &([0; 32], 0), &([7; 32], 1_040)).unwrap();
+        assert_eq!(s.balances(0, policy).unwrap().held.total(), 50_000);
+        let sum = |t: (u64, u64)| t.0 + t.1;
+        assert_eq!(sum(total) - sum(s.total_balance(0, 0).unwrap()), 50_000);
+    }
+
     /// Regression (0.6.2 review): a Bonsai coin an unmined send of ours
     /// spends was `post_quantum.untrusted_pending`, not `held`: a payment to
     /// ourselves showed the money twice until it was mined.
@@ -1492,7 +2018,9 @@ mod tests {
                     post(move |Json(v): Json<Value>| {
                         let (result, error) = match v["method"].as_str() {
                             Some("getrawmempool") => (json!([]), Value::Null),
-                            _ if mined.load(Ordering::SeqCst) => (json!({"height": 1_000}), Value::Null),
+                            _ if mined.load(Ordering::SeqCst) => {
+                                (json!({"height": 1_000, "confirmations": 1}), Value::Null)
+                            }
                             _ if silent.load(Ordering::SeqCst) => {
                                 (Value::Null, json!({"code": -32603, "message": "busy"}))
                             }

@@ -193,7 +193,8 @@ impl PqUtxo {
     /// also needs to be mature).
     pub fn spendable(&self, target: u32, min_conf: u32) -> bool {
         let confs = target.saturating_sub(self.height);
-        let deep = self.height > 0 && confs >= min_conf;
+        // As for transparent coins: not one mined above the node's tip.
+        let deep = self.height > 0 && self.height < target && confs >= min_conf;
         let mature = !self.coinbase || confs >= crate::lean_t::COINBASE_MATURITY;
         let free = self.pending.is_none_or(|(_, exp)| exp != 0 && exp < target);
         deep && mature && free
@@ -359,6 +360,12 @@ impl Store {
         coinbase: &std::collections::HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<usize> {
+        // An older listing is not used, as for transparent coins.
+        let at = self.listing_height(at);
+        if self.pq_checked_at.is_some_and(|h| at < h) {
+            tracing::debug!("the node's Bonsai coin listing (height {at}) is older than ours: not used");
+            return Ok(self.pq_utxos.len());
+        }
         let n = self.replace_pq_utxos_inner(reported, coinbase, Some(at))?;
         self.pq_checked_at = Some(at);
         Ok(n)
@@ -376,13 +383,19 @@ impl Store {
             self.pq_utxos.iter().map(|u| ((u.txid, u.index), (u.pending, u.coinbase))).collect();
         // Holds recorded before the coin was known (a send spending it, or
         // `zipherd rescan` carrying a hold over).
-        let held = self.held_outpoints()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let held = self.held_outpoints(at)?;
+        let keys: std::collections::HashMap<&str, &PqKey> = self.pq_keys.iter().map(|k| (&k.address[..], k)).collect();
         let mut next = vec![];
-        let mut newly_used = vec![];
+        let mut seen = std::collections::HashSet::new();
+        let mut newly_used = std::collections::HashSet::new();
         for r in reported {
-            let Some(k) = self.pq_key_by_address(&r.address) else { continue };
+            let Some(k) = keys.get(&r.address[..]) else { continue };
+            if !seen.insert((r.txid, r.index)) {
+                continue;
+            }
             if !k.used {
-                newly_used.push((k.account, k.index));
+                newly_used.insert((k.account, k.index));
             }
             next.push(PqUtxo {
                 txid: r.txid,
@@ -391,10 +404,11 @@ impl Store {
                 height: r.height,
                 account: k.account,
                 key: k.index,
-                pending: old
-                    .get(&(r.txid, r.index))
-                    .and_then(|o| o.0)
-                    .or_else(|| held.get(&(r.txid, r.index)).copied()),
+                pending: self.listed_hold(
+                    &(r.txid, r.index),
+                    old.get(&(r.txid, r.index)).and_then(|o| o.0).or_else(|| held.get(&(r.txid, r.index)).copied()),
+                    at,
+                ),
                 coinbase: coinbase
                     .get(&(r.txid, r.index))
                     .copied()
@@ -402,7 +416,14 @@ impl Store {
             });
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
-        let tx = self.conn.unchecked_transaction()?;
+        // The same coins and holds as before: nothing to rewrite.
+        if next == self.pq_utxos && newly_used.is_empty() && !seen.iter().any(|k| held.contains_key(k)) {
+            if let Some(at) = at.filter(|_| at != self.pq_checked_at) {
+                self.record_checked_at("pq_checked_at", at)?;
+            }
+            tx.commit()?;
+            return Ok(self.pq_utxos.len());
+        }
         // A hold lives in one place, as for transparent coins
         // (`replace_utxos_at`): on the coin while it is listed (so releasing
         // it there is final), in `held_outpoints` while it is not (so it is
@@ -413,11 +434,8 @@ impl Store {
                 .execute(rusqlite::params![&t[..], i])?;
         }
         for ((t, i), (pending, _)) in old.iter().filter(|(k, _)| !listed.contains(*k)) {
-            if let Some((spender, expiry)) = pending {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(rusqlite::params![&t[..], i, &spender[..], expiry])?;
+            if let Some(hold) = pending {
+                crate::lean_m::put_waiting_hold(&tx, &(*t, *i), hold)?;
             }
         }
         tx.execute("DELETE FROM pq_utxos", [])?;
@@ -1980,6 +1998,10 @@ mod tests {
         s.pq_utxos[0].pending = Some(([8; 32], 300));
         s.replace_pq_utxos(&reported).unwrap();
         assert_eq!(s.pq_utxos[0].pending, Some(([8; 32], 300)), "a hold survives a refresh");
+        let writes = |s: &Store| -> i64 { s.conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap() };
+        let before = writes(&s);
+        s.replace_pq_utxos(&reported).unwrap();
+        assert_eq!(writes(&s), before, "the same coins are not rewritten");
         drop(s);
         let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
         assert_eq!((s.pq_keys.len(), s.pq_utxos.len()), (1, 1));
@@ -2341,6 +2363,23 @@ mod tests {
         assert_eq!(s.pq_utxos[0].pending, held, "held on disk");
     }
 
+    /// Rows of coins not listed do not say their kind: the transparent
+    /// listing passing one's expiry does not drop the hold of a Bonsai coin
+    /// whose own listing is still behind it.
+    #[test]
+    fn a_transparent_listing_does_not_drop_a_bonsai_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = seeded_store(&dir);
+        new_address(&mut s, NET, &fixture_seed(), 0).unwrap();
+        let old = TIP - 150;
+        s.pq_checked_at = Some(old - 2);
+        s.mark_utxos_pending([9; 32], old, &[([1; 32], 0)]).unwrap();
+        s.utxos_checked_at = Some(TIP);
+        assert_eq!(s.held_outpoints(Some(TIP)).unwrap().len(), 1);
+        s.pq_checked_at = Some(TIP);
+        assert_eq!(s.held_outpoints(Some(TIP)).unwrap().len(), 0);
+    }
+
     /// Regression (0.6.2 review): the hold of a Bonsai coin the node stops
     /// listing (its send mined) is kept for the reorg that brings the coin
     /// back, however the hold was made; a send recorded without one (an
@@ -2416,6 +2455,11 @@ mod tests {
             assert!(!s.pq_held(pending, node_tip + 1), "expired");
             assert_eq!(s.pq_held(pending, expiry), kept, "back below its expiry");
         }
+        // A row already past that window is not carried over either.
+        forget(&mut s);
+        crate::lean_m::put_waiting_hold(&s.conn, &([0x33; 32], 0), &([0x34; 32], expiry)).unwrap();
+        assert_eq!(s.reset_chain(&NET, TIP - 100, expiry + 101).unwrap().held_coins, 0);
+        assert_eq!(rows(&s), 0);
         // Another spender of the coin is recorded: one that can be mined
         // wins, ours over a mempool transaction, then the last to expire.
         for (sent, e, node_tip, theirs) in [

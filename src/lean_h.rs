@@ -334,34 +334,44 @@ impl Store {
         })
     }
 
-    /// The account that owns transparent output `(txid, index)`, if it is ours.
-    /// Our account and the value of a PQ coin, if it is ours.
-    fn pq_owner(&self, txid: &Bytes32, index: u32) -> Result<Option<(u32, u64)>> {
-        if let Some(u) = self.pq_utxos.iter().find(|u| u.txid == *txid && u.index == index) {
-            return Ok(Some((u.account, u.value_zat)));
+    /// Our account and the value of the coin `(txid, index)` spent from
+    /// `pool` (transparent or Bonsai), if it is ours: listed, or in the history.
+    fn coin_owner(
+        &self,
+        pool: u8,
+        coin: &crate::lean_m::Outpoint,
+        listed: &HashMap<crate::lean_m::Outpoint, crate::lean_m::Coin>,
+    ) -> Result<Option<(u32, u64)>> {
+        use crate::lean_m::Coin;
+        match listed.get(coin) {
+            Some(&Coin::Transparent(i)) => {
+                let u = &self.utxos[i];
+                return Ok(Some((self.taddrs[u.addr].account, u.value_zat)));
+            }
+            Some(&Coin::Bonsai(i)) => return Ok(Some((self.pq_utxos[i].account, self.pq_utxos[i].value_zat))),
+            None => {}
         }
         let mut q = self.conn.prepare_cached(
             "SELECT account, value_zat FROM tx_outputs WHERE txid = ?1 AND pool = ?3 AND idx = ?2 AND kind != 1",
         )?;
-        let mut rows = q.query(rusqlite::params![&txid[..], index, P_PQ])?;
+        let mut rows = q.query(rusqlite::params![&coin.0[..], coin.1, pool])?;
         Ok(match rows.next()? {
             Some(r) => Some((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?)?)),
             None => None,
         })
     }
 
-    fn transparent_owner(&self, txid: &Bytes32, index: u32) -> Result<Option<(u32, u64)>> {
-        if let Some(u) = self.utxos.iter().find(|u| u.txid == *txid && u.index == index) {
-            return Ok(Some((self.taddrs[u.addr].account, u.value_zat)));
-        }
-        let mut q = self.conn.prepare_cached(
-            "SELECT account, value_zat FROM tx_outputs WHERE txid = ?1 AND pool = 0 AND idx = ?2 AND kind != 1",
-        )?;
-        let mut rows = q.query(rusqlite::params![&txid[..], index])?;
-        Ok(match rows.next()? {
-            Some(r) => Some((r.get(0)?, u64::try_from(r.get::<_, i64>(1)?)?)),
-            None => None,
-        })
+    /// [`Self::apply_decrypted`] for a mempool transaction; `listed`: the listed
+    /// coins of ours among its inputs (`Store::listed_coins`).
+    pub(crate) fn apply_mempool_tx(
+        &mut self,
+        network: &Network,
+        tx: &Transaction,
+        raw: &[u8],
+        outs: Vec<Decrypted>,
+        listed: &HashMap<crate::lean_m::Outpoint, crate::lean_m::Coin>,
+    ) -> Result<Vec<OutRow>> {
+        self.apply_spending(network, tx, raw, &Mined::default(), &[], outs, listed)
     }
 
     /// Decrypt and classify `tx` and store its rows. `sent` are send rows
@@ -403,6 +413,21 @@ impl Store {
         sent: &[OutRow],
         outs: Vec<Decrypted>,
     ) -> Result<Vec<OutRow>> {
+        let listed = self.listed_coins(&crate::lean_m::coin_inputs(tx).collect());
+        self.apply_spending(network, tx, raw, mined, sent, outs, &listed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_spending(
+        &mut self,
+        network: &Network,
+        tx: &Transaction,
+        raw: &[u8],
+        mined: &Mined,
+        sent: &[OutRow],
+        outs: Vec<Decrypted>,
+        listed: &HashMap<crate::lean_m::Outpoint, crate::lean_m::Coin>,
+    ) -> Result<Vec<OutRow>> {
         // Which of our accounts funded it (spent our notes or our UTXOs).
         let mut funder: Option<u32> = None;
         let mut spends: Vec<(Pool, Bytes32)> = vec![];
@@ -426,7 +451,7 @@ impl Store {
         if let Some(b) = tx.transparent_bundle().filter(|_| !coinbase) {
             for i in &b.vin {
                 let (h, n) = (*i.prevout().hash(), i.prevout().n());
-                if let Some((acct, v)) = self.transparent_owner(&h, n)? {
+                if let Some((acct, v)) = self.coin_owner(P_TRANSPARENT, &(h, n), listed)? {
                     funder.get_or_insert(acct);
                     prevout_values.insert((h, n), v);
                 }
@@ -436,7 +461,7 @@ impl Store {
         if let Some(pq) = tx.pq_parts() {
             for i in pq.inputs() {
                 let (h, n) = (*i.prevout().hash(), i.prevout().n());
-                if let Some((acct, v)) = self.pq_owner(&h, n)? {
+                if let Some((acct, v)) = self.coin_owner(P_PQ, &(h, n), listed)? {
                     funder.get_or_insert(acct);
                     prevout_values.insert((h, n), v);
                 }

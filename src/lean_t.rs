@@ -148,7 +148,8 @@ impl TUtxo {
     /// with `min_conf` confirmations.
     pub fn spendable(&self, target: u32, min_conf: u32, filter: CoinbaseFilter) -> bool {
         let confs = target.saturating_sub(self.height);
-        let deep = min_conf == 0 || (self.height > 0 && confs >= min_conf);
+        // Mined above the node's tip (the node is behind the wallet): not yet.
+        let deep = self.height < target && (min_conf == 0 || (self.height > 0 && confs >= min_conf));
         let mature = !self.coinbase || confs >= COINBASE_MATURITY;
         let kind = match filter {
             CoinbaseFilter::AllTransparentOutputs => true,
@@ -478,6 +479,13 @@ impl Store {
         coinbase: &HashMap<(Bytes32, u32), bool>,
         at: u32,
     ) -> Result<bool> {
+        let at = self.listing_height(at);
+        // From a node behind the one that gave the listing we have (a reorg
+        // lowers that height first): it may list coins spent since.
+        if self.utxos_checked_at.is_some_and(|h| at < h) {
+            tracing::debug!("the node's coin listing (height {at}) is older than ours: not used");
+            return Ok(false);
+        }
         let changed = self.replace_utxos_inner(reported, coinbase, Some(at))?;
         self.utxos_checked_at = Some(at);
         Ok(changed)
@@ -496,6 +504,13 @@ impl Store {
         }
     }
 
+    /// The height a listing made at `at` counts for: not above what is
+    /// scanned, since a reorg up there is not noticed (nothing is rewound), so
+    /// the height would outlive its chain.
+    pub(crate) fn listing_height(&self, at: u32) -> u32 {
+        self.select_tip().map_or(at, |t| at.min(t))
+    }
+
     /// Save the height a coin listing is good to: coins spent at or below it
     /// are gone from the listing.
     pub(crate) fn record_checked_at(&self, key: &str, at: u32) -> Result<()> {
@@ -512,7 +527,8 @@ impl Store {
         coinbase: &HashMap<(Bytes32, u32), bool>,
         at: Option<u32>,
     ) -> Result<bool> {
-        let held = self.held_outpoints()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let held = self.held_outpoints(at)?;
         // Memory changes only once the coins are saved: after a failed save it
         // still has every hold that is on disk.
         let mut next: Vec<TUtxo> = vec![];
@@ -541,11 +557,22 @@ impl Store {
                 height: r.height,
                 coinbase: is_cb,
                 addr,
-                pending: prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
+                pending: self.listed_hold(
+                    &(r.txid, r.index),
+                    prev.and_then(|p| p.pending).or_else(|| held.get(&(r.txid, r.index)).copied()),
+                    at,
+                ),
             });
         }
         next.sort_by_key(|u| (u.height, u.txid, u.index));
-        let tx = self.conn.unchecked_transaction()?;
+        // The same coins and holds as before (most passes): nothing to rewrite.
+        if next == self.utxos && newly_used.is_empty() && !next.iter().any(|u| held.contains_key(&(u.txid, u.index))) {
+            if let Some(at) = at.filter(|_| at != self.utxos_checked_at) {
+                self.record_checked_at("utxos_checked_at", at)?;
+            }
+            tx.commit()?;
+            return Ok(false);
+        }
         // A hold waiting for an output now lives on the UTXO: drop its row,
         // so releasing the UTXO later is final.
         for u in &next {
@@ -557,13 +584,10 @@ impl Store {
         // A held output the node no longer reports (spent, or not seen by an
         // older answer) keeps its hold, so it is still held if it comes back.
         for ((t, i), u) in &old {
-            if let Some((spender, expiry)) = u.pending
+            if let Some(hold) = u.pending
                 && !seen.contains(&(*t, *i))
             {
-                tx.prepare_cached(
-                    "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                )?
-                .execute(rusqlite::params![&t[..], i, &spender[..], expiry])?;
+                crate::lean_m::put_waiting_hold(&tx, &(*t, *i), &hold)?;
             }
         }
         tx.execute("DELETE FROM utxos", [])?;
@@ -608,36 +632,60 @@ impl Store {
     }
 
     /// Clear the pending spend of the outputs `outpoints`.
+    #[cfg(test)]
     pub(crate) fn release_utxos(&mut self, outpoints: &[(Bytes32, u32)]) -> Result<()> {
         for (t, i) in outpoints {
-            self.conn
-                .execute("DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2", rusqlite::params![&t[..], i])?;
+            for sql in [
+                "DELETE FROM held_outpoints WHERE txid = ?1 AND idx = ?2",
+                "UPDATE utxos SET pending_txid = NULL, pending_expiry = NULL WHERE txid = ?1 AND idx = ?2",
+            ] {
+                self.conn.execute(sql, rusqlite::params![&t[..], i])?;
+            }
         }
         for u in self.utxos.iter_mut().filter(|u| outpoints.contains(&(u.txid, u.index))) {
             u.pending = None;
-            self.conn.execute(
-                "UPDATE utxos SET pending_txid = NULL, pending_expiry = NULL WHERE txid = ?1 AND idx = ?2",
-                rusqlite::params![&u.txid[..], u.index],
-            )?;
         }
         Ok(())
     }
 
-    /// Mark the outputs `prevouts` as spent by our unmined transaction `txid`.
+    /// Mark the outputs `prevouts` as spent by our unmined transaction
+    /// `txid`, in one SQLite transaction; in memory once that is saved.
     pub(crate) fn mark_utxos_pending(&mut self, txid: Bytes32, expiry: u32, prevouts: &[(Bytes32, u32)]) -> Result<()> {
-        for u in self.utxos.iter_mut().filter(|u| prevouts.contains(&(u.txid, u.index))) {
-            u.pending = Some((txid, expiry));
-            self.conn.execute(
-                "UPDATE utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
-                rusqlite::params![&txid[..], expiry, &u.txid[..], u.index],
-            )?;
+        if prevouts.is_empty() {
+            return Ok(());
         }
-        // Outputs not reported yet (unmined parents): hold them once they are.
-        for (t, i) in prevouts.iter().filter(|p| !self.utxos.iter().any(|u| (u.txid, u.index) == **p)) {
-            self.conn.execute(
-                "INSERT OR REPLACE INTO held_outpoints(txid, idx, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![&t[..], i, &txid[..], expiry],
-            )?;
+        self.mark_coins_pending(txid, expiry, prevouts, false, |_| Ok(()))
+    }
+
+    /// [`Self::mark_utxos_pending`] with `extra`, and changed notes
+    /// (`notes`), saved in the same transaction.
+    pub(crate) fn mark_coins_pending(
+        &mut self,
+        txid: Bytes32,
+        expiry: u32,
+        prevouts: &[(Bytes32, u32)],
+        notes: bool,
+        extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let wanted: HashSet<(Bytes32, u32)> = prevouts.iter().copied().collect();
+        let listed: HashSet<(Bytes32, u32)> =
+            self.utxos.iter().map(|u| (u.txid, u.index)).filter(|k| wanted.contains(k)).collect();
+        self.save_holds(notes, |tx| {
+            for (t, i) in &wanted {
+                if listed.contains(&(*t, *i)) {
+                    tx.prepare_cached(
+                        "UPDATE utxos SET pending_txid = ?1, pending_expiry = ?2 WHERE txid = ?3 AND idx = ?4",
+                    )?
+                    .execute(rusqlite::params![&txid[..], expiry, &t[..], i])?;
+                } else {
+                    // Not reported yet (an unmined parent): held once it is.
+                    crate::lean_m::put_waiting_hold(tx, &(*t, *i), &(txid, expiry))?;
+                }
+            }
+            extra(tx)
+        })?;
+        for u in self.utxos.iter_mut().filter(|u| listed.contains(&(u.txid, u.index))) {
+            u.pending = Some((txid, expiry));
         }
         Ok(())
     }
@@ -645,9 +693,18 @@ impl Store {
     /// Holds on outputs not reported (yet, or any more), by outpoint. An
     /// expired one is kept for the reorg window: on a shorter chain the coin
     /// may be back and its spender mineable again. Whether a hold still
-    /// counts is judged where it is used ([`Store::utxo_held`]).
-    pub(crate) fn held_outpoints(&self) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
-        let tip = self.chain_tip.or(self.scanned_height()).unwrap_or(0);
+    /// counts is judged where it is used ([`Store::utxo_held`]). `at`: the
+    /// height of the listing they are read for, which may come from a node
+    /// behind the one that gave the tip. Rows do not say which kind of coin
+    /// they hold, so they are pruned at the older of the two kinds' listings.
+    pub(crate) fn held_outpoints(&self, at: Option<u32>) -> Result<HashMap<(Bytes32, u32), (Bytes32, u32)>> {
+        let mut tip = at.map_or(self.verified_tip(), |a| a.min(self.verified_tip()));
+        if !self.taddrs.is_empty() {
+            tip = tip.min(self.utxos_checked_at.unwrap_or(0));
+        }
+        if !self.pq_keys.is_empty() {
+            tip = tip.min(self.pq_checked_at.unwrap_or(0));
+        }
         self.conn.execute(
             "DELETE FROM held_outpoints WHERE expiry != 0 AND expiry < ?1",
             [tip.saturating_sub(crate::lean::REORG_DEPTH)],
@@ -656,9 +713,9 @@ impl Store {
         // output is gone for good (a reorg that brings it back finds the
         // spender in the mempool again, or not at all).
         self.conn.execute(
-            "DELETE FROM held_outpoints WHERE spender IN (SELECT txid FROM txs WHERE height IS NOT NULL)
+            "DELETE FROM held_outpoints WHERE spender IN (SELECT txid FROM txs WHERE height <= ?1)
                AND spender NOT IN (SELECT txid FROM sent_txs)",
-            [],
+            [tip],
         )?;
         let mut q = self.conn.prepare("SELECT txid, idx, spender, expiry FROM held_outpoints")?;
         let rows = q.query_map([], |r| {
@@ -835,7 +892,8 @@ mod tests {
         let all = CoinbaseFilter::AllTransparentOutputs;
         assert!(!u.spendable(109, 10, all), "9 confirmations");
         assert!(u.spendable(110, 10, all), "10 confirmations");
-        assert!(u.spendable(100, 0, all), "zero-conf shielding");
+        assert!(u.spendable(101, 0, all), "zero-conf shielding");
+        assert!(!u.spendable(100, 0, all), "mined above the tip");
         assert!(!TUtxo { value_zat: 5_000, ..u.clone() }.spendable(200, 10, all), "dust");
         let cb = TUtxo { coinbase: true, ..u.clone() };
         assert!(!cb.spendable(199, 10, all), "immature coinbase");
@@ -1160,7 +1218,11 @@ mod tests {
         // A node behind the wallet (nothing to scan): the recorded tip stays
         // the node's, and its coin listing counts as made there, not at the
         // wallet's scanned height.
-        shared.lock().await.set_chain_tip(990);
+        {
+            let mut g = shared.lock().await;
+            g.set_chain_tip(990);
+            g.utxos_checked_at = Some(980);
+        }
         crate::lean::scan_shared(&client, NET, 1_001, 1_000, &shared).await.unwrap();
         let g = shared.lock().await;
         assert_eq!((g.chain_tip, g.scanned_height()), (Some(990), Some(1_000)));
@@ -1359,7 +1421,7 @@ mod tests {
         s.ensure_gap(&NET).unwrap();
         let u0 = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
         let none: Vec<Utxo> = vec![];
-        let rows = |s: &Store| s.held_outpoints().unwrap().len();
+        let rows = |s: &Store| s.held_outpoints(None).unwrap().len();
         let pending = |s: &Store| s.utxos.iter().find(|u| u.txid == [1; 32]).map(|u| u.pending);
         let foreign = [5u8; 32];
 
@@ -1403,5 +1465,787 @@ mod tests {
         s.release_utxos(&[([2; 32], 0)]).unwrap();
         s.replace_utxos(&u1, &no_coinbase(&u1)).unwrap();
         assert_eq!(p1(&s), Some(None));
+    }
+
+    /// A transaction (v4, transparent only) spending `coins`.
+    fn spender(coins: &[(Bytes32, u32)], expiry: u32) -> zcash_primitives::transaction::Transaction {
+        let mut b = vec![];
+        b.extend(0x8000_0004u32.to_le_bytes());
+        b.extend(0x892f_2085u32.to_le_bytes());
+        b.push(u8::try_from(coins.len()).unwrap());
+        for (t, i) in coins {
+            b.extend(t);
+            b.extend(i.to_le_bytes());
+            b.push(0);
+            b.extend([0xff; 4]);
+        }
+        b.push(1);
+        b.extend(1_000u64.to_le_bytes());
+        b.push(0);
+        b.extend(0u32.to_le_bytes());
+        b.extend(expiry.to_le_bytes());
+        b.extend([0; 8 + 3]);
+        zcash_primitives::transaction::Transaction::read(&b[..], zcash_protocol::consensus::BranchId::Canopy).unwrap()
+    }
+
+    fn record_send(s: &Store, txid: Bytes32, expiry: u32) {
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', 1, ?2, 0, 0, 0)",
+                rusqlite::params![&txid[..], expiry],
+            )
+            .unwrap();
+    }
+
+    fn row_count(s: &Store) -> i64 {
+        s.conn.query_row("SELECT count(*) FROM held_outpoints", [], |r| r.get(0)).unwrap()
+    }
+
+    /// Regression (0.6.3 review): every transparent input of every mempool
+    /// transaction was written to disk, each with its own sync, under the
+    /// store lock. What does not involve the wallet writes nothing; a coin of
+    /// ours the node lists only later is still held by the transaction seen
+    /// spending it, until that leaves the mempool.
+    #[test]
+    fn mempool_transactions_of_others_write_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let coins: Vec<(Bytes32, u32)> = (0..100).map(|i| ([0x44; 32], i)).chain([([1; 32], 0)]).collect();
+        let tx = spender(&coins, 1_040);
+        let before: i64 = s.conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap();
+        assert_eq!(s.see_mempool(&[&tx]).unwrap(), 0);
+        let after: i64 = s.conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap();
+        assert_eq!(after - before, 0, "rows written");
+        // One of them turns out to be ours.
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 1_000)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((*tx.txid().as_ref(), 1_040)), "held once listed");
+        let empty = HashSet::new();
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, None, "gone from the mempool");
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        assert_eq!(s.utxos[0].pending, None, "and forgotten");
+    }
+
+    /// An unmined output of ours another copy of the wallet spends is held on
+    /// disk (`HOP_SPENDER` reads it there), although no listing has it.
+    #[test]
+    fn an_unmined_output_of_ours_spent_by_another_copy_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.conn
+            .execute_batch(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (zeroblob(32), NULL, 0, 1040, x'00');
+                 INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (zeroblob(32), 0, 3, 0, 0, 50000);",
+            )
+            .unwrap();
+        s.see_mempool(&[&spender(&[([0; 32], 3), ([0x44; 32], 0)], 1_040)]).unwrap();
+        assert_eq!(row_count(&s), 1);
+    }
+
+    /// Regression (0.6.3 review): the hold of a live send on a coin the node
+    /// does not list right now went to a conflicting transaction, and was
+    /// released with it.
+    #[test]
+    fn a_conflicting_transaction_does_not_take_the_hold_of_an_unlisted_coin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let send = [9u8; 32];
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        record_send(&s, send, 1_040);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending(send, 1_040, &[([1; 32], 0)]).unwrap();
+        s.replace_utxos_at(&[], &HashMap::new(), 1_001).unwrap();
+        s.see_mempool(&[&spender(&[([1; 32], 0)], 1_040)]).unwrap();
+        let empty = HashSet::new();
+        s.drop_gone(&empty, &empty).unwrap();
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((send, 1_040)));
+    }
+
+    /// Regression (0.6.3 review): the coin hold of a PCZT ended at the
+    /// scanned height although the node's coin listing was older.
+    #[test]
+    fn a_pczt_keeps_its_coins_until_the_listing_covers_its_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let pczt = [9u8; 32];
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.set_chain_tip(1_050);
+        s.blocks.push_back((1_050, vec![1; 32], [0; 3]));
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_049).unwrap();
+        s.mark_utxos_pending(pczt, 1_050, &[([1; 32], 0)]).unwrap();
+        s.conn.execute("INSERT INTO pczt_holds(txid, expiry_height) VALUES (?1, 1050)", [&pczt[..]]).unwrap();
+        let empty = HashSet::new();
+        s.see_mempool(&[&spender(&[([1; 32], 0)], 1_060)]).unwrap();
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((pczt, 1_050)), "not taken over, not released");
+        // The same while the coin is not listed.
+        s.replace_utxos_at(&[], &HashMap::new(), 1_049).unwrap();
+        s.drop_gone(&empty, &empty).unwrap();
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_049).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((pczt, 1_050)));
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, None, "listed at its expiry: free");
+        let rows: i64 = s.conn.query_row("SELECT count(*) FROM pczt_holds", [], |r| r.get(0)).unwrap();
+        assert_eq!(rows, 0);
+    }
+
+    /// Regression (0.6.3 review): holds of coins not listed were pruned at
+    /// the tip the pass started with, not at the height the listing is good
+    /// to: a failover to a node far behind freed a coin of a live send.
+    #[test]
+    fn unlisted_holds_are_pruned_at_the_listings_height() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let send = [9u8; 32];
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        record_send(&s, send, 1_050);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
+        s.set_chain_tip(1_200);
+        s.blocks.push_back((1_200, vec![1; 32], [0; 3]));
+        s.replace_utxos_at(&[], &HashMap::new(), 1_048).unwrap();
+        s.utxos_checked_at = Some(1_030); // what a rewind leaves
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_040).unwrap();
+        assert!(s.utxo_held(s.utxos[0].pending, 1_201));
+        s.replace_utxos_at(&[], &HashMap::new(), 1_200).unwrap();
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_200).unwrap();
+        assert_eq!(s.utxos[0].pending, None, "past the reorg window: forgotten");
+    }
+
+    /// Regression (0.6.3 review): a release or a new hold that could not be
+    /// saved was in memory anyway.
+    #[test]
+    fn holds_change_in_memory_only_once_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900), utxo(&s, 0, 1, 2, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending([9; 32], 1_040, &[([1; 32], 0)]).unwrap();
+        s.conn
+            .execute_batch("CREATE TRIGGER full BEFORE UPDATE ON utxos BEGIN SELECT RAISE(ABORT, 'disk full'); END")
+            .unwrap();
+        let holds = |s: &Store| s.utxos.iter().map(|u| u.pending).collect::<Vec<_>>();
+        let before = holds(&s);
+        let empty = HashSet::new();
+        s.drop_gone(&empty, &empty).unwrap_err();
+        assert_eq!(holds(&s), before);
+        s.see_mempool(&[&spender(&[([2; 32], 0)], 1_040)]).unwrap_err();
+        assert_eq!(holds(&s), before);
+        s.mark_utxos_pending([8; 32], 1_040, &[([2; 32], 0)]).unwrap_err();
+        assert_eq!(holds(&s), before);
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(holds(&s), [None, None]);
+    }
+
+    /// Regression (0.6.3 review): what the node says about a transaction
+    /// missing from its mempool list. Still in the mempool, or no answer:
+    /// what it spends stays held, listed or not. Only in a block of an
+    /// abandoned chain: released (it stayed held for good without an expiry).
+    #[tokio::test]
+    async fn a_hold_ends_only_when_the_node_no_longer_has_the_transaction() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        for (case, listed, kept) in [
+            ("mempool", true, true),
+            ("side chain", true, false),
+            ("zcashd side chain", true, false),
+            ("zcashd side chain", false, false),
+            ("best chain", true, true),
+            ("error", false, true),
+            ("mempool", false, true),
+            ("absent", false, false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = store(&dir);
+            s.ensure_gap(&NET).unwrap();
+            let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+            s.mark_utxos_pending([9; 32], 0, &[([1; 32], 0)]).unwrap();
+            if !listed {
+                s.replace_utxos_at(&[], &HashMap::new(), 1_000).unwrap();
+            }
+            let app = Router::new().route(
+                "/",
+                post(move |Json(v): Json<Value>| {
+                    let best = "11".repeat(32);
+                    let (result, error) = match (v["method"].as_str(), case) {
+                        (Some("getrawmempool"), _) => (json!([]), Value::Null),
+                        (Some("getblockhash"), _) => (json!(best), Value::Null),
+                        (_, "mempool") => (json!({"hex": "00", "confirmations": 0}), Value::Null),
+                        (_, "side chain") => (json!({"height": 990, "blockhash": "22".repeat(32)}), Value::Null),
+                        (Some("getblockheader"), _) => (json!({"confirmations": -1}), Value::Null),
+                        (_, "zcashd side chain") => {
+                            (json!({"height": -1, "blockhash": "22".repeat(32), "confirmations": 0}), Value::Null)
+                        }
+                        (_, "best chain") => (json!({"height": 990, "blockhash": best}), Value::Null),
+                        (_, "absent") => (
+                            Value::Null,
+                            json!({"code": -5, "message": "Transaction not found in mempool or best chain"}),
+                        ),
+                        _ => (Value::Null, json!({"code": -32603, "message": "busy"})),
+                    };
+                    async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+            let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+            crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+            let mut g = shared.lock().await;
+            g.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+            assert_eq!(g.utxos[0].pending.is_some(), kept, "{case}, listed {listed}");
+        }
+    }
+
+    fn writes(s: &Store) -> i64 {
+        s.conn.query_row("SELECT total_changes()", [], |r| r.get(0)).unwrap()
+    }
+
+    /// A transaction seen before its parent, an output of which pays us: held
+    /// on disk once the parent is known, though the child is not read again.
+    #[test]
+    fn a_child_seen_before_its_parent_holds_the_parents_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.see_mempool(&[&spender(&[([0; 32], 3)], 1_040)]).unwrap();
+        assert_eq!(row_count(&s), 0);
+        s.conn
+            .execute_batch(
+                "INSERT INTO txs(txid, height, coinbase, expiry, raw) VALUES (zeroblob(32), NULL, 0, 1040, x'00');
+                 INSERT INTO tx_outputs(txid, pool, idx, account, kind, value_zat) VALUES (zeroblob(32), 0, 3, 0, 0, 50000);",
+            )
+            .unwrap();
+        s.hold_mempool_spends().unwrap();
+        assert_eq!(row_count(&s), 1);
+        let before = writes(&s);
+        s.hold_mempool_spends().unwrap();
+        assert_eq!(writes(&s), before, "nothing changed, nothing written");
+    }
+
+    /// Another copy's transaction spends a coin a live send of ours holds. The
+    /// send keeps it; once the send has expired, or is released, the coin goes
+    /// to the other transaction (still in the mempool), never free.
+    #[test]
+    fn a_competing_spend_holds_the_coin_once_ours_ends() {
+        for (listed, released) in [(true, false), (false, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = store(&dir);
+            s.ensure_gap(&NET).unwrap();
+            let send = [9u8; 32];
+            let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+            record_send(&s, send, 1_050);
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+            s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
+            if !listed {
+                s.replace_utxos_at(&[], &HashMap::new(), 1_001).unwrap();
+            }
+            let tx = spender(&[([1; 32], 0)], 1_100);
+            let other = Some((*tx.txid().as_ref(), 1_100));
+            s.see_mempool(&[&tx]).unwrap();
+            if released {
+                assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
+                crate::pczt_wallet::release(&mut s, send).unwrap();
+                assert_eq!(s.utxos[0].pending, other);
+                continue;
+            }
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_002).unwrap();
+            assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
+            s.set_chain_tip(1_060);
+            s.blocks.push_back((1_060, vec![1; 32], [0; 3]));
+            s.replace_utxos_at(&u, &no_coinbase(&u), 1_060).unwrap();
+            assert_eq!(s.utxos[0].pending, other, "listed {listed}");
+        }
+    }
+
+    /// An unsigned PCZT signed and sent elsewhere, then abandoned here: its
+    /// coin stays held while that transaction is in the mempool.
+    #[test]
+    fn abandoning_a_pczt_in_the_mempool_frees_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        let tx = spender(&[([1; 32], 0)], 1_050);
+        let id: Bytes32 = *tx.txid().as_ref();
+        s.mark_utxos_pending(id, 1_050, &[([1; 32], 0)]).unwrap();
+        s.conn.execute("INSERT INTO pczt_holds(txid, expiry_height) VALUES (?1, 1050)", [&id[..]]).unwrap();
+        s.see_mempool(&[&tx]).unwrap();
+        assert_eq!(crate::pczt_wallet::release(&mut s, id).unwrap(), 0);
+        assert_eq!(s.utxos[0].pending, Some((id, 1_050)));
+        let empty = HashSet::new();
+        s.drop_gone(&HashSet::from([id]), &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((id, 1_050)));
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, None, "gone from the mempool");
+    }
+
+    /// A transaction the node's mempool list leaves out but the node still has
+    /// (`mined`: what must be kept) goes on spending what it spends.
+    #[test]
+    fn a_competing_spend_the_list_leaves_out_is_not_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let send = [9u8; 32];
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        record_send(&s, send, 1_050);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
+        let tx = spender(&[([1; 32], 0)], 1_100);
+        let id: Bytes32 = *tx.txid().as_ref();
+        s.see_mempool(&[&tx]).unwrap();
+        s.drop_gone(&HashSet::new(), &HashSet::from([id])).unwrap();
+        crate::pczt_wallet::release(&mut s, send).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((id, 1_100)));
+    }
+
+    /// A send of ours expired and its coin went to another transaction; a
+    /// rewind makes the send mineable again: the coin is the send's again, and
+    /// stays so when the other transaction leaves the mempool.
+    #[test]
+    fn a_send_mineable_again_after_a_rewind_holds_its_coins_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        let ours = spender(&[([1; 32], 0)], 1_050);
+        let id: Bytes32 = *ours.txid().as_ref();
+        let mut raw = vec![];
+        ours.write(&mut raw).unwrap();
+        record_send(&s, id, 1_050);
+        s.conn.execute("UPDATE sent_txs SET raw = ?1", [&raw]).unwrap();
+        s.hold_spent_by(&ours).unwrap();
+        let other = spender(&[([1; 32], 0)], 1_100);
+        s.see_mempool(&[&other]).unwrap();
+        for h in [1_049, 1_050] {
+            s.blocks.push_back((h, vec![1; 32], [0; 3]));
+        }
+        s.set_chain_tip(1_050);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
+        s.rehold_sends(&NET).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((*other.txid().as_ref(), 1_100)), "expired: not ours again");
+        s.rewind(1_049).unwrap();
+        s.rehold_sends(&NET).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((id, 1_050)));
+        let empty = HashSet::new();
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, Some((id, 1_050)));
+    }
+
+    /// A mempool transaction itself expired takes over nothing: an expired
+    /// send of ours keeps its record on the coin, for a reorg.
+    #[test]
+    fn an_expired_mempool_transaction_takes_no_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let send = [9u8; 32];
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        record_send(&s, send, 1_050);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending(send, 1_050, &[([1; 32], 0)]).unwrap();
+        s.see_mempool(&[&spender(&[([1; 32], 0)], 1_045)]).unwrap();
+        s.blocks.push_back((1_050, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_050);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
+        s.hold_mempool_spends().unwrap();
+        assert_eq!(s.utxos[0].pending, Some((send, 1_050)));
+    }
+
+    /// Before the coins are listed only what the mempool spends is learned:
+    /// its transactions are classified by the full pass, once the coins and
+    /// addresses are known. A node that does not answer fails nothing.
+    #[tokio::test]
+    async fn the_first_mempool_read_only_holds() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        let tx = spender(&[([1; 32], 0)], 1_040);
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        let (txid, raw) = (tx.txid().to_string(), hex::encode(raw));
+        let up = std::sync::Arc::new(AtomicBool::new(false));
+        let node = up.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let (result, error) = match v["method"].as_str() {
+                    _ if !node.load(SeqCst) => (Value::Null, json!({"code": -32603, "message": "busy"})),
+                    Some("getrawmempool") => (json!([txid]), Value::Null),
+                    _ => (json!(raw), Value::Null),
+                };
+                async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+        let hold = Some((*tx.txid().as_ref(), 1_040));
+        crate::lean_m::read_mempool_first(&client, NET, &shared).await;
+        up.store(true, SeqCst);
+        crate::lean_m::read_mempool_first(&client, NET, &shared).await;
+        {
+            let mut g = shared.lock().await;
+            assert!(g.mempool_seen.is_empty() && !g.mempool_read, "the full pass still reads it");
+            g.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+            assert_eq!(g.utxos[0].pending, hold, "held as soon as it is listed");
+        }
+        crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+        let mut g = shared.lock().await;
+        assert!(g.mempool_read && g.mempool_seen.contains(tx.txid().as_ref()));
+        assert_eq!(g.utxos[0].pending, hold);
+        g.blocks.push_back((1_000, vec![1; 32], [0; 3]));
+        g.rewind(1_000).unwrap();
+        assert!(!g.mempool_read && g.mempool_spends.is_empty() && g.mempool_retry.is_empty());
+    }
+
+    /// The hold of an expired send on a coin not listed gives way to a live
+    /// spender, in a wallet without post-quantum keys too.
+    #[test]
+    fn an_expired_hold_of_an_unlisted_coin_gives_way() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        record_send(&s, [9; 32], 1_050);
+        s.mark_utxos_pending([9; 32], 1_050, &[([1; 32], 0)]).unwrap();
+        s.set_chain_tip(1_060);
+        s.blocks.push_back((1_060, vec![1; 32], [0; 3]));
+        s.replace_utxos_at(&[], &HashMap::new(), 1_060).unwrap();
+        let tx = spender(&[([1; 32], 0)], 1_100);
+        s.see_mempool(&[&tx]).unwrap();
+        assert_eq!(s.held_outpoints(None).unwrap()[&([1; 32], 0)], (*tx.txid().as_ref(), 1_100));
+    }
+
+    /// A node behind the one that listed the coins before may list one spent
+    /// since: its listing is not used, until a reorg takes the wallet back.
+    #[test]
+    fn an_older_listing_brings_no_spent_coin_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 999).unwrap();
+        s.replace_utxos_at(&[], &HashMap::new(), 1_000).unwrap();
+        s.replace_utxos_at(&u, &no_coinbase(&u), 999).unwrap();
+        assert!(s.utxos.is_empty());
+        assert_eq!(s.utxos_checked_at, Some(1_000));
+        s.utxos_checked_at = Some(995); // what a rewind to 995 leaves
+        s.replace_utxos_at(&u, &no_coinbase(&u), 999).unwrap();
+        assert_eq!(s.utxos.len(), 1);
+    }
+
+    /// A listing made above the scanned height counts for that height only: a
+    /// reorg up there rewinds nothing, and the new chain's listing is used.
+    #[test]
+    fn a_listing_above_the_scanned_height_does_not_block_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_002);
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&[], &HashMap::new(), 1_002).unwrap();
+        assert_eq!(s.utxos_checked_at, Some(1_000));
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
+        assert_eq!(s.utxos.len(), 1);
+    }
+
+    /// So does the height of one that 0.6.3 saved above the scanned height.
+    #[test]
+    fn a_saved_listing_height_above_the_scanned_one_does_not_block_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        s.blocks.push_back((1_000, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_002);
+        s.persist().unwrap();
+        for key in ["utxos_checked_at", "pq_checked_at"] {
+            s.record_checked_at(key, 1_002).unwrap();
+        }
+        drop(s);
+        let mut s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!((s.utxos_checked_at, s.pq_checked_at), (Some(1_000), Some(1_000)));
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
+        assert_eq!(s.utxos.len(), 1);
+    }
+
+    /// A send of ours dropped while the mempool is being read is not marked
+    /// as looked at: the next pass reads it and holds what it spends.
+    #[tokio::test]
+    async fn a_send_dropped_during_a_mempool_pass_is_read_on_the_next() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        let ours = spender(&[([1; 32], 0)], 1_040);
+        let id: Bytes32 = *ours.txid().as_ref();
+        record_send(&s, id, 1_040);
+        s.hold_spent_by(&ours).unwrap();
+        let other = spender(&[([0x44; 32], 0)], 1_040);
+        let raw = |tx: &zcash_primitives::transaction::Transaction| {
+            let mut raw = vec![];
+            tx.write(&mut raw).unwrap();
+            (tx.txid().to_string(), hex::encode(raw))
+        };
+        let (ours, other) = (raw(&ours), raw(&other));
+        let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+        let node = shared.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let (node, ours, other) = (node.clone(), ours.clone(), other.clone());
+                async move {
+                    let result = if v["method"] == "getrawmempool" {
+                        json!([ours.0, other.0])
+                    } else if v["params"][0] == json!(ours.0) {
+                        json!(ours.1)
+                    } else {
+                        // Found dead while the other is fetched.
+                        node.lock().await.release_holds(id, true).unwrap();
+                        json!(other.1)
+                    };
+                    Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": null}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+        assert_eq!(shared.lock().await.utxos[0].pending, None);
+        crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+        assert_eq!(shared.lock().await.utxos[0].pending, Some((id, 1_040)));
+    }
+
+    /// A pass that changes nothing writes nothing: neither the coins nor what
+    /// left the mempool.
+    #[test]
+    fn a_pass_without_changes_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900), utxo(&s, 0, 1, 2, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.see_mempool(&[&spender(&[([0x44; 32], 0)], 1_040)]).unwrap();
+        let before = writes(&s);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.drop_gone(&HashSet::new(), &HashSet::new()).unwrap();
+        assert_eq!(writes(&s), before);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_001).unwrap();
+        assert_eq!(writes(&s), before + 1, "the listing's height only");
+        let at: u32 =
+            s.conn.query_row("SELECT value FROM meta WHERE key = 'utxos_checked_at'", [], |r| r.get(0)).unwrap();
+        assert_eq!(at, 1_001);
+    }
+
+    /// Releasing, or reviving, is all or nothing.
+    #[test]
+    fn a_failed_release_or_revival_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        let tx = spender(&[([1; 32], 0)], 1_040);
+        let id: Bytes32 = *tx.txid().as_ref();
+        let dropped =
+            |s: &Store| -> bool { s.conn.query_row("SELECT dropped FROM sent_txs", [], |r| r.get(0)).unwrap() };
+        record_send(&s, id, 1_040);
+        s.hold_spent_by(&tx).unwrap();
+        let full = "CREATE TRIGGER full BEFORE UPDATE ON utxos BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        s.conn.execute_batch(full).unwrap();
+        s.drop_dead_send(id).unwrap_err();
+        assert_eq!((s.utxos[0].pending, dropped(&s)), (Some((id, 1_040)), false));
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        let late = "CREATE TRIGGER late BEFORE UPDATE ON sent_txs BEGIN SELECT RAISE(ABORT, 'disk full'); END";
+        s.conn.execute_batch(late).unwrap();
+        s.drop_dead_send(id).unwrap_err();
+        let on_disk: i64 =
+            s.conn.query_row("SELECT count(*) FROM utxos WHERE pending_txid IS NOT NULL", [], |r| r.get(0)).unwrap();
+        assert_eq!((s.utxos[0].pending, on_disk), (Some((id, 1_040)), 1), "the flag and the release together");
+        s.conn.execute_batch("DROP TRIGGER late").unwrap();
+        s.drop_dead_send(id).unwrap();
+        assert_eq!((s.utxos[0].pending, dropped(&s)), (None, true));
+        s.conn.execute_batch(full).unwrap();
+        s.hold_own(&tx, true).unwrap_err();
+        assert_eq!((s.utxos[0].pending, dropped(&s)), (None, true));
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        assert_eq!(s.hold_own(&tx, true).unwrap(), 1);
+        assert_eq!((s.utxos[0].pending, dropped(&s)), (Some((id, 1_040)), false));
+    }
+
+    /// A mempool transaction the node failed to give is asked for again on the
+    /// next pass (it was counted as seen, and what it spends stayed free),
+    /// without bringing that pass forward. A coin row of a transaction the
+    /// node has in a block (0.6.3 left many) is not asked about every pass.
+    #[tokio::test]
+    async fn a_failed_fetch_is_retried_and_a_mined_spender_is_asked_once() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicU32, Ordering::SeqCst};
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 900)];
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_000).unwrap();
+        s.mark_utxos_pending([7; 32], 0, &[([0x55; 32], 0)]).unwrap();
+        let tx = spender(&[([1; 32], 0)], 1_040);
+        let mut raw = vec![];
+        tx.write(&mut raw).unwrap();
+        let (id, raw) = (tx.txid().to_string(), hex::encode(raw));
+        let counts: std::sync::Arc<[AtomicU32; 2]> = Default::default();
+        let (seen, listed) = (counts.clone(), id.clone());
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let best = "11".repeat(32);
+                let (result, error) = match v["method"].as_str() {
+                    Some("getrawmempool") => (json!([listed]), Value::Null),
+                    Some("getblockhash") => (json!(best), Value::Null),
+                    _ if v["params"][0] == json!(listed) => match seen[0].fetch_add(1, SeqCst) {
+                        0 => (Value::Null, json!({"code": -32603, "message": "busy"})),
+                        _ => (json!(raw), Value::Null),
+                    },
+                    _ => {
+                        seen[1].fetch_add(1, SeqCst);
+                        (json!({"height": 990, "blockhash": best}), Value::Null)
+                    }
+                };
+                async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": result, "error": error})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+        let ids = HashSet::from([*tx.txid().as_ref()]);
+        for pass in 0..3 {
+            crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+            let g = shared.lock().await;
+            assert_eq!(g.utxos[0].pending.is_some(), pass > 0, "pass {pass}");
+            assert!(g.mempool_current(&ids) && !g.mempool_current(&HashSet::new()));
+            assert_eq!(row_count(&g), 1, "the mined spender keeps its hold");
+        }
+        assert_eq!((counts[0].load(SeqCst), counts[1].load(SeqCst)), (2, 1));
+    }
+
+    /// Regression (0.6.3 review): with the node behind the wallet, a coin
+    /// mined above the node's tip counted at zero confirmations.
+    #[test]
+    fn a_coin_above_the_nodes_tip_does_not_count_at_zero_confirmations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut s, _) = store(&dir);
+        s.ensure_gap(&NET).unwrap();
+        let u = vec![utxo(&s, 0, 0, 1, 100_000, 1_006), utxo(&s, 0, 0, 2, 70_000, 1_004)];
+        s.blocks.push_back((1_010, vec![1; 32], [0; 3]));
+        s.set_chain_tip(1_004);
+        s.replace_utxos_at(&u, &no_coinbase(&u), 1_004).unwrap();
+        assert_eq!(s.total_balance(0, 0).unwrap().0, 70_000);
+        let all = CoinbaseFilter::AllTransparentOutputs;
+        assert_eq!(s.utxos.iter().map(|u| u.spendable(1_005, 0, all)).collect::<Vec<_>>(), [true, false]);
+    }
+
+    /// `cargo test --release mempool_pass_cost -- --ignored --nocapture`:
+    /// what a full mempool of others (8,000 transparent inputs) costs a wallet
+    /// with many coins: whole passes, and the longest another call waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore]
+    async fn mempool_pass_cost() {
+        use axum::{Json, Router, routing::post};
+        use serde_json::Value;
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        let id = |k: u32, tag: u8| {
+            let mut t = [tag; 32];
+            t[..4].copy_from_slice(&k.wrapping_mul(0x9e37_79b1).to_le_bytes());
+            t
+        };
+        let txs: HashMap<String, String> = (0..32)
+            .map(|k| spender(&(0..250).map(|i| (id(k * 1_000 + i, 2), 0)).collect::<Vec<_>>(), 1_040))
+            .map(|t| {
+                let mut raw = vec![];
+                t.write(&mut raw).unwrap();
+                (t.txid().to_string(), hex::encode(raw))
+            })
+            .collect();
+        let full = std::sync::Arc::new(AtomicBool::new(true));
+        let on = full.clone();
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let r = match v["method"].as_str() {
+                    Some("getrawmempool") if on.load(SeqCst) => json!(txs.keys().collect::<Vec<_>>()),
+                    Some("getrawmempool") => json!([]),
+                    _ => json!(txs[v["params"][0].as_str().unwrap()]),
+                };
+                async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": r, "error": null})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = NodeClient::new(&format!("http://{addr}/"), None, NET).unwrap();
+        for n in [0u32, 200_000] {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut s, _) = store(&dir);
+            s.ensure_gap(&NET).unwrap();
+            s.utxos = (0..n)
+                .map(|k| TUtxo {
+                    txid: id(k, 1),
+                    index: 0,
+                    value_zat: 10_000,
+                    height: 900,
+                    coinbase: false,
+                    addr: 0,
+                    pending: None,
+                })
+                .collect();
+            let shared: crate::lean::SharedStore = std::sync::Arc::new(tokio::sync::Mutex::new(s));
+            for (pass, on) in [("arriving", true), ("same", true), ("leaving", false)] {
+                full.store(on, SeqCst);
+                let done = std::sync::Arc::new(AtomicBool::new(false));
+                let (other, stop) = (shared.clone(), done.clone());
+                let waits = tokio::spawn(async move {
+                    let mut max = std::time::Duration::ZERO;
+                    while !stop.load(SeqCst) {
+                        let at = std::time::Instant::now();
+                        drop(other.lock().await);
+                        max = max.max(at.elapsed());
+                        tokio::time::sleep(std::time::Duration::from_micros(200)).await;
+                    }
+                    max
+                });
+                let at = std::time::Instant::now();
+                crate::lean_m::refresh_mempool(&client, NET, &shared).await.unwrap();
+                let took = at.elapsed();
+                done.store(true, SeqCst);
+                eprintln!("{n} coins, {pass}: pass {took:.1?}, longest wait {:.1?}", waits.await.unwrap());
+            }
+        }
     }
 }
