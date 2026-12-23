@@ -157,6 +157,7 @@ impl Store {
         // joining account's scan started earlier in the same shard, take its
         // fuller copy, or notes there could never be witnessed and completing
         // the shard would fail.
+        self.saved_shards = Default::default();
         for pool in crate::lean::POOLS {
             let p = pool as usize;
             let theirs: Vec<&ShardState> = std::iter::once(&other.shards[p]).chain(other.retired[p].iter()).collect();
@@ -275,6 +276,43 @@ impl Store {
         self.abort_pq_discovery(id);
         self.pq_discovery.remove(&id);
         let t = self.conn.unchecked_transaction()?;
+        // Its sends and unsigned PCZTs, with what they hold: nothing of them
+        // may be held for, or shown to, a later account with this id. A PCZT
+        // that spends another account's too stays, as that one's.
+        t.execute_batch(
+            "CREATE TEMP TABLE gone_txs(txid BLOB PRIMARY KEY); CREATE TEMP TABLE kept_txs(txid BLOB PRIMARY KEY)",
+        )?;
+        t.execute("INSERT OR IGNORE INTO gone_txs SELECT txid FROM sent_txs WHERE account = ?1", [id])?;
+        for (table, op) in [("gone_txs", "="), ("kept_txs", "!=")] {
+            t.execute(
+                &format!(
+                    "INSERT OR IGNORE INTO {table} SELECT txid FROM pczt_holds WHERE txid IN (
+                       SELECT pending_txid FROM notes WHERE account {op} ?1
+                       UNION SELECT spent_txid FROM notes WHERE account {op} ?1
+                       UNION SELECT pending_txid FROM utxos WHERE account {op} ?1
+                       UNION SELECT pending_txid FROM pq_utxos WHERE account {op} ?1
+                       UNION SELECT i.txid FROM tx_inputs i JOIN notes n ON n.pool = i.pool AND n.nf = i.id
+                         WHERE i.pool != {coin} AND n.account {op} ?1
+                       UNION SELECT i.txid FROM tx_inputs i JOIN utxos u ON u.txid = i.id AND u.idx = i.idx
+                         WHERE i.pool = {coin} AND u.account {op} ?1
+                       UNION SELECT i.txid FROM tx_inputs i JOIN pq_utxos u ON u.txid = i.id AND u.idx = i.idx
+                         WHERE i.pool = {coin} AND u.account {op} ?1)",
+                    coin = crate::lean_m::COIN
+                ),
+                [id],
+            )?;
+        }
+        t.execute("DELETE FROM gone_txs WHERE txid IN (SELECT txid FROM kept_txs)", [])?;
+        for (table, col) in [
+            ("tx_inputs", "txid"),
+            ("pczt_holds", "txid"),
+            ("held_outpoints", "spender"),
+            ("held_nullifiers", "spender"),
+            ("sent_txs", "txid"),
+        ] {
+            t.execute(&format!("DELETE FROM {table} WHERE {col} IN (SELECT txid FROM gone_txs)"), [])?;
+        }
+        t.execute_batch("DROP TABLE gone_txs; DROP TABLE kept_txs")?;
         for sql in [
             "DELETE FROM notes WHERE account = ?1",
             "DELETE FROM utxos WHERE account = ?1",
@@ -292,6 +330,9 @@ impl Store {
         // a later account reusing the id must start clean.
         for key in ["pq_profile", "pq_gap_used", "pq_other_profile_funded"] {
             t.execute("DELETE FROM meta WHERE key = ?1", [format!("{key}_{id}")])?;
+        }
+        for scope in [0, 1] {
+            t.execute("DELETE FROM meta WHERE key = ?1", [crate::lean_t::used_floor_key(id, scope)])?;
         }
         t.execute("DELETE FROM txs WHERE txid NOT IN (SELECT txid FROM tx_outputs) AND txid NOT IN (SELECT txid FROM sent_txs)", [])?;
         t.commit()?;

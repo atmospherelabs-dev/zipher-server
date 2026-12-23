@@ -6,6 +6,73 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-23
+
+### Added
+
+- `zipherd vote`: list the coinholder polls, read one, and vote from a
+  terminal, with the ballot shown in words before it is cast. A proposal you
+  do not name is skipped.
+- `zipherd_listpolls` and `zipherd vote` show the polls these coins have
+  already voted in, also from another app or device, and `zipherd_vote`
+  refuses a second vote there before it proves anything.
+- `zipherd_vote` takes an option's text besides its number, `"others"` for
+  every proposal not named, and `dry_run` to check a ballot first.
+
+### Changed
+
+- `zipherd_vote` refuses a ballot that leaves a proposal without an answer and
+  names it. It used to start and stop without casting anything.
+- `zipherd_votestatus` says when the coins had already voted in the poll, and
+  lists the votes of its own wallet only.
+- A poll's proposals and options count as two vote servers describe them, so
+  one wrong server cannot swap what an option means. Answers of the voting
+  service are limited in size and not followed to another address.
+- `zipherd_vote` casts nothing if the wallet was locked while the servers were
+  asked.
+- Far less is written to disk. Every sync pass used to rewrite the current part
+  of each note commitment tree (up to 2 MiB per pool) and the last 101 blocks,
+  also with nothing new. A pass now writes nothing when nothing changed, and a
+  new block writes its own data only. The store is converted when it is first
+  opened, at once; 0.6.4 can still open it.
+
+### Fixed
+
+- After `zipherd_vote` the seed stayed in memory until the poll closed, also
+  with the wallet locked. It is let go once the votes are cast.
+- zipherd starts again with `compact_blocks` set. It stopped at once with
+  "there is no reactor running".
+- A coin that several transactions spend is not free for a moment when one of
+  them is released or leaves the mempool, while a block that no coin listing
+  has covered yet may hold another.
+- After a chain reorganization, the notes and coins an unsigned PCZT spends
+  stay held for it. They looked free until a restart if the reorganization
+  removed the block they came in, or undid a transaction that had spent them,
+  so another send could pick them; the node would have refused whichever was
+  sent second.
+- An unsigned PCZT that expired holds its inputs again if the chain gets
+  shorter and it can be mined again, also when another transaction had taken
+  them since.
+- The same holds for sends: what they spend is held as soon as it is scanned
+  again after a reorganization, not only at the end of the sync pass, also when
+  a conflicting transaction had been mined, or when the send had expired and
+  the chain gets shorter.
+- An expired sweep of Sapling notes no longer keeps them out of the next one.
+- A sweep of Sapling notes is checked like every other send before it is
+  recorded: it is built again if one of its notes was spent or held meanwhile.
+- A PCZT that was sent and refused by the node for good no longer holds its
+  inputs again after a restart.
+- Removing an account also removes its recorded sends and holds.
+- `unloadwallet` waits for the calls and background work running on the wallet,
+  and later calls that had found it before are refused (-18). They could go on
+  with the old copy next to the one loaded again, and not see what it held. It
+  also locks the wallet, and finishes when its caller disconnects: the wallet
+  could not be loaded again until a restart.
+- Opening a wallet no longer holds up calls to the others, and none is opened
+  once zipherd is stopping.
+- One unsigned PCZT whose saved copy cannot be read no longer keeps the holds
+  of the others from being checked at start.
+
 ## [0.6.4] - 2026-12-23
 
 ### Fixed

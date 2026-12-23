@@ -93,6 +93,20 @@ pub struct AppState {
     pub backend: crate::wstore::Backend,
     /// Payout batches and the mining automation.
     pub mining: crate::mining::Runtime,
+    /// What runs on this wallet: an unload waits for it.
+    pub in_use: crate::in_use::InUse,
+}
+
+impl AppState {
+    /// Start work on this wallet that an unload waits for.
+    pub(crate) fn enter(&self) -> Result<crate::in_use::Guard, RpcError> {
+        self.in_use.enter().ok_or_else(|| self.unloaded())
+    }
+
+    /// The answer to a call that comes too late for a wallet being unloaded.
+    pub(crate) fn unloaded(&self) -> RpcError {
+        RpcError::new(-18, format!("Requested wallet does not exist or is not loaded: {}", self.wallet_name))
+    }
 }
 
 /// Largest accepted request body; Bitcoin Core-style requests are tiny.
@@ -328,6 +342,32 @@ async fn dispatch_body(state: Arc<AppState>, ctx: Ctx, body: String) -> Response
     }
 }
 
+/// Run one call so that an unload of its wallet waits for it. It runs in its
+/// own task: a client that disconnects does not stop it half way, with a
+/// store write or an unload still under way.
+async fn run(state: &Arc<AppState>, ctx: &Ctx, method: &str, params: Vec<Value>) -> RpcResult {
+    // Calls that only wait (up to an hour) end with the wallet instead, and
+    // with the client.
+    if method.starts_with("waitfor") || method == "z_waitforoperation" {
+        return tokio::select! {
+            r = call(state, ctx, method, &params) => r,
+            _ = state.in_use.closed() => Err(state.unloaded()),
+        };
+    }
+    // These use the list of wallets, not the wallet they are sent to (which
+    // may be the one to unload).
+    let own =
+        matches!(method, "createwallet" | "loadwallet" | "unloadwallet" | "listwallets" | "listwalletdir" | "stop");
+    let guard = if own { None } else { Some(state.enter()?) };
+    let (state, ctx, method) = (Arc::clone(state), ctx.clone(), method.to_string());
+    tokio::spawn(async move {
+        let _guard = guard;
+        call(&state, &ctx, &method, &params).await
+    })
+    .await
+    .map_err(|e| RpcError::new(code::MISC_ERROR, format!("the call failed: {e}")))?
+}
+
 /// Process one request. Returns the HTTP status Bitcoin Core would use and
 /// the response object.
 async fn single(state: &Arc<AppState>, ctx: &Ctx, req: Value) -> (StatusCode, Value) {
@@ -347,7 +387,7 @@ async fn single(state: &Arc<AppState>, ctx: &Ctx, req: Value) -> (StatusCode, Va
         }
         Some(_) => return error_obj(id, RpcError::new(code::INVALID_REQUEST, "Params must be an array"), v2),
     };
-    match call(state, ctx, method, &params).await {
+    match run(state, ctx, method, params).await {
         Ok(result) => {
             let body = if v2 {
                 json!({"jsonrpc": "2.0", "result": result, "id": id})
@@ -500,14 +540,16 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "zipherd_listpolls",
-        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).",
+        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).\n\
+         voted: whether these coins have voted in it, from any app (yes, no, partly, unknown); voted_here: from this wallet.",
     ),
     (
         "zipherd_vote",
-        "zipherd_vote \"round_id\" {\"proposal_id\": option_index|\"skip\", ...}\n\
+        "zipherd_vote \"round_id\" {\"proposal_id\"|\"others\": option|\"skip\", ...} ( dry_run )\n\
          Casts this wallet's coinholder votes in an open poll from zipherd_listpolls: delegates its Ironwood notes held at the snapshot,\n\
-         then votes, in the background (follow with zipherd_votestatus). Call again to resume or add choices. Needs the unlocked wallet;\n\
-         spends nothing. Node store.",
+         then votes, in the background (follow with zipherd_votestatus). Needs the unlocked wallet; spends nothing. Node store.\n\
+         An option is its index or its text. Every proposal needs an answer (\"others\" gives the rest one); a vote is final.\n\
+         dry_run (boolean, default false): check the ballot and show it in words, cast nothing. Call again with the same ballot to resume.",
     ),
     (
         "zipherd_votestatus",
@@ -1596,6 +1638,7 @@ pub(crate) mod tests {
             events: Arc::new(std::sync::Mutex::new(events)),
             backend: crate::wstore::Backend::Sdk,
             mining: Default::default(),
+            in_use: Default::default(),
         })
     }
 
@@ -1744,6 +1787,7 @@ pub(crate) mod tests {
             events: Arc::new(std::sync::Mutex::new(events)),
             backend: crate::wstore::Backend::Lean(crate::wstore::LeanHandle::own(lean)),
             mining: Default::default(),
+            in_use: Default::default(),
         })
     }
 
@@ -3283,6 +3327,7 @@ pub(crate) mod tests {
             events: Arc::new(std::sync::Mutex::new(crate::events::EventDb::open(&config.store_path()).unwrap())),
             backend: crate::wstore::Backend::Lean(handle.follower("hot")),
             mining: Default::default(),
+            in_use: Default::default(),
         });
         let call = |s: &Arc<AppState>, body: String| {
             let s = s.clone();
@@ -4715,6 +4760,73 @@ pub(crate) mod tests {
         let resp = router(state).oneshot(req.body(Body::from(body.to_string())).unwrap()).await.unwrap();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    }
+
+    /// Regression (0.6.5 review): a call that found the wallet before it was
+    /// unloaded went on with the old copy of its store next to the new one.
+    #[tokio::test]
+    async fn nothing_uses_a_wallet_after_it_was_unloaded() {
+        use crate::wallets::{DEFAULT, Registry, Shared};
+        let dir = tempfile::tempdir().unwrap();
+        let url = Some("https://127.0.0.1:1".into());
+        let config = Config::load_from(dir.path(), FileConfig::default(), Some(Chain::Test), url).unwrap();
+        make_wallet(&config, PHRASE);
+        let (tx, _rx) = watch::channel(false);
+        let auth = crate::auth::Auth::single("__cookie__:secret");
+        let registry = Registry::new(config, Shared { auth, shutdown: tx.clone(), started: Instant::now() });
+        make_wallet(
+            &registry.config_for("hot"),
+            "legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth useful legal winner thank year wave sausage worth title",
+        );
+        let default = registry.load(DEFAULT).await.unwrap();
+        registry.load("hot").await.unwrap();
+        let new_address = r#"{"method":"getnewaddress","params":["","transparent"],"id":1}"#;
+        let refused = |v: &Value| assert_eq!(v["error"]["code"], json!(-18), "{v}");
+
+        // A batch that unloads its wallet, loads it again and goes on.
+        let batch = format!(
+            r#"[{{"method":"unloadwallet","id":1}},{{"method":"loadwallet","params":["hot"],"id":2}},{new_address}]"#
+        );
+        let v = post_to(Arc::clone(&default), "/wallet/hot", &batch).await;
+        assert_eq!(v[0]["error"], Value::Null, "{v}");
+        assert_eq!(v[1]["error"], Value::Null, "{v}");
+        refused(&v[2]);
+        assert!(post_to(Arc::clone(&default), "/wallet/hot", new_address).await["result"].is_string());
+
+        // An unload waits for what runs, refuses the rest, ends the calls that
+        // only wait, and is finished even if its caller is gone.
+        let hot = registry.get("hot").await.unwrap();
+        let running = hot.enter().ok().unwrap();
+        let waits = tokio::spawn(post_to_owned(
+            Arc::clone(&default),
+            "/wallet/hot",
+            r#"{"method":"waitforblockheight","params":[4000000,600000],"id":1}"#,
+        ));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!waits.is_finished());
+        let unload = post_to(Arc::clone(&default), "/wallet/hot", r#"{"method":"unloadwallet","id":1}"#);
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), unload).await.is_err());
+        refused(&waits.await.unwrap());
+        assert!(hot.enter().is_err());
+        assert!(registry.load("hot").await.err().unwrap().to_string().contains("still being unloaded"));
+        drop(running);
+        let mut loaded = registry.load("hot").await;
+        for _ in 0..100 {
+            if loaded.is_ok() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            loaded = registry.load("hot").await;
+        }
+        loaded.unwrap();
+        let ctx = Ctx { idempotency_key: None, principal: None };
+        refused(&single(&hot, &ctx, serde_json::from_str(new_address).unwrap()).await.1);
+        let _ = tx.send(true);
+        registry.shutdown().await;
+    }
+
+    async fn post_to_owned(state: Arc<AppState>, path: &'static str, body: &'static str) -> Value {
+        post_to(state, path, body).await
     }
 
     #[tokio::test]

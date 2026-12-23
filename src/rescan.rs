@@ -219,7 +219,8 @@ impl Store {
         for sql in [
             "DELETE FROM notes",
             "DELETE FROM blocks",
-            "DELETE FROM shards",
+            "DELETE FROM shard_base",
+            "DELETE FROM shard_tail",
             "DELETE FROM utxos",
             "DELETE FROM pq_utxos",
         ] {

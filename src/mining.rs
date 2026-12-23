@@ -307,9 +307,11 @@ async fn run(state: Arc<AppState>, mut stop: watch::Receiver<bool>) {
     }
     let every = Duration::from_secs(state.config.sync_interval_secs.max(2));
     loop {
+        let Ok(guard) = state.enter() else { return };
         if let Err(e) = tick(&state).await {
             tracing::warn!("mining automation: {e:#}");
         }
+        drop(guard);
         tokio::select! {
             _ = tokio::time::sleep(every) => {}
             _ = stop.changed() => {}

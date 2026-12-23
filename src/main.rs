@@ -22,6 +22,7 @@ mod fixture;
 mod health;
 mod history;
 mod history_rpc;
+mod in_use;
 mod lean;
 mod lean_a;
 mod lean_addr;
@@ -82,6 +83,7 @@ mod tune;
 mod tx_size;
 mod unlock;
 mod vote_cast;
+mod vote_cli;
 mod vote_rpc;
 mod wallet;
 mod wallet_rpc;
@@ -220,6 +222,21 @@ enum Command {
         /// Print CSV instead of JSON
         #[arg(long)]
         csv: bool,
+    },
+    /// Coinholder polls (asks the running daemon): list them, show one, or
+    /// cast this wallet's votes, e.g. `zipherd vote 1 1,17=accept`
+    Vote {
+        /// The poll: its number in the list, the start of its id or a part of
+        /// its title. Without it, list the open polls
+        poll: Option<String>,
+        /// PROPOSALS=OPTION: numbers with commas, or `others`; the option's
+        /// text, its number or `skip`. A proposal not named is skipped, and the
+        /// whole ballot is shown before you confirm it. Without any, show the poll
+        choices: Vec<String>,
+        /// Cast the ballot without asking (for scripts and agents). Every
+        /// proposal then needs an answer, e.g. `others=skip`: a vote is final
+        #[arg(long)]
+        yes: bool,
     },
     /// Print a commented zipherd.toml with every key and its default
     ExampleConfig {
@@ -389,13 +406,16 @@ fn main() -> Result<()> {
     let limit = crate::tune::memory_limit();
     let low = config.sync_memory_low.unwrap_or_else(|| crate::tune::auto_low(limit));
     crate::tune::set_low_memory(low);
-    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
-    tracing::info!(
-        "sync memory: {} ({}; memory available {})",
-        if low { "low" } else { "fast" },
-        if config.sync_memory_low.is_some() { "set in the config" } else { "auto" },
-        limit.map_or("unknown".into(), gib)
-    );
+    // Not above the ballot of `zipherd vote`, which syncs nothing.
+    if !matches!(cli.command, Some(Command::Vote { .. })) {
+        let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+        tracing::info!(
+            "sync memory: {} ({}; memory available {})",
+            if low { "low" } else { "fast" },
+            if config.sync_memory_low.is_some() { "set in the config" } else { "auto" },
+            limit.map_or("unknown".into(), gib)
+        );
+    }
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     if let Some(h) = config.nu8_height {
         net::set_nu8_height(h);
@@ -405,6 +425,8 @@ fn main() -> Result<()> {
     tx_size::set_max_tx_bytes(config.max_tx_bytes);
     note_select::set_mode(config.note_selection);
     let rt = tokio::runtime::Runtime::new()?;
+    // The gRPC connection to `compact_blocks` needs the runtime when it is made.
+    let _in_runtime = rt.enter();
     let command = cli.command.unwrap_or(Command::Run);
     // Test networks: take NU8 from the node before anything parses blocks or
     // derives post-quantum keys. Sync passes keep following it. Mainnet: check
@@ -465,6 +487,7 @@ fn main() -> Result<()> {
             eprintln!("{}", r["how"].as_str().unwrap_or_default());
             Ok(())
         }),
+        Command::Vote { poll, choices, yes } => rt.block_on(vote_cli::run(&config, poll, choices, yes)),
         Command::MiningReport { from, to, csv } => rt.block_on(async {
             let bound = |b: Option<String>| match b {
                 None => serde_json::Value::Null,

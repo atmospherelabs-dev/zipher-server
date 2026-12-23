@@ -596,12 +596,12 @@ fn a_fork_only_payment_does_not_block_new_addresses_after_a_rescan() {
 /// A carried-over hold leaves `held_nullifiers` only in the write that puts
 /// it on its note: a crash after the rescan found the note but before that
 /// write keeps the hold for the next try, so the note is never spendable
-/// while its spender (here an unsent PCZT) may still be broadcast.
+/// while its spender may still be mined.
 #[test]
 fn a_carried_over_hold_is_not_lost_to_a_crash() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("lean.sqlite");
-    let (nf, pczt) = ([3u8; 32], [0x9c; 32]);
+    let (nf, send) = ([3u8; 32], [0x9c; 32]);
     let mut s = Store::open(&path).unwrap();
     s.notes = vec![crate::lean::Note {
         pool: Pool::Orchard,
@@ -628,9 +628,10 @@ fn a_carried_over_hold_is_not_lost_to_a_crash() {
     s.persist().unwrap();
     s.conn
         .execute_batch(&format!(
-            "INSERT INTO pczt_holds(txid, expiry_height) VALUES (x'{p}', 2000);
+            "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+               VALUES (x'{p}', x'00', 1000, 2000, 0, 0, 0);
              INSERT INTO held_nullifiers(pool, nf, spender, expiry) VALUES ({pool}, x'{n}', x'{p}', 2000);",
-            p = hex::encode(pczt),
+            p = hex::encode(send),
             n = hex::encode(nf),
             pool = Pool::Orchard as u8,
         ))
@@ -639,7 +640,7 @@ fn a_carried_over_hold_is_not_lost_to_a_crash() {
         |s: &Store| s.conn.query_row("SELECT count(*) FROM held_nullifiers", [], |r| r.get::<_, i64>(0)).unwrap();
 
     assert_eq!(s.rehold_notes().unwrap(), 1);
-    assert_eq!(s.notes[0].pending, Some((pczt, 2000)));
+    assert_eq!(s.notes[0].pending, Some((send, 2000)));
     // The process stops before the persist that writes the hold.
     drop(s);
     let mut s = Store::open(&path).unwrap();
@@ -651,5 +652,5 @@ fn a_carried_over_hold_is_not_lost_to_a_crash() {
     assert_eq!(rows(&s), 0);
     drop(s);
     let s = Store::open(&path).unwrap();
-    assert_eq!(s.notes[0].pending, Some((pczt, 2000)), "held on disk instead");
+    assert_eq!(s.notes[0].pending, Some((send, 2000)), "held on disk instead");
 }

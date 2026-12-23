@@ -15,7 +15,7 @@
 //!   pipeline (setup, proof, signature) through its public calls;
 //! - a software SpendAuth signer from the unlocked seed;
 //! - the voting hotkey, derived from the seed and the round id, so no new
-//!   secret is stored and a restored seed recovers the round's state.
+//!   secret is stored.
 //!
 //! The voting database is a sidecar file in the datadir (`voting.sqlite`).
 
@@ -63,6 +63,29 @@ pub fn voting_power(held: &SnapshotNotes, network: &Network) -> anyhow::Result<(
     let (infos, _) = note_infos(held, network)?;
     let e = zcash_voting::prelude::minimum_voting_eligibility_for_notes(&infos, BundlePolicy::default())?;
     Ok((e.eligible_weight, e.is_eligible()))
+}
+
+/// The marker the vote chain records when a ballot of this account is cast in
+/// `round_id`, one per ballot bundle (the governance nullifier
+/// of its largest note, which every way of bundling keeps).
+/// Every wallet with these keys derives the same ones, so they tell whether
+/// the coins voted from another app. Without the viewing key nobody can link
+/// one to a note.
+pub fn ballot_markers(held: &SnapshotNotes, network: &Network, round_id: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+    let ufvk = UnifiedFullViewingKey::decode(network, &held.ufvk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let fvk = ufvk.orchard().ok_or_else(|| anyhow::anyhow!("the account has no Orchard key"))?.to_bytes();
+    let round: [u8; 32] =
+        hex::decode(round_id)?.try_into().map_err(|_| anyhow::anyhow!("the round id is not 32 bytes"))?;
+    let dom = zcash_voting::governance::compute_nullifier_domain(&round)?;
+    let (infos, _) = note_infos(held, network)?;
+    let mut markers = Vec::new();
+    for bundle in zcash_voting::round::note_bundles(&infos)? {
+        if let Some(note) = bundle.iter().max_by_key(|n| (n.value, std::cmp::Reverse(n.position))) {
+            // An Orchard viewing key is ak, nk, rivk.
+            markers.push(zcash_voting::governance::derive_gov_nullifier(&fvk[32..64], &dom, &note.nullifier)?);
+        }
+    }
+    Ok(markers)
 }
 
 pub fn voting_network(network: &Network) -> Option<VNetwork> {

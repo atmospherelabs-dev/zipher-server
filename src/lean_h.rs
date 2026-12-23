@@ -2248,6 +2248,9 @@ fn finish_pass(s: &Store, plan: &EnhancePlan, to: u32) -> Result<Option<u32>> {
         return Ok(None);
     }
     let to = plan.hist_before.map_or(to, |h| h.max(to));
+    if plan.hist_before == Some(to) {
+        return Ok(Some(to));
+    }
     s.conn.execute(
         "INSERT INTO meta(key, value) VALUES ('hist_height', ?1) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
         [to],

@@ -366,12 +366,16 @@ pub(crate) async fn reconcile_holds(
         let mut open = vec![];
         for (txid, ..) in s.list_pczts()?.into_iter().filter(|r| matches!(r.3.as_str(), "open" | "sending")) {
             let Some((bytes, expiry, _)) = s.pczt(&txid)? else { continue };
+            // Without its txid, its holds would look like nobody's.
             let mut id: [u8; 32] = hex::decode(&txid)
                 .ok()
                 .and_then(|b| b.try_into().ok())
                 .ok_or_else(|| anyhow::anyhow!("bad PCZT txid {txid}"))?;
             id.reverse();
-            let p = pczt::Pczt::parse(&bytes).map_err(|e| anyhow::anyhow!("PCZT {txid}: {e:?}"))?;
+            // One that cannot be read must not keep the others from being held.
+            let p = pczt::Pczt::parse(&bytes)
+                .inspect_err(|e| tracing::error!("the kept copy of unsigned PCZT {txid} cannot be read: {e:?}"))
+                .ok();
             open.push((id, p, expiry));
         }
         drop(s);

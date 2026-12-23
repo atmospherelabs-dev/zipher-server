@@ -1742,6 +1742,11 @@ async fn execute_inner(
 
     // One send at a time: inputs are never double-selected and key claims are ordered.
     let _send_guard = Arc::clone(&state.send_lock).lock_owned().await;
+    // Queued behind another send when the wallet was unloaded: nothing is
+    // claimed or built yet, and a payout batch goes on once it is loaded.
+    if state.in_use.is_closed() {
+        return Err(state.unloaded());
+    }
 
     // An invalid send of this key to replace (see `Store::mark_invalid`).
     let mut replacing: Option<String> = None;
@@ -2367,7 +2372,10 @@ pub async fn spawn_operation(
         ops.insert(opid.clone(), Operation::new(&opid, method, context));
     }
     let (st, ctx, params_owned, id) = (Arc::clone(state), ctx.clone(), params.to_vec(), opid.clone());
+    // Taken now: the call that queues it may be over before it starts.
+    let guard = state.enter();
     tokio::spawn(async move {
+        let _guard = guard;
         set_status(&st, &id, |o| o.status = "executing").await;
         let started = std::time::Instant::now();
         let result = execute(&st, &ctx, method, &params_owned, work).await;
