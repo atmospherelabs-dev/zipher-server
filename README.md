@@ -1026,7 +1026,7 @@ paid, so keep your own address-to-customer records.
   the ballot in words): it delegates the
   snapshot notes to a voting key for that poll (derived from the seed, so a
   restore recovers it), then proves and submits each vote and the helper
-  shares that keep it private until the tally. Proofs take minutes, so it
+  shares that keep it private until the tally. A ballot takes under a minute on a recent laptop, so it
   runs in the background; `zipherd_votestatus ( "round_id" )` follows it, and
   calling `zipherd_vote` again with the same ballot resumes it. In a terminal,
   `zipherd vote` lists the polls, `zipherd vote 1` shows the first and

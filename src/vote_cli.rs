@@ -118,7 +118,7 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
         println!("{}\nends {}   your voting power: {}\n", clean(&p["title"]), ends(&p["ends"]), power(&p["weight"]));
         let mut last = Value::Null;
         for q in p["proposals"].as_array().into_iter().flatten() {
-            println!("{:>3}  {}", q["id"], clean(&q["title"]));
+            println!("{:>3}  {}", q["id"].to_string(), clean(&q["title"]));
             // The options are mostly the same: shown when they change.
             if q["options"] != last {
                 for o in q["options"].as_array().into_iter().flatten() {
@@ -133,7 +133,7 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
     let plan = call(config, "zipherd_vote", json!([round, choices, true])).await?;
     println!("{}\nyour voting power: {}\n", clean(&plan["title"]), power(&plan["weight"]));
     for b in plan["ballot"].as_array().into_iter().flatten() {
-        println!("{:>3}  {}\n       {}", b["id"], clean(&b["title"]), clean(&b["vote"]));
+        println!("{:>3}  {}\n       {}", b["id"].to_string(), clean(&b["title"]), clean(&b["vote"]));
     }
     if !yes {
         if !std::io::stdin().is_terminal() {
@@ -177,7 +177,12 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
                 None => bail!("not cast: {r}"),
             }
         }
-        let now = text(&r["stage"]).split([' ', '{']).next().unwrap_or_default().to_string();
+        let now = match text(&r["stage"]).split([' ', '{']).next().unwrap_or_default() {
+            "delegating" | "Delegate" => "Proving your voting power",
+            "CastVote" => "Casting your votes",
+            other => other,
+        }
+        .to_string();
         if now != stage && !now.is_empty() {
             println!("{now} …");
             stage = now;
