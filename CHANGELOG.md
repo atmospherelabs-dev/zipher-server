@@ -6,6 +6,23 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `zipherd vote`: list the coinholder polls, read one, and vote from a
+  terminal, with the ballot shown in words before it is cast. A proposal you
+  do not name is skipped.
+- `zipherd_listpolls` and `zipherd vote` show the polls these coins have
+  already voted in, also from another app or device, and `zipherd_vote`
+  refuses a second vote there before it proves anything.
+- `zipherd_vote` takes an option's text besides its number, `"others"` for
+  every proposal not named, and `dry_run` to check a ballot first.
+
+### Changed
+
+- `zipherd_vote` refuses a ballot that leaves a proposal without an answer and
+  names it. It used to start and stop without casting anything.
+- `zipherd_votestatus` says when the coins had already voted in the poll.
+
 ## [0.6.5] - 2026-12-23
 
 ### Changed

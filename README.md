@@ -1020,13 +1020,25 @@ paid, so keep your own address-to-customer records.
   Ironwood notes it held at the poll's snapshot, and the voting power the
   voting library's bundle planning gives them (a ballot bundle holds at most
   5 notes and counts in units of 0.125 ZEC, so many small notes can weigh
-  less than their sum). `zipherd_vote "round_id" {"proposal_id":
-  option_index|"skip", ...}` casts the wallet's votes: it delegates the
+  less than their sum). `voted` says whether those coins have already voted,
+  from any app: the vote chain is asked for the marker a ballot of theirs
+  would leave, which nobody can link to a coin without the viewing key.
+  `zipherd_vote "round_id" {"proposal_id"|"others":
+  option|"skip", ...} ( dry_run )` casts the wallet's votes (an option is its
+  index or its text, every proposal needs an answer, and `dry_run` only shows
+  the ballot in words): it delegates the
   snapshot notes to a voting key for that poll (derived from the seed, so a
   restore recovers it), then proves and submits each vote and the helper
-  shares that keep it private until the tally. Proofs take minutes, so it
-  runs in the background; `zipherd_votestatus ( "round_id" )` follows it, and
-  calling `zipherd_vote` again resumes or adds choices. Voting needs the
+  shares that keep it private until the tally. A ballot takes under a minute
+  on a recent laptop and runs in the background; `zipherd_votestatus
+  ( "round_id" )` follows it, and calling `zipherd_vote` again with the same
+  ballot resumes it. In a terminal,
+  `zipherd vote` lists the polls, `zipherd vote 1` shows the first and
+  `zipherd vote 1 1,17=accept` shows that ballot, asks, casts it and follows
+  it; a proposal you do not name is skipped (`others=reject` answers the
+  rest). `--yes`, for scripts and agents, casts without asking and needs an
+  answer for every proposal. A vote is final: coins that voted before, from
+  any wallet, are refused (`already_voted`). Voting needs the
   unlocked wallet and spends nothing. Polls are authenticated: the service's
   static config is pinned by hash and every round must be signed by a key it
   trusts. Mainnet uses the production voting service and testnet its staging

@@ -540,14 +540,16 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "zipherd_listpolls",
-        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).",
+        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).\n\
+         voted: whether these coins have voted in it, from any app (yes, no, partly, unknown); voted_here: from this wallet.",
     ),
     (
         "zipherd_vote",
-        "zipherd_vote \"round_id\" {\"proposal_id\": option_index|\"skip\", ...}\n\
+        "zipherd_vote \"round_id\" {\"proposal_id\"|\"others\": option|\"skip\", ...} ( dry_run )\n\
          Casts this wallet's coinholder votes in an open poll from zipherd_listpolls: delegates its Ironwood notes held at the snapshot,\n\
-         then votes, in the background (follow with zipherd_votestatus). Call again to resume or add choices. Needs the unlocked wallet;\n\
-         spends nothing. Node store.",
+         then votes, in the background (follow with zipherd_votestatus). Needs the unlocked wallet; spends nothing. Node store.\n\
+         An option is its index or its text. Every proposal needs an answer (\"others\" gives the rest one); a vote is final.\n\
+         dry_run (boolean, default false): check the ballot and show it in words, cast nothing. Call again with the same ballot to resume.",
     ),
     (
         "zipherd_votestatus",

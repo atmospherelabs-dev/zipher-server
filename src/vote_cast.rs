@@ -65,6 +65,28 @@ pub fn voting_power(held: &SnapshotNotes, network: &Network) -> anyhow::Result<(
     Ok((e.eligible_weight, e.is_eligible()))
 }
 
+/// The marker the vote chain records when a ballot of this account is cast in
+/// `round_id`, one per ballot bundle (its first note's governance nullifier).
+/// Every wallet with these keys derives the same ones, so they tell whether
+/// the coins voted from another app. Without the viewing key nobody can link
+/// one to a note.
+pub fn ballot_markers(held: &SnapshotNotes, network: &Network, round_id: &str) -> anyhow::Result<Vec<Vec<u8>>> {
+    let ufvk = UnifiedFullViewingKey::decode(network, &held.ufvk).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let fvk = ufvk.orchard().ok_or_else(|| anyhow::anyhow!("the account has no Orchard key"))?.to_bytes();
+    let round: [u8; 32] =
+        hex::decode(round_id)?.try_into().map_err(|_| anyhow::anyhow!("the round id is not 32 bytes"))?;
+    let dom = zcash_voting::governance::compute_nullifier_domain(&round)?;
+    let (infos, _) = note_infos(held, network)?;
+    let mut markers = Vec::new();
+    for bundle in zcash_voting::round::note_bundles(&infos)? {
+        if let Some(note) = bundle.first() {
+            // An Orchard viewing key is ak, nk, rivk.
+            markers.push(zcash_voting::governance::derive_gov_nullifier(&fvk[32..64], &dom, &note.nullifier)?);
+        }
+    }
+    Ok(markers)
+}
+
 pub fn voting_network(network: &Network) -> Option<VNetwork> {
     match network {
         Network::MainNetwork => Some(VNetwork::Mainnet),

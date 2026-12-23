@@ -83,6 +83,7 @@ mod tune;
 mod tx_size;
 mod unlock;
 mod vote_cast;
+mod vote_cli;
 mod vote_rpc;
 mod wallet;
 mod wallet_rpc;
@@ -221,6 +222,21 @@ enum Command {
         /// Print CSV instead of JSON
         #[arg(long)]
         csv: bool,
+    },
+    /// Coinholder polls (asks the running daemon): list them, show one, or
+    /// cast this wallet's votes, e.g. `zipherd vote 1 1,17=accept`
+    Vote {
+        /// The poll: its number in the list, the start of its id or a part of
+        /// its title. Without it, list the open polls
+        poll: Option<String>,
+        /// PROPOSALS=OPTION: numbers with commas, or `others`; the option's
+        /// text, its number or `skip`. A proposal not named is skipped, and the
+        /// whole ballot is shown before you confirm it. Without any, show the poll
+        choices: Vec<String>,
+        /// Cast the ballot without asking (for scripts and agents). Every
+        /// proposal then needs an answer, e.g. `others=skip`: a vote is final
+        #[arg(long)]
+        yes: bool,
     },
     /// Print a commented zipherd.toml with every key and its default
     ExampleConfig {
@@ -468,6 +484,7 @@ fn main() -> Result<()> {
             eprintln!("{}", r["how"].as_str().unwrap_or_default());
             Ok(())
         }),
+        Command::Vote { poll, choices, yes } => rt.block_on(vote_cli::run(&config, poll, choices, yes)),
         Command::MiningReport { from, to, csv } => rt.block_on(async {
             let bound = |b: Option<String>| match b {
                 None => serde_json::Value::Null,
