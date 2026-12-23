@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-23
+
 ### Added
 
 - `zipherd vote`: list the coinholder polls, read one, and vote from a
@@ -22,11 +24,6 @@ Versioning](https://semver.org/).
 - `zipherd_vote` refuses a ballot that leaves a proposal without an answer and
   names it. It used to start and stop without casting anything.
 - `zipherd_votestatus` says when the coins had already voted in the poll.
-
-## [0.6.5] - 2026-12-23
-
-### Changed
-
 - Far less is written to disk. Every sync pass used to rewrite the current part
   of each note commitment tree (up to 2 MiB per pool) and the last 101 blocks,
   also with nothing new. A pass now writes nothing when nothing changed, and a
