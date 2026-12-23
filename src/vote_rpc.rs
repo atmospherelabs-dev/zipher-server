@@ -326,9 +326,18 @@ struct OpenRound {
     ceremony_start: Option<u64>,
     nc_root: Vec<u8>,
     nullifier_imt_root: Vec<u8>,
-    /// (proposal id, option count)
-    proposals: Vec<(u32, u32)>,
+    proposals: Vec<Proposal>,
 }
+
+/// A poll's proposal with its options' labels, in index order.
+struct Proposal {
+    id: u32,
+    title: String,
+    options: Vec<String>,
+}
+
+/// The choice for every proposal not named in a ballot.
+const OTHERS: &str = "others";
 
 fn open_round(config: &ResolvedVotingConfig, rounds: &[Value], round_id: &str) -> Result<OpenRound, RpcError> {
     let b64 = |r: &Value, k: &str| r.get(k).and_then(Value::as_str).and_then(|v| B64.decode(v).ok());
@@ -356,14 +365,32 @@ fn open_round(config: &ResolvedVotingConfig, rounds: &[Value], round_id: &str) -
             ps.iter()
                 .filter_map(|p| {
                     let id = u32::try_from(p.get("id")?.as_u64()?).ok()?;
-                    let n = p.get("options").and_then(Value::as_array).map_or(0, Vec::len);
-                    Some((id, u32::try_from(n).ok()?))
+                    let text = |v: Option<&Value>| v.and_then(Value::as_str).unwrap_or_default().to_string();
+                    let mut options: Vec<(u64, String)> = p
+                        .get("options")
+                        .and_then(Value::as_array)
+                        .map(|os| {
+                            let index =
+                                |i: usize, o: &Value| o.get("index").and_then(Value::as_u64).unwrap_or(i as u64);
+                            os.iter().enumerate().map(|(i, o)| (index(i, o), text(o.get("label")))).collect()
+                        })
+                        .unwrap_or_default();
+                    options.sort_by_key(|o| o.0);
+                    // A label is only shown for the index it is cast as.
+                    if options.iter().enumerate().any(|(i, o)| o.0 != i as u64) {
+                        return None;
+                    }
+                    let options = options.into_iter().map(|o| o.1).collect();
+                    Some(Proposal { id, title: text(p.get("title")), options })
                 })
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
     if proposals.is_empty() {
         return Err(misc("the poll lists no proposals"));
+    }
+    if r.get("proposals").and_then(Value::as_array).map(Vec::len) != Some(proposals.len()) {
+        return Err(misc("the poll has a proposal this version cannot read"));
     }
     Ok(OpenRound {
         id: round_id.to_string(),
@@ -377,35 +404,98 @@ fn open_round(config: &ResolvedVotingConfig, rounds: &[Value], round_id: &str) -
     })
 }
 
-/// `{"<proposal id>": <option index> | "skip", ...}` as ballot intents.
-fn parse_choices(v: &Value, proposals: &[(u32, u32)]) -> Result<Vec<zcash_voting::prelude::BallotIntent>, RpcError> {
+/// The option of `p` that `text` names: its label, the start of it, or a
+/// longer form of it, in any case ("reject - do not" also fits a plain
+/// "Reject"). A text that fits several is refused: a vote is final.
+fn option_named(p: &Proposal, text: &str) -> Result<u32, String> {
+    let t = text.trim().to_lowercase();
+    let labels: Vec<String> = p.options.iter().map(|o| o.trim().to_lowercase()).collect();
+    let fit = |f: &dyn Fn(&str) -> bool| -> Vec<usize> {
+        labels.iter().enumerate().filter(|(_, l)| !l.is_empty() && f(l)).map(|(i, _)| i).collect()
+    };
+    let mut found = fit(&|l| l == t);
+    if found.is_empty() && !t.is_empty() {
+        found = fit(&|l| l.starts_with(&t));
+    }
+    if found.is_empty() {
+        found = fit(&|l| t.starts_with(l));
+    }
+    let all = || p.options.iter().enumerate().map(|(i, o)| format!("{i} = {o}")).collect::<Vec<_>>().join("; ");
+    match found[..] {
+        [i] => Ok(i as u32),
+        [] => Err(format!("proposal {} has no option {text:?} ({})", p.id, all())),
+        _ => Err(format!("{text:?} fits several options of proposal {} ({}): use the number", p.id, all())),
+    }
+}
+
+/// `{"<proposal id>" | "others": <option index> | "<option>" | "skip", ...}`
+/// as ballot intents, one for every proposal: the voting protocol casts
+/// nothing before each has an answer.
+fn parse_choices(v: &Value, proposals: &[Proposal]) -> Result<Vec<zcash_voting::prelude::BallotIntent>, RpcError> {
     use zcash_voting::prelude::{BallotIntent, Decision};
     let bad = |m: String| RpcError::new(code::INVALID_PARAMETER, m);
-    let obj = v.as_object().ok_or_else(|| bad("choices must be an object of proposal id to option index".into()))?;
-    if obj.is_empty() {
-        return Err(bad("choose at least one proposal".into()));
-    }
-    let mut out = Vec::with_capacity(obj.len());
-    for (k, c) in obj {
+    let obj = v.as_object().ok_or_else(|| bad("choices must be an object of proposal id to option".into()))?;
+    for k in obj.keys().filter(|k| *k != OTHERS) {
         let id: u32 = k.parse().map_err(|_| bad(format!("proposal id {k:?} is not a number")))?;
-        let options =
-            proposals.iter().find(|p| p.0 == id).map(|p| p.1).ok_or_else(|| bad(format!("no proposal {id}")))?;
+        if id.to_string() != *k || !proposals.iter().any(|p| p.id == id) {
+            return Err(bad(format!("no proposal {k}")));
+        }
+    }
+    let (mut out, mut missing) = (Vec::with_capacity(proposals.len()), vec![]);
+    for p in proposals {
+        let (id, options) = (p.id, p.options.len());
+        let Some(c) = obj.get(&id.to_string()).or_else(|| obj.get(OTHERS)) else {
+            missing.push(id.to_string());
+            continue;
+        };
         let decision = match c {
             Value::String(s) if s == "skip" => Decision::Skipped,
+            Value::String(s) => Decision::Choice(option_named(p, s).map_err(bad)?),
             c => {
-                let i = c
-                    .as_u64()
-                    .and_then(|i| u32::try_from(i).ok())
-                    .ok_or_else(|| bad(format!("proposal {id}: the choice must be an option index or \"skip\"")))?;
-                if i >= options {
-                    return Err(bad(format!("proposal {id} has {options} options (0 to {})", options - 1)));
+                let i = c.as_u64().and_then(|i| u32::try_from(i).ok()).ok_or_else(|| {
+                    bad(format!("proposal {id}: the choice must be an option index, an option's text or \"skip\""))
+                })?;
+                if i as usize >= options {
+                    return Err(bad(format!(
+                        "proposal {id} has {options} options (0 to {})",
+                        options.saturating_sub(1)
+                    )));
                 }
                 Decision::Choice(i)
             }
         };
         out.push(BallotIntent { proposal_id: id, decision });
     }
+    if !missing.is_empty() {
+        return Err(bad(format!(
+            "nothing is cast until every proposal has an answer; missing: {}. Give each an option or \"skip\", or add \
+             \"{OTHERS}\" for all of them",
+            missing.join(", ")
+        )));
+    }
     Ok(out)
+}
+
+/// The ballot as it will be cast, in words.
+fn ballot_json(intents: &[zcash_voting::prelude::BallotIntent], proposals: &[Proposal]) -> Value {
+    use zcash_voting::prelude::Decision;
+    let vote = |id: u32, d: &Decision| {
+        let p = proposals.iter().find(|p| p.id == id);
+        match d {
+            Decision::Choice(i) => p.and_then(|p| p.options.get(*i as usize)).cloned().unwrap_or_else(|| i.to_string()),
+            _ => "(skipped)".to_string(),
+        }
+    };
+    let title = |id: u32| proposals.iter().find(|p| p.id == id).map(|p| p.title.clone());
+    let row = |i: &zcash_voting::prelude::BallotIntent| json!({ "id": i.proposal_id, "title": title(i.proposal_id), "vote": vote(i.proposal_id, &i.decision) });
+    json!(intents.iter().map(row).collect::<Vec<_>>())
+}
+
+/// What to tell the voter when the vote chain refuses the wallet's notes as
+/// used: they voted in this poll before, and a vote is final.
+fn already_voted(report: &Value) -> bool {
+    let text = format!("{} {}", report["chain_outcomes"], report["failures"]).to_lowercase();
+    text.contains("nullifier already spent") || text.contains("nullifieralreadyspent")
 }
 
 /// The round's resting state, by name, with the shares still owed instead
@@ -442,33 +532,43 @@ fn report_json(report: &zcash_voting::prelude::RoundRunReport) -> Value {
     })
 }
 
-/// `zipherd_vote "round_id" {"<proposal id>": <option index> | "skip", ...}`:
-/// cast this wallet's votes in an open coinholder poll.
+/// `zipherd_vote "round_id" {"<proposal id>" | "others": <option> | "skip", ...} ( dry_run )`:
+/// cast this wallet's votes in an open coinholder poll, or (`dry_run`) only
+/// check the ballot and show it in words.
 ///
 /// Checks the poll and the choices, gathers the wallet's Ironwood notes held
 /// at the snapshot with their witnesses, then delegates them to a voting
 /// hotkey for the poll and casts the votes in the background (proofs take
-/// minutes). `zipherd_votestatus` follows it. Calling again resumes or adds
-/// choices: a proposal already voted keeps its vote. Needs the unlocked
+/// minutes). `zipherd_votestatus` follows it. Calling again with the same
+/// ballot resumes: a proposal already voted keeps its vote. Needs the unlocked
 /// wallet (the delegation is signed with the seed).
 pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     use zcash_voting::prelude::*;
-    let usage =
-        || RpcError::new(code::INVALID_PARAMETER, "usage: zipherd_vote \"round_id\" {\"proposal\": option, ...}");
-    let (Some(round_id), Some(choices), None) = (params.first().and_then(Value::as_str), params.get(1), params.get(2))
+    let usage = || {
+        RpcError::new(
+            code::INVALID_PARAMETER,
+            "usage: zipherd_vote \"round_id\" {\"proposal\": option, ...} ( dry_run )",
+        )
+    };
+    let (Some(round_id), Some(choices), None) = (params.first().and_then(Value::as_str), params.get(1), params.get(3))
     else {
         return Err(usage());
+    };
+    let dry_run = match params.get(2) {
+        None | Some(Value::Null) => false,
+        Some(v) => v.as_bool().ok_or_else(usage)?,
     };
     let round_id = round_id.to_ascii_lowercase();
     let network = state.config.chain.network();
     let vnet =
         crate::vote_cast::voting_network(&network).ok_or_else(|| misc("coinholder voting has no regtest service"))?;
-    let Some(seed) = state.keystore.seed().await else {
+    let seed = state.keystore.seed().await;
+    if seed.is_none() && !dry_run {
         return Err(RpcError::new(
             code::UNLOCK_NEEDED,
             "Error: Please enter the wallet passphrase with walletpassphrase first.",
         ));
-    };
+    }
 
     let http = http_client(state)?;
     let config = resolve_config(&http, &network, state.config.voting_config.as_deref())
@@ -504,6 +604,14 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         });
         return Err(misc(why));
     }
+
+    let ballot = ballot_json(&intents, &round.proposals);
+    let Some(seed) = seed.filter(|_| !dry_run) else {
+        return Ok(json!({
+            "round_id": round_id, "title": round.title, "ends": round.ends, "status": "dry_run",
+            "ballot": ballot, "weight": summary,
+        }));
+    };
 
     let key = format!("{}:{round_id}", crate::vote_cast::wallet_id(&seed_fingerprint, account_index));
     if jobs().lock().map_err(|_| misc("vote jobs poisoned"))?.get(&key).is_some_and(|j| j.running) {
@@ -602,7 +710,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         proposals: round
             .proposals
             .iter()
-            .map(|&(proposal_id, num_options)| ProposalRosterEntry { proposal_id, num_options })
+            .map(|p| ProposalRosterEntry { proposal_id: p.id, num_options: p.options.len() as u32 })
             .collect(),
         hotkey_secret: Some(secret),
     })
@@ -618,7 +726,8 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     );
     let (ends, ceremony_start) = (round.ends, round.ceremony_start);
     let helper_urls = servers.clone();
-    let reply = json!({ "round_id": round_id, "status": "started", "bundles": bundles, "weight": summary });
+    let reply =
+        json!({ "round_id": round_id, "status": "started", "bundles": bundles, "ballot": ballot, "weight": summary });
     tokio::spawn(async move {
         let host = RoundHostSourceBridge::new(move || RoundHostContext {
             configured_helper_urls: servers.clone(),
@@ -663,6 +772,13 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             summary["shares_confirmed"] = json!(0);
         } else {
             summary["stage"] = json!("stopped");
+            if already_voted(&summary) {
+                summary["already_voted"] = json!(true);
+                summary["message"] = json!(
+                    "these coins have already voted in this poll, from this or another wallet app: that vote stands, \
+                     and this one was not counted"
+                );
+            }
         }
         tracing::info!(
             "zipherd_vote {}: voted {voted} in {}s, {}",
@@ -737,6 +853,55 @@ pub async fn zipherd_votestatus(_state: &Arc<AppState>, params: &[Value]) -> Rpc
 mod tests {
     use super::*;
 
+    fn poll() -> Vec<Proposal> {
+        let p = |id, options: &[&str]| Proposal {
+            id,
+            title: format!("Proposal {id}"),
+            options: options.iter().map(|o| o.to_string()).collect(),
+        };
+        let four = ["Accept", "Reject - Do Not Support", "Reject - Would Reconsider", "Abstain"];
+        vec![p(1, &four), p(2, &four), p(3, &["Accept", "Reject"])]
+    }
+
+    fn votes(v: Value) -> Result<Vec<String>, String> {
+        let polls = poll();
+        let intents = parse_choices(&v, &polls).map_err(|e| e.message)?;
+        let b = ballot_json(&intents, &polls);
+        Ok(b.as_array().unwrap().iter().map(|r| r["vote"].as_str().unwrap().to_string()).collect())
+    }
+
+    #[test]
+    fn a_ballot_takes_numbers_words_and_others() {
+        let no = "Reject - Do Not Support";
+        assert_eq!(votes(json!({"1": 0, "others": 1})).unwrap(), ["Accept", no, "Reject"]);
+        assert_eq!(votes(json!({"1": "accept", "others": "reject - do not"})).unwrap(), ["Accept", no, "Reject"]);
+        assert_eq!(
+            votes(json!({"1": "ABSTAIN", "2": "skip", "3": "reject"})).unwrap(),
+            ["Abstain", "(skipped)", "Reject"]
+        );
+    }
+
+    #[test]
+    fn an_unclear_or_incomplete_ballot_is_refused() {
+        assert!(votes(json!({"1": 0})).unwrap_err().contains("missing: 2, 3"));
+        assert!(votes(json!({})).unwrap_err().contains("missing: 1, 2, 3"));
+        assert!(votes(json!({"others": "reject"})).unwrap_err().contains("fits several"));
+        assert!(votes(json!({"others": "maybe"})).unwrap_err().contains("no option"));
+        assert!(votes(json!({"others": 3})).unwrap_err().contains("proposal 3 has 2 options"));
+        assert!(votes(json!({"9": 0, "others": 0})).unwrap_err().contains("no proposal 9"));
+        assert!(votes(json!({"01": 0, "others": 1})).unwrap_err().contains("no proposal 01"));
+        assert!(votes(json!({"others": ""})).is_err());
+    }
+
+    #[test]
+    fn coins_that_voted_before_are_said_to_have() {
+        let r = |m: &str| json!({ "chain_outcomes": [m], "failures": [] });
+        assert!(already_voted(&r(
+            "Rejected(.. \"vote chain rejected transaction with code 1: nullifier already spent: 71\")"
+        )));
+        assert!(!already_voted(&r("Rejected(.. \"round is closed\")")));
+    }
+
     /// Against the live voting services (run with `--ignored`): the pinned
     /// static config resolves, every open round is signed by its trusted
     /// keys, and each one parses into what `zipherd_vote` needs.
@@ -761,7 +926,7 @@ mod tests {
                     open_round(&config, &rounds, id).unwrap_or_else(|e| panic!("{network:?} {id}: {}", e.message));
                 assert!(round.snapshot > 0 && !round.proposals.is_empty(), "{id}");
                 assert_eq!((round.nc_root.len(), round.nullifier_imt_root.len()), (32, 32), "{id}");
-                assert!(round.proposals.iter().all(|&(_, n)| (2..=16).contains(&n)), "{id}");
+                assert!(round.proposals.iter().all(|p| (2..=16).contains(&p.options.len())), "{id}");
             }
             eprintln!(
                 "{network:?}: {} authenticated rounds, {} open and parsed, {} vote servers, {} PIR endpoints",

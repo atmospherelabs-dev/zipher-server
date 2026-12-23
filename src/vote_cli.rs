@@ -1,0 +1,228 @@
+//! `zipherd vote`: the coinholder polls in a terminal, over the running
+//! daemon's RPC. Lists the polls, shows a ballot in words, asks, casts it and
+//! follows it until it is on the vote chain.
+
+use crate::config::Config;
+use anyhow::{Context, Result, bail};
+use serde_json::{Map, Value, json};
+use std::io::{IsTerminal, Write};
+use zeroize::Zeroizing;
+
+/// How long the wallet stays unlocked for a vote whose passphrase was asked.
+const UNLOCK_SECS: u32 = 900;
+
+/// `1,17=accept others=reject` as the choices of `zipherd_vote`.
+fn choices(args: &[String]) -> Result<Value> {
+    let mut out = Map::new();
+    for a in args {
+        let (ids, option) = a.split_once('=').with_context(|| format!("{a:?}: write a choice as 1,17=accept"))?;
+        let option = option.trim();
+        let option = option.parse::<u32>().map(Value::from).unwrap_or_else(|_| json!(option));
+        for id in ids.split(',').map(str::trim) {
+            if id != "others" && id.parse::<u32>().is_err() {
+                bail!("{id:?} is not a proposal number (or \"others\")");
+            }
+            if out.insert(id.to_string(), option.clone()).is_some() {
+                bail!("proposal {id} is chosen twice");
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+/// The one open poll `name` means: its position in the list, the start of its
+/// id, or a part of its title.
+fn find<'a>(polls: &'a [Value], name: &str) -> Result<&'a Value> {
+    if let Some(p) = name.parse::<usize>().ok().and_then(|n| n.checked_sub(1)).and_then(|i| polls.get(i)) {
+        return Ok(p);
+    }
+    let n = name.to_lowercase();
+    let has = |p: &&Value| {
+        p["round_id"].as_str().is_some_and(|r| n.len() >= 6 && r.starts_with(&n))
+            || p["title"].as_str().is_some_and(|t| t.to_lowercase().contains(&n))
+    };
+    match polls.iter().filter(has).collect::<Vec<_>>()[..] {
+        [p] => Ok(p),
+        [] => bail!("no open poll is called {name:?}; `zipherd vote` lists them"),
+        _ => bail!("several open polls match {name:?}; use the number `zipherd vote` lists"),
+    }
+}
+
+fn text(v: &Value) -> &str {
+    v.as_str().unwrap_or_default()
+}
+
+/// Titles come from the poll's author: no control characters on a terminal.
+fn clean(v: &Value) -> String {
+    text(v).chars().filter(|c| !c.is_control()).collect()
+}
+
+fn ends(v: &Value) -> String {
+    let Some(t) = v.as_u64() else { return String::new() };
+    // Days since 1970 to a date (Howard Hinnant's civil_from_days).
+    let z = t / 86_400 + 719_468;
+    let (era, doe) = (z / 146_097, z % 146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let y = yoe + era * 400 + u64::from(m <= 2);
+    format!("{y}-{m:02}-{d:02} {:02}:{:02} UTC", t / 3_600 % 24, t / 60 % 60)
+}
+
+fn power(w: &Value) -> String {
+    match (w["voting_power"].as_str(), w["error"].as_str().or(w["reason"].as_str())) {
+        (Some(p), None) => format!("{p} ZEC"),
+        (_, Some(e)) => format!("none ({e})"),
+        _ => "unknown".into(),
+    }
+}
+
+async fn call(config: &Config, method: &str, params: Value) -> Result<Value> {
+    crate::rpc_call(config, method, params).await
+}
+
+/// Unlock a locked wallet with the passphrase typed here. Returns whether it
+/// was locked (and is to be locked again).
+async fn unlock(config: &Config) -> Result<bool> {
+    let info = call(config, "getwalletinfo", json!([])).await?;
+    if info["unlocked_until"].as_u64().unwrap_or(0) > 0 {
+        return Ok(false);
+    }
+    if !std::io::stdin().is_terminal() {
+        bail!("the wallet is locked: unlock it with walletpassphrase first");
+    }
+    let p = Zeroizing::new(rpassword::prompt_password("Wallet passphrase: ")?);
+    call(config, "walletpassphrase", json!([p.as_str(), UNLOCK_SECS])).await?;
+    Ok(true)
+}
+
+pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: bool) -> Result<()> {
+    let listed = call(config, "zipherd_listpolls", json!([])).await?;
+    let polls = listed["polls"].as_array().cloned().unwrap_or_default();
+    let Some(name) = poll else {
+        if polls.is_empty() {
+            println!("No poll is open.");
+        }
+        for (i, p) in polls.iter().enumerate() {
+            println!("{}. {}", i + 1, clean(&p["title"]));
+            println!("   ends {}   your voting power: {}", ends(&p["ends"]), power(&p["weight"]));
+        }
+        if !polls.is_empty() {
+            println!("\nSee one:  zipherd vote 1\nVote:     zipherd vote 1 1,17=accept others=abstain");
+        }
+        return Ok(());
+    };
+    let p = find(&polls, &name)?;
+    if args.is_empty() {
+        println!("{}\nends {}   your voting power: {}\n", clean(&p["title"]), ends(&p["ends"]), power(&p["weight"]));
+        let mut last = Value::Null;
+        for q in p["proposals"].as_array().into_iter().flatten() {
+            println!("{:>3}  {}", q["id"], clean(&q["title"]));
+            // The options are mostly the same: shown when they change.
+            if q["options"] != last {
+                for o in q["options"].as_array().into_iter().flatten() {
+                    println!("       {} = {}", o["index"], clean(&o["label"]));
+                }
+                last = q["options"].clone();
+            }
+        }
+        return Ok(());
+    }
+    let (round, choices) = (p["round_id"].clone(), choices(&args)?);
+    let plan = call(config, "zipherd_vote", json!([round, choices, true])).await?;
+    println!("{}\nyour voting power: {}\n", clean(&plan["title"]), power(&plan["weight"]));
+    for b in plan["ballot"].as_array().into_iter().flatten() {
+        println!("{:>3}  {}\n       {}", b["id"], clean(&b["title"]), clean(&b["vote"]));
+    }
+    if !yes {
+        if !std::io::stdin().is_terminal() {
+            bail!("nothing was cast: add --yes to cast this ballot without being asked");
+        }
+        print!("\nA vote is final. Cast this ballot? [y/N] ");
+        std::io::stdout().flush()?;
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        if !matches!(line.trim().to_lowercase().as_str(), "y" | "yes") {
+            println!("Nothing was cast.");
+            return Ok(());
+        }
+    }
+    let locked = unlock(config).await?;
+    let cast = call(config, "zipherd_vote", json!([round, choices])).await;
+    // The run has its own copy of what it signs with.
+    if locked {
+        call(config, "walletlock", json!([])).await?;
+    }
+    cast?;
+    let mut stage = String::new();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let s = call(config, "zipherd_votestatus", json!([round])).await?;
+        let r = &s[0]["report"];
+        if r["voted"] == json!(true) {
+            println!("\nVoted, in {} seconds.", r["cast_secs"]);
+            if s[0]["running"] == json!(true) {
+                println!(
+                    "Keep zipherd running: it makes sure the encrypted shares of your vote arrive ({} left; follow with \
+                     zipherd_votestatus).",
+                    r["shares_total"].as_u64().unwrap_or(0).saturating_sub(r["shares_confirmed"].as_u64().unwrap_or(0))
+                );
+            }
+            return Ok(());
+        }
+        if s[0]["running"] != json!(true) {
+            match r["message"].as_str() {
+                Some(m) => bail!("not cast: {m}"),
+                None => bail!("not cast: {r}"),
+            }
+        }
+        let now = text(&r["stage"]).split([' ', '{']).next().unwrap_or_default().to_string();
+        if now != stage && !now.is_empty() {
+            println!("{now} …");
+            stage = now;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn of(args: &[&str]) -> Result<Value> {
+        choices(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn choices_are_read_from_words() {
+        assert_eq!(of(&["1,17=accept", "others=1"]).unwrap(), json!({"1": "accept", "17": "accept", "others": 1}));
+        assert_eq!(of(&["2=reject - do not"]).unwrap(), json!({"2": "reject - do not"}));
+        for bad in [&["1"][..], &["x=accept"], &["1=accept", "1=reject"], &["1,,2=accept"]] {
+            assert!(of(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_poll_is_found_by_number_id_or_title() {
+        let polls = [
+            json!({"round_id": "079e6243aa", "title": "Grants, Part 2 of 2"}),
+            json!({"round_id": "42e8b475bb", "title": "Grants, Part 1 of 2"}),
+        ];
+        for (name, i) in [("1", 0), ("2", 1), ("42e8b4", 1), ("part 2 of", 0)] {
+            assert_eq!(find(&polls, name).unwrap(), &polls[i], "{name}");
+        }
+        assert!(find(&polls, "grants").is_err() && find(&polls, "3").is_err() && find(&polls, "42").is_err());
+    }
+
+    #[test]
+    fn the_end_of_a_poll_is_a_date() {
+        assert_eq!(ends(&json!(1_798_574_400)), "2026-12-29 20:00 UTC");
+        assert_eq!(ends(&json!(951_782_400)), "2000-02-29 00:00 UTC");
+        assert_eq!(ends(&Value::Null), "");
+    }
+
+    #[test]
+    fn a_title_cannot_move_the_cursor() {
+        assert_eq!(clean(&json!("a\u{1b}[2Jb\nc")), "a[2Jbc");
+    }
+}
