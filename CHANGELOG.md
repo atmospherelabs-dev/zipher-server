@@ -10,6 +10,9 @@ Versioning](https://semver.org/).
 
 - `zipherd vote`: list the coinholder polls, read one, and vote from a
   terminal, with the ballot shown in words before it is cast.
+- `zipherd_listpolls` and `zipherd vote` show the polls these coins have
+  already voted in, also from another app or device, and `zipherd_vote`
+  refuses a second vote there before it proves anything.
 - `zipherd_vote` takes an option's text besides its number, `"others"` for
   every proposal not named, and `dry_run` to check a ballot first.
 

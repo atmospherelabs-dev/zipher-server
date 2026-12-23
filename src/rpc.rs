@@ -540,7 +540,8 @@ const METHODS: &[(&str, &str)] = &[
     ),
     (
         "zipherd_listpolls",
-        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).",
+        "zipherd_listpolls\nOpen coinholder polls with their proposals, and this wallet's Ironwood voting weight at each poll's snapshot (node store).\n\
+         voted: whether these coins have voted in it, from any app (yes, no, partly, unknown); voted_here: from this wallet.",
     ),
     (
         "zipherd_vote",

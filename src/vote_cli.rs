@@ -107,15 +107,19 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
         for (i, p) in polls.iter().enumerate() {
             println!("{}. {}", i + 1, clean(&p["title"]));
             println!("   ends {}   your voting power: {}", ends(&p["ends"]), power(&p["weight"]));
+            if !voted(p).is_empty() {
+                println!("   {}", voted(p));
+            }
         }
         if !polls.is_empty() {
-            println!("\nSee one:  zipherd vote 1\nVote:     zipherd vote 1 1,17=accept others=abstain");
+            println!("\nSee one:  zipherd vote 1\nVote:     zipherd vote 1 1,17=accept others=skip");
         }
         return Ok(());
     };
     let p = find(&polls, &name)?;
     if args.is_empty() {
-        println!("{}\nends {}   your voting power: {}\n", clean(&p["title"]), ends(&p["ends"]), power(&p["weight"]));
+        println!("{}\nends {}   your voting power: {}", clean(&p["title"]), ends(&p["ends"]), power(&p["weight"]));
+        println!("{}{}", voted(p), if voted(p).is_empty() { "" } else { "\n" });
         let mut last = Value::Null;
         for q in p["proposals"].as_array().into_iter().flatten() {
             println!("{:>3}  {}", q["id"].to_string(), clean(&q["title"]));
@@ -190,6 +194,17 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
     }
 }
 
+/// What to say about a vote these coins already cast (nothing if none).
+fn voted(p: &Value) -> &'static str {
+    match (text(&p["voted"]), p["voted_here"] == json!(true)) {
+        ("yes", true) => "voted, from this wallet",
+        ("yes", false) => "already voted with these coins, from another app or an earlier setup",
+        ("partly", _) => "part of these coins already voted",
+        ("unknown", _) if p["weight"]["eligible"] == json!(true) => "could not check whether these coins voted already",
+        _ => "",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,6 +232,17 @@ mod tests {
             assert_eq!(find(&polls, name).unwrap(), &polls[i], "{name}");
         }
         assert!(find(&polls, "grants").is_err() && find(&polls, "3").is_err() && find(&polls, "42").is_err());
+    }
+
+    #[test]
+    fn a_vote_cast_elsewhere_is_said() {
+        let p = |v: &str, here: bool| voted(&json!({ "voted": v, "voted_here": here, "weight": { "eligible": true } }));
+        assert_eq!(p("yes", true), "voted, from this wallet");
+        assert!(p("yes", false).starts_with("already voted"));
+        assert!(p("partly", false).starts_with("part of"));
+        assert!(p("unknown", false).starts_with("could not check"));
+        assert_eq!(p("no", false), "");
+        assert_eq!(voted(&json!({ "voted": "unknown", "weight": { "eligible": false } })), "");
     }
 
     #[test]
