@@ -157,6 +157,7 @@ impl Store {
         // joining account's scan started earlier in the same shard, take its
         // fuller copy, or notes there could never be witnessed and completing
         // the shard would fail.
+        self.saved_shards = Default::default();
         for pool in crate::lean::POOLS {
             let p = pool as usize;
             let theirs: Vec<&ShardState> = std::iter::once(&other.shards[p]).chain(other.retired[p].iter()).collect();

@@ -6,6 +6,31 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.5] - 2026-12-23
+
+### Changed
+
+- Far less is written to disk. Every sync pass used to rewrite the current part
+  of each note commitment tree (up to 2 MiB per pool) and the last 101 blocks,
+  also with nothing new. A pass now writes nothing when nothing changed, and a
+  new block writes its own data only. The store is converted when it is first
+  opened, at once; 0.6.4 can still open it.
+
+### Fixed
+
+- After a chain reorganization, the notes and coins an unsigned PCZT spends
+  stay held for it. They looked free until a restart if the reorganization
+  removed the block they came in, or undid a transaction that had spent them,
+  so another send could pick them; the node would have refused whichever was
+  sent second.
+- An unsigned PCZT that expired holds its inputs again if the chain gets
+  shorter and it can be mined again, also when another transaction had taken
+  them since.
+- After a reorganization, notes held by a send are held as soon as they are
+  scanned again, not only at the end of the sync pass.
+- One unsigned PCZT whose saved copy cannot be read no longer keeps the holds
+  of the others from being checked at start.
+
 ## [0.6.4] - 2026-12-23
 
 ### Fixed

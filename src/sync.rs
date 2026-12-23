@@ -331,12 +331,6 @@ pub async fn run_forever(
             tracing::error!("walletnotify cursor: {e:#}");
         }
     }
-    if let Err(e) = reconcile_prepared(&config, &backend, &store).await {
-        tracing::error!("reconciling prepared sends failed: {e:#}");
-    }
-    if let Err(e) = crate::pczt_rpc::reconcile_holds(&backend, &store).await {
-        tracing::error!("reconciling PCZT holds failed: {e:#}");
-    }
     let mut backoff = Duration::from_secs(config.sync_interval_secs);
     // Wallets sharing a node store follow its scanner: they wake when it
     // finishes a pass and only look for their own sends and events.
@@ -744,6 +738,18 @@ pub(crate) fn settle_interrupted(
         }
     }
     Ok(())
+}
+
+/// Settle, before the wallet takes any call, what an earlier process left:
+/// interrupted sends first, so a committed one holds its inputs as a send,
+/// then what unsigned PCZTs hold.
+pub(crate) async fn reconcile(config: &Config, backend: &crate::wstore::Backend, store: &Arc<Mutex<Store>>) {
+    if let Err(e) = reconcile_prepared(config, backend, store).await {
+        tracing::error!("reconciling prepared sends failed: {e:#}");
+    }
+    if let Err(e) = crate::pczt_rpc::reconcile_holds(backend, store).await {
+        tracing::error!("reconciling PCZT holds failed: {e:#}");
+    }
 }
 
 /// Take the send lock, unless the wallet is stopping first: `unloadwallet`

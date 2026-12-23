@@ -277,6 +277,7 @@ impl Registry {
         };
 
         seed_address_marks(&config, &backend, &store).await;
+        sync::reconcile(&config, &backend, &store).await;
 
         // The wallet stops on its own signal or the daemon's.
         let (stop, stop_rx) = watch::channel(false);

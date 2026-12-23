@@ -204,11 +204,7 @@ pub(crate) fn hold(store: &mut Store, pczt: &pczt::Pczt, txid: Bytes32, expiry: 
     }
     let saved = store.mark_coins_pending(txid, expiry, &prevouts, !notes.is_empty(), |t| {
         // Not in any mempool until it is sent: kept held by this record.
-        t.execute(
-            "INSERT OR REPLACE INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
-            rusqlite::params![&txid[..], expiry],
-        )?;
-        Ok(())
+        crate::lean_m::put_pczt(t, &txid, expiry, &nfs, &prevouts)
     });
     if saved.is_err() {
         for (i, hold) in notes {
@@ -227,13 +223,14 @@ pub fn release(store: &mut Store, txid: Bytes32) -> anyhow::Result<usize> {
 /// still keeps open (`open`: txid, the wallet's copy, expiry height). An
 /// interruption between holding a new PCZT's inputs and saving the PCZT
 /// leaves holds no PCZT claims, which nothing could ever abandon: they are
-/// released. Inputs of an open PCZT that hold nothing (a hold lost to an
-/// older build) are held for it again; an input held by anything else keeps
-/// that hold. Committed sends keep theirs. Returns (released, held again).
+/// released. Inputs of an open PCZT that nothing of ours holds (a hold lost
+/// to an older build) are held for it again. Committed sends keep theirs. A
+/// PCZT whose copy cannot be read (`None`) keeps what it holds. Returns
+/// (released, held again).
 pub(crate) fn reconcile_holds(
     store: &mut Store,
     account: u32,
-    open: &[(Bytes32, pczt::Pczt, u32)],
+    open: &[(Bytes32, Option<pczt::Pczt>, u32)],
 ) -> anyhow::Result<(usize, usize)> {
     // As holds are judged everywhere: a PCZT (or a coin's expired send) the
     // node's tip has passed may be mined in a block not scanned yet.
@@ -265,40 +262,14 @@ pub(crate) fn reconcile_holds(
             released += n;
         }
     }
-    let free = |p: Option<(Bytes32, u32)>| p.is_none_or(|(_, exp)| exp != 0 && exp < target);
-    let mut reheld = 0;
     for (txid, pczt, expiry) in open {
-        if *expiry < target || sent.contains(txid) {
-            continue;
-        }
+        // One past its expiry is kept by the reorg window, as `Store::pczts`.
+        let over = expiry.saturating_add(crate::lean::REORG_DEPTH) < target;
+        let Some(pczt) = pczt.as_ref().filter(|_| !over && !sent.contains(txid)) else { continue };
         let (nfs, prevouts) = spends(pczt)?;
-        for key in nfs {
-            if let Some(&i) = store.by_nf.get(&key)
-                && store.notes[i].spent.is_none()
-                && store.notes[i].pending != Some((*txid, *expiry))
-                && free(store.notes[i].pending)
-            {
-                store.set_note_pending(i, Some((*txid, *expiry)));
-                reheld += 1;
-            }
-        }
-        let prevouts: Vec<(Bytes32, u32)> = prevouts
-            .into_iter()
-            .filter(|p| {
-                store.utxos.iter().any(|u| {
-                    (u.txid, u.index) == *p
-                        && u.pending.is_none_or(|h| h != (*txid, *expiry))
-                        && !store.utxo_held(u.pending, target)
-                })
-            })
-            .collect();
-        reheld += prevouts.len();
-        store.mark_utxos_pending(*txid, *expiry, &prevouts)?;
-        store.conn.execute(
-            "INSERT OR IGNORE INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
-            rusqlite::params![&txid[..], expiry],
-        )?;
+        crate::lean_m::put_pczt(&store.conn, txid, *expiry, &nfs, &prevouts)?;
     }
+    let reheld = store.rehold_pczts()?;
     if reheld > 0 {
         tracing::warn!("{reheld} input(s) of open PCZTs were not held; held again");
     }
@@ -798,7 +769,7 @@ mod tests {
         let kept = build_unsigned(&mut db, 0, params, pay(&keys, 60_000), 100).unwrap();
         let kept_held = held_by(&store, &kept.txid);
         assert!(!held_by(&store, &orphan.txid).is_empty() && !kept_held.is_empty());
-        let open = vec![(*kept.txid.as_ref(), kept.pczt.clone(), kept.expiry)];
+        let open = vec![(*kept.txid.as_ref(), Some(kept.pczt.clone()), kept.expiry)];
 
         let (released, reheld) = reconcile_holds(&mut store, 0, &open).unwrap();
         assert!(released > 0 && reheld == 0, "{released} {reheld}");
@@ -854,7 +825,7 @@ mod tests {
         assert_eq!(held_by(&store, &u.txid), held, "also once the other transaction is gone");
         // A restart there, with the holds lost: held again.
         release(&mut store, *u.txid.as_ref()).unwrap();
-        let open = vec![(*u.txid.as_ref(), u.pczt.clone(), u.expiry)];
+        let open = vec![(*u.txid.as_ref(), Some(u.pczt.clone()), u.expiry)];
         assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, held.len()));
         assert_eq!(held_by(&store, &u.txid), held);
     }
@@ -870,16 +841,81 @@ mod tests {
         let params = std::path::Path::new("/nonexistent");
         let u = build_unsigned(&mut db, 0, params, pay_from_transparent(&keys, 50_000), 100).unwrap();
         release(&mut store, *u.txid.as_ref()).unwrap();
-        let open = vec![(*u.txid.as_ref(), u.pczt.clone(), u.expiry)];
+        let open = vec![(*u.txid.as_ref(), Some(u.pczt.clone()), u.expiry)];
         let tip = store.verified_tip();
         let send = Some(([0xa7; 32], tip));
         store.utxos[0].pending = send;
+        store
+            .conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', 1, ?2, 0, 0, 0)",
+                rusqlite::params![&[0xa7u8; 32][..], tip],
+            )
+            .unwrap();
         store.utxos_checked_at = Some(tip - 1);
         assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, 0));
         assert_eq!(store.utxos[0].pending, send, "the send may be mined at its expiry");
         store.utxos_checked_at = Some(tip);
         assert_eq!(reconcile_holds(&mut store, 0, &open).unwrap(), (0, 1), "listed since: free");
         assert_eq!(store.utxos[0].pending, Some((*u.txid.as_ref(), u.expiry)));
+    }
+
+    /// A PCZT whose kept copy cannot be read is still open: a restart does
+    /// not release what it holds, and settles the others.
+    #[test]
+    fn a_damaged_pczt_keeps_its_holds_at_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys, _) = watch_only_store(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let u = build_unsigned(&mut LeanDb::new(&mut store, NET), 0, params, pay(&keys, 50_000), 100).unwrap();
+        let held = held_by(&store, &u.txid);
+        assert_eq!(reconcile_holds(&mut store, 0, &[(*u.txid.as_ref(), None, u.expiry)]).unwrap(), (0, 0));
+        assert!(!held.is_empty() && held_by(&store, &u.txid) == held);
+    }
+
+    /// A PCZT's transparent coin: spent by a transaction a reorg undoes, or
+    /// taken by another once the PCZT expired and the chain then got shorter,
+    /// it is the PCZT's again when the node lists it.
+    #[test]
+    fn a_reorg_gives_a_pczt_its_coin_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut store, keys) = store_with_utxo(dir.path());
+        let params = std::path::Path::new("/nonexistent");
+        let pay = pay_from_transparent(&keys, 50_000);
+        let u = build_unsigned(&mut LeanDb::new(&mut store, NET), 0, params, pay, 100).unwrap();
+        let hold = Some((*u.txid.as_ref(), u.expiry));
+        assert_eq!(store.utxos[0].pending, hold);
+        let coin = (store.utxos[0].txid, store.utxos[0].index);
+        // The fixture's coin is in memory only.
+        store
+            .conn
+            .execute(
+                "INSERT INTO utxos(txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry)
+                 VALUES (?1, 0, 1000000, ?2, 0, 0, 0, 0, ?3, ?4)",
+                rusqlite::params![&coin.0[..], store.utxos[0].height, &u.txid.as_ref()[..], u.expiry],
+            )
+            .unwrap();
+        // Another transaction has it once the PCZT expired.
+        let tip = store.verified_tip();
+        let other = ([0xa7; 32], u.expiry + 60);
+        let last = store.blocks.back().unwrap().clone();
+        store.blocks.push_back((u.expiry + 5, vec![5; 32], last.2));
+        store.set_chain_tip(u.expiry + 5);
+        store.utxos_checked_at = Some(u.expiry + 5);
+        store.mempool_spends.insert(coin, other);
+        store.hold_mempool_spends().unwrap();
+        assert_eq!(store.utxos[0].pending, Some(other), "expired: not held");
+        store.persist().unwrap();
+        // A shorter chain, where the PCZT is valid again.
+        store.set_chain_tip(tip);
+        store.rewind(last.0).unwrap();
+        assert_eq!(store.utxos[0].pending, hold);
+        store.reload().unwrap();
+        assert_eq!(store.utxos[0].pending, hold, "on disk");
+        let none = std::collections::HashSet::new();
+        store.drop_gone(&none, &none).unwrap();
+        assert_eq!(store.utxos[0].pending, hold, "the other one is gone");
     }
 
     /// Holding a PCZT's inputs is all or nothing, notes and coins alike.

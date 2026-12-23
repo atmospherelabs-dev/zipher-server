@@ -612,6 +612,73 @@ fn hash_shard(pool: Pool, s: &ShardState, positions: &[u64]) -> Result<(Bytes32,
 // ---------------------------------------------------------------------------
 // The store
 
+/// Leaves per row of `shard_tail` (4 KiB).
+const TAIL_LEAVES: usize = 128;
+
+/// The shards as stored: `shard_base` has each pool's current shard (slot 0)
+/// up to its last rewrite and the retired ones (from slot 1), `shard_tail` the
+/// leaves the current one received since, in rows of [`TAIL_LEAVES`]. A new
+/// block then writes its own leaves, not the up to 2 MiB of the shard.
+///
+/// `shards` is what 0.6.4 and earlier read and write (the whole shard in one
+/// row), so going back to one of them needs no conversion.
+const SHARD_TABLES: &str = "
+    CREATE TABLE IF NOT EXISTS shard_base(
+      pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
+      completed_at INTEGER, ommers BLOB NOT NULL, leaves BLOB NOT NULL,
+      PRIMARY KEY(pool, slot));
+    CREATE TABLE IF NOT EXISTS shard_tail(
+      pool INTEGER NOT NULL, pos INTEGER NOT NULL, leaves BLOB NOT NULL,
+      PRIMARY KEY(pool, pos)) WITHOUT ROWID;
+    CREATE VIEW IF NOT EXISTS shards AS
+      SELECT pool, slot, start, completed_at, ommers,
+             CASE WHEN slot = 0 AND EXISTS (SELECT 1 FROM shard_tail t WHERE t.pool = b.pool)
+                  THEN unhex(hex(leaves) || (SELECT group_concat(hex(t.leaves), '' ORDER BY t.pos)
+                                             FROM shard_tail t WHERE t.pool = b.pool))
+                  ELSE leaves END AS leaves
+      FROM shard_base b;
+    CREATE TRIGGER IF NOT EXISTS shards_delete INSTEAD OF DELETE ON shards BEGIN
+      DELETE FROM shard_base WHERE pool = OLD.pool AND slot = OLD.slot;
+      DELETE FROM shard_tail WHERE pool = OLD.pool AND OLD.slot = 0;
+    END;
+    CREATE TRIGGER IF NOT EXISTS shards_insert INSTEAD OF INSERT ON shards BEGIN
+      INSERT INTO shard_base(pool, slot, start, completed_at, ommers, leaves)
+      VALUES (NEW.pool, NEW.slot, NEW.start, NEW.completed_at, NEW.ommers, NEW.leaves);
+    END;";
+
+/// Create [`SHARD_TABLES`]; a `shards` table from before 0.6.5 becomes
+/// `shard_base` as it is.
+fn migrate_shards(conn: &rusqlite::Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    if tx.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shards'")?.exists([])? {
+        tx.execute_batch("ALTER TABLE shards RENAME TO shard_base")?;
+    }
+    tx.execute_batch(SHARD_TABLES)?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// What is on disk of a pool's shards, to append only what is new.
+#[derive(Clone, Debug)]
+pub(crate) struct SavedShard {
+    start: u64,
+    /// Leaves in the `shard_base` row, and in all.
+    base: usize,
+    len: usize,
+    last: Option<Bytes32>,
+}
+
+impl SavedShard {
+    fn of(s: &ShardState, base: usize) -> Self {
+        SavedShard { start: s.start, base, len: s.leaves.len(), last: s.leaves.last().copied() }
+    }
+
+    /// Whether `s` is what is saved, with or without more leaves after it.
+    fn extended_by(&self, s: &ShardState) -> bool {
+        self.start == s.start && self.len <= s.leaves.len() && self.last == self.len.checked_sub(1).map(|i| s.leaves[i])
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TreeStats {
     pub shards_completed: u64,
@@ -741,12 +808,16 @@ pub struct Store {
     pub(crate) spent_dirty: Vec<usize>,
     path_dirty: Vec<usize>,
     pub(crate) rewrite_notes: bool,
+    /// The blocks and chain tip on disk, and per pool its shards there
+    /// (`None`: to be rewritten). Set only once a save is committed.
+    saved_blocks: VecDeque<(u32, Vec<u8>, [u64; 3])>,
+    saved_tip: Option<u32>,
+    pub(crate) saved_shards: [Option<SavedShard>; 3],
     /// Nullifier holds carried over by a rescan that are done with (see
     /// `rehold_notes`): deleted by the next persist, in the same SQLite
     /// transaction that writes the holds they became, so a crash never loses
-    /// a hold. `held_drop_all` deletes them all.
-    pub(crate) held_drop: Vec<(u8, Vec<u8>)>,
-    pub(crate) held_drop_all: bool,
+    /// a hold. (pool, nullifier, spender).
+    pub(crate) held_drop: Vec<(u8, Vec<u8>, Bytes32)>,
 }
 
 impl Store {
@@ -779,12 +850,9 @@ impl Store {
                created_unix INTEGER NOT NULL, mined_height INTEGER) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS pczt_holds(
-               txid BLOB PRIMARY KEY, expiry_height INTEGER NOT NULL) WITHOUT ROWID;
-             CREATE TABLE IF NOT EXISTS shards(
-               pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
-               completed_at INTEGER, ommers BLOB NOT NULL, leaves BLOB NOT NULL,
-               PRIMARY KEY(pool, slot));",
+               txid BLOB PRIMARY KEY, expiry_height INTEGER NOT NULL) WITHOUT ROWID;",
         )?;
+        migrate_shards(&conn)?;
         // Stores written before shielded coinbase maturity was tracked.
         let has_coinbase: bool =
             conn.prepare("SELECT 1 FROM pragma_table_info('notes') WHERE name = 'coinbase'")?.exists([])?;
@@ -808,6 +876,7 @@ impl Store {
         crate::lean_pq::migrate(&conn)?;
         conn.execute_batch(crate::lean_h::TABLES)?;
         conn.execute_batch(crate::rescan::TABLES)?;
+        crate::lean_m::migrate_pczt_inputs(&conn)?;
         let mut store = Store {
             conn,
             accounts: vec![],
@@ -856,10 +925,15 @@ impl Store {
             spent_dirty: vec![],
             path_dirty: vec![],
             rewrite_notes: false,
+            saved_blocks: VecDeque::new(),
+            saved_tip: None,
+            saved_shards: Default::default(),
             held_drop: vec![],
-            held_drop_all: false,
         };
         store.load()?;
+        // Held again before anyone can use the store, should a stop have come
+        // between what freed an input and holding it again.
+        store.rehold_pczts()?;
         Ok(store)
     }
 
@@ -975,7 +1049,7 @@ impl Store {
         drop(q);
         let mut q = self
             .conn
-            .prepare("SELECT pool, slot, start, completed_at, ommers, leaves FROM shards ORDER BY pool, slot")?;
+            .prepare("SELECT pool, slot, start, completed_at, ommers, leaves FROM shard_base ORDER BY pool, slot")?;
         let rows = q
             .query_map([], |r| {
                 Ok((
@@ -1000,12 +1074,40 @@ impl Store {
             };
             let p = Pool::from_u8(pool)? as usize;
             if slot == 0 {
+                self.saved_shards[p] = Some(SavedShard::of(&s, s.leaves.len()));
                 self.shards[p] = s;
             } else {
                 self.retired[p].push(s);
             }
         }
         drop(q);
+        let mut q = self.conn.prepare("SELECT pool, pos, leaves FROM shard_tail ORDER BY pool, pos")?;
+        let rows = q
+            .query_map([], |r| Ok((r.get::<_, u8>(0)?, r.get::<_, i64>(1)?, r.get::<_, Vec<u8>>(2)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        for (pool, pos, leaves) in rows {
+            let pool = Pool::from_u8(pool)?;
+            let s = &mut self.shards[pool as usize];
+            if u64::try_from(pos)? != s.end() {
+                // The scan and a rewind check the tree's size: they stop with
+                // an error, and `zipherd rescan` can still open the store.
+                tracing::error!(
+                    "{} tree: stored commitments continue at {pos}, expected {}; rebuild the store with `zipherd rescan`",
+                    pool.name(),
+                    s.end()
+                );
+                break;
+            }
+            for leaf in leaves.chunks(32) {
+                s.leaves.push(arr(leaf)?);
+            }
+            if let Some(saved) = &mut self.saved_shards[pool as usize] {
+                *saved = SavedShard::of(s, saved.base);
+            }
+        }
+        self.saved_blocks = self.blocks.clone();
+        self.saved_tip = self.chain_tip;
         self.new_from = self.notes.len();
         self.load_transparent()?;
         self.load_pq()?;
@@ -1072,8 +1174,12 @@ impl Store {
             }
         }
         let floor = self.scanned_height().unwrap_or(0).saturating_sub(REORG_DEPTH);
-        for r in &mut self.retired {
+        for (r, saved) in self.retired.iter_mut().zip(&mut self.saved_shards) {
+            let n = r.len();
             r.retain(|s| s.completed_at.is_some_and(|h| h > floor));
+            if r.len() != n {
+                *saved = None;
+            }
         }
         Ok(None)
     }
@@ -1105,6 +1211,7 @@ impl Store {
         let mut done = std::mem::replace(&mut self.shards[p], next);
         done.completed_at = Some(height);
         self.retired[p].push(done);
+        self.saved_shards[p] = None;
         Ok(())
     }
 
@@ -1159,6 +1266,18 @@ impl Store {
             })
             .collect::<Result<_>>()?;
         self.blocks.retain(|b| b.0 <= height);
+        // What our sends hold among the notes dropped here is held again when
+        // the scan finds them (`rehold_notes`). Unsigned PCZTs have a record
+        // of their inputs (`rehold_pczts`).
+        let parked: Vec<(Pool, Bytes32, Bytes32, u32)> = self
+            .notes
+            .iter()
+            .filter(|n| n.height > height)
+            .filter_map(|n| {
+                let holder = n.spent.map(|s| s.1).or(n.pending.map(|p| p.0))?;
+                ours.get(&holder).map(|&exp| (n.pool, n.nf, holder, exp))
+            })
+            .collect();
         self.notes.retain(|n| n.height <= height);
         for n in &mut self.notes {
             if let Some((h, txid)) = n.spent
@@ -1183,8 +1302,12 @@ impl Store {
                     self.retired[p].pop().ok_or_else(|| anyhow!("{}: shard history too short", pool.name()))?;
             }
             let s = &mut self.shards[p];
+            if s.end() < sizes[p] {
+                bail!("{} tree at {height}: {} commitments expected, {} stored", pool.name(), sizes[p], s.end());
+            }
             s.leaves.truncate((sizes[p] - s.start) as usize);
             s.completed_at = None;
+            self.saved_shards[p] = None;
             let current = s.shard();
             for n in self.notes.iter_mut().filter(|n| n.pool == pool && n.position >> SHARD_HEIGHT >= current) {
                 n.path = None;
@@ -1195,7 +1318,16 @@ impl Store {
         // Sends seen mined since the last persist stay recorded if their
         // block stays.
         self.mined_ours.retain(|&(_, h)| h <= height);
+        // The blocks of a batch below the one that did not connect stay, and
+        // their notes are saved here for the first time.
+        self.rehold_notes()?;
         self.persist_with(|tx| {
+            for (pool, nf, spender, expiry) in &parked {
+                tx.execute(
+                    "INSERT OR REPLACE INTO held_nullifiers(pool, nf, spender, expiry) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![*pool as u8, &nf[..], &spender[..], expiry],
+                )?;
+            }
             crate::lean_h::rewind_history_rows(tx, height)?;
             tx.execute(
                 "UPDATE meta SET value = ?1 WHERE key IN ('utxos_checked_at', 'pq_checked_at') AND value > ?1",
@@ -1203,11 +1335,29 @@ impl Store {
             )?;
             tx.execute("UPDATE sent_txs SET mined_height = NULL WHERE mined_height > ?1", [height])?;
             Ok(())
-        })
+        })?;
+        self.rehold_pczts()?;
+        Ok(())
     }
 
-    /// Write everything that changed since the last persist, in one transaction.
+    /// Write everything that changed since the last persist, in one
+    /// transaction; nothing at all if nothing did.
     pub(crate) fn persist(&mut self) -> Result<()> {
+        let clean = !self.rewrite_notes
+            && self.new_from == self.notes.len()
+            && self.spent_dirty.is_empty()
+            && self.path_dirty.is_empty()
+            && self.mined_ours.is_empty()
+            && self.held_drop.is_empty()
+            && (self.chain_tip.is_none() || self.chain_tip == self.saved_tip)
+            && self.blocks == self.saved_blocks
+            && POOLS.iter().all(|&p| {
+                let (s, saved) = (&self.shards[p as usize], &self.saved_shards[p as usize]);
+                saved.as_ref().is_some_and(|d| d.len == s.leaves.len() && d.extended_by(s))
+            });
+        if clean {
+            return Ok(());
+        }
         self.persist_with(|_| Ok(()))
     }
 
@@ -1216,12 +1366,11 @@ impl Store {
     pub(crate) fn persist_with(&mut self, extra: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<()>) -> Result<()> {
         let tx = self.conn.transaction()?;
         extra(&tx)?;
-        if self.held_drop_all {
-            tx.execute("DELETE FROM held_nullifiers", [])?;
+        for (pool, nf, spender) in &self.held_drop {
+            tx.prepare_cached("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2 AND spender = ?3")?
+                .execute(rusqlite::params![pool, nf, &spender[..]])?;
         }
-        for (pool, nf) in &self.held_drop {
-            tx.execute("DELETE FROM held_nullifiers WHERE pool = ?1 AND nf = ?2", rusqlite::params![pool, nf])?;
-        }
+        let mut saved_shards = self.saved_shards.clone();
         {
             let (start, rewrite) = if self.rewrite_notes {
                 tx.execute("DELETE FROM notes", [])?;
@@ -1281,26 +1430,52 @@ impl Store {
                     ])?;
                 }
             }
-            tx.execute("DELETE FROM blocks", [])?;
+            // Both are in height order: what they share at the same heights
+            // stays.
+            let same = |a: &VecDeque<(u32, Vec<u8>, [u64; 3])>, b: &(u32, Vec<u8>, [u64; 3])| {
+                a.binary_search_by_key(&b.0, |x| x.0).is_ok_and(|i| a[i] == *b)
+            };
+            let mut del = tx.prepare_cached("DELETE FROM blocks WHERE height = ?1")?;
+            for b in self.saved_blocks.iter().filter(|b| !same(&self.blocks, b)) {
+                del.execute([b.0])?;
+            }
             let mut blk = tx.prepare_cached(
                 "INSERT INTO blocks(height, hash, sapling_size, orchard_size, ironwood_size) VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
-            for (h, hash, s) in &self.blocks {
+            for (h, hash, s) in self.blocks.iter().filter(|b| !same(&self.saved_blocks, b)) {
                 blk.execute(rusqlite::params![h, hash, s[0] as i64, s[1] as i64, s[2] as i64])?;
             }
             let mut mined = tx.prepare_cached("UPDATE sent_txs SET mined_height = ?1, dropped = 0 WHERE txid = ?2")?;
             for (txid, h) in &self.mined_ours {
                 mined.execute(rusqlite::params![h, &txid[..]])?;
             }
-            if let Some(t) = self.chain_tip {
+            if let Some(t) = self.chain_tip.filter(|_| self.chain_tip != self.saved_tip) {
                 tx.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('chain_tip', ?1)", [t])?;
             }
-            tx.execute("DELETE FROM shards", [])?;
             let mut sh = tx.prepare_cached(
-                "INSERT INTO shards(pool, slot, start, completed_at, ommers, leaves) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                "INSERT INTO shard_base(pool, slot, start, completed_at, ommers, leaves) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             )?;
             for pool in POOLS {
                 let p = pool as usize;
+                let cur = &self.shards[p];
+                if let Some(saved) = saved_shards[p].as_mut().filter(|d| d.extended_by(cur)) {
+                    // From the last row on disk, which may have room left.
+                    let from = saved.base + (saved.len - saved.base) / TAIL_LEAVES * TAIL_LEAVES;
+                    if saved.len < cur.leaves.len() {
+                        let mut add = tx.prepare_cached(
+                            "INSERT OR REPLACE INTO shard_tail(pool, pos, leaves) VALUES (?1, ?2, ?3)",
+                        )?;
+                        for (i, leaves) in cur.leaves[from..].chunks(TAIL_LEAVES).enumerate() {
+                            let pos = i64::try_from(cur.start + (from + i * TAIL_LEAVES) as u64)?;
+                            add.execute(rusqlite::params![p as u8, pos, leaves.concat()])?;
+                        }
+                        *saved = SavedShard::of(cur, saved.base);
+                    }
+                    continue;
+                }
+                tx.execute("DELETE FROM shard_base WHERE pool = ?1", [p as u8])?;
+                tx.execute("DELETE FROM shard_tail WHERE pool = ?1", [p as u8])?;
+                saved_shards[p] = Some(SavedShard::of(cur, cur.leaves.len()));
                 for (slot, s) in std::iter::once(&self.shards[p]).chain(self.retired[p].iter()).enumerate() {
                     let ommers: Vec<u8> = s
                         .ommers
@@ -1323,7 +1498,9 @@ impl Store {
         }
         tx.commit()?;
         self.held_drop.clear();
-        self.held_drop_all = false;
+        self.saved_shards = saved_shards;
+        self.saved_blocks.clone_from(&self.blocks);
+        self.saved_tip = self.chain_tip.or(self.saved_tip);
         self.new_from = self.notes.len();
         self.mined_ours.clear();
         self.spent_dirty.clear();
@@ -1664,6 +1841,7 @@ impl Store {
             ShardState::from_frontier(cs.final_orchard_tree().value()),
             ShardState::from_frontier(cs.final_ironwood_tree().value()),
         ];
+        self.saved_shards = Default::default();
         let sizes = std::array::from_fn(|p| self.shards[p].end());
         self.blocks.push_back((from - 1, hash, sizes));
         Ok(())
@@ -1679,6 +1857,7 @@ impl Store {
         let r = self.apply(outs)?;
         if r.is_none() {
             self.rehold_notes()?;
+            self.rehold_pczts()?;
         }
         self.persist()?;
         Ok(r)
@@ -1831,7 +2010,8 @@ pub async fn scan_shared(
             let n = outs.len() as u64;
             let r = match s.apply(outs) {
                 Ok(Some(h)) => Err(anyhow::Error::msg(format!("reorg at {h}")).context(ReorgAt(h))),
-                Ok(None) => s.rehold_notes().and_then(|_| s.persist()).map(|_| n),
+                // Held before anyone sees the notes this batch found.
+                Ok(None) => s.rehold_notes().and_then(|_| s.rehold_pczts()).and_then(|_| s.persist()).map(|_| n),
                 Err(e) => Err(e),
             };
             // A failed apply or save may have changed memory halfway through a
@@ -2628,7 +2808,7 @@ pub(crate) mod tests {
 
         // Saving the blocks fails, as a crash there would stop.
         s.conn
-            .execute_batch("CREATE TRIGGER crash BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'crash'); END")
+            .execute_batch("CREATE TRIGGER crash BEFORE DELETE ON blocks BEGIN SELECT RAISE(ABORT, 'crash'); END")
             .unwrap();
         assert!(s.rewind(fork).is_err());
         assert_eq!(on_disk(&path), before, "nothing of the rewind was written");
@@ -2647,6 +2827,297 @@ pub(crate) mod tests {
         let s = Store::open(&path).unwrap();
         assert_eq!(s.notes[0].pending, Some((leaf(9), fork + 40)), "our un-mined send holds its input");
         assert_eq!((s.utxos_checked_at, s.pq_checked_at), (Some(fork), Some(fork - 3)), "saved with the rewind");
+    }
+
+    /// Notes received above a reorg's fork, held by an unsigned PCZT and by a
+    /// send of ours, are held as soon as they are scanned again, also when the
+    /// block they come back in is scanned later than the first.
+    #[test]
+    fn notes_scanned_again_after_a_reorg_are_still_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let blocks = || chain(10, 2_000, 10, 100, &[1_900, 1_950]);
+        s.apply(blocks()).unwrap();
+        let tip = s.scanned_height().unwrap();
+        let (pczt, send, expiry) = (leaf(9), leaf(8), tip + 40);
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', ?2, ?3, 0, 0, 0)",
+                rusqlite::params![&send[..], tip, expiry],
+            )
+            .unwrap();
+        s.set_note_pending(0, Some((pczt, expiry)));
+        s.set_note_pending(1, Some((send, expiry)));
+        s.persist().unwrap();
+        let fork = s.notes[0].height - 5;
+        s.rewind(fork).unwrap();
+        assert!(s.notes.is_empty());
+        let mut again: Vec<BlockOut> = blocks().into_iter().filter(|b| b.height > fork).collect();
+        let rest = again.split_off(2);
+        for batch in [again, rest] {
+            s.apply(batch).unwrap();
+            s.rehold_notes().unwrap();
+            s.rehold_pczts().unwrap();
+            s.persist().unwrap();
+            s.reload().unwrap();
+        }
+        let held: Vec<_> = s.notes.iter().map(|n| n.pending).collect();
+        assert_eq!(held, [Some((pczt, expiry)), Some((send, expiry))]);
+    }
+
+    /// The rows of `shards`, as 0.6.4 reads them.
+    fn legacy_shards(c: &rusqlite::Connection) -> Vec<(u8, u32, i64, Option<u32>, Vec<u8>, Vec<u8>)> {
+        c.prepare("SELECT pool, slot, start, completed_at, ommers, leaves FROM shards ORDER BY pool, slot")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    /// What is on disk is what is in memory after every save, whatever mix of
+    /// batches, shards completed and rewinds came before; read by this
+    /// version and, through the `shards` view, by 0.6.4. Then 0.6.4 writes
+    /// its way and this version goes on from it.
+    #[test]
+    fn saves_of_only_what_changed_give_the_same_store() {
+        let mut seed = 7u64;
+        let mut rnd = |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % n
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut s = new_store(&dir, 64_000, 99);
+        let mut completed = 0;
+        for step in 0..60 {
+            if step % 7 == 6 {
+                let back = 1 + rnd(8) as u32;
+                let to = (s.scanned_height().unwrap() - back).max(s.blocks[0].0);
+                s.rewind(to).unwrap();
+            }
+            let (first, h) = (s.shards[0].end(), s.scanned_height().unwrap() + 1);
+            let end = first + [1, 5, 127, 128, 129, 700][rnd(6) as usize];
+            s.apply(chain(first, end, 1 + rnd(90), h, &[first])).unwrap();
+            completed = completed.max(s.stats.shards_completed);
+            s.persist().unwrap();
+            let on_disk = Store::open(&path).unwrap();
+            assert!(on_disk.snapshot() == s.snapshot(), "step {step}");
+            let rows = legacy_shards(&s.conn);
+            assert_eq!(rows.len(), 3 + s.retired[0].len());
+            assert!(rows[0].5 == s.shards[0].leaves.concat(), "step {step}: as 0.6.4 reads it");
+            if step % 20 == 19 {
+                let tail = |s: &Store| -> i64 {
+                    s.conn.query_row("SELECT count(*) FROM shard_tail", [], |r| r.get(0)).unwrap()
+                };
+                assert!(tail(&s) > 0);
+                let tx = s.conn.unchecked_transaction().unwrap();
+                tx.execute("DELETE FROM shards", []).unwrap();
+                for r in &rows {
+                    tx.execute(
+                        "INSERT INTO shards(pool, slot, start, completed_at, ommers, leaves) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        rusqlite::params![r.0, r.1, r.2, r.3, r.4, r.5],
+                    )
+                    .unwrap();
+                }
+                tx.commit().unwrap();
+                assert_eq!(tail(&s), 0);
+                assert!(legacy_shards(&s.conn) == rows);
+                let before = s.snapshot();
+                s.reload().unwrap();
+                assert!(s.snapshot() == before, "as 0.6.4 wrote it");
+            }
+        }
+        assert!(completed > 0, "a shard was completed");
+    }
+
+    /// A store of 0.6.4 (`shards` a table) opens as it was.
+    #[test]
+    fn a_store_from_before_the_tail_opens_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 2_000, 10, 100, &[500])).unwrap();
+        s.persist().unwrap();
+        s.apply(chain(2_000, 2_300, 10, s.scanned_height().unwrap() + 1, &[])).unwrap();
+        s.persist().unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TABLE old AS SELECT * FROM shards; DROP VIEW shards; DROP TABLE shard_base; DROP TABLE shard_tail;
+                 CREATE TABLE shards(
+                   pool INTEGER NOT NULL, slot INTEGER NOT NULL, start INTEGER NOT NULL,
+                   completed_at INTEGER, ommers BLOB NOT NULL, leaves BLOB NOT NULL, PRIMARY KEY(pool, slot));
+                 INSERT INTO shards SELECT * FROM old; DROP TABLE old;",
+            )
+            .unwrap();
+        let before = s.snapshot();
+        s.reload().unwrap();
+        assert!(s.snapshot() == before);
+        s.rewind(s.scanned_height().unwrap() - 5).unwrap();
+        s.reload().unwrap();
+        assert_eq!(s.shards[0].end(), 2_250);
+    }
+
+    /// A save that fails leaves the disk as it was, and the next one writes
+    /// all of it.
+    #[test]
+    fn a_failed_save_is_written_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lean.sqlite");
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 500, 10, 100, &[])).unwrap();
+        s.persist().unwrap();
+        let before = s.snapshot();
+        s.apply(chain(500, 900, 10, s.scanned_height().unwrap() + 1, &[])).unwrap();
+        s.conn
+            .execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON shard_tail BEGIN SELECT RAISE(ABORT, 'disk full'); END",
+            )
+            .unwrap();
+        s.persist().unwrap_err();
+        assert!(Store::open(&path).unwrap().snapshot() == before);
+        s.conn.execute_batch("DROP TRIGGER full").unwrap();
+        s.persist().unwrap();
+        assert!(Store::open(&path).unwrap().snapshot() == s.snapshot());
+    }
+
+    /// A batch that stops at a block that does not connect was not saved: the
+    /// rewind keeps its first blocks, with the notes in them held.
+    #[test]
+    fn the_kept_part_of_a_batch_that_does_not_connect_is_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let (pczt, expiry) = (leaf(9), 200);
+        crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[(Pool::Sapling, note(15, 0).nf)], &[]).unwrap();
+        let mut blocks = chain(10, 300, 10, 100, &[15]);
+        blocks[20].prev_hash = vec![7; 32];
+        assert_eq!(s.apply(blocks).unwrap(), Some(120));
+        s.rewind(110).unwrap();
+        assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
+        s.reload().unwrap();
+        assert_eq!(s.notes[0].pending, Some((pczt, expiry)), "on disk");
+    }
+
+    /// A PCZT's note that a mined transaction spent, another one or the PCZT
+    /// itself sent elsewhere, is the PCZT's again once a reorg undoes that.
+    #[test]
+    fn a_note_a_reorg_unspends_is_held_by_its_pczt_again() {
+        for own in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = new_store(&dir, 10, 99);
+            s.apply(chain(10, 100, 10, 100, &[15])).unwrap();
+            let (pczt, expiry) = (leaf(9), 200);
+            let nf = (Pool::Sapling, s.notes[0].nf);
+            crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
+            assert_eq!(s.rehold_pczts().unwrap(), 1);
+            let fork = s.scanned_height().unwrap();
+            let mut next = chain(100, 120, 10, fork + 1, &[]);
+            next[1].spends.push((nf.0, nf.1, if own { pczt } else { leaf(8) }));
+            s.apply(next).unwrap();
+            s.persist().unwrap();
+            assert!(s.notes[0].spent.is_some() && s.notes[0].pending.is_none());
+            s.rewind(fork).unwrap();
+            assert_eq!((s.notes[0].spent, s.notes[0].pending), (None, Some((pczt, expiry))));
+        }
+    }
+
+    /// An unsigned PCZT expires, another transaction takes its note, then the
+    /// chain gets shorter and the PCZT can be mined again: the note is not
+    /// free, neither with the other one there nor once it is gone.
+    #[test]
+    fn an_expired_pczt_holds_its_note_again_on_a_shorter_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        s.apply(chain(10, 100, 10, 100, &[15])).unwrap();
+        s.persist().unwrap();
+        let (pczt, expiry, other) = (leaf(9), 112, (leaf(8), 150));
+        let nf = (Pool::Sapling, s.notes[0].nf);
+        crate::lean_m::put_pczt(&s.conn, &pczt, expiry, &[nf], &[]).unwrap();
+        s.rehold_pczts().unwrap();
+        let none = std::collections::HashSet::new();
+        let free = |s: &Store| s.spendable(s.verified_tip() + 1).count() == 1;
+        assert!(!free(&s));
+        s.apply(chain(100, 160, 10, s.scanned_height().unwrap() + 1, &[])).unwrap();
+        assert!(s.scanned_height().unwrap() > expiry);
+        s.persist().unwrap();
+        s.drop_gone(&none, &none).unwrap();
+        assert!(free(&s), "expired");
+        s.mempool_nfs.insert(nf, other);
+        s.hold_mempool_spends().unwrap();
+        assert_eq!(s.notes[0].pending, Some(other));
+        s.rewind(expiry - 1).unwrap();
+        assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
+        s.reload().unwrap();
+        assert!(!free(&s));
+        // Taken by a send of ours instead: that one keeps it, and gives it
+        // back when it is dropped.
+        s.set_note_pending(0, Some(other));
+        s.conn
+            .execute(
+                "INSERT INTO sent_txs(txid, raw, target_height, expiry_height, fee_zat, account, created_unix)
+                 VALUES (?1, x'00', 100, 150, 0, 0, 0)",
+                [&other.0[..]],
+            )
+            .unwrap();
+        assert_eq!(s.rehold_pczts().unwrap(), 0);
+        assert_eq!(s.notes[0].pending, Some(other));
+        s.release_holds(other.0, true).unwrap();
+        assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
+        // Abandoned: nothing left to hold it.
+        s.release_holds(pczt, false).unwrap();
+        s.reload().unwrap();
+        assert!(free(&s));
+        let left: i64 = s.conn.query_row("SELECT count(*) FROM pczt_inputs", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
+    /// A PCZT made by 0.6.4 has no record of its inputs: it gets one from
+    /// what it holds.
+    #[test]
+    fn a_pczt_from_before_its_inputs_were_recorded_keeps_its_hold_after_a_reorg() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let blocks = || chain(10, 200, 10, 100, &[150]);
+        s.apply(blocks()).unwrap();
+        let (pczt, expiry) = (leaf(9), 200);
+        s.conn
+            .execute(
+                "INSERT INTO pczt_holds(txid, expiry_height) VALUES (?1, ?2)",
+                rusqlite::params![&pczt[..], expiry],
+            )
+            .unwrap();
+        s.set_note_pending(0, Some((pczt, expiry)));
+        s.persist().unwrap();
+        s.reload().unwrap();
+        let fork = s.notes[0].height - 1;
+        s.rewind(fork).unwrap();
+        s.apply(blocks().into_iter().filter(|b| b.height > fork).collect()).unwrap();
+        s.rehold_pczts().unwrap();
+        assert_eq!(s.notes[0].pending, Some((pczt, expiry)));
+    }
+
+    /// Saving a store that did not change writes nothing, and a block costs
+    /// what it adds, not the leaves of the whole shard.
+    #[test]
+    fn a_save_writes_only_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 10, 99);
+        let mut blocks = chain(10, 40_000, 100, 100, &[500]);
+        let last = blocks.pop().unwrap();
+        s.apply(blocks).unwrap();
+        s.persist().unwrap();
+        let wal = dir.path().join("lean.sqlite-wal");
+        let written = |s: &mut Store| {
+            s.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())).unwrap();
+            s.persist().unwrap();
+            std::fs::metadata(&wal).unwrap().len()
+        };
+        assert_eq!(written(&mut s), 0, "nothing changed");
+        s.apply(vec![last]).unwrap();
+        let n = written(&mut s);
+        assert!(n > 0 && n < 100_000, "one block of 100 leaves wrote {n} bytes");
     }
 
     #[test]

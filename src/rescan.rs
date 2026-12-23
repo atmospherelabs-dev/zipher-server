@@ -219,7 +219,8 @@ impl Store {
         for sql in [
             "DELETE FROM notes",
             "DELETE FROM blocks",
-            "DELETE FROM shards",
+            "DELETE FROM shard_base",
+            "DELETE FROM shard_tail",
             "DELETE FROM utxos",
             "DELETE FROM pq_utxos",
         ] {
@@ -278,11 +279,12 @@ impl Store {
         Ok(r)
     }
 
-    /// Hold again the notes our unmined transactions spend, as the rescan
-    /// finds them (rows of [`Store::reset_chain`]). A row goes once its note
-    /// is spent, its holder expired or is no longer ours to hold (dropped as
-    /// invalid, released), and all of them once the rescan reached its height
-    /// (the holds then live on the notes). Called after each scanned batch,
+    /// Hold again the notes our unmined transactions spend, as a rescan or the
+    /// scan after a reorg finds them (rows of [`Store::reset_chain`] and
+    /// `Store::rewind_to`). A row goes once its note holds it or is spent, or
+    /// its holder expired (by the reorg window, as a shorter chain can make it
+    /// mineable again) or is no longer ours to hold (dropped as invalid,
+    /// released). Called after each scanned batch,
     /// before it is saved.
     pub(crate) fn rehold_notes(&mut self) -> Result<usize> {
         let rows: Vec<(u8, Vec<u8>, Vec<u8>, u32)> = self
@@ -300,30 +302,31 @@ impl Store {
             .map(|r| arr(&r?))
             .collect::<Result<_>>()?;
         let scanned = self.scanned_height().unwrap_or(0);
-        let done = self.warmup_until().is_none_or(|w| scanned >= w);
+        let target = self.verified_tip() + 1;
         let mut held = 0;
         let mut gone = vec![];
         for (pool, nf, spender, expiry) in rows {
             let key = (Pool::from_u8(pool)?, arr(&nf)?);
             let spender = arr(&spender)?;
             let note = self.by_nf.get(&key).copied();
-            let finished = (expiry != 0 && expiry < scanned)
+            let finished = (expiry != 0 && expiry < scanned.saturating_sub(crate::lean::REORG_DEPTH))
                 || !live.contains(&spender)
                 || note.is_some_and(|i| self.notes[i].spent.is_some());
             if finished {
-                gone.push((pool, nf));
+                gone.push((pool, nf, spender));
                 continue;
             }
-            if let Some(i) = note
-                && self.notes[i].pending.is_none()
-            {
+            let Some(i) = note else { continue };
+            if !crate::lean_m::live(self.notes[i].pending, target) {
                 self.set_note_pending(i, Some((spender, expiry)));
                 held += 1;
+            }
+            if self.notes[i].pending == Some((spender, expiry)) {
+                gone.push((pool, nf, spender));
             }
         }
         // Deleted by the next persist, which also writes the holds just set:
         // deleted now, a crash before it would lose them.
-        self.held_drop_all |= done;
         self.held_drop.extend(gone);
         Ok(held)
     }

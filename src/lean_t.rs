@@ -488,6 +488,7 @@ impl Store {
         }
         let changed = self.replace_utxos_inner(reported, coinbase, Some(at))?;
         self.utxos_checked_at = Some(at);
+        self.rehold_pczts()?;
         Ok(changed)
     }
 
@@ -1591,7 +1592,13 @@ mod tests {
         assert_eq!(s.utxos[0].pending, Some((pczt, 1_050)));
         s.replace_utxos_at(&u, &no_coinbase(&u), 1_050).unwrap();
         s.drop_gone(&empty, &empty).unwrap();
-        assert_eq!(s.utxos[0].pending, None, "listed at its expiry: free");
+        assert!(!s.utxo_held(s.utxos[0].pending, s.verified_tip() + 1), "listed at its expiry: free");
+        // Forgotten once no reorg can revive it.
+        let end = 1_050 + crate::lean::REORG_DEPTH;
+        s.set_chain_tip(end);
+        s.blocks.push_back((end, vec![2; 32], [0; 3]));
+        s.drop_gone(&empty, &empty).unwrap();
+        assert_eq!(s.utxos[0].pending, None);
         let rows: i64 = s.conn.query_row("SELECT count(*) FROM pczt_holds", [], |r| r.get(0)).unwrap();
         assert_eq!(rows, 0);
     }
