@@ -598,7 +598,7 @@ fn ballot_json(intents: &[zcash_voting::prelude::BallotIntent], proposals: &[Pro
         }
     };
     let title = |id: u32| proposals.iter().find(|p| p.id == id).map(|p| p.title.clone());
-    let row = |i: &zcash_voting::prelude::BallotIntent| json!({ "id": i.proposal_id, "title": title(i.proposal_id), "vote": vote(i.proposal_id, &i.decision) });
+    let row = |i: &zcash_voting::prelude::BallotIntent| json!({ "id": i.proposal_id, "title": title(i.proposal_id), "vote": vote(i.proposal_id, &i.decision), "skipped": !matches!(i.decision, Decision::Choice(_)) });
     json!(intents.iter().map(row).collect::<Vec<_>>())
 }
 

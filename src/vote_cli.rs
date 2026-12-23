@@ -131,6 +131,10 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
                 last = q["options"].clone();
             }
         }
+        println!(
+            "\nVote:  zipherd vote {name:?} 1,17=accept\nProposals you do not name are skipped (others=reject answers \
+             them all). You see the whole ballot and confirm it before it is cast; a vote is final."
+        );
         return Ok(());
     }
     let (round, mut choices) = (p["round_id"].clone(), choices(&args)?);
@@ -142,9 +146,13 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
     }
     if !yes {
         if !std::io::stdin().is_terminal() {
-            bail!("nothing was cast: add --yes to cast this ballot without being asked");
+            bail!(
+                "nothing was cast: add --yes to cast without being asked (every proposal then needs an answer, e.g. \
+                 others=skip)"
+            );
         }
-        print!("\nA vote is final. Cast this ballot? [y/N] ");
+        println!("\n{}", count(&plan["ballot"]));
+        print!("A vote is final. Cast this ballot? [y/N] ");
         std::io::stdout().flush()?;
         let mut line = String::new();
         std::io::stdin().read_line(&mut line)?;
@@ -195,6 +203,13 @@ pub async fn run(config: &Config, poll: Option<String>, args: Vec<String>, yes: 
     }
 }
 
+/// How much of a ballot is answered, for the question before it is cast.
+fn count(ballot: &Value) -> String {
+    let all = ballot.as_array().map_or(0, Vec::len);
+    let skipped = ballot.as_array().into_iter().flatten().filter(|b| b["skipped"] == json!(true)).count();
+    format!("{} of {all} proposals answered, {skipped} skipped.", all - skipped)
+}
+
 /// A proposal not named is skipped: the ballot is shown before it is cast.
 /// With `--yes` nobody looks at it, so a missing answer stays an error.
 fn skip_unnamed(choices: &mut Value, yes: bool) {
@@ -241,6 +256,12 @@ mod tests {
             assert_eq!(find(&polls, name).unwrap(), &polls[i], "{name}");
         }
         assert!(find(&polls, "grants").is_err() && find(&polls, "3").is_err() && find(&polls, "42").is_err());
+    }
+
+    #[test]
+    fn the_skipped_proposals_are_counted() {
+        let ballot = json!([{ "skipped": false }, { "skipped": true }, { "skipped": true }]);
+        assert_eq!(count(&ballot), "1 of 3 proposals answered, 2 skipped.");
     }
 
     #[test]

@@ -230,9 +230,11 @@ enum Command {
         /// its title. Without it, list the open polls
         poll: Option<String>,
         /// PROPOSALS=OPTION: numbers with commas, or `others`; the option's
-        /// text, its number or `skip`. Without any, show the poll
+        /// text, its number or `skip`. A proposal not named is skipped, and the
+        /// whole ballot is shown before you confirm it. Without any, show the poll
         choices: Vec<String>,
-        /// Cast the ballot without asking
+        /// Cast the ballot without asking (for scripts and agents). Every
+        /// proposal then needs an answer, e.g. `others=skip`: a vote is final
         #[arg(long)]
         yes: bool,
     },
