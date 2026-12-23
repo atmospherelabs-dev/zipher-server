@@ -406,13 +406,16 @@ fn main() -> Result<()> {
     let limit = crate::tune::memory_limit();
     let low = config.sync_memory_low.unwrap_or_else(|| crate::tune::auto_low(limit));
     crate::tune::set_low_memory(low);
-    let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
-    tracing::info!(
-        "sync memory: {} ({}; memory available {})",
-        if low { "low" } else { "fast" },
-        if config.sync_memory_low.is_some() { "set in the config" } else { "auto" },
-        limit.map_or("unknown".into(), gib)
-    );
+    // Not above the ballot of `zipherd vote`, which syncs nothing.
+    if !matches!(cli.command, Some(Command::Vote { .. })) {
+        let gib = |b: u64| format!("{:.1} GiB", b as f64 / (1u64 << 30) as f64);
+        tracing::info!(
+            "sync memory: {} ({}; memory available {})",
+            if low { "low" } else { "fast" },
+            if config.sync_memory_low.is_some() { "set in the config" } else { "auto" },
+            limit.map_or("unknown".into(), gib)
+        );
+    }
     wallet::set_deposit_gap_limit(config.deposit_gap_limit);
     if let Some(h) = config.nu8_height {
         net::set_nu8_height(h);

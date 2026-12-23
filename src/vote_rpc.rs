@@ -752,6 +752,18 @@ fn already_voted(report: &Value) -> bool {
     text.contains("nullifier already spent") || text.contains("nullifieralreadyspent")
 }
 
+/// Why a ballot did not make it, in words; the details stay in the report.
+fn why_stopped(report: &Value, closed: bool) -> String {
+    let failure = report["failures"].as_array().into_iter().flatten().find_map(|f| f["message"].as_str());
+    let refused = report["chain_outcomes"].to_string().contains("Rejected");
+    match (closed, refused, failure) {
+        (true, ..) => "the poll closed before the whole ballot was on the vote chain".into(),
+        (_, _, Some(m)) => format!("{m}; the same ballot again resumes it"),
+        (_, true, _) => "the vote chain refused it (chain_outcomes in zipherd_votestatus says which vote)".into(),
+        _ => "it stopped before every vote was on the vote chain; the same ballot again resumes it".into(),
+    }
+}
+
 /// The round's resting state, by name, with the shares still owed instead
 /// of every share key (64 per bundle for a four-proposal poll).
 fn quiescence_json(q: &impl std::fmt::Debug) -> Value {
@@ -1055,6 +1067,8 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
             if already_voted(&summary) {
                 summary["already_voted"] = json!(true);
                 summary["message"] = json!(ALREADY_VOTED);
+            } else {
+                summary["message"] = json!(why_stopped(&summary, ends <= now_secs()));
             }
         }
         tracing::info!(
@@ -1179,6 +1193,11 @@ mod tests {
             "Rejected(.. \"vote chain rejected transaction with code 1: nullifier already spent: 71\")"
         )));
         assert!(!already_voted(&r("Rejected(.. \"round is closed\")")));
+        assert!(why_stopped(&r("Rejected(..)"), true).starts_with("the poll closed"));
+        assert!(why_stopped(&r("Rejected(..)"), false).contains("refused"));
+        let failed = json!({ "chain_outcomes": [], "failures": [{ "message": "no PIR server answered" }] });
+        assert!(why_stopped(&failed, false).starts_with("no PIR server answered;"));
+        assert!(why_stopped(&json!({ "chain_outcomes": [], "failures": [] }), false).contains("stopped before"));
     }
 
     /// A vote server whose chain holds `used`; a `broken` one answers for
