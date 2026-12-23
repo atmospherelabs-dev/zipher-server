@@ -39,8 +39,7 @@ Versioning](https://semver.org/).
 ### Fixed
 
 - After `zipherd_vote` the seed stayed in memory until the poll closed, also
-  with the wallet locked. It is let go once the votes are cast. If you voted
-  with an earlier version, updating (or a restart) clears it.
+  with the wallet locked. It is let go once the votes are cast.
 - zipherd starts again with `compact_blocks` set. It stopped at once with
   "there is no reactor running".
 - A coin that several transactions spend is not free for a moment when one of

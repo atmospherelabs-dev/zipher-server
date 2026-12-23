@@ -991,6 +991,7 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
     executor.set_ballot_intents(&intents).map_err(misc)?;
     let pir = Arc::new(PirFleet::new(&pir_urls, config.pir_layout, transport.clone()).map_err(misc)?);
     let signer: Arc<dyn SpendAuthSigner> = Arc::new(crate::vote_cast::SeedSigner { seed, network });
+    let seed_held = Arc::downgrade(&signer);
     let driver: Arc<dyn DelegationDriver> = Arc::new(driver);
 
     jobs().lock().map_err(|_| misc("vote jobs poisoned"))?.insert(
@@ -1029,6 +1030,9 @@ pub async fn zipherd_vote(state: &Arc<AppState>, params: &[Value]) -> RpcResult 
         // Nothing is signed from here on, for days: let go of the seed.
         drop(host);
         drop(executor);
+        if seed_held.strong_count() > 0 {
+            tracing::warn!("the vote run still holds the seed after casting");
+        }
         let mut summary = report_json(&report);
         // Once the delegation and every vote are on chain the ballot is cast:
         // what remains is the helpers revealing shares at staggered times (for
@@ -1238,7 +1242,7 @@ mod tests {
         let (real, swapped) = (round(["Accept", "Reject"], 1), round(["Reject", "Accept"], 1));
         let answers = [vec![swapped.clone()], vec![real.clone()], vec![real.clone()]];
         assert_eq!(agreed_rounds(&answers[..2], 2), (vec![], true), "one against one: ask on");
-        assert_eq!(agreed_rounds(&answers, 2).0, [real.clone()]);
+        assert_eq!(agreed_rounds(&answers, 2).0, std::slice::from_ref(&real));
         assert_eq!(agreed_rounds(&answers[1..], 2), (vec![real.clone()], false));
         assert_eq!(agreed_rounds(&answers[1..2], 1), (vec![real.clone()], false), "a single server set up");
         assert_eq!(agreed_rounds(&[vec![real.clone()], vec![round(["Accept", "Reject"], 2)]], 2).0, [] as [Value; 0]);
