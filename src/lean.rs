@@ -2867,8 +2867,10 @@ pub(crate) mod tests {
         assert_eq!(held, [Some((pczt, expiry)), Some((send, expiry))]);
     }
 
+    type ShardRow = (u8, u32, i64, Option<u32>, Vec<u8>, Vec<u8>);
+
     /// The rows of `shards`, as 0.6.4 reads them.
-    fn legacy_shards(c: &rusqlite::Connection) -> Vec<(u8, u32, i64, Option<u32>, Vec<u8>, Vec<u8>)> {
+    fn legacy_shards(c: &rusqlite::Connection) -> Vec<ShardRow> {
         c.prepare("SELECT pool, slot, start, completed_at, ommers, leaves FROM shards ORDER BY pool, slot")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))

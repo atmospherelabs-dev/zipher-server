@@ -65,6 +65,9 @@ pub struct Registry {
     base: Config,
     shared: Shared,
     loaded: RwLock<BTreeMap<String, Loaded>>,
+    /// Held while a wallet is opened: one at a time, with `loaded` free for the
+    /// calls of the others. Taken before `loaded`, never while holding it.
+    loading: tokio::sync::Mutex<()>,
     /// The default wallet's node store and sync status, which named wallets share.
     node_store: std::sync::Mutex<Option<(crate::wstore::LeanHandle, sync::SharedStatus)>>,
     /// Held across `createwallet`: one wallet is created at a time.
@@ -97,6 +100,7 @@ impl Registry {
             base,
             shared,
             loaded: RwLock::new(BTreeMap::new()),
+            loading: Default::default(),
             node_store: Default::default(),
             creating: Default::default(),
             closing: Default::default(),
@@ -251,8 +255,8 @@ impl Registry {
             }
             _ => None,
         };
-        let mut loaded = self.loaded.write().await;
-        if loaded.contains_key(name) {
+        let _loading = self.loading.lock().await;
+        if self.loaded.read().await.contains_key(name) {
             bail!("Wallet \"{name}\" is already loaded");
         }
         if self.closing.lock().map_err(|_| anyhow!("registry poisoned"))?.contains(name) {
@@ -316,7 +320,7 @@ impl Registry {
             mining: Default::default(),
         });
         crate::mining::spawn(Arc::clone(&state), stop.subscribe());
-        loaded.insert(name.to_string(), Loaded { state: Arc::clone(&state), stop, sync });
+        self.loaded.write().await.insert(name.to_string(), Loaded { state: Arc::clone(&state), stop, sync });
         tracing::info!("wallet \"{name}\" loaded");
         Ok(state)
     }
@@ -409,6 +413,8 @@ impl Registry {
 
     /// Stop every wallet's sync (daemon shutdown).
     pub async fn shutdown(&self) {
+        // One being opened is stopped too.
+        let _loading = self.loading.lock().await;
         let all: Vec<Loaded> = std::mem::take(&mut *self.loaded.write().await).into_values().collect();
         for l in all {
             let _ = l.stop.send(true);
@@ -767,5 +773,59 @@ mod tests {
         assert!(format!("{e:#}").contains("different viewing key"), "{e:#}");
         join_node_store(&hot, &store_with(&own)).await.expect("its own account");
         assert!(check_same_account("wallet/hot", Some(&own), None).is_err(), "a wallet with no key yet");
+    }
+
+    /// While a wallet that shares the node store is opened and waits for that
+    /// store (the scanner has it), calls to the other wallets go on.
+    #[tokio::test]
+    async fn opening_a_wallet_does_not_hold_up_the_others() {
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let reg = registry(dir.path(), Some("http://127.0.0.1:1"));
+        let hot = reg.config_for("hot");
+        make_seeded(&hot, "hot", &birthday(), "a passphrase of the test").unwrap();
+        let network = hot.chain.network();
+        let ufvk = {
+            use zcash_client_backend::data_api::{Account, WalletRead};
+            let db = wallet::open(&hot.wallet_db_path(), network).unwrap();
+            let id = wallet::default_account(&db).unwrap();
+            crate::wallet::UfvkText::text(db.get_account(id).unwrap().unwrap().ufvk().unwrap(), &network).unwrap()
+        };
+        let mut lean = crate::wstore::open_lean(&reg.config_for(DEFAULT)).unwrap();
+        lean.add_account(crate::lean::AccountRow {
+            id: 1,
+            name: Some(crate::wstore::owner_name("hot")),
+            ufvk,
+            birthday: 280_000,
+            seed_fingerprint: None,
+            zip32_index: None,
+        })
+        .unwrap();
+        let handle = crate::wstore::LeanHandle::own(lean);
+        *reg.node_store.lock().unwrap() = Some((handle.clone(), Default::default()));
+        let opening = tokio::spawn({
+            let reg = Arc::clone(&reg);
+            async move { reg.load("hot").await.map(|_| ()) }
+        });
+        let scanner = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let scanner = handle.store.lock().await;
+                if reg.loading.try_lock().is_err() {
+                    return scanner;
+                }
+                assert!(!opening.is_finished(), "opened before the store could be taken");
+                drop(scanner);
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the wallet is being opened");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!opening.is_finished());
+        tokio::time::timeout(Duration::from_secs(2), reg.get("hot")).await.expect("another call goes on");
+        drop(scanner);
+        opening.await.unwrap().unwrap();
+        assert!(reg.get("hot").await.is_some());
+        reg.shutdown().await;
     }
 }

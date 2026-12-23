@@ -651,6 +651,7 @@ impl Store {
 
     /// Mark the outputs `prevouts` as spent by our unmined transaction
     /// `txid`, in one SQLite transaction; in memory once that is saved.
+    #[cfg(test)]
     pub(crate) fn mark_utxos_pending(&mut self, txid: Bytes32, expiry: u32, prevouts: &[(Bytes32, u32)]) -> Result<()> {
         if prevouts.is_empty() {
             return Ok(());
@@ -658,8 +659,9 @@ impl Store {
         self.mark_coins_pending(txid, expiry, prevouts, false, |_| Ok(()))
     }
 
-    /// [`Self::mark_utxos_pending`] with `extra`, and changed notes
-    /// (`notes`), saved in the same transaction.
+    /// Mark the outputs `prevouts` as spent by our unmined transaction
+    /// `txid`, with `extra` and changed notes (`notes`) saved in the same
+    /// transaction; in memory once that is saved.
     pub(crate) fn mark_coins_pending(
         &mut self,
         txid: Bytes32,
