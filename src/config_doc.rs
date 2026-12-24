@@ -301,8 +301,8 @@ pub const KEYS: &[Key] = &[
         Expert,
         Some("5000"),
         "",
-        "Positive zatoshis per action for the same internal PQ sweeps, independent of the input discount. \
-         Use 400 only if the relay path accepts it.",
+        "Zatoshis per action for the same internal PQ sweeps (1 to 5000), independent of the input discount. \
+         Use 400 only if your node accepts it; a sweep it refuses fails and frees its coins.",
     ),
     key(
         "note_pool_target",

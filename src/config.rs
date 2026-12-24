@@ -1076,7 +1076,9 @@ mod tests {
         let both = load("zakura_pq_shield_fees = true\npq_shield_fee_per_action_zat = 750").unwrap().pq_shield_fee_rule;
         assert_eq!(both.marginal_fee().into_u64(), 750);
         assert!(load("pq_shield_fee_per_action_zat = 0").is_err());
-        assert!(load("pq_shield_fee_per_action_zat = 2100000000000001").is_err());
+        assert!(load("pq_shield_fee_per_action_zat = 5000").is_ok());
+        let e = load("pq_shield_fee_per_action_zat = 5001").err().unwrap().to_string();
+        assert!(e.contains("1 to 5000"), "{e}");
         assert_eq!(load("pq_profile = \"regular\"").unwrap().pq_profile, zakura_pq_keys::PqProfile::Regular);
         assert_eq!(load("pq_gap_limit = 5").unwrap().pq_gap_limit, 5);
         assert!(load("pq_gap_limit = 0").is_err());

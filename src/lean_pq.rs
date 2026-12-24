@@ -1448,8 +1448,13 @@ pub(crate) fn shield_fee_rule(discount_inputs: bool, rate: Option<u64>) -> Resul
 
     let marginal_fee = match rate {
         None => zip317::MARGINAL_FEE,
-        Some(0) => bail!("pq_shield_fee_per_action_zat must be positive"),
-        Some(n) => Zatoshis::from_u64(n).map_err(|_| anyhow!("pq_shield_fee_per_action_zat is out of range"))?,
+        // A discount only: these sweeps have no fee cap, so a mistyped rate
+        // above the standard one would be paid without a word.
+        Some(n) if (1..=zip317::MARGINAL_FEE.into_u64()).contains(&n) => Zatoshis::const_from_u64(n),
+        Some(n) => bail!(
+            "pq_shield_fee_per_action_zat {n} is out of range (1 to {}, the standard ZIP 317 rate)",
+            zip317::MARGINAL_FEE.into_u64()
+        ),
     };
     if !discount_inputs && marginal_fee == zip317::MARGINAL_FEE {
         return Ok(zip317::FeeRule::standard());

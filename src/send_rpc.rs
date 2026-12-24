@@ -1839,7 +1839,7 @@ pub(crate) async fn first_broadcast_done(
     state: &Arc<AppState>,
     txid: String,
     outcome: BroadcastOutcome,
-    refusable: bool,
+    refusable: Refusable,
 ) -> Result<String, RpcError> {
     // Otherwise the transaction is committed and will be rebroadcast until
     // mined or expired, so the caller always gets its txid (Bitcoin Core does
@@ -1858,8 +1858,19 @@ pub(crate) async fn first_broadcast_done(
         // watched until it expires and its key stays in flight: a retry with
         // the key builds a replacement that spends one of its inputs, so at
         // most one of them can be mined, and the key reports whichever is.
-        BroadcastOutcome::Rejected(reason) if refusable && send::is_final_refusal(&reason) => {
+        BroadcastOutcome::Rejected(reason) if refusable.is_final(&reason) => {
             match discard_refused(state, &txid, &reason).await {
+                Ok(true) if send::is_fee_refusal(&reason) => {
+                    return Err(RpcError::new(
+                        code::VERIFY_REJECTED,
+                        format!(
+                            "Transaction {txid} was refused by the node for its fee: {reason}. It was not relayed \
+                             and its coins are free again. The fee follows zakura_pq_shield_fees and \
+                             pq_shield_fee_per_action_zat: update the node or remove these settings, restart \
+                             zipherd, and send again with a new Idempotency-Key."
+                        ),
+                    ));
+                }
                 Ok(true) => {
                     return Err(RpcError::new(
                         code::VERIFY_REJECTED,
@@ -1895,8 +1906,38 @@ pub(crate) async fn first_broadcast_done(
 /// transaction signed elsewhere is not: the signer holds its bytes and may
 /// push them through another node whose limits differ, so it is kept and
 /// rebroadcast like any rejected send.
-pub(crate) fn refusable(job: &send::Job, to_node: bool, hop: bool) -> bool {
-    to_node && !hop && !matches!(job, send::Job::Presigned(_))
+///
+/// A sweep of post-quantum coins into this wallet's own pool pays the rate the
+/// operator set, so a refusal for its fee is final too: retrying the same bytes
+/// at the same node cannot help, and the operator must hear of it.
+pub(crate) fn refusable(job: &send::Job, to_node: bool, hop: bool) -> Refusable {
+    match job {
+        _ if !to_node || hop => Refusable::No,
+        send::Job::Presigned(_) => Refusable::No,
+        send::Job::PqSend { to, amount: None, .. } if to == "shield" => Refusable::OrForFee,
+        _ => Refusable::Yes,
+    }
+}
+
+/// Which refusals of a first broadcast are final (see [`refusable`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refusable {
+    /// None: the bytes may be elsewhere.
+    No,
+    /// Those that fail the same way everywhere (`send::is_final_refusal`).
+    Yes,
+    /// Those, and a fee under the node's minimum (`send::is_fee_refusal`).
+    OrForFee,
+}
+
+impl Refusable {
+    fn is_final(self, reason: &str) -> bool {
+        match self {
+            Refusable::No => false,
+            Refusable::Yes => send::is_final_refusal(reason),
+            Refusable::OrForFee => send::is_final_refusal(reason) || send::is_fee_refusal(reason),
+        }
+    }
 }
 
 /// Mark `txid`, just committed and refused for good by our node on its first
@@ -2199,7 +2240,7 @@ async fn build_and_broadcast(
     method: &str,
     job: send::Job,
     replacing: Option<(String, Family)>,
-) -> Result<(String, BroadcastOutcome, bool), RpcError> {
+) -> Result<(String, BroadcastOutcome, Refusable), RpcError> {
     // The third value: whether a final refusal of the payment means it never
     // left our node (see `first_broadcast_done`).
     let t0 = std::time::Instant::now();
@@ -2257,7 +2298,7 @@ async fn build_and_broadcast(
         Err(e) => BroadcastOutcome::Unreachable(format!("{e:#}")),
     };
     tracing::info!(target: "zipherd::timing", "{method} {txid}: total {:.0} ms = {timing} + broadcast {:.0} ms", ms(t0), ms(t_bc));
-    Ok((txid, outcome, built_here && to_node && parent.is_none()))
+    Ok((txid, outcome, if to_node && parent.is_none() { built_here } else { Refusable::No }))
 }
 
 pub(crate) fn poisoned<T>(_: T) -> RpcError {
@@ -2576,6 +2617,33 @@ mod tests {
 
     /// A transparent merge never counts more UTXOs than the shielding
     /// selection of the wallet libraries spends (1,333), whatever fits.
+    /// Only a sweep of post-quantum coins into this wallet's own pool, at our
+    /// own node, treats a fee refusal as final; every send does a size refusal.
+    #[test]
+    fn only_an_internal_pq_sweep_fails_on_a_refused_fee() {
+        let job = |to: &str, amount: Option<u64>| send::Job::PqSend {
+            source: crate::lean_pq::PqSource::Bonsai,
+            to: to.into(),
+            amount: amount.map(zcash_protocol::value::Zatoshis::const_from_u64),
+            min_conf: 1,
+            pick: Default::default(),
+            pq_shield_fee_rule: zcash_primitives::transaction::fees::zip317::FeeRule::standard(),
+            coins: vec![],
+            funding: vec![],
+        };
+        let fee = "node error -25: failed to verify ZIP-317 transaction rules, transaction was not inserted to \
+                   mempool: Unpaid actions is higher than the limit";
+        let size = "transaction did not pass mempool policy: transaction is 760296 bytes, exceeding the configured \
+                    mempool maximum";
+        let sweep = job("shield", None);
+        assert!(refusable(&sweep, true, false).is_final(fee) && refusable(&sweep, true, false).is_final(size));
+        assert!(!refusable(&sweep, false, false).is_final(fee), "a lightwalletd may have relayed it");
+        for other in [job("shield", Some(1)), job("utest1other", None)] {
+            assert!(!refusable(&other, true, false).is_final(fee));
+            assert!(refusable(&other, true, false).is_final(size));
+        }
+    }
+
     #[test]
     fn a_transparent_merge_takes_what_the_shielding_selection_spends() {
         use crate::tx_size::{DEFAULT_MAX_TX_BYTES, LIBRARY_SHIELD_INPUTS, shield_inputs_under};
