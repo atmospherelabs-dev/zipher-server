@@ -708,7 +708,15 @@ paid, so keep your own address-to-customer records.
 
     To use both [Zakura v1.10.3+ discounts](https://github.com/zakura-core/zakura/pull/3068),
     put both lines at the top level of `zipherd.toml` and restart zipherd.
-    For just one discount, include only its line. Other nodes may reject lower fees.
+    For just one discount, include only its line. The rate can only be lowered
+    (1 to 5,000).
+
+    The byte discount needs Zakura v1.10.3 or later. If your own node refuses
+    the fee, the call fails with the node's reason (`z_shieldcoinbase` in its
+    operation result), nothing is relayed and the coins are free again: update
+    the node or remove the settings, restart zipherd, and send again with a new
+    `Idempotency-Key`. If your node accepts it but others do not relay it, it
+    waits for a miner that does, or expires and frees the coins.
 
     ```toml
     zakura_pq_shield_fees = true       # 1,600 combined PQ input bytes per action (default 800)

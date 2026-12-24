@@ -602,7 +602,11 @@ async fn a_pczt_the_node_refuses_for_size_keeps_its_inputs_and_key() {
     let (ours, ..) = s.store.lock().unwrap().pczt(&txid).unwrap().unwrap();
     let combined = crate::pczt_wallet::combine(pczt::Pczt::parse(&ours).unwrap(), signed).unwrap();
     let job = Job::Presigned(Box::new(combined));
-    assert!(!crate::send_rpc::refusable(&job, true, false), "signed elsewhere: never final");
+    assert_eq!(
+        crate::send_rpc::refusable(&job, true, false),
+        crate::send_rpc::Refusable::No,
+        "signed elsewhere: never final"
+    );
     let r = first_broadcast_refused(dir, s, "p-1", job, SIZE).await;
     assert_eq!(r.result.as_ref().unwrap(), &r.txid);
     assert!(r.held().await > 0, "its inputs stay held");

@@ -786,6 +786,14 @@ pub fn is_final_refusal(reason: &str) -> bool {
     !MAYBE_LATER.iter().any(|m| r.contains(m)) && FINAL.iter().any(|m| r.contains(m))
 }
 
+/// Whether a node refused a transaction only because its fee is under the
+/// node's minimum, as Zakura and Zebra ("failed to verify ZIP-317 transaction
+/// rules") and zcashd ("tx unpaid action limit exceeded") word it.
+pub fn is_fee_refusal(reason: &str) -> bool {
+    let r = reason.to_lowercase();
+    ["zip-317 transaction rules", "unpaid action limit exceeded"].iter().any(|m| r.contains(m))
+}
+
 pub fn is_anchor_rejection(reason: &str) -> bool {
     let r = reason.to_lowercase();
     ["unknown sapling anchor", "unknown orchard anchor", "unknown ironwood anchor", "unknown sprout anchor"]
@@ -882,6 +890,20 @@ mod tests {
         ] {
             assert!(!is_final_refusal(r), "{r}");
         }
+    }
+
+    #[test]
+    fn fee_refusals_are_recognised() {
+        for r in [
+            "sendrawtransaction: node error -25: failed to validate tx: transaction did not pass consensus validation: \
+             failed to verify ZIP-317 transaction rules, transaction was not inserted to mempool: Unpaid actions is \
+             higher than the limit",
+            "sendrawtransaction: node error -26: 66: tx unpaid action limit exceeded",
+        ] {
+            assert!(super::is_fee_refusal(r), "{r}");
+            assert!(!is_final_refusal(r), "other sends keep retrying: {r}");
+        }
+        assert!(!super::is_fee_refusal("sendrawtransaction: node error -26: mempool full"));
     }
 
     use super::*;
