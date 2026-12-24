@@ -225,8 +225,8 @@ fn shield_args(network: &crate::net::Network, params: &[Value]) -> Result<Shield
             Err(e) => return Err(param_err(format!("{e:#}"))),
         }
     };
-    // As zecd: a fee is accepted for compatibility, and the ZIP 317 fee is
-    // paid; the same rule as every other send (0 allowed, a string is -3).
+    // The fee argument is for compatibility. The wallet prices the selected
+    // batch, including the internal sweep discount for ANY_ORCHARD.
     crate::send_rpc::requested_fee("z_shieldcoinbase", params.get(2))?;
     let max = crate::lean_pq::max_inputs(PqSource::Bonsai);
     let limit = match params.get(3) {

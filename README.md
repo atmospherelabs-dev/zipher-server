@@ -608,7 +608,7 @@ paid, so keep your own address-to-customer records.
   timeout passed first; not an error); it does not consume the result.
   zcashd's explicit `fee` argument (`z_sendmany`, `z_mergetoaddress`,
   `z_shieldcoinbase`) may be any non-negative number, as in zecd: it is
-  logged and the ZIP 317 fee is paid instead (a negative or non-numeric fee
+  logged and the wallet calculates the fee instead (a negative or non-numeric fee
   is `-3`); Bitcoin Core's `fee_rate` (`sendtoaddress`, `sendmany`) is
   refused. `sendtoaddress` takes
   a hex memo for a shielded recipient at argument 11 (zecd's position, at most
@@ -699,6 +699,24 @@ paid, so keep your own address-to-customer records.
     input costs 10 logical actions (0.0005 ZEC at the standard rate), two cost
     20 (0.001 ZEC). Earlier builds, at 160 bytes per action for every input,
     charged 50 and 99.
+  - **Batched Bonsai shielding fees.** Standard ZIP 317 fees apply by default.
+    Two independent settings apply to
+    `zipherd_pqsend "bonsai" "shield" "max"` and `z_shieldcoinbase` from a
+    PQ transparent address to `ANY_ORCHARD` when sweeping at least two PQ
+    transparent coins into the wallet's own Ironwood pool. Single inputs,
+    fixed amounts and explicit recipients keep the standard fee.
+
+    To use both [Zakura v1.10.3+ discounts](https://github.com/zakura-core/zakura/pull/3068),
+    put both lines at the top level of `zipherd.toml` and restart zipherd.
+    For just one discount, include only its line. Other nodes may reject lower fees.
+
+    ```toml
+    zakura_pq_shield_fees = true       # 1,600 combined PQ input bytes per action (default 800)
+    pq_shield_fee_per_action_zat = 400 # zatoshis per action, including Ironwood (default 5,000)
+    ```
+
+    The wallet adds the PQ input bytes before rounding up to whole actions,
+    then adds the Ironwood actions and multiplies by the rate.
   - Key profile (`pq_profile`): `"custody"` (unpruned, the default) or
     `"regular"` (pruned). Custody keys allow 2^28 signatures each instead of
     2^21, which is what a server that signs often needs. Building one takes
@@ -980,12 +998,13 @@ paid, so keep your own address-to-customer records.
   "memo" "privacyPolicy" )` shields mature coinbase as zcashd does (async
   operation): the `limit` largest outputs (default 50; 0 takes as many as fit
   one transaction under `max_tx_bytes`, at most 1,333) go into one shielded
-  payment to `toaddress` of their total less the ZIP 317 fee, with the hex
+  payment to `toaddress` of their total less the fee, with the hex
   `memo` and no change. `toaddress` is `ANY_ORCHARD` (this wallet's own
   internal Orchard address, so the coins arrive as change), a shielded or
   Unified Address of this wallet, or another wallet's Unified Address with an
-  Orchard receiver. A numeric `fee` is accepted and ignored (the ZIP 317 fee
-  is paid). `privacyPolicy` defaults to `AllowRevealedSenders`; a policy that
+  Orchard receiver. A numeric `fee` is accepted and ignored. The wallet uses
+  ZIP 317 unless you configured batched Bonsai shielding fees for internal
+  sweeps. `privacyPolicy` defaults to `AllowRevealedSenders`; a policy that
   does not allow revealed senders is refused. `shieldingUTXOs`/`shieldingValue`
   are the selected outputs, `remainingUTXOs`/`remainingValue` the mature
   coinbase left for the next call. Arguments are checked first, then the
