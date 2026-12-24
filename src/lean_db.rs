@@ -1971,11 +1971,21 @@ pub fn prepare(
         }
         // From transparent or Bonsai coins: built and signed here, recorded and
         // committed by the caller like every other send.
-        Job::PqSend { source, to, amount, coins, funding, .. } => {
+        Job::PqSend { source, to, amount, coins, funding, pq_shield_fee_rule, .. } => {
             let network = db.network;
-            let (payment, record) =
-                crate::lean_pq::pay_signed(db.store, network, seed, account, source, &coins, &funding, &to, amount)
-                    .map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
+            let (payment, record) = crate::lean_pq::pay_signed(
+                db.store,
+                network,
+                seed,
+                account,
+                source,
+                &coins,
+                &funding,
+                &to,
+                amount,
+                pq_shield_fee_rule,
+            )
+            .map_err(|e| crate::send::wallet_err(format!("{e:#}")))?;
             let txid = zcash_protocol::TxId::from_hex(&payment.txid)
                 .ok_or_else(|| crate::send::wallet_err("the payment's txid does not parse"))?;
             return Ok(Prepared::Signed(Box::new(crate::send::Signed {

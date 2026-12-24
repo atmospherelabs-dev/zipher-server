@@ -287,6 +287,24 @@ pub const KEYS: &[Key] = &[
          Mainnet, where NU8 activates at 3,685,000.",
     ),
     key(
+        "zakura_pq_shield_fees",
+        Sending,
+        Expert,
+        Some("false"),
+        "",
+        "Count 1600 instead of 800 PQ input bytes per action when sweeping at least two PQ transparent coins into \
+         this wallet's Ironwood pool. The per-action rate is set separately.",
+    ),
+    key(
+        "pq_shield_fee_per_action_zat",
+        Sending,
+        Expert,
+        Some("5000"),
+        "",
+        "Positive zatoshis per action for the same internal PQ sweeps, independent of the input discount. \
+         Use 400 only if the relay path accepts it.",
+    ),
+    key(
         "note_pool_target",
         Sending,
         Common,

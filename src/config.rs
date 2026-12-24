@@ -141,6 +141,11 @@ pub struct FileConfig {
     pub pq_profile: Option<String>,
     /// Unfunded Bonsai addresses in a row a restore checks (default 20).
     pub pq_gap_limit: Option<u32>,
+    /// Count twice as many PQ input bytes per action for batched internal shields.
+    #[serde(default)]
+    pub zakura_pq_shield_fees: bool,
+    /// Independent rate for those shields (default: the ZIP 317 marginal fee).
+    pub pq_shield_fee_per_action_zat: Option<u64>,
     /// Ready-note pool: keep up to this many spendable shielded notes by
     /// splitting change (1 to 100; default 1, no splitting). Back-to-back
     /// withdrawals then each spend their own note instead of waiting for the
@@ -248,6 +253,7 @@ pub struct Config {
     pub nu8_height: Option<u32>,
     pub pq_profile: zakura_pq_keys::PqProfile,
     pub pq_gap_limit: u32,
+    pub pq_shield_fee_rule: zcash_primitives::transaction::fees::zip317::FeeRule,
     /// Ready-note pool target and minimum note value (zatoshis).
     pub note_pool: (usize, u64),
     pub notify: crate::notify::NotifyConfig,
@@ -654,6 +660,10 @@ impl Config {
                 ),
                 (h, _) => h,
             },
+            pq_shield_fee_rule: crate::lean_pq::shield_fee_rule(
+                file.zakura_pq_shield_fees,
+                file.pq_shield_fee_per_action_zat,
+            )?,
             pq_gap_limit: match file.pq_gap_limit {
                 None => crate::lean_pq::DEFAULT_GAP,
                 Some(n) if (1..=1_000).contains(&n) => n,
@@ -1058,6 +1068,15 @@ mod tests {
         let c = load("").unwrap();
         assert_eq!(c.pq_profile, zakura_pq_keys::PqProfile::HighVolume, "custody (unpruned) by default");
         assert_eq!(c.pq_gap_limit, 20);
+        assert_eq!(c.pq_shield_fee_rule.marginal_fee().into_u64(), 5_000);
+        let inputs = load("zakura_pq_shield_fees = true").unwrap().pq_shield_fee_rule;
+        assert_eq!(inputs.marginal_fee().into_u64(), 5_000);
+        let rate = load("pq_shield_fee_per_action_zat = 400").unwrap().pq_shield_fee_rule;
+        assert_eq!(rate.marginal_fee().into_u64(), 400);
+        let both = load("zakura_pq_shield_fees = true\npq_shield_fee_per_action_zat = 750").unwrap().pq_shield_fee_rule;
+        assert_eq!(both.marginal_fee().into_u64(), 750);
+        assert!(load("pq_shield_fee_per_action_zat = 0").is_err());
+        assert!(load("pq_shield_fee_per_action_zat = 2100000000000001").is_err());
         assert_eq!(load("pq_profile = \"regular\"").unwrap().pq_profile, zakura_pq_keys::PqProfile::Regular);
         assert_eq!(load("pq_gap_limit = 5").unwrap().pq_gap_limit, 5);
         assert!(load("pq_gap_limit = 0").is_err());

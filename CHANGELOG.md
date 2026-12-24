@@ -6,6 +6,13 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- When shielding two or more Bonsai coins into this wallet's Ironwood pool,
+  operators can opt in to Zakura's PQ input discount (`zakura_pq_shield_fees`)
+  and set the rate independently (`pq_shield_fee_per_action_zat`). The default
+  remains the standard ZIP 317 fee.
+
 ## [0.6.5] - 2026-12-23
 
 ### Added

@@ -77,6 +77,8 @@ must be readable by its owner only (`chmod 600`).
 
 | Key | Default (mainnet) | Tier | When to change it |
 |---|---|---|---|
+| `zakura_pq_shield_fees` | `false` | expert | Count 1600 instead of 800 PQ input bytes per action when sweeping at least two PQ transparent coins into this wallet's Ironwood pool. The per-action rate is set separately. |
+| `pq_shield_fee_per_action_zat` | `5000` | expert | Positive zatoshis per action for the same internal PQ sweeps, independent of the input discount. Use 400 only if the relay path accepts it. |
 | `note_pool_target` | `1` | common | Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own. |
 | `note_pool_min_zat` | `500000` | expert | Smallest note the pool splits change into, in zatoshis (at least 10000); set it near a typical withdrawal. |
 | `max_tx_bytes` | `250000` | expert | Largest transaction a send may build, in bytes; 0 turns the check off. |
@@ -242,6 +244,10 @@ node_rpc = "http://127.0.0.1:8232"
 # pq_gap_limit = 20
 
 # ---- Sending ----
+# [expert] Count 1600 instead of 800 PQ input bytes per action when sweeping at least two PQ transparent coins into this wallet's Ironwood pool. The per-action rate is set separately.
+# zakura_pq_shield_fees = false
+# [expert] Positive zatoshis per action for the same internal PQ sweeps, independent of the input discount. Use 400 only if the relay path accepts it.
+# pq_shield_fee_per_action_zat = 5000
 # [common] Raise it (up to 100) for bursts of withdrawals: change is split so each send can spend a note of its own.
 # note_pool_target = 1
 # [expert] Smallest note the pool splits change into, in zatoshis (at least 10000); set it near a typical withdrawal.
