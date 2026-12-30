@@ -757,13 +757,27 @@ impl Store {
     }
 
     fn history_rows(&self, account: u32, filter: Filter<'_>, page: Option<(usize, usize)>) -> Result<Vec<Entry>> {
+        self.history_rows_by(account, filter, page, self.accounts.len() <= 1)
+    }
+
+    /// `only`: the store holds one account, whose pages are read by height. In
+    /// a shared store that walk could pass every other account's transactions
+    /// to find a small account's few, holding the store's lock: there a page
+    /// is picked from the account's own rows.
+    fn history_rows_by(
+        &self,
+        account: u32,
+        filter: Filter<'_>,
+        page: Option<(usize, usize)>,
+        only: bool,
+    ) -> Result<Vec<Entry>> {
         // Recent history and pages are read from the transactions by height
         // (CROSS JOIN keeps `txs` the outer loop, on its height index):
         // otherwise every output of the wallet is visited, which on a large
         // wallet holds the store's lock for seconds after each block, and a
         // page far back sorts all that come before it.
         let (cond, extra, join): (&str, Option<rusqlite::types::Value>, &str) = match filter {
-            Filter::All if page.is_some() => ("1", None, "txs t CROSS JOIN tx_outputs o"),
+            Filter::All if page.is_some() && only => ("1", None, "txs t CROSS JOIN tx_outputs o"),
             Filter::All => ("1", None, "tx_outputs o JOIN txs t"),
             Filter::Since(h) => (
                 "(t.height IS NULL OR t.height > ?2)",
@@ -785,8 +799,10 @@ impl Store {
         let order = match page {
             None => String::new(),
             Some((skip, count)) => format!(
-                "ORDER BY t.height DESC NULLS FIRST, t.txid DESC, o.pool DESC, o.idx DESC, o.kind = 0 DESC, \
+                "ORDER BY {} DESC, o.pool DESC, o.idx DESC, o.kind = 0 DESC, \
                  o.kind DESC LIMIT {} OFFSET {}",
+                // The same order; only the first form is the index's.
+                if only { "t.height DESC NULLS FIRST, t.txid" } else { "COALESCE(t.height, 4294967295) DESC, o.txid" },
                 i64::try_from(count).unwrap_or(i64::MAX),
                 i64::try_from(skip).unwrap_or(i64::MAX)
             ),
@@ -807,7 +823,7 @@ impl Store {
         let mut q = self.conn.prepare(&sql)?;
         #[cfg(test)]
         if page.is_some() {
-            tests::check_page_plan(&self.conn, &sql);
+            tests::check_page_plan(&self.conn, &sql, only);
         }
         let rows = q
             .query_map(rusqlite::params_from_iter(bound), |r| {
@@ -2539,6 +2555,10 @@ mod tests {
                 let end = all.len().saturating_sub(skip);
                 let want = &all[end.saturating_sub(count)..end];
                 assert_eq!(s.history_page(account, skip, count).unwrap(), want, "skip {skip} count {count}");
+                for only in [true, false] {
+                    let page = s.history_rows_by(account, Filter::All, Some((skip, count)), only).unwrap();
+                    assert_eq!(page, want, "skip {skip} count {count} only {only}");
+                }
             }
         }
     }
@@ -2546,7 +2566,8 @@ mod tests {
     /// A page far back must not sort the history before it (0.6.5 wrote 327 MB
     /// to a temporary file for ten entries): the height index gives the
     /// order, and only the outputs of one transaction are sorted.
-    pub(super) fn check_page_plan(c: &rusqlite::Connection, sql: &str) {
+    /// In a shared store the page comes from the account's own rows.
+    pub(super) fn check_page_plan(c: &rusqlite::Connection, sql: &str, only: bool) {
         let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
         let n = q.parameter_count();
         let plan: Vec<String> = q
@@ -2554,8 +2575,8 @@ mod tests {
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        assert!(plan.iter().any(|p| p.contains("txs_height")), "{plan:?}");
-        assert!(!plan.iter().any(|p| p == "USE TEMP B-TREE FOR ORDER BY"), "{plan:?}");
+        assert_eq!(plan.iter().any(|p| p.contains("txs_height")), only, "{plan:?}");
+        assert!(!only || !plan.iter().any(|p| p == "USE TEMP B-TREE FOR ORDER BY"), "{plan:?}");
     }
 
     /// The history's order is the one 0.6.5 had SQLite make, with several
@@ -2594,6 +2615,13 @@ mod tests {
         assert!(all.len() > 20);
         assert_eq!(all.into_iter().map(|e| (e.txid, e.vout, e.amount_zat)).collect::<Vec<_>>(), old);
         pages_match_the_full_history(&s, 0);
+        // A small account sharing the store gets its own rows, both ways.
+        s.conn
+            .execute("UPDATE tx_outputs SET account = 1 WHERE txid IN (?1, ?2)", [vec![200u8; 32], vec![194; 32]])
+            .unwrap();
+        assert_eq!(s.history(1, Filter::All).unwrap().len(), 7); // 4 and 3, change left out
+        pages_match_the_full_history(&s, 0);
+        pages_match_the_full_history(&s, 1);
     }
 
     #[test]

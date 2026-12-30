@@ -38,9 +38,9 @@ Versioning](https://semver.org/).
 - Wallet data is no longer sorted in temporary files outside the data
   directory. Starting with 168,000 notes wrote 121 MB there, and a
   `listtransactions` page far back in a long history more, to be deleted at
-  once. The default store now sorts in memory and reads such a page by height;
-  the SDK store (`wallet_store = "sdk"`, or a lightwalletd) may still use
-  temporary files.
+  once. The default store now sorts in memory, and one that holds a single
+  account reads such a page by height. The SDK store (`wallet_store = "sdk"`,
+  or a lightwalletd) may still use temporary files.
 
 ## [0.6.5] - 2026-12-23
 
