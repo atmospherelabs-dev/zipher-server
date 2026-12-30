@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-30
+
 ### Added
 
 - When shielding two or more Bonsai coins into this wallet's Ironwood pool,
