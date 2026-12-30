@@ -1470,7 +1470,7 @@ async fn blockchain_info(state: &Arc<AppState>) -> RpcResult {
         "pruned": false,
         "upgrades": upgrades,
         "consensus": consensus,
-        "warnings": status.last_error.map(|e| format!("sync: {e}")).unwrap_or_default(),
+        "warnings": status.warnings(&state.wallet_name, &crate::net::node_rules()),
     }))
 }
 
@@ -5401,6 +5401,102 @@ pub(crate) mod tests {
         s.status.write().await.fetching_transactions = false;
         let r = call().await;
         assert_eq!((&r["initialblockdownload"], &r["initial_block_download_complete"]), (&json!(false), &json!(true)));
+    }
+
+    /// `getblockchaininfo.warnings` and `getinfo.errors` name an upgrade only
+    /// the node knows and funds left in Sapling, each for its own wallet, and
+    /// clear once the node stops listing it and the funds have moved. The
+    /// heights are out of every other test's reach: the node's rules are kept
+    /// per process.
+    #[tokio::test]
+    async fn warnings_name_unknown_upgrades_and_funds_left_in_sapling() {
+        use axum::{Json, Router, routing::post};
+        const FAR: u32 = 4_000_000_000;
+        let scheduled = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let seen = Arc::clone(&scheduled);
+        let app = Router::new().route(
+            "/",
+            post(move |Json(v): Json<Value>| {
+                let mut info = json!({"chain": "test", "blocks": 1_000, "upgrades": {}});
+                if seen.load(std::sync::atomic::Ordering::SeqCst) {
+                    info["upgrades"]["3d9f4c21"] = json!({"name": "NU9", "activationheight": FAR, "status": "pending"});
+                    info["shieldedPoolFreezes"] = json!({"sapling": {"height": FAR - 5, "source": "configured"}});
+                }
+                async move { Json(json!({"jsonrpc": "2.0", "id": v["id"], "result": info})) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let net = crate::net::Network::TestNetwork;
+        let client = crate::node_rpc::NodeClient::new(&url, None, net).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let warnings = || {
+            let s = Arc::clone(&s);
+            async move {
+                let i = post_with(s.clone(), None, r#"{"method":"getblockchaininfo","id":1}"#).await.1;
+                let g = post_with(s, None, r#"{"method":"getinfo","id":1}"#).await.1;
+                assert_eq!(i["result"]["warnings"], g["result"]["errors"], "{i} {g}");
+                i["result"]["warnings"].as_str().unwrap().to_string()
+            }
+        };
+        assert_eq!(warnings().await, "");
+        crate::net::follow_node_client(net, &client).await.unwrap();
+        let w = warnings().await;
+        assert!(w.contains("NU9") && w.contains("4000000000") && w.contains("upgrade zipherd"), "{w}");
+        assert!(!w.contains("Sapling"), "{w}");
+
+        // Another wallet of the same store has Sapling funds: not this one's warning.
+        s.status.write().await.sapling_zat.insert("hot".into(), 5_000_000);
+        assert!(!warnings().await.contains("Sapling"));
+        s.status.write().await.sapling_zat.insert(s.wallet_name.clone(), 1_000_000);
+        s.status.write().await.last_error = Some("node unreachable".into());
+        let w = warnings().await;
+        assert!(w.starts_with("sync: node unreachable; the node activates"), "{w}");
+        assert!(w.contains("; 0.01000000 ZEC is in the Sapling pool, which freezes at height 3999999995"), "{w}");
+
+        scheduled.store(false, std::sync::atomic::Ordering::SeqCst);
+        crate::net::follow_node_client(net, &client).await.unwrap();
+        s.status.write().await.last_error = None;
+        s.status.write().await.sapling_zat.clear();
+        assert_eq!(warnings().await, "");
+    }
+
+    /// The sync task finds a wallet's Sapling funds itself, and sees them gone.
+    #[tokio::test]
+    async fn sync_finds_funds_left_in_sapling() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state(dir.path());
+        let sapling = crate::lean::Note {
+            index: 0,
+            txid: [1; 32],
+            pool: crate::lean::Pool::Sapling,
+            height: 900,
+            position: 1,
+            value_zat: 1_000_000,
+            nf: [1; 32],
+            cm: [0; 32],
+            is_change: false,
+            coinbase: false,
+            spent: None,
+            path: None,
+            account: 0,
+            scope: 0,
+            recipient: vec![],
+            rseed: [0; 32],
+            rho: [0; 32],
+            version: 3,
+            pending: None,
+        };
+        s.backend.lean().unwrap().lock().await.notes.push(sapling);
+        crate::sync::SaplingWatch::default().check(&s.config, &s.backend, &s.status).await;
+        let warnings = || async { s.status.read().await.warnings(&s.wallet_name, &Default::default()) };
+        assert!(warnings().await.starts_with("0.01000000 ZEC is in the Sapling pool"), "{}", warnings().await);
+        s.backend.lean().unwrap().lock().await.notes.clear();
+        crate::sync::SaplingWatch::default().check(&s.config, &s.backend, &s.status).await;
+        assert_eq!(warnings().await, "");
     }
 
     /// Upgrades are keyed by branch id with zcashd's names; `consensus` names

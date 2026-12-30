@@ -1642,6 +1642,30 @@ with the activation block (see above).
   affect zipherd, which calls neither; it reads verbose `getblock` replies
   without `nextblockhash` or empty trees, as at the chain tip.
 
+## Upgrades zipherd does not know, and a Sapling freeze
+
+Each sync pass reads the node's upgrade schedule (`getblockchaininfo`). Two
+things in it need an operator, so zipherd logs a warning when they appear and
+then once a day, and repeats it in `getblockchaininfo.warnings` and
+`getinfo.errors` (empty when there is nothing to do):
+
+- **An upgrade this zipherd was not built for** (NU9, for example), once the
+  node has a height for it. Upgrade zipherd before that height: from there it
+  cannot read blocks, so it stops rather than miss deposits, and nodes refuse
+  what it signs. Until then sends follow the same rule as for upgrades it
+  knows: they expire before the activation height, and are refused in the last
+  blocks before it. The node must be a release that lists the upgrade.
+- **Funds left in the Sapling pool.** It takes no deposits since NU8, and a
+  [proposal](https://github.com/zcash/zips/pull/1634) would freeze it, after
+  which they could not be moved until a later upgrade. Move them with
+  `zipherd_sweepsapling`; from NU8 the amount that leaves the pool is public.
+  When the node reports a freeze height, the warning names it, a sweep expires
+  before it, and one that could no longer be mined is refused. Amounts too
+  small to pay a sweep's fee are not reported. Node store only.
+
+These need the `node_rpc` backend: a lightwalletd endpoint does not report the
+schedule.
+
 ## Backend
 
 The default backend is a Zakura or Zebra node's JSON-RPC (`node_rpc`): compact

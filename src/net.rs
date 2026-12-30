@@ -17,7 +17,9 @@
 //! other upgrade.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, bail};
 use serde::Deserialize;
@@ -105,11 +107,20 @@ fn next_height(current: u32, pinned: bool, node: Option<u32>) -> Result<Option<u
 /// Read NU8 from `client` when `network` is Testnet (regtest heights are
 /// configured and checked against the node in [`check_node`]).
 /// On Mainnet, check the node's NU8 height against the wallet's instead.
+///
+/// Also takes from the node what this build cannot know: an upgrade it was
+/// not built for, and a Sapling freeze height ([`NodeRules`]).
 pub async fn follow_node_client(network: Network, client: &crate::node_rpc::NodeClient) -> Result<()> {
+    if matches!(network, Network::Regtest(_)) {
+        return Ok(());
+    }
+    let info = client.call("getblockchaininfo", serde_json::json!([])).await?;
+    follow_rules(NodeRules::from_info(&info), info["blocks"].as_u64().and_then(|h| u32::try_from(h).ok()));
+    let nu8 = node_upgrades(&info).find(|u| u.name == "NU8").map(|u| u.height);
     match network {
-        Network::TestNetwork => follow_node(client.activation_height("NU8").await?),
+        Network::TestNetwork => follow_node(nu8),
         Network::MainNetwork => {
-            if let Some(warning) = check_mainnet_node(client.activation_height("NU8").await?)?
+            if let Some(warning) = check_mainnet_node(nu8)?
                 && !MAIN_NU8_WARNED.swap(true, Ordering::SeqCst)
             {
                 tracing::warn!("{warning}");
@@ -130,6 +141,197 @@ pub fn next_upgrade(network: &Network, target: BlockHeight) -> Option<(&'static 
     UPGRADES.iter().find_map(|(nu, key)| network.activation_height(*nu).filter(|h| *h > target).map(|h| (*key, h)))
 }
 
+/// An upgrade the node lists in `getblockchaininfo.upgrades`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NodeUpgrade {
+    pub name: String,
+    pub branch: u32,
+    pub height: u32,
+}
+
+/// Rules only the node can tell this build about.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct NodeRules {
+    /// The first upgrade the node has a height for that zipherd was not built
+    /// for: it can neither read blocks nor sign transactions from there.
+    pub unknown: Option<NodeUpgrade>,
+    /// From this height no transaction can spend Sapling notes
+    /// (`shieldedPoolFreezes`, which nodes list once a freeze is adopted).
+    pub sapling_freeze: Option<u32>,
+}
+
+/// What [`follow_rules`] last read, and when it was last logged.
+static NODE_RULES: Mutex<(NodeRules, Option<Instant>)> =
+    Mutex::new((NodeRules { unknown: None, sapling_freeze: None }, None));
+
+/// How often a standing warning is logged again.
+pub const REMIND_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// The upgrades with an activation height in a `getblockchaininfo` reply.
+fn node_upgrades(info: &serde_json::Value) -> impl Iterator<Item = NodeUpgrade> + '_ {
+    info["upgrades"].as_object().into_iter().flatten().filter_map(|(id, u)| {
+        if u["status"].as_str() == Some("disabled") {
+            return None;
+        }
+        let branch = u32::from_str_radix(id, 16).ok()?;
+        let height = u32::try_from(u["activationheight"].as_u64()?).ok()?;
+        // Shown in logs and RPC replies: plain and short whatever the node sends.
+        let name: String = u["name"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            .take(32)
+            .collect();
+        let name = if name.is_empty() { format!("{branch:08x}") } else { name };
+        Some(NodeUpgrade { name, branch, height })
+    })
+}
+
+impl NodeRules {
+    pub fn from_info(info: &serde_json::Value) -> Self {
+        let known = |b: u32| b == 0 || UPGRADES.iter().any(|(nu, _)| u32::from(nu.branch_id()) == b);
+        NodeRules {
+            unknown: node_upgrades(info).filter(|u| !known(u.branch)).min_by_key(|u| u.height),
+            sapling_freeze: info["shieldedPoolFreezes"]["sapling"]["height"]
+                .as_u64()
+                .and_then(|h| u32::try_from(h).ok()),
+        }
+    }
+
+    /// What an operator must do about [`Self::unknown`], if anything.
+    pub fn warning(&self) -> Option<String> {
+        let u = self.unknown.as_ref()?;
+        Some(format!(
+            "the node activates network upgrade {} (branch ID {:08x}) at height {}, which this zipherd does not \
+             know: upgrade zipherd before that height, or it stops there (no deposits seen, no sends)",
+            u.name, u.branch, u.height
+        ))
+    }
+}
+
+/// Adopt what the node reports now, and log a warning about an unknown
+/// upgrade when it changes and then once a day. `tip` only picks the level.
+fn follow_rules(rules: NodeRules, tip: Option<u32>) {
+    let mut last = NODE_RULES.lock().unwrap_or_else(|e| e.into_inner());
+    let changed = last.0.unknown != rules.unknown;
+    if changed && rules.unknown.is_none() {
+        tracing::info!("the node no longer lists an upgrade zipherd does not know");
+    }
+    if let Some(w) = rules.warning()
+        && (changed || last.1.is_none_or(|t| t.elapsed() >= REMIND_EVERY))
+    {
+        last.1 = Some(Instant::now());
+        match (&rules.unknown, tip) {
+            (Some(u), Some(tip)) if tip >= u.height => tracing::error!("{w}"),
+            _ => tracing::warn!("{w}"),
+        }
+    }
+    last.0 = rules;
+}
+
+/// What the node last reported (nothing before the first pass).
+pub fn node_rules() -> NodeRules {
+    NODE_RULES.lock().unwrap_or_else(|e| e.into_inner()).0.clone()
+}
+
+/// The next height a transaction built for `target` must not outlive: the
+/// next upgrade, known or not. An unknown upgrade already active is an error,
+/// since nothing this build signs is valid any more.
+fn next_boundary(network: &Network, rules: &NodeRules, target: BlockHeight) -> Result<Option<Boundary>, String> {
+    let known = next_upgrade(network, target).map(|(name, height)| Boundary {
+        name: name.to_ascii_uppercase(),
+        height,
+        advice: format!("retry once height {height} is reached"),
+    });
+    let Some(u) = &rules.unknown else { return Ok(known) };
+    let height = BlockHeight::from_u32(u.height);
+    if height <= target {
+        return Err(format!(
+            "network upgrade {} is active since height {height} and this zipherd does not know it: nodes would \
+             refuse its transactions; upgrade zipherd",
+            u.name
+        ));
+    }
+    if known.as_ref().is_some_and(|k| k.height <= height) {
+        return Ok(known);
+    }
+    let advice = "this zipherd does not know that upgrade: upgrade zipherd, then retry".to_string();
+    Ok(Some(Boundary { name: u.name.clone(), height, advice }))
+}
+
+struct Boundary {
+    name: String,
+    height: BlockHeight,
+    /// What to do when a transaction no longer fits before it.
+    advice: String,
+}
+
+/// `expiry` lowered to the block before `end`, or `None` when a transaction
+/// built for `target` would then expire too soon for nodes to accept it.
+fn expire_before(target: BlockHeight, expiry: BlockHeight, end: BlockHeight) -> Option<BlockHeight> {
+    let last = end - 1;
+    if expiry < end && u32::from(expiry) != 0 {
+        return Some(expiry);
+    }
+    (u32::from(target) + EXPIRING_SOON_BLOCKS <= u32::from(last)).then_some(last)
+}
+
+/// The expiry for a transaction that spends Sapling notes: before the
+/// pool's freeze height, if the node reports one. `None` keeps the default.
+pub fn sapling_expiry(
+    network: &Network,
+    target: BlockHeight,
+    requested: Option<BlockHeight>,
+) -> Result<Option<BlockHeight>, String> {
+    sapling_expiry_with(network, node_rules().sapling_freeze, target, requested)
+}
+
+fn sapling_expiry_with(
+    network: &Network,
+    freeze: Option<u32>,
+    target: BlockHeight,
+    requested: Option<BlockHeight>,
+) -> Result<Option<BlockHeight>, String> {
+    let Some(freeze) = freeze.map(BlockHeight::from_u32) else { return Ok(requested) };
+    let expiry = requested
+        .unwrap_or_else(|| target + zcash_primitives::transaction::builder::default_tx_expiry_delta(network, target));
+    match expire_before(target, expiry, freeze).filter(|_| target < freeze) {
+        Some(e) if e == expiry => Ok(requested),
+        Some(e) => Ok(Some(e)),
+        None => Err(format!(
+            "the Sapling pool is frozen from height {freeze}: these notes cannot be moved until a later network \
+             upgrade allows it"
+        )),
+    }
+}
+
+/// The ZIP 317 fee of the smallest sweep out of Sapling (4 logical actions):
+/// no more than this cannot be moved, so it is not worth a warning.
+const SMALLEST_SWEEP_FEE: u64 = 20_000;
+
+/// The warning for a wallet that still holds `zat` in Sapling.
+pub fn sapling_warning(zat: u64, freeze: Option<u32>, tip: Option<u32>) -> Option<String> {
+    if zat <= SMALLEST_SWEEP_FEE {
+        return None;
+    }
+    let zec = format!("{}.{:08}", zat / 100_000_000, zat % 100_000_000);
+    Some(match freeze {
+        Some(f) if tip.is_some_and(|t| t.saturating_add(1) >= f) => format!(
+            "{zec} ZEC is in the Sapling pool, frozen from height {f}: it cannot be moved until a later network \
+             upgrade allows it"
+        ),
+        Some(f) => format!(
+            "{zec} ZEC is in the Sapling pool, which freezes at height {f}: move it before then with \
+             zipherd_sweepsapling"
+        ),
+        None => format!(
+            "{zec} ZEC is in the Sapling pool, which takes no new deposits and which a proposal would freeze: move \
+             it with zipherd_sweepsapling"
+        ),
+    })
+}
+
 /// The expiry height a transaction built for `target` may use, as zcashd
 /// sets it: `expiry` lowered to the block before the next upgrade activates,
 /// since nodes drop a transaction carrying the old branch ID at activation
@@ -139,31 +341,41 @@ pub fn next_upgrade(network: &Network, target: BlockHeight) -> Option<(&'static 
 /// ("tx-expiring-soon"); built for the next branch instead, it would be
 /// invalid until activation. 0 (no expiry) is never clamped.
 pub fn clamp_expiry(network: &Network, target: BlockHeight, expiry: BlockHeight) -> Result<BlockHeight, String> {
-    let Some((name, activation)) = next_upgrade(network, target) else { return Ok(expiry) };
-    if u32::from(expiry) == 0 || expiry < activation {
+    clamp_expiry_with(network, &node_rules(), target, expiry)
+}
+
+fn clamp_expiry_with(
+    network: &Network,
+    rules: &NodeRules,
+    target: BlockHeight,
+    expiry: BlockHeight,
+) -> Result<BlockHeight, String> {
+    let Some(b) = next_boundary(network, rules, target)? else { return Ok(expiry) };
+    if u32::from(expiry) == 0 {
         return Ok(expiry);
     }
-    let last = activation - 1;
-    if u32::from(target) + EXPIRING_SOON_BLOCKS > u32::from(last) {
-        return Err(format!(
-            "network upgrade {} activates at height {activation}: a transaction built now would expire before \
-             nodes accept it; retry once height {activation} is reached",
-            name.to_ascii_uppercase()
-        ));
-    }
-    Ok(last)
+    expire_before(target, expiry, b.height).ok_or_else(|| {
+        format!(
+            "network upgrade {} activates at height {}: a transaction built now would expire before nodes accept \
+             it; {}",
+            b.name, b.height, b.advice
+        )
+    })
 }
 
 /// For builders that set the default expiry themselves (post-quantum
 /// payments): refuse when that expiry would cross the next upgrade, since it
 /// cannot be lowered.
 pub fn check_default_expiry(network: &Network, target: BlockHeight) -> Result<(), String> {
+    check_default_expiry_with(network, &node_rules(), target)
+}
+
+fn check_default_expiry_with(network: &Network, rules: &NodeRules, target: BlockHeight) -> Result<(), String> {
     let expiry = target + zcash_primitives::transaction::builder::default_tx_expiry_delta(network, target);
-    match next_upgrade(network, target) {
-        Some((name, activation)) if expiry >= activation => Err(format!(
-            "network upgrade {} activates at height {activation}: this payment would expire after it; retry once \
-             height {activation} is reached",
-            name.to_ascii_uppercase()
+    match next_boundary(network, rules, target)? {
+        Some(b) if expiry >= b.height => Err(format!(
+            "network upgrade {} activates at height {}: this payment would expire after it; {}",
+            b.name, b.height, b.advice
         )),
         _ => Ok(()),
     }
@@ -398,6 +610,111 @@ mod tests {
 
     fn h(n: u32) -> Option<BlockHeight> {
         Some(BlockHeight::from_u32(n))
+    }
+
+    /// Testnet's upgrades plus one zipherd was not built for, as a node lists them.
+    fn info(unknown: Option<(&str, u32)>, freeze: Option<u32>) -> serde_json::Value {
+        let mut upgrades: serde_json::Map<String, serde_json::Value> = UPGRADES
+            .iter()
+            .map(|(nu, key)| {
+                let v = serde_json::json!({"name": key.to_uppercase(), "activationheight": 1, "status": "active"});
+                (format!("{:08x}", u32::from(nu.branch_id())), v)
+            })
+            .collect();
+        if let Some((name, h)) = unknown {
+            let v = serde_json::json!({"name": name, "activationheight": h, "status": "pending"});
+            upgrades.insert("3d9f4c21".into(), v);
+        }
+        let mut v = serde_json::json!({"chain": "test", "blocks": 5, "upgrades": upgrades});
+        if let Some(h) = freeze {
+            v["shieldedPoolFreezes"] = serde_json::json!({"sapling": {"height": h, "source": "configured"}});
+        }
+        v
+    }
+
+    #[test]
+    fn unknown_upgrades_and_freezes_are_read_from_the_node() {
+        assert_eq!(NodeRules::from_info(&info(None, None)), NodeRules::default());
+        assert_eq!(NodeRules::from_info(&serde_json::json!({})), NodeRules::default());
+        assert!(NodeRules::default().warning().is_none());
+        let r = NodeRules::from_info(&info(Some(("NU9", 9_000)), Some(8_000)));
+        assert_eq!(r.sapling_freeze, Some(8_000));
+        assert_eq!(r.unknown, Some(NodeUpgrade { name: "NU9".into(), branch: 0x3d9f_4c21, height: 9_000 }));
+        let w = r.warning().unwrap();
+        assert!(w.contains("NU9") && w.contains("9000") && w.contains("upgrade zipherd"), "{w}");
+        // The first of several counts; one without a height does not.
+        let mut v = info(Some(("NU9", 9_000)), None);
+        v["upgrades"]["11111111"] = serde_json::json!({"name": "NU10", "activationheight": 9_500});
+        v["upgrades"]["22222222"] = serde_json::json!({"name": "NU11"});
+        v["upgrades"]["33333333"] = serde_json::json!({"name": "NU12", "activationheight": 100, "status": "disabled"});
+        assert_eq!(NodeRules::from_info(&v).unknown.unwrap().height, 9_000);
+        // A name is cleaned before it reaches a log line.
+        let odd = NodeRules::from_info(&info(Some(("a\nb \u{1b}[31m", 9_000)), None)).unknown.unwrap();
+        assert_eq!(odd.name, "ab31m");
+        assert_eq!(NodeRules::from_info(&info(Some(("", 9_000)), None)).unknown.unwrap().name, "3d9f4c21");
+    }
+
+    /// The guard sends already have for known upgrades, for one only the node knows.
+    #[test]
+    fn sends_do_not_cross_an_upgrade_only_the_node_knows() {
+        const NU9: u32 = 4_000_000;
+        let main = Network::MainNetwork;
+        let b = BlockHeight::from_u32;
+        let rules = NodeRules::from_info(&info(Some(("NU9", NU9)), None));
+        let clamp = |t: u32, e: u32| clamp_expiry_with(&main, &rules, b(t), b(e));
+        assert_eq!(clamp(NU9 - 100, NU9 - 60).unwrap(), b(NU9 - 60));
+        assert_eq!(clamp(NU9 - 10, NU9 + 30).unwrap(), b(NU9 - 1));
+        assert_eq!(clamp(NU9 - 10, 0).unwrap(), b(0));
+        assert_eq!(clamp(NU9 - 4, NU9 + 36).unwrap(), b(NU9 - 1));
+        for before in 1..=EXPIRING_SOON_BLOCKS {
+            let e = clamp(NU9 - before, NU9 + 40).unwrap_err();
+            assert!(e.contains("NU9") && e.contains("4000000") && e.contains("upgrade zipherd"), "{e}");
+        }
+        // Active: nothing this build signs is valid, with or without an expiry.
+        for (t, e) in [(NU9, NU9 + 40), (NU9 + 5_000, NU9 + 5_040), (NU9, 0)] {
+            let e = clamp(t, e).unwrap_err();
+            assert!(e.contains("active since height 4000000") && e.contains("upgrade zipherd"), "{e}");
+        }
+        // Post-quantum payments keep the default expiry: refused across it.
+        let delta = zcash_primitives::transaction::builder::default_tx_expiry_delta(&main, b(NU9 - 10));
+        assert!(check_default_expiry_with(&main, &rules, b(NU9 - delta - 1)).is_ok());
+        assert!(check_default_expiry_with(&main, &rules, b(NU9 - delta)).is_err());
+        assert!(check_default_expiry_with(&main, &rules, b(NU9)).is_err());
+        // A known upgrade that comes first still decides.
+        let t = b(MAIN_NU8_HEIGHT - 10);
+        assert_eq!(clamp_expiry_with(&main, &rules, t, t + 40).unwrap(), b(MAIN_NU8_HEIGHT - 1));
+    }
+
+    #[test]
+    fn sapling_spends_expire_before_a_freeze() {
+        const FREEZE: u32 = 3_900_000;
+        let main = Network::MainNetwork;
+        let b = BlockHeight::from_u32;
+        let at = |t: u32, r: Option<u32>| sapling_expiry_with(&main, Some(FREEZE), b(t), r.map(b));
+        assert_eq!(sapling_expiry_with(&main, None, b(FREEZE), None).unwrap(), None);
+        assert_eq!(at(FREEZE - 5_000, None).unwrap(), None);
+        assert_eq!(at(FREEZE - 10, None).unwrap(), h(FREEZE - 1));
+        assert_eq!(at(FREEZE - 10, Some(FREEZE - 5)).unwrap(), h(FREEZE - 5));
+        // No expiry would let it linger past the freeze.
+        assert_eq!(at(FREEZE - 10, Some(0)).unwrap(), h(FREEZE - 1));
+        for t in [FREEZE - 1, FREEZE, FREEZE + 100] {
+            assert!(at(t, None).unwrap_err().contains("frozen from height 3900000"));
+        }
+    }
+
+    #[test]
+    fn sapling_warning_wording() {
+        assert_eq!(sapling_warning(0, Some(10), Some(5)), None);
+        assert_eq!(sapling_warning(SMALLEST_SWEEP_FEE, Some(10), Some(5)), None, "a sweep would cost it all");
+        let w = sapling_warning(150_000_000, None, Some(5)).unwrap();
+        assert!(w.starts_with("1.50000000 ZEC") && w.contains("zipherd_sweepsapling"), "{w}");
+        let w = sapling_warning(20_001, Some(10), Some(5)).unwrap();
+        assert!(w.starts_with("0.00020001 ZEC") && w.contains("freezes at height 10"), "{w}");
+        // From the block before it, nothing more can be mined: no advice to sweep.
+        for tip in [9, 10, 11] {
+            let w = sapling_warning(20_001, Some(10), Some(tip)).unwrap();
+            assert!(w.contains("frozen from height 10") && !w.contains("sweepsapling"), "{w}");
+        }
     }
 
     #[test]

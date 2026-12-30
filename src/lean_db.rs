@@ -2081,6 +2081,8 @@ pub(crate) fn propose_pczt(
             }
             let p = propose_notes(db, account, &notes, &to)?;
             check_fee(proposal_fee(&p), Some(crate::mining::sweep_fee_cap(notes.len())))?;
+            let target = BlockHeight::from(p.min_target_height());
+            let expiry = crate::net::sapling_expiry(&network, target, expiry).map_err(wallet_err)?;
             lean_pczt(db, id, &p, expiry)?
         }
         Job::Pay { request, policy, source } => {

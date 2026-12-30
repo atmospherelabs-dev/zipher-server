@@ -263,7 +263,7 @@ pub async fn getinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
     );
     let network = network.unwrap_or(Value::Null);
     let version = env!("CARGO_PKG_VERSION");
-    let last_error = state.status.read().await.last_error.clone();
+    let errors = state.status.read().await.warnings(&state.wallet_name, &crate::net::node_rules());
     Ok(json!({
         "version": crate::extra_rpc::version_number(),
         "build": format!("v{version}"),
@@ -281,7 +281,7 @@ pub async fn getinfo(state: &Arc<AppState>, params: &[Value]) -> RpcResult {
         "unlocked_until": state.keystore.unlocked_until().await,
         "paytxfee": 0.0,
         "relayfee": network.get("relayfee").and_then(Value::as_f64).unwrap_or(0.000001),
-        "errors": last_error.map(|e| format!("sync: {e}")).unwrap_or_default(),
+        "errors": errors,
     }))
 }
 
