@@ -822,13 +822,24 @@ pub struct Store {
     pub(crate) held_drop_all: bool,
 }
 
+/// Every note, in no order: [`Store::load`] sorts them. SQLite would sort a
+/// large wallet's in a temporary file outside the data directory, on every
+/// start: 121 MB for 168,000 notes, their secrets included.
+const LOAD_NOTES: &str =
+    "SELECT pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid, shard_path,
+            account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase
+     FROM notes";
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = rusqlite::Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         // A checkpoint that truncates the WAL waits for readers (briefly).
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(
-            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;
+            // Sorts and other scratch data stay in memory: a temporary file would
+            // hold wallet data outside the data directory.
+            "PRAGMA temp_store=MEMORY;
+             PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-32768;
              PRAGMA journal_size_limit=67108864;
              CREATE TABLE IF NOT EXISTS notes(
                pool INTEGER NOT NULL, txid BLOB NOT NULL, idx INTEGER NOT NULL,
@@ -968,12 +979,8 @@ impl Store {
         };
         self.utxos_checked_at = meta("utxos_checked_at");
         self.pq_checked_at = meta("pq_checked_at");
-        let mut q = self.conn.prepare(
-            "SELECT pool, txid, idx, height, position, value_zat, nf, cm, is_change, spent_height, spent_txid, shard_path,
-                    account, scope, recipient, rseed, rho, version, pending_txid, pending_expiry, coinbase
-             FROM notes ORDER BY height, position",
-        )?;
-        let notes = q
+        let mut q = self.conn.prepare(LOAD_NOTES)?;
+        let mut notes = q
             .query_map([], |r| {
                 Ok((
                     r.get::<_, u8>(0)?,
@@ -1003,6 +1010,8 @@ impl Store {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         drop(q);
+        // By height and position (the pool makes the order total), in place.
+        notes.sort_unstable_by_key(|n| (n.3, n.4, n.0));
         for (pool, txid, index, height, position, value, nf, cm, is_change, sh, st, path, extra) in notes {
             let (account, scope, recipient, rseed, rho, version, pt, pe, coinbase) = extra;
             let spent = match (sh, st) {
@@ -2451,6 +2460,39 @@ pub(crate) mod tests {
         assert_eq!(s.stats.shards_hashed, 1);
         assert!(s.notes.iter().filter(|n| n.position < 65_536).all(|n| n.path.is_some()));
         check_witnesses(&s, 70_000);
+    }
+
+    #[test]
+    fn notes_load_in_chain_order_without_a_sort_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = new_store(&dir, 40_001, 99);
+        assert_eq!(s.apply(chain(40_001, 70_000, 997, 100, &[40_001, 40_002, 50_000, 65_536, 69_000])).unwrap(), None);
+        s.persist().unwrap();
+        let order = |s: &Store| s.notes.iter().map(|n| (n.height, n.position, n.nf)).collect::<Vec<_>>();
+        let saved = order(&s);
+        // The rows of a store that rescanned lie in any order.
+        s.conn
+            .execute_batch(
+                "CREATE TEMP TABLE t AS SELECT * FROM notes ORDER BY position DESC; DELETE FROM notes;
+                 INSERT INTO notes SELECT * FROM t; DROP TABLE t;",
+            )
+            .unwrap();
+        drop(s);
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        assert_eq!(saved.len(), 5);
+        assert_eq!(order(&s), saved);
+        assert!(s.notes.iter().enumerate().all(|(i, n)| s.by_nf[&(n.pool, n.nf)] == i), "the index follows the order");
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LOAD_NOTES}"))
+            .unwrap()
+            .query_map([], |r| r.get(3))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert!(!plan.iter().any(|p| p.contains("TEMP B-TREE")), "{plan:?}");
+        let temp_store: u32 = s.conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(temp_store, 2, "what SQLite still sorts stays in memory");
     }
 
     #[test]

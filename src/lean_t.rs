@@ -184,11 +184,12 @@ impl Store {
             self.taddr_index.insert(script.clone(), self.taddrs.len());
             self.taddrs.push(TAddr { account, scope, index, address, encoded, script, exposed_at, used });
         }
-        let rows = self
+        // Sorted here: SQLite would sort a large wallet's in a temporary file.
+        let mut rows = self
             .conn
             .prepare(
                 "SELECT txid, idx, value_zat, height, coinbase, account, scope, addr_idx, pending_txid, pending_expiry
-                 FROM utxos ORDER BY height, txid, idx",
+                 FROM utxos",
             )?
             .query_map([], |r| {
                 Ok((
@@ -203,6 +204,7 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_unstable_by(|a, b| (a.3, &a.0, a.1).cmp(&(b.3, &b.0, b.1)));
         for (txid, index, value, height, coinbase, key, pt, pe) in rows {
             let addr = self
                 .taddrs
@@ -717,8 +719,9 @@ impl Store {
         // output is gone for good (a reorg that brings it back finds the
         // spender in the mempool again, or not at all).
         self.conn.execute(
-            "DELETE FROM held_outpoints WHERE spender IN (SELECT txid FROM txs WHERE height <= ?1)
-               AND spender NOT IN (SELECT txid FROM sent_txs)",
+            "DELETE FROM held_outpoints
+             WHERE EXISTS (SELECT 1 FROM txs t WHERE t.txid = held_outpoints.spender AND t.height <= ?1)
+               AND NOT EXISTS (SELECT 1 FROM sent_txs s WHERE s.txid = held_outpoints.spender)",
             [tip],
         )?;
         let mut q = self.conn.prepare("SELECT txid, idx, spender, expiry FROM held_outpoints")?;

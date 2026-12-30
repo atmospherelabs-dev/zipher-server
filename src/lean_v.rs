@@ -153,10 +153,9 @@ impl Store {
              FROM tx_outputs o JOIN txs t ON t.txid = o.txid
              WHERE o.account = ?1 AND o.kind IN (?2, ?3) AND o.idx != 4294967295
                AND o.address IN (SELECT value FROM json_each(?4))
-               AND (t.height IS NOT NULL OR t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))
-             ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx",
+               AND (t.height IS NOT NULL OR t.txid NOT IN (SELECT txid FROM sent_txs WHERE dropped = 1))",
         )?;
-        let rows = q
+        let mut rows = q
             .query_map(rusqlite::params![account, RECEIVE, CHANGE, serde_json::to_string(forms)?], |r| {
                 Ok((
                     r.get::<_, Vec<u8>>(0)?,
@@ -171,6 +170,7 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.sort_by(|a, b| (a.6.unwrap_or(u32::MAX), &a.0, a.1, a.2).cmp(&(b.6.unwrap_or(u32::MAX), &b.0, b.1, b.2)));
         let mut out = vec![];
         for (txid, pool, index, kind, value, memo, height, block_time, expiry) in rows {
             let confirmations = match height {

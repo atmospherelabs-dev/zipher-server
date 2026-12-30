@@ -757,11 +757,13 @@ impl Store {
     }
 
     fn history_rows(&self, account: u32, filter: Filter<'_>, page: Option<(usize, usize)>) -> Result<Vec<Entry>> {
-        // Recent history is read from the transactions by height (CROSS
-        // JOIN keeps `txs` the outer loop, on its height index): otherwise
-        // every output of the wallet is visited, which on a large wallet
-        // holds the store's lock for seconds after each block.
+        // Recent history and pages are read from the transactions by height
+        // (CROSS JOIN keeps `txs` the outer loop, on its height index):
+        // otherwise every output of the wallet is visited, which on a large
+        // wallet holds the store's lock for seconds after each block, and a
+        // page far back sorts all that come before it.
         let (cond, extra, join): (&str, Option<rusqlite::types::Value>, &str) = match filter {
+            Filter::All if page.is_some() => ("1", None, "txs t CROSS JOIN tx_outputs o"),
             Filter::All => ("1", None, "tx_outputs o JOIN txs t"),
             Filter::Since(h) => (
                 "(t.height IS NULL OR t.height > ?2)",
@@ -779,10 +781,11 @@ impl Store {
         // so another wallet's payment to this one is not ours.
         // Newest first for a page (then reversed), so the database stops
         // after `skip + count` rows. `o.kind` last makes the order total.
+        // Without a page every row is read anyway, and sorted below.
         let order = match page {
-            None => "COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0, o.kind".to_string(),
+            None => String::new(),
             Some((skip, count)) => format!(
-                "COALESCE(t.height, 4294967295) DESC, o.txid DESC, o.pool DESC, o.idx DESC, o.kind = 0 DESC, \
+                "ORDER BY t.height DESC NULLS FIRST, t.txid DESC, o.pool DESC, o.idx DESC, o.kind = 0 DESC, \
                  o.kind DESC LIMIT {} OFFSET {}",
                 i64::try_from(count).unwrap_or(i64::MAX),
                 i64::try_from(skip).unwrap_or(i64::MAX)
@@ -797,11 +800,15 @@ impl Store {
              FROM {join} ON t.txid = o.txid
              LEFT JOIN sent_txs s ON s.txid = o.txid AND s.account = o.account
              WHERE o.account = ?1 AND o.kind != 2 AND {cond}
-             ORDER BY {order}"
+             {order}"
         );
         let mut bound = vec![rusqlite::types::Value::Integer(i64::from(account))];
         bound.extend(extra);
         let mut q = self.conn.prepare(&sql)?;
+        #[cfg(test)]
+        if page.is_some() {
+            tests::check_page_plan(&self.conn, &sql);
+        }
         let rows = q
             .query_map(rusqlite::params_from_iter(bound), |r| {
                 Ok((
@@ -827,6 +834,15 @@ impl Store {
         let mut rows = rows;
         if page.is_some() {
             rows.reverse();
+        } else {
+            // Unmined last; of one output, its receive after our send.
+            rows.sort_unstable_by(|a, b| {
+                let key = |h: Option<u32>, (pool, idx, kind): (u8, u32, u8)| {
+                    (h.unwrap_or(u32::MAX), pool, idx, kind == 0, kind)
+                };
+                let (a_key, b_key) = (key(a.1, a.6), key(b.1, b.6));
+                a_key.0.cmp(&b_key.0).then_with(|| a.0.cmp(&b.0)).then_with(|| a_key.cmp(&b_key))
+            });
         }
         Ok(rows
             .into_iter()
@@ -1608,6 +1624,7 @@ async fn read_saved<R: Send + 'static>(
                     p,
                     rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
                 )?;
+                c.pragma_update(None, "temp_store", "MEMORY")?;
                 f(&c)
             })
             .await?
@@ -2524,6 +2541,59 @@ mod tests {
                 assert_eq!(s.history_page(account, skip, count).unwrap(), want, "skip {skip} count {count}");
             }
         }
+    }
+
+    /// A page far back must not sort the history before it (0.6.5 wrote 327 MB
+    /// to a temporary file for ten entries): the height index gives the
+    /// order, and only the outputs of one transaction are sorted.
+    pub(super) fn check_page_plan(c: &rusqlite::Connection, sql: &str) {
+        let mut q = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let n = q.parameter_count();
+        let plan: Vec<String> = q
+            .query_map(rusqlite::params_from_iter(vec![0; n]), |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.iter().any(|p| p.contains("txs_height")), "{plan:?}");
+        assert!(!plan.iter().any(|p| p == "USE TEMP B-TREE FOR ORDER BY"), "{plan:?}");
+    }
+
+    /// The history's order is the one 0.6.5 had SQLite make, with several
+    /// transactions in a block, unmined ones, and outputs both sent and
+    /// received.
+    #[test]
+    fn history_keeps_its_order_and_pages_follow_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = Store::open(&dir.path().join("lean.sqlite")).unwrap();
+        for (i, height) in
+            [Some(950), Some(900), None, Some(950), Some(900), None, Some(1), Some(950)].iter().enumerate()
+        {
+            let i = i as u8;
+            let outs = [
+                (4, 1, SEND, "utest1a", 10 + i64::from(i), None),
+                (4, 1, RECEIVE, "utest1a", 10 + i64::from(i), None),
+                (0, 7, RECEIVE, "tmB", 100, None),
+                (4, 0, CHANGE, "utest1c", 5, None),
+                (3, 2, SEND, "utest1d", 6, None),
+            ];
+            put(&s, 200 - i * 3, *height, false, None, &outs[..5 - usize::from(i % 3)]);
+        }
+        let old: Vec<(String, u32, i64)> = s
+            .conn
+            .prepare(
+                "SELECT o.txid, o.idx, CASE o.kind WHEN 1 THEN -o.value_zat ELSE o.value_zat END
+                 FROM tx_outputs o JOIN txs t ON t.txid = o.txid WHERE o.kind != 2
+                 ORDER BY COALESCE(t.height, 4294967295), o.txid, o.pool, o.idx, o.kind = 0, o.kind",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((crate::history::display_hex(&r.get::<_, Vec<u8>>(0)?), r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let all = s.history(0, Filter::All).unwrap();
+        assert!(all.len() > 20);
+        assert_eq!(all.into_iter().map(|e| (e.txid, e.vout, e.amount_zat)).collect::<Vec<_>>(), old);
+        pages_match_the_full_history(&s, 0);
     }
 
     #[test]
