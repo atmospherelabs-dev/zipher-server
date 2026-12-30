@@ -129,9 +129,27 @@ pub struct SyncStatus {
     /// history backlog (`getwalletinfo.scanning.duration`); `None` while it
     /// is caught up.
     pub scan_started: Option<Instant>,
+    /// What each wallet still holds in Sapling, in zatoshis (checked every
+    /// [`SAPLING_CHECK_EVERY`]). By wallet name: the wallets of one node
+    /// store share this status.
+    pub sapling_zat: std::collections::BTreeMap<String, u64>,
 }
 
 impl SyncStatus {
+    fn sapling_of(&self, wallet: &str) -> u64 {
+        self.sapling_zat.get(wallet).copied().unwrap_or(0)
+    }
+
+    /// `getblockchaininfo.warnings` and `getinfo.errors`: a failing sync, an
+    /// upgrade zipherd does not know, funds left in Sapling. Empty when there
+    /// is nothing to act on.
+    pub fn warnings(&self, wallet: &str, rules: &crate::net::NodeRules) -> String {
+        let sync = self.last_error.as_ref().map(|e| format!("sync: {e}"));
+        let tip = self.node_tip.map(u32::from);
+        let sapling = crate::net::sapling_warning(self.sapling_of(wallet), rules.sapling_freeze, tip);
+        [sync, rules.warning(), sapling].into_iter().flatten().collect::<Vec<_>>().join("; ")
+    }
+
     /// Record the node's tip and whether the wallet is now catching up.
     pub fn set_tip(&mut self, tip: BlockHeight) {
         self.node_tip = Some(tip);
@@ -243,6 +261,44 @@ fn batch_size() -> u32 {
     crate::tune::scan_batch() as u32
 }
 
+/// How often a synced wallet looks for funds left in Sapling. Nothing can be
+/// added there (closed since NU8), so this only needs to notice them leaving.
+const SAPLING_CHECK_EVERY: Duration = Duration::from_secs(600);
+
+/// Finds funds left in Sapling and logs them, at the first synced pass, when
+/// the message changes and then once a day.
+#[derive(Default)]
+pub(crate) struct SaplingWatch {
+    checked: Option<Instant>,
+    logged: Option<(String, Instant)>,
+}
+
+impl SaplingWatch {
+    pub(crate) async fn check(&mut self, config: &Config, backend: &crate::wstore::Backend, status: &SharedStatus) {
+        let name = config.notify.wallet.as_deref().unwrap_or(crate::wallet::DEFAULT_ACCOUNT);
+        if self.checked.is_none_or(|t| t.elapsed() >= SAPLING_CHECK_EVERY) {
+            let read = crate::wstore::with(config, backend, |w| w.balances(wallet::confirmations_policy(None)?)).await;
+            // No balance yet (nothing scanned): look again after the next pass.
+            let Ok(b) = read else { return };
+            self.checked = Some(Instant::now());
+            status.write().await.sapling_zat.insert(name.to_string(), b.unspendable_sapling.into_u64());
+        }
+        let (zat, tip) = {
+            let s = status.read().await;
+            (s.sapling_of(name), s.node_tip.map(u32::from))
+        };
+        let Some(w) = crate::net::sapling_warning(zat, crate::net::node_rules().sapling_freeze, tip) else {
+            self.logged = None;
+            return;
+        };
+        let due = self.logged.as_ref().is_none_or(|(last, at)| *last != w || at.elapsed() >= crate::net::REMIND_EVERY);
+        if due {
+            tracing::warn!("wallet {name}: {w}");
+            self.logged = Some((w, Instant::now()));
+        }
+    }
+}
+
 /// Passes between two checks of the node's network while sync succeeds.
 const NETWORK_RECHECK_PASSES: u32 = 30;
 
@@ -338,6 +394,7 @@ pub async fn run_forever(
     let follower = backend.handle().is_some_and(|h| !h.scanner);
     let mut guard = NetworkGuard::default();
     let mut history = HistoryProgress::default();
+    let mut sapling = SaplingWatch::default();
     let mut events_at: Option<Instant> = None;
     let mut pruned_at: Option<Instant> = None;
     loop {
@@ -424,6 +481,11 @@ pub async fn run_forever(
                 return;
             }
             continue;
+        }
+        // Once the wallet has caught up: a shared store's followers have no
+        // tip of their own, and wait for the store's first pass.
+        if status.read().await.scan_started.is_none() {
+            sapling.check(&config, &backend, &status).await;
         }
         // Settle and rebroadcast even when sync failed, so pending sends keep
         // being offered to the network.
@@ -652,6 +714,7 @@ async fn pass(config: &Config, status: &SharedStatus, backend: &crate::wstore::B
             Ok(PassOutcome { hist_remaining: stats.hist_remaining, hist_advanced: stats.hist_advanced })
         }
         crate::chain::Backend::Node(client) => {
+            crate::net::follow_node_client(config.chain.network(), &client).await?;
             let stats =
                 crate::node_sync::pass(&config.wallet_db_path(), config.chain.network(), &client, batch_size()).await?;
             status.write().await.set_tip(BlockHeight::from_u32(stats.tip));

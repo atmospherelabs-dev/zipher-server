@@ -491,17 +491,6 @@ impl NodeClient {
         Ok(h)
     }
 
-    /// The activation height the node reports for upgrade `name` (e.g. "NU8").
-    pub async fn activation_height(&self, name: &str) -> Result<Option<u32>> {
-        let info = self.call("getblockchaininfo", json!([])).await?;
-        Ok(info["upgrades"].as_object().and_then(|u| {
-            u.values()
-                .find(|v| v["name"].as_str() == Some(name))
-                .and_then(|v| v["activationheight"].as_u64())
-                .and_then(|h| u32::try_from(h).ok())
-        }))
-    }
-
     /// The node's network: `getblockchaininfo` (chain name, activation
     /// heights by branch ID) and the hash of its genesis block.
     pub async fn node_chain(&self) -> Result<crate::net::NodeChain> {

@@ -13,6 +13,21 @@ Versioning](https://semver.org/).
   and set the rate independently (`pq_shield_fee_per_action_zat`, 1 to 5,000).
   The default remains the standard ZIP 317 fee. A sweep whose fee your node
   refuses fails with the node's reason and frees its coins.
+- A warning when the node schedules a network upgrade this zipherd does not
+  know, such as NU9: in the log when it appears and then daily, and in
+  `getblockchaininfo.warnings` and `getinfo.errors`. Upgrade zipherd before
+  that height; past it, it can neither read blocks nor send.
+- A warning in the same places for a wallet that still holds funds in the
+  Sapling pool, which a proposal would freeze. `zipherd_sweepsapling` moves
+  them.
+
+### Changed
+
+- A send no longer outlives an upgrade only the node knows: it expires before
+  the activation height, is refused in the last blocks before it, and is
+  refused from there on. Upgrades zipherd knows already worked this way.
+- `zipherd_sweepsapling` follows a Sapling freeze height the node reports: the
+  sweep expires before it, and is refused once it could no longer be mined.
 
 ## [0.6.5] - 2026-12-23
 
