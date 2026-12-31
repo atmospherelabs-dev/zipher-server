@@ -1626,7 +1626,7 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   own Zakura or Zebra node; it warns when the backend is not local. Sends check
   the wallet's tree roots against the node's before signing.
 - Credentials are checked before a request body is read; bodies are capped at
-  1 MB; RPC is plain HTTP, so keep it on loopback or behind TLS.
+  4 MiB; RPC is plain HTTP, so keep it on loopback or behind TLS.
 - Deposit addresses are never handed out past what a restore from the seed
   would find (the last funded one plus `deposit_gap_limit`). Keep your own
   address-to-customer records and back up the data directory.
