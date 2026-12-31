@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.6] - 2026-12-30
+
 ### Added
 
 - When shielding two or more Bonsai coins into this wallet's Ironwood pool,
@@ -28,6 +30,17 @@ Versioning](https://semver.org/).
   refused from there on. Upgrades zipherd knows already worked this way.
 - `zipherd_sweepsapling` follows a Sapling freeze height the node reports: the
   sweep expires before it, and is refused once it could no longer be mined.
+- Sends already mined and a mining address already enrolled are no longer
+  written to disk again each time they are looked at.
+
+### Fixed
+
+- Wallet data is no longer sorted in temporary files outside the data
+  directory. Starting with 168,000 notes wrote 121 MB there, and a
+  `listtransactions` page far back in a long history more, to be deleted at
+  once. The default store now sorts in memory, and one that holds a single
+  account reads such a page by height. The SDK store (`wallet_store = "sdk"`,
+  or a lightwalletd) may still use temporary files.
 
 ## [0.6.5] - 2026-12-23
 

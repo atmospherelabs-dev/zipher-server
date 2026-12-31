@@ -257,11 +257,10 @@ impl Store {
                 Ok(PqKey { account, index, public_key, commitment: arr(&c)?, address, exposed_at, used })
             })
             .collect::<Result<_>>()?;
-        let utxos = self
+        let mut utxos = self
             .conn
             .prepare(
-                "SELECT txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry, coinbase FROM pq_utxos
-                 ORDER BY height, txid, idx",
+                "SELECT txid, idx, value_zat, height, account, key_idx, pending_txid, pending_expiry, coinbase FROM pq_utxos",
             )?
             .query_map([], |r| {
                 Ok((
@@ -277,6 +276,7 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        utxos.sort_unstable_by(|a, b| (a.3, &a.0, a.1).cmp(&(b.3, &b.0, b.1)));
         self.pq_utxos = utxos
             .into_iter()
             .map(|(txid, index, v, height, account, key, pt, pe, coinbase)| {
@@ -848,8 +848,10 @@ impl Store {
     }
 
     fn enroll_pq_mining(&self, account: u32) -> Result<()> {
-        self.conn
-            .execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [format!("pq_mining_{account}")])?;
+        if !self.pq_mining_enrolled(account)? {
+            self.conn
+                .execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?1, 1)", [format!("pq_mining_{account}")])?;
+        }
         Ok(())
     }
 

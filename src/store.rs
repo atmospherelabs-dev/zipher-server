@@ -132,6 +132,8 @@ impl Store {
         let created = !path.exists();
         let conn = Connection::open(path).with_context(|| format!("opening {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        // No wallet data in temporary files outside the data directory.
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         #[cfg(unix)]
         if created {
@@ -898,9 +900,12 @@ impl Store {
         let Some((state, expiry, key, recorded)) = row else { return Ok(()) };
         match mined_height {
             Some(h) => {
+                // Seen again on every pass until it is final: written only
+                // when something changes.
                 tx.execute(
                     "UPDATE sends SET state = 'mined', mined_height = ?2, rejected_reason = NULL, updated_at = unixepoch()
-                     WHERE txid = ?1",
+                     WHERE txid = ?1
+                       AND (state != 'mined' OR mined_height IS NOT ?2 OR rejected_reason IS NOT NULL)",
                     params![txid, h],
                 )?;
                 // The key follows the transaction that was mined (an invalid
@@ -911,7 +916,7 @@ impl Store {
                     tx.execute(
                         "UPDATE idempotency_keys SET txid = ?2,
                             state = CASE WHEN ?3 THEN 'done' ELSE state END, updated_at = unixepoch()
-                         WHERE key = ?1 AND state != 'failed'",
+                         WHERE key = ?1 AND state != 'failed' AND (txid IS NOT ?2 OR (?3 AND state != 'done'))",
                         params![k, txid, done],
                     )?;
                 }
@@ -1217,6 +1222,32 @@ mod tests {
         assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx1".into() });
         assert!(s.unsettled(99).unwrap().is_empty() || s.unsettled(99).unwrap()[0].state == "mined");
         assert!(s.unsettled(200).unwrap().is_empty());
+    }
+
+    /// A mined send is observed on every pass until it is final: only what
+    /// changes is written (each write rewrites pages, raw bytes included).
+    #[test]
+    fn a_mined_send_seen_again_writes_nothing() {
+        let (_d, mut s) = store();
+        s.claim("k", "m", "h").unwrap();
+        s.record_prepared(Some("k"), "tx", b"r", 1000).unwrap();
+        s.mark_committed("tx").unwrap();
+        s.observe("tx", Some(100), 101).unwrap();
+        let writes = |s: &Store| s.conn.total_changes();
+        let n = writes(&s);
+        s.observe("tx", Some(100), 101).unwrap();
+        s.observe("tx", Some(100), 104).unwrap();
+        assert_eq!(writes(&s), n);
+        s.observe("tx", Some(100), 100 + FINALITY_MARGIN).unwrap();
+        assert_eq!(s.claim("k", "m", "h").unwrap(), KeyState::Done { txid: "tx".into() });
+        let n = writes(&s);
+        s.observe("tx", Some(100), 101 + FINALITY_MARGIN).unwrap();
+        assert_eq!(writes(&s), n);
+        // Mined elsewhere after a reorg: the height follows.
+        s.observe("tx", Some(103), 105).unwrap();
+        assert_eq!(s.unsettled(105).unwrap()[0].mined_height, Some(103));
+        let temp_store: u32 = s.conn.query_row("PRAGMA temp_store", [], |r| r.get(0)).unwrap();
+        assert_eq!(temp_store, 2);
     }
 
     #[test]
