@@ -7,6 +7,15 @@
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+/// Give freed memory back to the system within about a second, from a
+/// background thread. jemalloc's own default does it only when a thread that
+/// used the memory allocates again, so after a first sync, whose threads then
+/// sleep, hundreds of MB stayed with the process. jemalloc reads this symbol
+/// at startup; `MALLOC_CONF` in the environment still overrides it.
+#[cfg(all(target_os = "linux", target_env = "gnu", not(test)))]
+#[unsafe(export_name = "malloc_conf")]
+pub static MALLOC_CONF: &[u8; 60] = b"background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0\0";
+
 mod amount;
 mod auth;
 mod chain;
