@@ -22,7 +22,8 @@ Versioning](https://semver.org/).
 
 - Freed memory goes back to the system within about a second (Linux). After a
   first sync of a very large wallet it uses about 390 MB instead of 760 to
-  900 MB, and the sync itself peaks 440 MB or so lower, at the same speed.
+  900 MB, and the sync itself peaks at about 2.3 GB instead of 2.7 GB, at the
+  same speed.
   `MALLOC_CONF` in the environment overrides the allocator's settings.
 
 ## [0.6.6] - 2026-12-30
