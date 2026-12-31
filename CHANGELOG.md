@@ -6,6 +6,8 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.6.7] - 2026-12-31
+
 ### Added
 
 - `getblocktemplate`, `submitblock`, `getblock`, `getblocksubsidy`,
