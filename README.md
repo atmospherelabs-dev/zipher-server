@@ -399,6 +399,25 @@ Amounts are ZEC unless a field or argument says zatoshis.
    after a start; `zipherd_listevents` for the event log; `journalctl -u
    zipherd` for errors.
 
+## Mining and payouts through one endpoint
+
+Pool software that knows a single daemon can use zipherd for both. The mining
+calls (`getblocktemplate`, `submitblock`, `getblock`, `getblocksubsidy`,
+`getmininginfo`, `getnetworksolps`, `getnetworkhashps`, `getdifficulty`) go to
+your node and its answers come back as they are:
+
+```sh
+rpc getblocktemplate
+rpc submitblock '["<block hex>"]'     # null: accepted; otherwise the node's reason
+```
+
+Your node builds the templates and decides who is paid, so set its miner
+address (Zakura and Zebra: `mining.miner_address`) to one of this wallet's;
+until then `getblocktemplate` returns the node's error. A `getblocktemplate`
+with a `longpollid` is held until the node has new work. Give a stratum server
+its own login limited to these calls (`rpcauth_methods` in
+[docs/config.md](docs/config.md)), so that it cannot send funds.
+
 ## Post-quantum mining quick start
 
 From NU8 (Mainnet height 3,685,000) block rewards can be paid to a
@@ -1424,7 +1443,7 @@ own data directory (`~/.zipherd/regtest/`) and RPC port (18382), and needs a
 node (`node_rpc`, not `lightwalletd`).
 
 Activation heights come from the `[regtest]` table in `zipherd.toml`; without
-it every upgrade zipherd knows (Overwinter to NU7) is active from height 1.
+it every upgrade zipherd knows (Overwinter to NU8) is active from height 1.
 At startup zipherd checks the node (`zipherd run` starts anyway when the node
 does not answer, and sync checks it before scanning, again after a failed pass
 and every 30 passes; a node on another network stops sync until restart):
@@ -1460,6 +1479,7 @@ the node the heights explicitly:
    "NU6.2" = 1
    "NU6.3" = 1
    NU7 = 1
+   NU8 = 1
    [rpc]
    listen_addr = "127.0.0.1:18232"
    enable_cookie_auth = false
@@ -1606,7 +1626,7 @@ zipherd --testnet rescan --all --from-height 3700000  # every store, from a heig
   own Zakura or Zebra node; it warns when the backend is not local. Sends check
   the wallet's tree roots against the node's before signing.
 - Credentials are checked before a request body is read; bodies are capped at
-  1 MB; RPC is plain HTTP, so keep it on loopback or behind TLS.
+  4 MiB; RPC is plain HTTP, so keep it on loopback or behind TLS.
 - Deposit addresses are never handed out past what a restore from the seed
   would find (the last funded one plus `deposit_gap_limit`). Keep your own
   address-to-customer records and back up the data directory.

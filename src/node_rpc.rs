@@ -391,7 +391,16 @@ impl NodeClient {
     }
 
     async fn post(&self, body: Value) -> Result<Value> {
+        self.post_within(body, None).await
+    }
+
+    /// `post`, waiting up to `limit` for the answer instead of the client's
+    /// own timeout.
+    async fn post_within(&self, body: Value, limit: Option<Duration>) -> Result<Value> {
         let mut req = self.http.post(&self.url).json(&body);
+        if let Some(limit) = limit {
+            req = req.timeout(limit);
+        }
         if let Some(a) = &self.auth {
             req = req.header("authorization", a);
         }
@@ -412,6 +421,23 @@ impl NodeClient {
             (_, Some(e)) => Err(NodeError { method: method.to_string(), code: e.code, message: e.message }.into()),
             (Some(v), None) => Ok(v),
             (None, None) => bail!("{method}: node returned neither result nor error"),
+        }
+    }
+
+    /// A caller's own request, answered as the node answers it. Unlike
+    /// [`Self::call`], `"result": null` is an answer: it is how a node says it
+    /// accepted a `submitblock`. A reply with neither a result nor an error is
+    /// still a failure, so it can never read as "accepted".
+    pub(crate) async fn forward(&self, method: &str, params: Value, limit: Option<Duration>) -> Result<Value> {
+        let body = json!({"jsonrpc": "2.0", "id": 1, "method": method, "params": params});
+        let mut reply = self.post_within(body, limit).await?;
+        if let Some(e) = reply.get_mut("error").map(Value::take).filter(|e| !e.is_null()) {
+            let e: RpcError = serde_json::from_value(e)?;
+            return Err(NodeError { method: method.to_string(), code: e.code, message: e.message }.into());
+        }
+        match reply.get_mut("result") {
+            Some(v) => Ok(v.take()),
+            None => bail!("{method}: node returned neither result nor error"),
         }
     }
 

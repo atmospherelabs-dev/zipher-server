@@ -1,9 +1,11 @@
 //! Compatibility RPCs that exchange and pool software probes for: address
 //! introspection, fee probes, block waits and read-only node information.
 //!
-//! Node information (`getblockhash`, `getpeerinfo`, `getrawmempool`, ...) is
-//! forwarded to the Zakura/Zebra node when zipherd syncs from one, so the
-//! answers are the node's real view rather than placeholders.
+//! Node information (`getblockhash`, `getpeerinfo`, `getrawmempool`, ...) and
+//! the mining calls (`getblocktemplate`, `submitblock`, ...) are forwarded to
+//! the Zakura/Zebra node when zipherd syncs from one, so the answers are the
+//! node's real view rather than placeholders, and pool software that knows one
+//! daemon only can use zipherd for both mining and payouts.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +24,8 @@ fn param_err(msg: impl Into<String>) -> RpcError {
     RpcError::new(code::INVALID_PARAMETER, msg)
 }
 
-/// Read-only node methods forwarded unchanged.
+/// Node methods forwarded unchanged. All only read, except `submitblock`,
+/// which hands the node a block; none touches the wallet.
 pub const NODE_METHODS: &[&str] = &[
     "getblockhash",
     "getblockheader",
@@ -33,14 +36,40 @@ pub const NODE_METHODS: &[&str] = &[
     "getrawtransaction",
     "getdifficulty",
     "getmininginfo",
+    "getblock",
+    "getblocksubsidy",
+    "getblocktemplate",
+    "getnetworkhashps",
+    "getnetworksolps",
+    "submitblock",
 ];
+
+/// How long a `getblocktemplate` long poll may wait: the node answers when
+/// the work changes, at the latest with the next block, and blocks can be many
+/// minutes apart.
+const LONG_POLL: Duration = Duration::from_secs(3600);
+
+/// The wait a forwarded call is allowed when it is longer than usual: a
+/// `getblocktemplate` that names the template it already has.
+fn long_poll(method: &str, params: &[Value]) -> Option<Duration> {
+    (method == "getblocktemplate" && params.first().and_then(|p| p.get("longpollid")).is_some_and(|id| !id.is_null()))
+        .then_some(LONG_POLL)
+}
 
 pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Value]) -> RpcResult {
     let backend = Backend::from_config(&state.config).map_err(|e| RpcError::new(code::MISC_ERROR, e.to_string()))?;
     let Backend::Node(node) = backend else {
         return Err(RpcError::new(code::METHOD_NOT_FOUND, format!("{method} needs the node backend")));
     };
-    let result = node.call(method, Value::Array(params.to_vec())).await;
+    let limit = long_poll(method, params);
+    let mut shutdown = state.shutdown.subscribe();
+    let result = tokio::select! {
+        r = node.forward(method, Value::Array(params.to_vec()), limit) => r,
+        // A long poll must not hold up a stop.
+        _ = shutdown.wait_for(|stop| *stop), if limit.is_some() => {
+            return Err(RpcError::new(code::MISC_ERROR, "zipherd is shutting down"));
+        }
+    };
     // Zakura does not implement `getconnectioncount`: count `getpeerinfo`.
     if method == "getconnectioncount"
         && let Err(e) = &result
@@ -52,7 +81,17 @@ pub async fn forward_to_node(state: &Arc<AppState>, method: &str, params: &[Valu
             .map(|peers| connection_count(&peers))
             .map_err(|e| RpcError::new(code::MISC_ERROR, format!("node: {e:#}")));
     }
-    result.map_err(node_error)
+    let mut value = result.map_err(node_error)?;
+    // zcashd reports the difficulty here and pool software reads it; Zakura
+    // and Zebra leave it out. Without an answer the node's reply stands as is.
+    if method == "getmininginfo"
+        && let Some(info) = value.as_object_mut()
+        && !info.contains_key("difficulty")
+        && let Ok(difficulty) = node.call("getdifficulty", json!([])).await
+    {
+        info.insert("difficulty".into(), difficulty);
+    }
+    Ok(value)
 }
 
 /// zipherd's version as a number, in zcashd's `CLIENT_VERSION` encoding:
@@ -441,6 +480,16 @@ mod tests {
     fn connection_count_is_the_number_of_peers() {
         assert_eq!(connection_count(&json!([{"addr": "a"}, {"addr": "b"}])), json!(2));
         assert_eq!(connection_count(&json!(null)), json!(0));
+    }
+
+    #[test]
+    fn only_a_template_the_caller_already_has_is_long_polled() {
+        let has = [json!({"capabilities": ["longpoll"], "longpollid": "0001"})];
+        assert_eq!(long_poll("getblocktemplate", &has), Some(LONG_POLL));
+        assert_eq!(long_poll("getblocktemplate", &[json!({"capabilities": ["longpoll"]})]), None);
+        assert_eq!(long_poll("getblocktemplate", &[json!({"longpollid": null})]), None);
+        assert_eq!(long_poll("getblocktemplate", &[]), None);
+        assert_eq!(long_poll("submitblock", &has), None);
     }
 
     #[test]
