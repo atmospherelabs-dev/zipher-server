@@ -1443,7 +1443,7 @@ own data directory (`~/.zipherd/regtest/`) and RPC port (18382), and needs a
 node (`node_rpc`, not `lightwalletd`).
 
 Activation heights come from the `[regtest]` table in `zipherd.toml`; without
-it every upgrade zipherd knows (Overwinter to NU7) is active from height 1.
+it every upgrade zipherd knows (Overwinter to NU8) is active from height 1.
 At startup zipherd checks the node (`zipherd run` starts anyway when the node
 does not answer, and sync checks it before scanning, again after a failed pass
 and every 30 passes; a node on another network stops sync until restart):
@@ -1479,6 +1479,7 @@ the node the heights explicitly:
    "NU6.2" = 1
    "NU6.3" = 1
    NU7 = 1
+   NU8 = 1
    [rpc]
    listen_addr = "127.0.0.1:18232"
    enable_cookie_auth = false
