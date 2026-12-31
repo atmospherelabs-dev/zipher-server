@@ -6,6 +6,16 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- `getblocktemplate`, `submitblock`, `getblock`, `getblocksubsidy`,
+  `getnetworksolps` and `getnetworkhashps`, forwarded to your node, so pool
+  software that knows one daemon only can point at zipherd for both mining and
+  payouts. Your node still builds the templates and decides who is paid: set
+  its miner address. Requests up to 4 MiB are accepted, enough for a full
+  block.
+- `getmininginfo` includes `difficulty` when the node leaves it out.
+
 ### Changed
 
 - Freed memory goes back to the system within about a second (Linux). After a
