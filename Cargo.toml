@@ -91,8 +91,6 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 webpki-roots = "1"
 
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-# malloc_trim: hand the heap freed after a large sync back to the system.
-libc = "0.2"
 # jemalloc as the process allocator (C code included): a 25-45 % lower peak
 # during a first sync than glibc's per-thread arenas, at the same speed.
 # Pinned exactly, like the wallet libraries: 0.7.0 with jemalloc 5.3.1

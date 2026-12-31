@@ -6,6 +6,13 @@ Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- Freed memory goes back to the system within about a second (Linux). After a
+  first sync of a very large wallet, zipherd held on to about 520 MB it no
+  longer used until it was restarted. `MALLOC_CONF` in the environment
+  overrides the allocator's settings.
+
 ## [0.6.6] - 2026-12-30
 
 ### Added

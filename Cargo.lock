@@ -4506,7 +4506,6 @@ dependencies = [
  "hyper-rustls",
  "hyper-util",
  "incrementalmerkletree",
- "libc",
  "nonempty",
  "proptest",
  "prost",

@@ -2115,8 +2115,6 @@ pub async fn scan_shared(
     stats.hist_remaining = h.remaining;
     stats.hist_max_hold_ms = h.max_hold_ms;
     stats.hist_ms = t.elapsed().as_millis();
-    // The pass's buffers (compact blocks, full transactions) are free now.
-    let _ = tokio::task::spawn_blocking(release_memory).await;
     let t = Instant::now();
     let m = crate::lean_m::refresh_mempool(client, network, shared).await?;
     stats.mempool = (m.in_mempool, m.fetched);
@@ -2258,20 +2256,6 @@ fn witnesses_with<H: Hashable + HashSer + Clone + PartialEq + Send + Sync>(
         }
     }
     Ok(stats)
-}
-
-/// Give heap memory freed by a pass back to the system. glibc keeps freed
-/// memory in its per-thread arenas, so after a burst of allocations (a long
-/// sync, a history pass over many transactions) the process stays at its peak
-/// size although the memory is free; `malloc_trim` releases it. Elsewhere a
-/// no-op.
-pub fn release_memory() {
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    // SAFETY: malloc_trim only returns free pages to the kernel; glibc makes
-    // it safe to call from any thread at any time.
-    unsafe {
-        libc::malloc_trim(0);
-    }
 }
 
 /// Peak resident memory of this process in KiB (Linux), if known.
