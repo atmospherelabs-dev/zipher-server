@@ -109,8 +109,9 @@ impl AppState {
     }
 }
 
-/// Largest accepted request body; Bitcoin Core-style requests are tiny.
-const MAX_BODY_BYTES: usize = 1 << 20;
+/// Largest accepted request body. Requests are tiny except `submitblock`: a
+/// full block (2,000,000 bytes) is 4,000,000 hex digits.
+const MAX_BODY_BYTES: usize = 4 << 20;
 /// Requests in one JSON-RPC batch. They run one after another on one
 /// connection, and their results are held until the last is done.
 const MAX_BATCH: usize = 1000;
@@ -812,7 +813,24 @@ const METHODS: &[(&str, &str)] = &[
     ("getpeerinfo", "getpeerinfo\nForwarded to the node."),
     ("getconnectioncount", "getconnectioncount\nForwarded to the node."),
     ("getdifficulty", "getdifficulty\nForwarded to the node."),
-    ("getmininginfo", "getmininginfo\nForwarded to the node."),
+    (
+        "getmininginfo",
+        "getmininginfo\nForwarded to the node, with its getdifficulty as difficulty when the node leaves that out.",
+    ),
+    ("getblock", "getblock \"hash|height\" ( verbosity )\nForwarded to the node."),
+    ("getblocksubsidy", "getblocksubsidy ( height )\nForwarded to the node."),
+    (
+        "getblocktemplate",
+        "getblocktemplate ( {\"longpollid\":\"id\",...} )\n\
+         Forwarded to the node, which must be set up for mining (Zakura and Zebra: mining.miner_address). The block reward goes where\n\
+         the node's settings say, not to this wallet unless they name its address. With longpollid, waits up to an hour for new work.",
+    ),
+    ("getnetworksolps", "getnetworksolps ( blocks height )\nForwarded to the node."),
+    ("getnetworkhashps", "getnetworkhashps ( blocks height )\nForwarded to the node."),
+    (
+        "submitblock",
+        "submitblock \"hexdata\"\nForwarded to the node. Returns null when it accepts the block, else its reason (\"rejected\", \"duplicate\", ...).",
+    ),
     (
         "getbalance",
         "getbalance ( \"*\" minconf include_watchonly inZat )\n\
@@ -5009,6 +5027,93 @@ pub(crate) mod tests {
         }
         let _ = tx.send(true);
         registry.shutdown().await;
+    }
+
+    /// Pool software's view of zipherd as its only daemon: templates and
+    /// blocks pass through with the node's own answers.
+    #[tokio::test]
+    async fn mining_calls_are_forwarded_to_the_node() {
+        use axum::{Json, Router, routing::post as route_post};
+        const FULL_BLOCK: usize = 4_000_000;
+        let app = Router::new()
+            .route(
+                "/",
+                route_post(|Json(b): Json<Value>| async move {
+                    let p = &b["params"];
+                    let mut reply = json!({"jsonrpc": "2.0", "id": b["id"]});
+                    let r = match b["method"].as_str().unwrap() {
+                        "getblocktemplate" if p[0]["longpollid"] == "now" => {
+                            std::future::pending::<()>().await;
+                            Value::Null
+                        }
+                        "getblocktemplate" => json!({"height": 7, "asked": p}),
+                        "submitblock" if p[0] == "beef" => Value::Null,
+                        "submitblock" if p[0].as_str().is_some_and(|b| b.len() == FULL_BLOCK) => Value::Null,
+                        "submitblock" if p[0] == "none" => return Json(reply),
+                        "submitblock" if p[0].is_null() => {
+                            reply["error"] = json!({"code": -1, "message": "Invalid params"});
+                            return Json(reply);
+                        }
+                        "submitblock" => json!("rejected"),
+                        "getmininginfo" => json!({"blocks": 6}),
+                        "getdifficulty" => json!(1.5),
+                        "getblock" | "getblocksubsidy" | "getnetworksolps" | "getnetworkhashps" => json!({"asked": p}),
+                        other => panic!("not forwarded by this test: {other}"),
+                    };
+                    reply["result"] = r;
+                    Json(reply)
+                }),
+            )
+            .layer(axum::extract::DefaultBodyLimit::disable());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let s = lean_state_at(dir.path(), crate::auth::Auth::single("__cookie__:secret"), &format!("http://{addr}/"));
+        let ask = |method: &str, params: Value| {
+            let (s, body) = (s.clone(), json!({"method": method, "params": params, "id": 1}).to_string());
+            async move { post(s, Some("__cookie__:secret"), &body).await }
+        };
+
+        let (_, v) = ask("getblocktemplate", json!([{"capabilities": ["coinbasetxn"]}])).await;
+        assert_eq!(v["result"], json!({"height": 7, "asked": [{"capabilities": ["coinbasetxn"]}]}), "{v}");
+
+        // Accepted: null and no error. Anything else must not look like it.
+        let (status, v) = ask("submitblock", json!(["beef"])).await;
+        assert_eq!((status, &v["result"], &v["error"]), (StatusCode::OK, &Value::Null, &Value::Null), "{v}");
+        assert!(v.as_object().unwrap().contains_key("result"), "{v}");
+        assert_eq!(ask("submitblock", json!(["00"])).await.1["result"], json!("rejected"));
+        let (_, v) = ask("submitblock", json!([])).await;
+        assert_eq!(v["error"], json!({"code": -1, "message": "Invalid params"}), "{v}");
+        let (_, v) = ask("submitblock", json!(["none"])).await;
+        assert_eq!(v["error"]["code"], json!(code::MISC_ERROR), "an empty reply is a failure: {v}");
+        let (status, v) = ask("submitblock", json!(["0".repeat(FULL_BLOCK)])).await;
+        assert_eq!((status, &v["error"]), (StatusCode::OK, &Value::Null), "a full block fits");
+
+        assert_eq!(ask("getmininginfo", json!([])).await.1["result"], json!({"blocks": 6, "difficulty": 1.5}));
+        for m in ["getblock", "getblocksubsidy", "getnetworksolps", "getnetworkhashps"] {
+            assert_eq!(ask(m, json!(["5", 1])).await.1["result"], json!({"asked": ["5", 1]}), "{m}");
+        }
+
+        // A long poll the node still holds ends when zipherd stops.
+        let poll = tokio::spawn(ask("getblocktemplate", json!([{"longpollid": "now"}])));
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(!poll.is_finished(), "the poll waits for the node");
+        s.shutdown.send(true).unwrap();
+        let (_, v) = tokio::time::timeout(std::time::Duration::from_secs(5), poll).await.unwrap().unwrap();
+        assert_eq!(v["error"]["message"], json!("zipherd is shutting down"), "{v}");
+    }
+
+    #[tokio::test]
+    async fn a_monitoring_login_cannot_submit_blocks() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = state(dir.path());
+        let p = crate::auth::Principal {
+            user: "watch".into(),
+            allowed: Some(Arc::new(["getmininginfo".to_string()].into_iter().collect())),
+        };
+        let ctx = Ctx { idempotency_key: None, principal: Some(p) };
+        assert_eq!(call(&s, &ctx, "submitblock", &[json!("00")]).await.unwrap_err().code, code::METHOD_NOT_FOUND);
     }
 
     #[tokio::test]

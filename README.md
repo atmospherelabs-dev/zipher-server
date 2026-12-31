@@ -399,6 +399,25 @@ Amounts are ZEC unless a field or argument says zatoshis.
    after a start; `zipherd_listevents` for the event log; `journalctl -u
    zipherd` for errors.
 
+## Mining and payouts through one endpoint
+
+Pool software that knows a single daemon can use zipherd for both. The mining
+calls (`getblocktemplate`, `submitblock`, `getblock`, `getblocksubsidy`,
+`getmininginfo`, `getnetworksolps`, `getnetworkhashps`, `getdifficulty`) go to
+your node and its answers come back as they are:
+
+```sh
+rpc getblocktemplate
+rpc submitblock '["<block hex>"]'     # null: accepted; otherwise the node's reason
+```
+
+Your node builds the templates and decides who is paid, so set its miner
+address (Zakura and Zebra: `mining.miner_address`) to one of this wallet's;
+until then `getblocktemplate` returns the node's error. A `getblocktemplate`
+with a `longpollid` is held until the node has new work. Give a stratum server
+its own login limited to these calls (`rpcauth_methods` in
+[docs/config.md](docs/config.md)), so that it cannot send funds.
+
 ## Post-quantum mining quick start
 
 From NU8 (Mainnet height 3,685,000) block rewards can be paid to a
